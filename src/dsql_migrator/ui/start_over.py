@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 from typing import Callable, Optional, Sequence
 
+from dsql_migrator.core.activity_log import ActivityCategory, ActivityStatus, log_activity
 from dsql_migrator.core.cdc import cdc_teardown_estimate
 from dsql_migrator.ui.design import render_notice
 
@@ -81,6 +82,69 @@ def _start_over_cdc_warning(
     )
 
 
+def _render_leftover_slot(ui: object, found: Optional[dict]) -> dict:
+    """The Start over dialog's part about a replication slot no cdc-stack uses.
+
+    Returns ``{"drop": bool}``, which the checkbox keeps current: ``False`` when there is
+    no slot or the app cannot drop it."""
+    choice = {"drop": False}
+    if not found:
+        return choice
+    created = (
+        f"Your Full Load created the replication slot '{found['slot']}' on the PostgreSQL "
+        "source for CDC"
+    )
+    cost = (
+        "The slot keeps holding WAL until it is dropped, which can fill the source's disk."
+    )
+    if found.get("refusal"):
+        render_notice(
+            ui,
+            tone="warning",
+            header="A replication slot may be left on the source",
+            body=(
+                f"{created}. {cost} The tool does not drop it: {found['refusal']}. If no "
+                f"other migration uses it, run on the source: {found['sql']}"
+            ),
+        )
+        return choice
+    choice["drop"] = True
+    render_notice(
+        ui,
+        tone="warning",
+        header="A replication slot is left on the source",
+        body=f"{created}, and no CDC infrastructure is there to use it. {cost}",
+    )
+    ui.checkbox(  # type: ignore[attr-defined]
+        f"Drop the replication slot '{found['slot']}' and the publication "
+        f"'{found['publication']}' on the source",
+        value=True,
+        on_change=lambda e: choice.__setitem__("drop", bool(e.value)),
+    )
+    return choice
+
+
+def _report_not_started(ui: object, action: str, exc: Exception, text: str) -> None:
+    """Say that a clean-up the operator chose did not start: the reset goes on, and then
+    nothing else on screen names what is left. Kept open until it is read."""
+    cause = (str(exc).splitlines() or [""])[0].rstrip(".") or type(exc).__name__
+    log_activity(
+        ActivityCategory.CDC,
+        action,
+        status=ActivityStatus.FAILURE,
+        detail=f"Start over could not start it: {cause}. {text}",
+        exc=exc,
+    )
+    ui.notify(  # type: ignore[attr-defined]
+        f"Start over could not {action}: {cause}. {text}",
+        type="negative",
+        position="top",
+        multi_line=True,
+        timeout=0,
+        close_button="Close",
+    )
+
+
 def _open_start_over_dialog(
     ui: object,
     state: "object",
@@ -96,6 +160,8 @@ def _open_start_over_dialog(
     cdc_teardown_in_flight: bool = False,
     cdc_op_in_flight: Optional[str] = None,
     running_jobs: Sequence[str] = (),
+    leftover_slot: Optional[dict] = None,
+    on_reset_slot: Optional[Callable[[bool], None]] = None,
 ) -> None:
     """Type-to-confirm dialog that clears the session and returns to Connect.
 
@@ -116,6 +182,11 @@ def _open_start_over_dialog(
 
     ``running_jobs`` names the session's running ``"full_load"`` (the reset stops it) and
     ``"schema_apply"`` (it cannot be stopped, so it finishes in the background).
+
+    ``leftover_slot`` is the replication slot this session's Full Load created on a
+    PostgreSQL source while no cdc-stack exists to drop it (``cdc_leftover_slot``). The
+    dialog offers to drop it, or gives the statements when the app cannot
+    (``leftover_slot["refusal"]``); ``on_reset_slot`` receives the answer.
     """
     with ui.dialog() as dialog, ui.card().classes("gap-2").style("min-width: 520px"):  # type: ignore[attr-defined]
         ui.label("Start over — reset this session").classes(  # type: ignore[attr-defined]
@@ -332,6 +403,7 @@ def _open_start_over_dialog(
                 header="Resetting does not delete CDC infrastructure",
                 body=warning,
             )
+        slot_choice = _render_leftover_slot(ui, leftover_slot)
         ui.label("Type RESET to confirm:").classes("text-sm text-gray-700")  # type: ignore[attr-defined]
         def _check(_e=None) -> None:
             """Enable the reset button once the typed text is RESET."""
@@ -384,8 +456,29 @@ def _open_start_over_dialog(
             if mode in ("stop", "delete") and on_reset_cdc is not None:
                 try:
                     on_reset_cdc(mode)
-                except Exception:  # noqa: BLE001 - never block the reset
-                    pass
+                except Exception as exc:  # noqa: BLE001 - never block the reset
+                    _report_not_started(
+                        ui,
+                        "delete CDC infrastructure"
+                        if mode == "delete"
+                        else "stop CDC connectors",
+                        exc,
+                        f"{', '.join(targets) or 'The cdc-stack'} may still be running and "
+                        "billing. After you reconnect, choose Start over again, or delete "
+                        "the stack in the AWS CloudFormation console.",
+                    )
+            if leftover_slot and on_reset_slot is not None:
+                try:
+                    on_reset_slot(bool(slot_choice["drop"]))
+                except Exception as exc:  # noqa: BLE001 - never block the reset
+                    _report_not_started(
+                        ui,
+                        "drop the replication slot",
+                        exc,
+                        f"The slot '{leftover_slot['slot']}' keeps holding WAL until it is "
+                        "dropped. If no other migration uses it, run on the source: "
+                        f"{leftover_slot['sql']}",
+                    )
             on_reset()
             select(connect_view)
             refresh_all()
@@ -408,7 +501,8 @@ def _cdc_teardown_banner_copy(
     """Map CDC-lifecycle banner info to ``(tone, header, body)``, or ``None`` when
     nothing is in flight. Pure/side-effect-free so the copy is unit-testable
     independent of the render+poll wrapper. ``info`` is ``{"state":
-    "running"|"failed", "kind": "stop"|"delete"|"infra", "stack": <name>}``.
+    "running"|"failed"|"unfinished"|"done", "kind": "stop"|"delete"|"infra"|"cleanup",
+    "stack": <name>}``; ``unfinished`` adds ``left`` (one text per thing left).
     """
     if not info:
         return None
@@ -422,6 +516,12 @@ def _cdc_teardown_banner_copy(
     if state == "done":
         stacks = [s for s in (info.get("stacks") or []) if s] or [stack]
         listed = ", ".join(stacks)
+        if kind == "cleanup":
+            return (
+                "success",
+                "CDC cleanup finished",
+                f"Nothing is left to clean up for {listed}.",
+            )
         if kind == "delete":
             noun = "stack" if len(stacks) == 1 else "stacks"
             return (
@@ -438,6 +538,28 @@ def _cdc_teardown_banner_copy(
             "stream from where streaming left off (gapless only while the CDC topics still "
             "retain what the sink had not applied); a new Full Load start point on it needs "
             "Delete CDC infrastructure and deploy it again first.",
+        )
+    if state == "unfinished":
+        lines = [
+            "The Full Load created a replication slot for CDC, and it is not dropped yet."
+            if info.get("slot_only")
+            else f"The delete of '{stack}' left something that is not cleaned up."
+        ]
+        if info.get("error"):
+            lines.append(f"The last attempt failed: {str(info['error']).rstrip('.')}.")
+        if not info.get("can_finish"):
+            lines.append("Remove it yourself:")
+        elif info.get("connect_first"):
+            lines.append(
+                "Connect to that source again on the Connect screen, then choose Finish "
+                "cleanup. Or remove it yourself:"
+            )
+        else:
+            lines.append("Choose Finish cleanup, or remove it yourself:")
+        return (
+            "warning",
+            "CDC cleanup is not finished — action needed",
+            "\n".join([" ".join(lines), *(f"- {item}" for item in info.get("left") or [])]),
         )
     if kind == "infra" and state != "failed":
         # An infrastructure create is the one CDC operation the user is meant to walk
@@ -467,8 +589,14 @@ def _cdc_teardown_banner_copy(
             "error",
             "CDC teardown failed — action needed",
             f"Tearing down '{stack}' did not complete ({_reported}). MSK / NAT may "
-            "still be billing. Retry the cleanup, or dismiss this to finish in the AWS "
-            "console.",
+            "still be billing. Retry the cleanup, or "
+            + (
+                # The console deletes the stack only: the slot and the secret stay.
+                "delete the stack in the AWS console and leave this open: once the stack is "
+                "gone, it helps you clean up what the stack does not own."
+                if info.get("cleanup_open")
+                else "dismiss this to finish in the AWS console."
+            ),
         )
     # Several stacks in one teardown: say which of how many, or the banner names a single
     # stack and reads as if it were the only one (it then appeared to finish early while
@@ -481,6 +609,13 @@ def _cdc_teardown_banner_copy(
         progress += "; the rest follow)" if index < total else ", the last one)"
     else:
         progress = ""
+    if kind == "cleanup":
+        return (
+            "info",
+            "Finishing the CDC cleanup",
+            f"Cleaning up what '{stack}' left, in the background. This banner reports the "
+            "result when it finishes.",
+        )
     if kind == "delete":
         return (
             "info",
@@ -514,15 +649,18 @@ def _render_cdc_teardown_banner(
     NAT keep billing until it finishes). Without it, a Start-over-triggered delete
     runs invisibly and the user cannot tell whether the infrastructure is gone yet.
 
-    Two states from ``banner_getter``:
+    Three states from ``banner_getter``:
     * ``running`` -- an info notice that self-polls via a one-shot timer chain (the
       app-wide idiom that avoids the "parent slot deleted" crash a repeating timer
       causes when the region is torn down) and removes itself once the getter reports
       the teardown settled.
     * ``failed`` -- an error notice with a one-click **Retry cleanup** (``on_retry``,
-      which re-runs the teardown / ``recover_delete_failed``) and **Dismiss**
-      (``on_dismiss``, stop tracking here). No self-poll -- it is terminal until the
-      user acts, then a refresh re-reads the state.
+      which re-runs the teardown) and **Dismiss** (``on_dismiss``, stop tracking here).
+      No self-poll -- it is terminal until the user acts, then a refresh re-reads the
+      state.
+    * ``unfinished`` -- the stack is gone but its slot, its secret or a resource is not
+      cleaned up: a warning with the same two buttons, **Finish cleanup** (``on_retry``)
+      only when the app can do something about it.
     """
     if banner_getter is None and done_getter is None:
         return
@@ -569,21 +707,31 @@ def _render_cdc_teardown_banner(
         # the notice busy: an animated spinner + "In progress" badge make it obvious the
         # work is still moving. With only a static icon the banner read as an inert
         # message, and the user could not tell whether it had stalled.
-        render_notice(
-            ui, tone=tone, header=header, body=body, busy=(state != "failed")
+        _header, body_label = render_notice(
+            ui,
+            tone=tone,
+            header=header,
+            body=body,
+            busy=state not in ("failed", "unfinished"),
         )
-        if state == "failed":
+        if state == "unfinished":
+            body_label.classes("whitespace-pre-line")  # one line per thing left
+        if state in ("failed", "unfinished"):
             # Actionable, terminal-until-acted: retry re-launches the teardown (the
             # getter then reports "running" again); dismiss clears the marker. No poll.
             with ui.row().classes("gap-2 mt-1"):  # type: ignore[attr-defined]
-                if on_retry is not None:
+                if on_retry is not None and (
+                    state == "failed" or (info or {}).get("can_finish")
+                ):
 
                     def _retry(_e=None) -> None:
                         on_retry()
                         _banner.refresh()  # type: ignore[attr-defined]
 
                     ui.button(  # type: ignore[attr-defined]
-                        "Retry cleanup", icon="restart_alt", on_click=_retry
+                        "Retry cleanup" if state == "failed" else "Finish cleanup",
+                        icon="restart_alt",
+                        on_click=_retry,
                     ).props("color=primary")
                 if on_dismiss is not None:
 

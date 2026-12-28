@@ -414,6 +414,13 @@ WAL의 양이 제한되며, 도구가 이를 경고합니다.
 > 아무도 읽지 않는 슬롯은 WAL을 계속 쌓아 소스의 디스크를 가득 채울 수 있습니다. Full Load부터 cut
 > over까지 소스의 남은 스토리지를 모니터링하세요.
 
+CDC 인프라를 배포하지 않았어도 Full Load가 슬롯을 만듭니다. CDC를 계속하지 않는다면 슬롯을 삭제하세요.
+
+- **처음부터 다시 시작할 때:** **Start over**를 선택하세요. 대화 상자에서 슬롯과 publication을 삭제할 수
+  있습니다.
+- **세션을 유지하고 Full load only로 진행할 때:** Data Migration 페이지에 표시되는 문을 소스에서
+  실행하세요.
+
 도구에 `wal_status='lost'`가 표시되면 PostgreSQL이 슬롯을 무효화한 것이며, Start CDC가 차단됩니다. Full load +
 CDC에서는 다음과 같이 복구하세요.
 

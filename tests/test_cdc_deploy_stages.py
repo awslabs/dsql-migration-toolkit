@@ -3188,8 +3188,10 @@ def test_health_path_scoping_ignores_info_lines_and_earlier_task_runs() -> None:
         "exception: org.apache.kafka.connect.errors.ConnectException: something else"
     )
     assert diagnose_connector_log(SRC, slot_info, episode_only=True) is None
-    # ...while the Start path (unscoped, pinned) still reads it as a slot setup failure.
-    start_path = _diagnose_connector_log(SRC, slot_info)
+    # Nor on the Start path, which reads this tail for a PostgreSQL start too: every start
+    # that got its slot logs that line. The slot in a line that is not INFO still counts.
+    assert _diagnose_connector_log(SRC, slot_info) is None
+    start_path = _diagnose_connector_log(SRC, slot_info.replace("[ts] INFO", "[ts] ERROR"))
     assert start_path is not None and "replication slot" in start_path
     # 2. A failure from an EARLIER task run, then a clean restart: not this episode's cause.
     restarted = (

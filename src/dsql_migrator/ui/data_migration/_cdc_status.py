@@ -26,7 +26,7 @@ the ones its readers reach through ``dsql_migrator.ui.data_migration``.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Mapping, Optional, Sequence
@@ -123,6 +123,22 @@ _CDC_ACTION_TERMINAL = {
         "CloudFormation console.",
     ),
 }
+
+
+# How to remove a cdc-stack this session did not deploy: no Delete button here targets it, on
+# the plan banner or on the CDC step.
+FAILED_STACK_DELETE_ADVICE = (
+    "Delete it in the CloudFormation console (a DELETE_FAILED stack usually needs 'Retain "
+    "resources' on whatever is stuck). If it reads a PostgreSQL source, then drop its "
+    "replication slot on that source: it keeps holding WAL."
+)
+OTHER_STACK_DELETE_ADVICE = (
+    "That stack keeps billing meanwhile. If it is no longer needed, delete it from the "
+    "session that created it. Or use Start over (in the left menu) and choose to delete all "
+    "CDC infrastructure: that resets this session and deletes every cdc-stack it lists. Or "
+    "delete it in the CloudFormation console and, if it reads a PostgreSQL source, drop its "
+    "replication slot on that source yourself."
+)
 
 
 # Display labels per stage id, grouped by operation kind. Keys cover every
@@ -2296,8 +2312,9 @@ def _read_connector_diagnoses(migration_state, controller, statuses, health, *, 
         return
     import time as _time
 
-    from dsql_migrator.core.cdc_deployer import diagnose_connector_log
+    from dsql_migrator.core.cdc_deployer import diagnose_connector_log, name_source_secret
 
+    secret = getattr(getattr(migration_state, "cdc_deployed_source", None), "secret", "")
     when = _time.monotonic() if now is None else now
     for status in statuses or []:
         name = getattr(status, "name", None)
@@ -2318,7 +2335,8 @@ def _read_connector_diagnoses(migration_state, controller, statuses, health, *, 
         )
         del tail
         if diagnosis is not None:
-            record(name, diagnosis, epoch=epoch)
+            guidance = name_source_secret(diagnosis.guidance, secret)
+            record(name, replace(diagnosis, guidance=guidance), epoch=epoch)
 
 
 def _settle_cdc_connector_diagnoses(migration_state, adjusted, health) -> None:

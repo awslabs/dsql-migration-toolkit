@@ -19,15 +19,11 @@ corresponding check reports a ``FAIL`` with actionable remediation rather than
 crashing the run. Credential/token values never appear in returned detail
 strings (Property 7).
 
-MSK availability is probed read-only against the account the sink streams
-through: :class:`SessionMskProbe` calls ``kafka:ListClustersV2`` and
-``kafkaconnect:ListConnectors`` in the target's region and reports the cluster as
-available when at least one MSK cluster is ``ACTIVE``, and MSK Connect as available
-when at least one connector exists (each is its own INFO/PASS check). MSK is NOT a blocking prerequisite -- it is created by the
-cdc-stack deployed on the Data Migration step, and the connectors at Start CDC -- so an
-unavailable result surfaces as a non-blocking ``INFO`` (see ``check_msk_available``),
-not a failure.
-:class:`UnavailableMskProbe` is an explicit always-unavailable fallback.
+MSK availability is the cdc-stack state the page already read
+(:class:`CdcStackMskProbe`), not a call of its own. MSK is NOT a blocking prerequisite
+-- it is created by the cdc-stack deployed on the Data Migration step, and the
+connectors at Start CDC -- so an unavailable result surfaces as a non-blocking
+``INFO`` (see ``check_msk_available``), not a failure.
 """
 
 from __future__ import annotations
@@ -37,7 +33,6 @@ from typing import TYPE_CHECKING, Callable, Optional, Sequence
 from sqlalchemy import text
 
 from dsql_migrator.config import SecretValue
-from dsql_migrator.core.aws_session import BotoSessionLike, build_session
 from dsql_migrator.core.models import (
     ConnectionResult,
     SourceConnectionConfig,
@@ -55,8 +50,6 @@ from dsql_migrator.ui.connect import make_source_engine_factory
 if TYPE_CHECKING:
     from dsql_migrator.core.catalog_postgres import RowSecurityFacts
 
-# MSK Serverless/provisioned cluster states that mean the broker is usable.
-_MSK_CLUSTER_READY_STATES = frozenset({"ACTIVE"})
 
 # MySQL global variables relevant to the CDC binlog/GTID/retention prerequisite
 # checks. ``binlog_expire_logs_seconds`` / ``expire_logs_days`` are the self-managed
@@ -529,86 +522,26 @@ class SessionTargetProbe:
         )
 
 
-class SessionMskProbe:
-    """Read-only :class:`MskProbe` over the target account's MSK + MSK Connect.
+class CdcStackMskProbe:
+    """:class:`MskProbe` over the cdc-stack state the page already read.
 
-    Probes the region the sink streams into (the target DSQL region) with two
-    read-only calls -- ``kafka:ListClustersV2`` and
-    ``kafkaconnect:ListConnectors`` -- and reports availability based on what is
-    actually deployed: the cluster is available when at least one MSK cluster is
-    ``ACTIVE``; MSK Connect is available when at least one connector exists. Every
-    access error (missing credentials/permissions, unreachable region, or the
-    ``cdc-stack`` simply not deployed) returns ``False``.
-
-    Note: MSK is NOT a blocking prerequisite. The cdc-stack (which creates MSK) is
-    deployed on the Data Migration step and the connectors only at Start CDC, so a
-    ``False`` here surfaces as a non-blocking ``INFO`` (see ``check_msk_available``
-    / ``check_msk_connect_available``), confirming presence when a deploy exists --
-    not failing the run. No credential value is read or logged (Property 7); the
-    shared :func:`build_session` honors the single global AWS profile.
+    No AWS call of its own: the app's role may not list MSK clusters, and any cluster of the
+    Region would have answered for this pipeline. ``phase`` is the page's cached stack phase
+    (``None``: not read, or the read failed). A stack that is changing (``"unstable"``) gives
+    neither answer for certain, so it is ``None`` too. MSK is not a blocking prerequisite
+    (see ``check_msk_available``).
     """
 
-    def __init__(
-        self,
-        region: str,
-        *,
-        aws_profile: Optional[str] = None,
-        session: Optional[BotoSessionLike] = None,
-    ) -> None:
-        """Bind the probe to the MSK region + global AWS profile.
+    def __init__(self, phase: Optional[str]) -> None:
+        self._phase = phase
 
-        ``session`` is an injection seam for tests (a fake ``boto3.Session``);
-        when omitted the shared profile-aware session is built lazily on first
-        use so constructing the probe never reaches AWS.
-        """
-        self._region = region
-        self._aws_profile = aws_profile
-        self._session = session
+    def cluster_available(self) -> Optional[bool]:
+        """Whether the stack is deployed: its MSK cluster is part of it."""
+        return {"absent": False, "infra": True, "running": True}.get(self._phase or "")
 
-    def _client(self, service_name: str) -> object:
-        session = self._session or build_session(self._aws_profile)
-        return session.client(service_name, region_name=self._region)
-
-    def cluster_available(self) -> bool:
-        """Return whether at least one MSK cluster is ``ACTIVE`` in the region."""
-        try:
-            client = self._client("kafka")
-            response = client.list_clusters_v2()
-            clusters = response.get("ClusterInfoList", []) or []
-            return any(
-                str(cluster.get("State", "")).upper() in _MSK_CLUSTER_READY_STATES
-                for cluster in clusters
-            )
-        except Exception:  # noqa: BLE001 - treated as "MSK not available"
-            return False
-
-    def connect_available(self) -> bool:
-        """Return whether at least one MSK Connect connector exists in the region."""
-        try:
-            client = self._client("kafkaconnect")
-            response = client.list_connectors()
-            return bool(response.get("connectors", []) or [])
-        except Exception:  # noqa: BLE001 - treated as "MSK Connect not available"
-            return False
-
-
-class UnavailableMskProbe:
-    """Explicit always-unavailable :class:`MskProbe` fallback.
-
-    Reports MSK and MSK Connect as unavailable, which surfaces as a non-blocking
-    ``INFO`` (not a blocking FAIL) -- MSK is created by the cdc-stack deploy on the Data
-    Migration step (the connectors at Start CDC), not a prerequisite. Used when no MSK region/credentials are
-    configured; :class:`SessionMskProbe` is the default once a target connection
-    exists.
-    """
-
-    def cluster_available(self) -> bool:
-        """Return ``False`` (no MSK cluster provisioned yet)."""
-        return False
-
-    def connect_available(self) -> bool:
-        """Return ``False`` (no MSK Connect provisioned yet)."""
-        return False
+    def connect_available(self) -> Optional[bool]:
+        """Whether the stack has its connectors: Start CDC creates them."""
+        return {"absent": False, "infra": False, "running": True}.get(self._phase or "")
 
 
 def build_prerequisite_checker(
@@ -617,28 +550,25 @@ def build_prerequisite_checker(
     source_password: Optional[SecretValue],
     target_config: TargetConnectionConfig,
     aws_profile: Optional[str] = None,
+    cdc_stack_phase: Optional[str] = None,
 ) -> PrerequisiteChecker:
     """Wire a :class:`PrerequisiteChecker` from a session's live connections.
 
     Builds read-only source/target probes from the configured connections and an
-    MSK probe that reads the target region's MSK + MSK Connect state
-    (:class:`SessionMskProbe`); when AWS is unreachable or the ``cdc-stack`` is
-    not deployed the MSK probe reports unavailable, which is a non-blocking
-    ``INFO`` (MSK is provisioned by the cdc-stack deploy on the Data Migration step,
-    not a prerequisite). All probes are read-only (Property 1) and never expose
+    MSK probe over ``cdc_stack_phase``, the cdc-stack state the page last read
+    (:class:`CdcStackMskProbe`). All probes are read-only (Property 1) and never expose
     credential values (Property 7).
     """
     return PrerequisiteChecker(
         source_probe=SessionSourceProbe(source_config, source_password),
         target_probe=SessionTargetProbe(target_config, aws_profile=aws_profile),
-        msk_probe=SessionMskProbe(target_config.region, aws_profile=aws_profile),
+        msk_probe=CdcStackMskProbe(cdc_stack_phase),
     )
 
 
 __all__ = [
     "SessionSourceProbe",
     "SessionTargetProbe",
-    "SessionMskProbe",
-    "UnavailableMskProbe",
+    "CdcStackMskProbe",
     "build_prerequisite_checker",
 ]

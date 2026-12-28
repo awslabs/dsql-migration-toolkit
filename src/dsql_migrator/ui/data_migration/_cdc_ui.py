@@ -38,6 +38,7 @@ from datetime import (
     datetime,
     timezone,
 )
+from functools import partial
 from typing import (
     Callable,
     Mapping,
@@ -46,6 +47,7 @@ from typing import (
     Sequence,
 )
 
+from dsql_migrator.config import SecretValue
 from dsql_migrator.core.cdc import (
     CDC_NETWORK_TYPE_REDEPLOY,
     CDC_NETWORK_TYPE_REMEDY,
@@ -179,6 +181,8 @@ from dsql_migrator.core.cdc_stack_deployer import is_stable_stack_status
 from dsql_migrator.ui.data_migration._cdc_status import (
     _CDC_ACTION_NOUN,
     _CDC_ACTION_TERMINAL,
+    FAILED_STACK_DELETE_ADVICE,
+    OTHER_STACK_DELETE_ADVICE,
     _CDC_ACTION_TITLE,
     _CDC_DEPLOY_STAGE_STYLE,
     _CDC_STAGE_ETA_SECONDS,
@@ -238,6 +242,11 @@ from dsql_migrator.ui.trigger_notices import firing_notice, trigger_log_detail
 from dsql_migrator.core.activity_log import ActivityStatus
 from dsql_migrator.ui.data_migration._cdc_log import _log_cdc_event
 # Which source a stack reads, against this session's (its imports are core and leaf modules).
+from dsql_migrator.ui.data_migration._cdc_cleanup import (
+    cleanup_is_open,
+    new_cleanup_record,
+    resume_statuses,
+)
 from dsql_migrator.ui.data_migration._cdc_source_check import (
     attach_cdc_source_block,
     cdc_source_block,
@@ -578,10 +587,11 @@ def _logged_cdc_lifecycle(action: str, *, detail: str, work, residue=None):
                 detail=f"{detail} — cancelled after {_elapsed()}",
             )
             return
-        # A teardown that finished its own work can still have LEFT SOMETHING on the
-        # customer's source -- a logical replication slot that keeps pinning WAL until
-        # the source disk fills. That cleanup is deliberately non-fatal (the stack is
-        # already gone, so it must not fail the job), which meant the durable audit
+        # A teardown that finished its own work can still have LEFT SOMETHING behind: a
+        # logical replication slot on the customer's source that keeps pinning WAL until
+        # the source disk fills, or a resource in the account. That cleanup is
+        # deliberately non-fatal (the stack is already gone, so it must not fail the
+        # job), which meant the durable audit
         # line read "delete CDC infrastructure (success)" while the hazard survived and
         # its only record sat in the in-memory deploy log the next action wipes.
         # WARNING, not FAILURE: the action did complete; something needs doing next.
@@ -591,8 +601,8 @@ def _logged_cdc_lifecycle(action: str, *, detail: str, work, residue=None):
                 action,
                 status=ActivityStatus.WARNING,
                 detail=(
-                    f"{detail} — completed in {_elapsed()}, but LEFT BEHIND on the "
-                    f"source: {'; '.join(_left)}"
+                    f"{detail} — completed in {_elapsed()}, but LEFT BEHIND: "
+                    f"{'; '.join(_left)}"
                 ),
             )
             return
@@ -4755,10 +4765,8 @@ def _render_cdc_adopt_or_deploy_choice(
                 body=(
                     f"{stuck}. A previous teardown did not finish, so this stack cannot "
                     "be used or attached to (it is partly deleted) — but its Amazon MSK / "
-                    "NAT resources may still be incurring cost. Finish the delete first: "
-                    "use 'Delete CDC infrastructure' below, or delete the stack in the "
-                    "CloudFormation console (a DELETE_FAILED stack usually needs 'Retain "
-                    "resources' on whatever is stuck)."
+                    "NAT resources may still be incurring cost. "
+                    f"{FAILED_STACK_DELETE_ADVICE}"
                 ),
             )
 
@@ -4797,8 +4805,7 @@ def _render_cdc_adopt_or_deploy_choice(
                 f"It does not replicate {len(missing)} {noun} this session loaded "
                 f"({listed}), so attaching would mark the migration complete while those "
                 "tables received no ongoing changes. Deploy a pipeline for this table set "
-                "below. That existing stack keeps billing meanwhile — delete it below if "
-                "it is no longer needed."
+                f"below. {OTHER_STACK_DELETE_ADVICE}"
             ),
         )
 
@@ -5753,26 +5760,35 @@ def _render_cdc_least_privilege_note(ui, *, session=None) -> None:
         if is_pg:
             ui.label(  # type: ignore[attr-defined]
                 "The username/password you connected with will be stored in AWS "
-                "Secrets Manager and used by the CDC connector. Avoid using a "
-                "superuser account: create a dedicated PostgreSQL role granted "
-                "only what Debezium needs, reconnect on the Connect step as that "
-                "role, then deploy. This limits blast radius if the secret is "
-                "ever exposed."
+                "Secrets Manager and used by the CDC connector. Avoid using an "
+                "administrator account: create a dedicated PostgreSQL role with only "
+                "what CDC needs. Do this before the prerequisite checks and the Full "
+                "Load. If you change the user later, test the source connection on the "
+                "Connect step as the new role, then run the prerequisite checks again. "
+                "Stay connected as that role: Start CDC saves the user and password you "
+                "are connected with for the connector."
             ).classes("text-xs text-gray-600")
             ui.code(  # type: ignore[attr-defined]
-                "CREATE ROLE debezium WITH LOGIN REPLICATION PASSWORD '<strong-password>';\n"
-                "GRANT USAGE ON SCHEMA public TO debezium;\n"
-                "GRANT SELECT ON ALL TABLES IN SCHEMA public TO debezium;\n"
-                "CREATE PUBLICATION dbz_publication FOR TABLE <schema>.<table>;",
+                "CREATE ROLE debezium WITH LOGIN PASSWORD '<strong-password>';\n"
+                "-- Self-managed PostgreSQL: ALTER ROLE debezium WITH REPLICATION;\n"
+                "GRANT rds_replication TO debezium;\n"
+                "GRANT CREATE ON DATABASE <database> TO debezium;\n"
+                "-- For each schema you migrate:\n"
+                "GRANT USAGE ON SCHEMA <schema> TO debezium;\n"
+                "GRANT SELECT ON ALL TABLES IN SCHEMA <schema> TO debezium;\n"
+                "-- For each role that owns a table you migrate:\n"
+                "GRANT <table_owner> TO debezium;",
                 language="sql",
             ).classes("w-full text-xs")
             ui.label(  # type: ignore[attr-defined]
-                "REPLICATION lets Debezium read the WAL; SELECT reads table data "
-                "for the initial snapshot. Debezium also needs the publication "
-                "above (CREATE PUBLICATION FOR TABLE) and logical decoding enabled "
-                "on the server: set wal_level=logical (on RDS/Aurora, set the "
-                "rds.logical_replication=1 parameter and reboot). Scope the grant "
-                "to specific schemas if your policy requires it."
+                "rds_replication lets the connector read the WAL. CREATE on the "
+                "database and membership in the role that owns the tables are for "
+                "CDC's publication: the tool or its connector creates it, so do not "
+                "create one yourself. Run the last GRANT as a role that can grant the "
+                "owner role (on PostgreSQL 16 or later, it needs the ADMIN OPTION on "
+                "it). If no role can, connect as the table owner instead. The server "
+                "also needs wal_level=logical (on RDS/Aurora, set "
+                "rds.logical_replication=1 and reboot)."
             ).classes("text-xs text-gray-500")
         else:
             ui.label(  # type: ignore[attr-defined]
@@ -5780,7 +5796,9 @@ def _render_cdc_least_privilege_note(ui, *, session=None) -> None:
                 "Secrets Manager and used by the CDC connector. Avoid using an "
                 "admin/root account: create a dedicated MySQL user granted only what "
                 "Debezium needs, reconnect on the Connect step as that user, then "
-                "deploy. This limits blast radius if the secret is ever exposed."
+                "deploy. This limits blast radius if the secret is ever exposed. "
+                "Stay connected as that user: Start CDC saves the user and password you "
+                "are connected with for the connector."
             ).classes("text-xs text-gray-600")
             ui.code(  # type: ignore[attr-defined]
                 "CREATE USER 'dsql_cdc'@'%' IDENTIFIED BY '<strong-password>';\n"
@@ -9879,6 +9897,9 @@ def _start_cdc_deploy(
     # its deploy, and nothing this Start sends changes them. Judged again by the job, on a
     # fresh describe, against the source every parameter below is built for.
     _start_source_config = getattr(session, "source_config", None)
+    # Its credentials with it, for the refresh of the connector's secret: a session that
+    # reconnects to another source while the job runs must not change what this job writes.
+    _start_login = _CdcSourceLogin.of(session)
     _source_block = own_cdc_source_block(migration_state, session)
     if _source_block is not None:
         render_notice(ui, tone="error", header=_source_block.header, body=_source_block.body)
@@ -10663,7 +10684,12 @@ def _start_cdc_deploy(
         # The exclusion-set staleness checks BEFORE anything changes (the overlay below
         # ALTERs the target and writes the ledger): judged against a fresh describe here,
         # and again by run_cdc_start against its own.
-        from dsql_migrator.core.cdc import apply_column_exclude_chooser, column_exclude_seen_refusal
+        from dsql_migrator.core.cdc import (
+            UNSEEDED_START_HEADER,
+            apply_column_exclude_chooser,
+            column_exclude_seen_refusal,
+            unseeded_start_refusal,
+        )
 
         _describe = getattr(deployer, "describe_stack_or_none", None)
         _pre = _describe(stack_name) if callable(_describe) else None
@@ -10678,6 +10704,13 @@ def _start_cdc_deploy(
             raise _start_refusal(
                 migration_state,
                 ("error", "", _source_block.header, _source_block.body),
+                getattr(handle, "job_id", None),
+            )
+        _unseeded = unseeded_start_refusal(seed_mode, stack_name, _pre_params)
+        if _unseeded:
+            raise _start_refusal(
+                migration_state,
+                ("error", "", UNSEEDED_START_HEADER, _unseeded),
                 getattr(handle, "job_id", None),
             )
         _seen_refusal = column_exclude_seen_refusal(params, _pre_params)
@@ -10702,6 +10735,19 @@ def _start_cdc_deploy(
         _apply_start_cdc_overlay(handle, **_overlay_plan)
         if getattr(handle, "cancelled", False):
             return
+        # The connector logs in with the secret Deploy wrote, not with this session's
+        # credentials: bring the tool's own secret up to date before the connector reads it.
+        _secret_note = _refresh_cdc_source_secret(
+            _start_login, stack_name=stack_name,
+            deployed_secret=(_pre_params or {}).get("SourceSecretName"),
+            aws_profile=aws_profile, region=region,
+        )
+        if _secret_note is not None:
+            _secret_status, _secret_text = _secret_note
+            migration_state.append_cdc_deploy_log(datetime.now(timezone.utc), _secret_text)
+            _log_cdc_event(
+                "CDC source secret", status=_secret_status, detail=_secret_text
+            )
         # SeedMode is derived ENGINE-AWARE above (FIX 4): a PostgreSQL source forces
         # "external" (its stack is always SeedMode=External) so the in-process Kafka prep
         # runs; MySQL keeps the host config ("Host is the mode": the in-VPC EC2 host sets
@@ -10711,22 +10757,10 @@ def _start_cdc_deploy(
         migration_state.note_cdc_offered_seed(seed)
         from dsql_migrator.core.cdc_deployer import history_missing_after_failure
 
-        # MySQL: a failed connector create is diagnosed from its worker log, read with the
-        # APP's identity (TaskRole / instance role, which may read the connector log
-        # group) before the deployer's -- on Fargate and EC2 the deployer acts as
-        # CdcDeployRole, which cannot, and the Start then showed only the CloudFormation
-        # status. PostgreSQL keeps today's exact call.
-        _log_kwargs: dict = {}
-        if not _is_pg_start:
-            from dsql_migrator.core.msk_connect_controller import (
-                build_msk_connect_controller,
-            )
+        from dsql_migrator.core.msk_connect_controller import build_msk_connect_controller
 
-            _log_kwargs["log_tail"] = build_msk_connect_controller(
-                region, aws_profile=aws_profile
-            ).connector_log_tail
-            # G20: MySQL only, like log_tail -- a PostgreSQL Start's call is unchanged.
-            _log_kwargs["start_gtid_mode"] = _start_gtid_mode
+        # G20: MySQL only.
+        _mysql_kwargs = {} if _is_pg_start else {"start_gtid_mode": _start_gtid_mode}
         try:
             run_cdc_start(
                 handle,
@@ -10754,7 +10788,15 @@ def _start_cdc_deploy(
                     else None
                 ),
                 pg_source_password=getattr(session, "source_password", None),
-                **_log_kwargs,
+                # A failed connector create is diagnosed from its worker log, read with the
+                # APP's identity (TaskRole / instance role, which may read the connector log
+                # group) before the deployer's -- on Fargate and EC2 the deployer acts as
+                # CdcDeployRole, which cannot, and the Start then showed only the
+                # CloudFormation status.
+                log_tail=build_msk_connect_controller(
+                    region, aws_profile=aws_profile
+                ).connector_log_tail,
+                **_mysql_kwargs,
             )
         except CdcDeployError as exc:
             # A schema_only RESUME that found this stack's schema history missing or
@@ -10912,6 +10954,97 @@ def _resolve_cdc_source_secret(
             error=f"Could not create the CDC source secret: {exc}",
             error_type="negative",
         )
+
+
+class _CdcSourceLogin(NamedTuple):
+    """How a session is logged in to its source, taken when Start CDC is clicked. In memory
+    only; the password stays masked (Property 7)."""
+
+    username: str
+    password: Optional[SecretValue]
+    verified: bool
+    secret_id: str
+
+    @classmethod
+    def of(cls, session) -> "_CdcSourceLogin":
+        config = getattr(session, "source_config", None)
+        return cls(
+            username=(getattr(config, "username", None) or "").strip(),
+            password=getattr(session, "source_password", None),
+            verified=bool(getattr(session, "source_verified", False)),
+            secret_id=getattr(session, "source_secret_id", None) or "",
+        )
+
+
+def _refresh_cdc_source_secret(
+    login: _CdcSourceLogin, *, stack_name: str, deployed_secret: Optional[str],
+    aws_profile, region,
+) -> "Optional[tuple[ActivityStatus, str]]":
+    """Write the session's source user and password to the secret the connector reads, when
+    that is the tool's own secret for this stack. BLOCKING; never raises.
+
+    Only for a username/password login that passed its connection test. Nothing is written to
+    a secret the tool did not create, and a session without a password (restored after an app
+    restart) leaves the stored one as it is. Returns ``(status, what happened and what to
+    do)`` for the deploy log and the activity log, or ``None`` when there is nothing to say.
+    Names the secret, never a value (Property 7)."""
+    from dsql_migrator.core.secrets import (
+        SecretProvisionError,
+        cdc_source_secret_name,
+        extract_secret_name,
+        update_source_secret,
+    )
+
+    if not deployed_secret:
+        return None
+    if login.secret_id:
+        connected = extract_secret_name(login.secret_id)
+        if connected == deployed_secret:
+            return None
+        return ActivityStatus.WARNING, (
+            f"The source connector reads the user and password from the secret "
+            f"'{deployed_secret}', which was set when the CDC infrastructure was deployed. "
+            f"This session is connected with the secret '{connected}'. If '{deployed_secret}' "
+            "no longer holds a valid user and password, correct it in AWS Secrets Manager, "
+            "then choose Stop CDC and Start CDC."
+        )
+    if (
+        deployed_secret != cdc_source_secret_name(stack_name)
+        or login.password is None
+        or not login.username
+    ):
+        return None
+    keeps = (
+        f"CDC uses the user and password that the secret '{deployed_secret}' already holds. "
+        "If they changed after the CDC infrastructure was deployed, "
+    )
+    if not login.verified:
+        return ActivityStatus.WARNING, (
+            "This session's source connection has not passed its test since it last changed, so "
+            f"its user and password were not saved for CDC. {keeps}test the source connection "
+            "on the Connect step, then choose Stop CDC and Start CDC."
+        )
+    try:
+        updated = update_source_secret(
+            stack_name=stack_name, username=login.username, password=login.password.reveal(),
+            aws_profile=aws_profile, region=region,
+        )
+    except SecretProvisionError as exc:
+        return ActivityStatus.WARNING, (
+            f"{str(exc).rstrip('.')}. {keeps}correct the secret in AWS Secrets Manager, or "
+            "allow this tool to update it, then choose Stop CDC and Start CDC."
+        )
+    if not updated:
+        return ActivityStatus.WARNING, (
+            f"The secret '{deployed_secret}' does not exist any more, and the source connector "
+            "can read only that secret. If the connector fails, choose Delete CDC "
+            "infrastructure, deploy it again, then Start CDC."
+        )
+    return ActivityStatus.INFO, (
+        f"Saved the source user and password of this session in the secret "
+        f"'{deployed_secret}'. The source connector logs in with them when it starts."
+    )
+
 
 async def _start_cdc_infra_deploy(
     ui, migration_state, job_manager, refresh, *, inventory=None, session=None
@@ -11302,6 +11435,30 @@ async def _start_cdc_infra_deploy(
     ui.notify("Infrastructure deploy started (~5 min).", type="positive", position="top")  # type: ignore[attr-defined]
     refresh()
 
+def _probed_cleanup_params(migration_state, stack_name: str) -> dict:
+    """The clean-up parameters the last read-only probe saw on a stack, for a delete that
+    finds it already gone. ``{}`` when the probe did not read them."""
+    if stack_name == getattr(migration_state, "cdc_stack_name", None):
+        source = getattr(migration_state, "cdc_deployed_source", None)
+        slot = getattr(migration_state, "cdc_deployed_slot_name", None)
+    else:
+        source = (getattr(migration_state, "cdc_other_stack_sources", None) or {}).get(
+            stack_name
+        )
+        slot = None
+    if source is None:
+        return {}
+    params = {
+        "EngineType": source.engine.value if source.engine else None,
+        "SourceDbHostname": source.host,
+        "SourceDbPort": str(source.port or ""),
+        "PgDatabaseName": source.database,
+        "PgSlotName": slot,
+        "SourceSecretName": source.secret,
+    }
+    return {name: value for name, value in params.items() if value}
+
+
 def submit_cdc_teardown(
     migration_state,
     job_manager,
@@ -11318,6 +11475,8 @@ def submit_cdc_teardown(
     source_require_tls: Optional[bool] = None,
     track_in_queue: Optional[list] = None,
     own_stack: bool = False,
+    resume: Optional[dict] = None,
+    slot_reused: bool = False,
 ) -> tuple[str, bool]:
     """Submit a CDC teardown as a background job; return ``(job_id, claimed_marker)``.
 
@@ -11381,6 +11540,12 @@ def submit_cdc_teardown(
     teardown is still running (:func:`should_replace_teardown_marker`): a two-tab race on
     the CDC step, and every stack after the first in a multi-stack Start over. The caller
     adds its own extras (the CDC step's lifecycle job link, notify, refresh).
+
+    A delete keeps a clean-up record (``_cdc_cleanup.new_cleanup_record``) of what the stack
+    does not own, so a stack that goes away outside this job still gets its slot and secret
+    cleaned up. ``resume`` is such a record to finish: the job then deletes no stack but one
+    whose own delete had begun, and takes no marker. ``slot_reused`` (Retry cleanup): a Full
+    Load has created the slot again since the delete it retries, so the slot stays.
     """
     from dsql_migrator.core.cdc_deployer import (
         build_cdc_stack_deployer,
@@ -11398,8 +11563,29 @@ def submit_cdc_teardown(
     # read by _logged_cdc_lifecycle so the DURABLE audit line carries it -- the deploy
     # log this also goes to is in-memory and the next lifecycle action wipes it.
     _residue: list[str] = []
+    record: Optional[dict] = None
     if mode == "delete":
         _action = "delete CDC infrastructure"
+        record = resume
+        if resume is not None:
+            _action = "finish CDC cleanup"
+        else:
+            _earlier = migration_state.cdc_cleanup_records.get(stack_name) or {}
+            if not cleanup_is_open(_earlier):
+                _earlier = {}
+            record = new_cleanup_record(
+                stack_name,
+                region=region,
+                role_arn=role_arn,
+                profile=aws_profile,
+                source=source_identity,
+                require_tls=source_require_tls,
+                secret=cleanup_secret,
+                captured=_earlier.get("captured")
+                or _probed_cleanup_params(migration_state, stack_name),
+                submitted_at=_earlier.get("submitted_at"),
+                slot_reused=slot_reused,
+            )
 
         def work(handle) -> None:
             run_cdc_delete(
@@ -11429,6 +11615,12 @@ def submit_cdc_teardown(
                     ),
                     detail=f"source ({stack_name}): {message}",
                 ),
+                captured=record["captured"],
+                submitted_at=datetime.fromisoformat(record["submitted_at"]),
+                only_statuses=None if resume is None else resume_statuses(record),
+                created_at_lsn=record.get("created_at_lsn"),
+                drop_slot=lambda: not record.get("slot_reused"),
+                on_step=partial(migration_state.note_cdc_cleanup, record),
             )
 
     else:
@@ -11455,6 +11647,10 @@ def submit_cdc_teardown(
             residue=lambda: tuple(_residue),
         )
     )
+    if record is not None:
+        migration_state.track_cdc_cleanup(record, job_id)
+    if resume is not None:
+        return job_id, False
     # Record it in the caller's queue REGARDLESS of who wins the marker below: with
     # several stacks only the first claims the single marker, so the queue is the only
     # thing that keeps the rest tracked (and lets the banner advance to them).
@@ -11611,7 +11807,20 @@ def _render_cdc_deploy_live(ui, migration_state, job_manager, refresh) -> None:
             kind, _CDC_ACTION_NOUN["start"]
         )
         total = _deploy_total_duration(job)
-        if job.status == "DONE":
+        if (
+            job.status == "DONE"
+            and kind == "delete"
+            and cleanup_is_open(
+                migration_state.cdc_cleanup_records.get(migration_state.cdc_stack_name)
+            )
+        ):
+            render_notice(
+                ui,
+                tone="warning",
+                header="The cdc-stack is deleted, but the cleanup is not finished",
+                body="The banner at the top of the page says what is left and what to do.",
+            )
+        elif job.status == "DONE":
             render_notice(
                 ui,
                 tone="success",

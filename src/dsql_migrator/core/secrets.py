@@ -339,6 +339,23 @@ def _is_kms_error(exc: Exception) -> bool:
     return "KMS" in re.sub(r"arn:\S+", "", str(error.get("Message") or ""))
 
 
+def _update_error(name: str, exc: Exception) -> SecretProvisionError:
+    """The credential-free error for a secret whose value could not be written."""
+    first = str(exc).splitlines()[0]
+    # PutSecretValue encrypts with the key the secret was created with, whatever
+    # DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID names now.
+    if _is_kms_error(exc):
+        first = (
+            f"{first.rstrip('.')}. The secret keeps the KMS key it was created with, "
+            "which DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID does not change: that key must be "
+            "enabled, and its key policy must let the identity the app runs as use it "
+            "through Secrets Manager (kms:GenerateDataKey and kms:Decrypt)."
+        )
+    return SecretProvisionError(
+        f"Could not update the existing source secret '{name}': {first}"
+    )
+
+
 def ensure_source_secret(
     *,
     stack_name: str,
@@ -435,25 +452,54 @@ def ensure_source_secret(
             described = client.describe_secret(SecretId=name)  # type: ignore[attr-defined]
             arn = described.get("ARN")
         except Exception as exc2:  # noqa: BLE001
-            first = str(exc2).splitlines()[0]
-            # PutSecretValue encrypts with the key the secret was created with, whatever
-            # DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID names now.
-            if _is_kms_error(exc2):
-                first = (
-                    f"{first.rstrip('.')}. The secret keeps the KMS key it was created with, "
-                    "which DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID does not change: that key must be "
-                    "enabled, and its key policy must let the identity the app runs as use it "
-                    "through Secrets Manager (kms:GenerateDataKey and kms:Decrypt)."
-                )
-            raise SecretProvisionError(
-                f"Could not update the existing source secret '{name}': {first}"
-            ) from exc2
+            raise _update_error(name, exc2) from exc2
 
     if not arn:
         raise SecretProvisionError(
             f"Secrets Manager did not return an ARN for the source secret '{name}'."
         )
     return str(arn)
+
+
+def update_source_secret(
+    *,
+    stack_name: str,
+    username: str,
+    password: str,
+    aws_profile: Optional[str],
+    region: Optional[str],
+    session_factory: Optional[SessionFactory] = None,
+) -> bool:
+    """Write the source credentials to the tool-managed secret a cdc-stack already reads.
+
+    For a Start CDC after the source user or password changed: the connector reads the
+    secret, which only Deploy wrote. Unlike :func:`ensure_source_secret` it never creates
+    one, because the connector's role may read only the ARN the stack was deployed with and
+    a new secret gets another. Returns ``False`` when the secret does not exist; one that is
+    scheduled for deletion is restored first. Raises a credential-free
+    :class:`SecretProvisionError` when it could not be written (Property 7).
+    """
+    name = cdc_source_secret_name(stack_name)
+    value = {
+        "SecretId": name,
+        "SecretString": json.dumps({"username": username, "password": password}),
+    }
+    try:
+        client = build_session(aws_profile, session_factory=session_factory).client(
+            "secretsmanager", region_name=region
+        )
+        try:
+            client.put_secret_value(**value)  # type: ignore[attr-defined]
+        except Exception as exc:  # noqa: BLE001
+            if "ResourceNotFoundException" in str(exc):
+                return False
+            if "for deletion" not in str(exc):
+                raise
+            client.restore_secret(SecretId=name)  # type: ignore[attr-defined]
+            client.put_secret_value(**value)  # type: ignore[attr-defined]
+    except Exception as exc:  # noqa: BLE001
+        raise _update_error(name, exc) from exc
+    return True
 
 
 def delete_source_secret(
@@ -548,5 +594,6 @@ __all__ = [
     "cdc_source_secret_name",
     "extract_secret_name",
     "ensure_source_secret",
+    "update_source_secret",
     "delete_source_secret",
 ]

@@ -165,11 +165,11 @@ class TargetProbe(Protocol):
 class MskProbe(Protocol):
     """Read-only availability probe for the CDC infrastructure (CDC mode only)."""
 
-    def cluster_available(self) -> bool:
-        """Return whether the MSK cluster is reachable."""
+    def cluster_available(self) -> Optional[bool]:
+        """Return whether the MSK cluster is deployed; ``None`` when that is not known."""
 
-    def connect_available(self) -> bool:
-        """Return whether MSK Connect (for the Debezium source) is available."""
+    def connect_available(self) -> Optional[bool]:
+        """Return whether the MSK Connect connectors exist; ``None`` when not known."""
 
 
 # ---------------------------------------------------------------------------
@@ -1141,7 +1141,13 @@ def check_binlog_retention(variables: dict[str, str]) -> PrerequisiteResult:
     )
 
 
-def check_msk_available(available: bool) -> PrerequisiteResult:
+_MSK_NOT_CHECKED = (
+    "Could not check: the CDC infrastructure is changing now, or its state could not be "
+    "read. The CDC step shows it. This does not block anything here."
+)
+
+
+def check_msk_available(available: Optional[bool]) -> PrerequisiteResult:
     """Report MSK cluster presence as a non-blocking ``INFO`` (not WARN, not FAIL).
 
     MSK is NOT a CDC prerequisite: in this tool's model the MSK Serverless
@@ -1152,18 +1158,21 @@ def check_msk_available(available: bool) -> PrerequisiteResult:
     cluster is not yet present this is expected, no-action-needed ``INFO`` (not a
     ``WARN`` that implies a problem, and never a required ``FAIL`` that would
     block reaching the CDC step). When the cluster IS already present (e.g. a
-    prior deploy) it is reported ``PASS`` as useful confirmation.
+    prior deploy) it is reported ``PASS`` as useful confirmation. ``None``: not known,
+    and said so rather than reported as not deployed.
     """
     return PrerequisiteResult(
         check_id=PrerequisiteCheckId.MSK_AVAILABLE,
         title="MSK cluster is available",
         status=PrerequisiteStatus.PASS if available else PrerequisiteStatus.INFO,
         required=False,
-        detail="MSK cluster reachable."
+        detail="The CDC infrastructure is deployed, with its MSK cluster."
         if available
+        else _MSK_NOT_CHECKED
+        if available is None
         else "MSK cluster not deployed yet (created when you deploy the cdc-stack).",
         remediation=""
-        if available
+        if available is not False
         else (
             "Not a prerequisite -- the MSK Serverless cluster is provisioned when "
             "you deploy the cdc-stack on this Data Migration step (for Full load + "
@@ -1173,7 +1182,7 @@ def check_msk_available(available: bool) -> PrerequisiteResult:
     )
 
 
-def check_msk_connect_available(available: bool) -> PrerequisiteResult:
+def check_msk_connect_available(available: Optional[bool]) -> PrerequisiteResult:
     """Report MSK Connect presence as a non-blocking ``INFO`` (not WARN, not FAIL).
 
     The probe reports MSK Connect available once a connector exists. The cdc-stack
@@ -1181,18 +1190,20 @@ def check_msk_connect_available(available: bool) -> PrerequisiteResult:
     when the customer starts CDC on the CDC step (and removed again by Stop CDC) --
     so their absence is expected, no-action-needed ``INFO``, not a ``WARN`` (no
     problem here) and not a blocking ``FAIL``. Present (a running CDC) reports
-    ``PASS``.
+    ``PASS``. ``None``: not known (:func:`check_msk_available`).
     """
     return PrerequisiteResult(
         check_id=PrerequisiteCheckId.MSK_CONNECT_AVAILABLE,
         title="MSK Connect is available",
         status=PrerequisiteStatus.PASS if available else PrerequisiteStatus.INFO,
         required=False,
-        detail="MSK Connect available."
+        detail="The CDC connectors exist."
         if available
+        else _MSK_NOT_CHECKED
+        if available is None
         else "No MSK Connect connectors yet (created when you start CDC).",
         remediation=""
-        if available
+        if available is not False
         else (
             "Not a prerequisite -- the source and sink connectors are created when "
             "you start CDC on the CDC step (on the cdc-stack deployed on this Data "

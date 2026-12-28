@@ -272,7 +272,9 @@ only**, read these sections:
 #### PostgreSQL: replication slot and `REPLICA IDENTITY`
 
 **An inactive replication slot keeps WAL on the source** and can fill its disk. Watch the
-slot's `wal_status`. Delete the CDC infrastructure when you no longer need it.
+slot's `wal_status`. Delete the CDC infrastructure when you no longer need it. If you never
+deployed it, the slot from your Full Load is still there. Drop it with **Start over**
+([§1.6](01-setup.md#watch-the-replication-slot)).
 
 `REPLICA IDENTITY` must be usable on every replicated table, and on every partition of a
 partitioned one:

@@ -98,8 +98,9 @@ def _connect(session) -> None:
 def _stub_teardown(monkeypatch, residue: list) -> dict:
     """Stub the core deployer functions; return the kwargs each was called with.
 
-    The delete stub behaves like the real one for the two callbacks: it reports the source
-    write it made and, when ``residue`` is non-empty, what it could not remove.
+    The delete stub behaves like the real one for its callbacks: it reports the source
+    write it made, what it could not remove (when ``residue`` is non-empty) and whether the
+    slot and the secret are cleaned up.
     """
     import dsql_migrator.core.cdc_deployer as dep
 
@@ -112,6 +113,9 @@ def _stub_teardown(monkeypatch, residue: list) -> dict:
         for line in residue:
             if kwargs.get("on_residue") is not None:
                 kwargs["on_residue"](line)
+        if kwargs.get("on_step") is not None:
+            kwargs["on_step"]("slot", not residue)
+            kwargs["on_step"]("secret", not residue)
 
     def _stop(_handle, **kwargs) -> None:  # noqa: ANN001
         calls["stop"].append(kwargs)

@@ -86,6 +86,7 @@ _SIGNATURE_COVERAGE: dict[str, str] = {
     "cdc_ops_window_start": "signature",
     "cdc_stack_name": "signature",
     "cdc_infra_inputs": "signature",
+    "cdc_cleanup_records": "signature",
     "cdc_dlq_cursor_ms": (
         "covered by _cdc_dlq_sig (saved with the ledger it skips; the cursor itself "
         "moves every poll)"
@@ -201,6 +202,9 @@ _ONE_FIELD_EDITS = {
     "target_database": _edit_target("database", "app"),
     "cdc_connector_names": lambda _s, m: m.set_cdc_connector_names(
         ["dsql-cdc-source", "dsql-cdc-sink"]
+    ),
+    "cdc_cleanup_records": lambda _s, m: m.track_cdc_cleanup(
+        {"stack": "dsql-cdc-stack", "secret": True}, "job-1"
     ),
     "cdc_ops_window_start": lambda _s, m: m.set_cdc_ops_window_start(
         datetime(2026, 11, 6, 1, 2, 3, tzinfo=timezone.utc)

@@ -515,106 +515,66 @@ class CdcStackDeployer:
             _time.sleep(5)
         return self.stack_status(stack_name) or "UPDATE_ROLLBACK_FAILED"
 
-    def recover_delete_failed(self, stack_name: str) -> str:
-        """Recover a DELETE_FAILED cdc-stack blocked by leftover Lambda ENIs.
+    def failed_resources(self, stack_name: str) -> "list[dict[str, str]]":
+        """The stack's resources whose last operation FAILED, as
+        ``{"logical", "physical", "type"}``.
+
+        Raises when they cannot be read: that is not "none failed"."""
+        response = self._client("cloudformation").describe_stack_resources(
+            StackName=stack_name
+        )
+        return [
+            {
+                "logical": str(r.get("LogicalResourceId") or ""),
+                "physical": str(r.get("PhysicalResourceId") or ""),
+                "type": str(r.get("ResourceType") or ""),
+            }
+            for r in response.get("StackResources", []) or []
+            if str(r.get("ResourceStatus", "")).endswith("FAILED")
+        ]
+
+    def delete_detached_enis(self, resources: "Sequence[dict[str, str]]") -> None:
+        """Delete the detached ENIs that pin the given subnets / security groups.
 
         The in-VPC offset-seeder Lambda leaves AWS-managed (hyperplane) ENIs behind
         when it is deleted, and AWS reclaims them asynchronously (minutes to tens of
         minutes). While they linger, deleting the connector subnets / security group
         fails, so the whole stack lands in DELETE_FAILED. Those ENIs are
-        ``status=available`` (detached) and safe to delete directly, which unblocks
-        the subnet/SG deletion; a re-issued ``delete_stack`` then completes.
-
-        Strategy: find the failed subnet/SG resources, delete any *available* ENIs
-        in those subnets (or in the connector SG), then ``delete_stack`` again while
-        skipping resources still stuck. Returns the resulting status ("" when the
-        stack is gone = success). Best-effort: any error returns "DELETE_FAILED" so
-        the caller surfaces the normal failure.
-        """
-        cfn = self._client("cloudformation")
-        try:
-            resources = cfn.describe_stack_resources(StackName=stack_name).get(
-                "StackResources", []
-            ) or []
-        except Exception:  # noqa: BLE001
-            return "DELETE_FAILED"
-
-        failed = [
-            r for r in resources
-            if str(r.get("ResourceStatus", "")).endswith("FAILED")
-        ]
+        ``status=available`` (detached) and safe to delete directly. Best effort."""
         subnet_ids = [
-            r.get("PhysicalResourceId")
-            for r in failed
-            if r.get("ResourceType") == "AWS::EC2::Subnet" and r.get("PhysicalResourceId")
+            r["physical"]
+            for r in resources
+            if r.get("type") == "AWS::EC2::Subnet" and r.get("physical")
         ]
         sg_ids = [
-            r.get("PhysicalResourceId")
-            for r in failed
-            if r.get("ResourceType") == "AWS::EC2::SecurityGroup"
-            and r.get("PhysicalResourceId")
+            r["physical"]
+            for r in resources
+            if r.get("type") == "AWS::EC2::SecurityGroup" and r.get("physical")
         ]
-
-        # Delete the leftover, detached (available) ENIs pinning those subnets / SG.
         try:
             ec2 = self._client("ec2")
-            filters = []
-            if subnet_ids:
-                filters.append({"Name": "subnet-id", "Values": subnet_ids})
             enis: list[dict] = []
-            if filters:
-                enis += (
-                    ec2.describe_network_interfaces(Filters=filters).get(
-                        "NetworkInterfaces", []
+            for name, values in (("subnet-id", subnet_ids), ("group-id", sg_ids)):
+                if values:
+                    enis += (
+                        ec2.describe_network_interfaces(
+                            Filters=[{"Name": name, "Values": values}]
+                        ).get("NetworkInterfaces", [])
+                        or []
                     )
-                    or []
-                )
-            if sg_ids:
-                enis += (
-                    ec2.describe_network_interfaces(
-                        Filters=[{"Name": "group-id", "Values": sg_ids}]
-                    ).get("NetworkInterfaces", [])
-                    or []
-                )
-            seen: set[str] = set()
-            for eni in enis:
-                eni_id = eni.get("NetworkInterfaceId")
-                # Only detached ENIs can be deleted; an in-use one is still being
-                # reclaimed by AWS and will free up shortly (a later retry catches it).
-                if (
-                    eni_id
-                    and eni_id not in seen
-                    and eni.get("Status") == "available"
-                ):
-                    seen.add(eni_id)
-                    try:
-                        ec2.delete_network_interface(NetworkInterfaceId=eni_id)
-                    except Exception:  # noqa: BLE001 - best effort per ENI
-                        pass
+            # Only detached ENIs can be deleted; an in-use one is still being
+            # reclaimed by AWS and will free up shortly (a later retry catches it).
+            for eni_id in dict.fromkeys(
+                eni.get("NetworkInterfaceId")
+                for eni in enis
+                if eni.get("NetworkInterfaceId") and eni.get("Status") == "available"
+            ):
+                try:
+                    ec2.delete_network_interface(NetworkInterfaceId=eni_id)
+                except Exception:  # noqa: BLE001 - best effort per ENI
+                    pass
         except Exception:  # noqa: BLE001 - ENI cleanup is best effort
             pass
-
-        # Re-issue the delete, skipping anything still stuck this pass.
-        stuck = sorted(
-            {r.get("LogicalResourceId", "") for r in failed if r.get("LogicalResourceId")}
-        )
-        try:
-            kwargs = {"StackName": stack_name}
-            if stuck:
-                kwargs["RetainResources"] = stuck
-            cfn.delete_stack(**kwargs)  # type: ignore[attr-defined]
-        except Exception:  # noqa: BLE001
-            return "DELETE_FAILED"
-        import time as _time
-
-        for _ in range(60):
-            current = self.stack_status(stack_name)
-            if current is None:  # stack gone = deleted
-                return ""
-            if not current.endswith("IN_PROGRESS"):
-                return current
-            _time.sleep(5)
-        return self.stack_status(stack_name) or "DELETE_FAILED"
 
     def submit_update(
         self,
@@ -991,11 +951,17 @@ class CdcStackDeployer:
                 f"CreateStack failed: {str(exc).splitlines()[0]}"
             ) from exc
 
-    def delete_stack(self, stack_name: str) -> None:
-        """``delete_stack`` the whole cdc-stack. Does not wait; caller polls."""
+    def delete_stack(self, stack_name: str, *, retain: Sequence[str] = ()) -> None:
+        """``delete_stack`` the whole cdc-stack. Does not wait; caller polls.
+
+        ``retain`` names the logical resources to leave behind, which CloudFormation
+        accepts only for a DELETE_FAILED stack."""
+        kwargs: dict = {"StackName": stack_name}
+        if retain:
+            kwargs["RetainResources"] = list(retain)
         try:
             client = self._client("cloudformation")
-            client.delete_stack(StackName=stack_name)  # type: ignore[attr-defined]
+            client.delete_stack(**kwargs)  # type: ignore[attr-defined]
         except Exception as exc:  # noqa: BLE001
             raise CdcDeployError(
                 f"DeleteStack failed: {str(exc).splitlines()[0]}"

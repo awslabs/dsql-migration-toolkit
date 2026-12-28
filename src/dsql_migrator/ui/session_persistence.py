@@ -296,6 +296,12 @@ def capture_session_snapshot(
         cdc_ops_window_start=getattr(migration_state, "cdc_ops_window_start", None),
         cdc_stack_name=getattr(migration_state, "cdc_stack_name", None),
         cdc_infra_inputs=dict(migration_state.cdc_infra_inputs()),  # type: ignore[attr-defined]
+        cdc_cleanup_records={
+            stack: dict(record)
+            for stack, record in dict(
+                getattr(migration_state, "cdc_cleanup_records", None) or {}
+            ).items()
+        },
         source_secret_id=getattr(session, "source_secret_id", None),
         full_load_quarantine_accepted=bool(
             getattr(migration_state, "accept_quarantined_rows", False)
@@ -888,6 +894,10 @@ def apply_session_snapshot(
     _fk_absent = getattr(snapshot, "foreign_key_absent_children", None) or ()
     if (_fk_records or _fk_absent) and hasattr(migration_state, "restore_fk_validation"):
         migration_state.restore_fk_validation(_fk_records, _fk_absent)  # type: ignore[attr-defined]
+    # What an earlier CDC delete left to clean up. After the lifecycle-job link above, which
+    # drops the record of a stack this session deployed again.
+    if getattr(snapshot, "cdc_cleanup_records", None):
+        migration_state.restore_cdc_cleanup(snapshot.cdc_cleanup_records)  # type: ignore[attr-defined]
     # Restore the DLQ read position BEFORE any poll rebuilds the controller: without it a
     # restarted task re-reads only its blind look-back window and the quarantine count
     # silently loses everything older (see SessionSnapshot.cdc_dlq_cursor_ms).
@@ -1191,6 +1201,8 @@ def session_signature(
         # start, so neither is saved only when some neighbouring field happens to move.
         tuple(getattr(migration_state, "cdc_connector_names", None) or ()),
         getattr(migration_state, "cdc_ops_window_start", None),
+        # A step of a CDC delete that is cleaned up, or left, on the job thread.
+        repr(getattr(migration_state, "cdc_cleanup_records", None) or {}),
         # AI Assist preference, so toggling it (or changing the model/region)
         # triggers a save and the choice survives a reconnect.
         bool(getattr(getattr(session, "ai_assist", None), "enabled", False)),  # type: ignore[attr-defined]

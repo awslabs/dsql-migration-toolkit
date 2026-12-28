@@ -10926,7 +10926,7 @@ def test_least_privilege_note_hidden_for_sm_auth() -> None:
     assert ui.texts == []
 
 
-def test_least_privilege_note_postgres_shows_role_and_publication() -> None:
+def test_least_privilege_note_postgres_gives_the_grants_the_checks_require() -> None:
     from dsql_migrator.core.models import SourceConnectionConfig, SourceType
     from dsql_migrator.ui.data_migration import _render_cdc_least_privilege_note
 
@@ -10943,10 +10943,17 @@ def test_least_privilege_note_postgres_shows_role_and_publication() -> None:
     )()
     _render_cdc_least_privilege_note(ui, session=sess)
     blob = "\n".join(ui.texts)
-    # PostgreSQL guidance: a role + WAL/publication + logical decoding -- NOT MySQL grants.
+    # PostgreSQL guidance: what the prerequisite checks read (check_replication_role,
+    # check_publication_privilege) -- NOT MySQL grants.
     assert "least-privilege" in blob.lower() or "dedicated" in blob.lower()
-    assert "CREATE ROLE debezium" in blob
-    assert "CREATE PUBLICATION" in blob
+    assert "CREATE ROLE debezium WITH LOGIN PASSWORD" in blob
+    assert "GRANT rds_replication TO debezium" in blob
+    assert "GRANT CREATE ON DATABASE <database> TO debezium" in blob
+    assert "GRANT <table_owner> TO debezium" in blob
+    # RDS and Aurora refuse the REPLICATION attribute, and the tool makes its publication.
+    assert "LOGIN REPLICATION" not in blob
+    assert "CREATE PUBLICATION" not in blob
+    assert "before the prerequisite checks and the Full Load" in blob
     assert "wal_level=logical" in blob
     assert "REPLICATION SLAVE" not in blob
     assert "CREATE USER" not in blob
@@ -31383,6 +31390,23 @@ def test_a_verified_session_runs_the_checks(monkeypatch) -> None:
     assert state.get_prereq_report(MigrationMode.FULL_LOAD) is not None
 
 
+@pytest.mark.parametrize(
+    ("read", "expected"),
+    [("infra", "infra"), ("absent", "absent"), (None, None), ("error", None)],
+)
+def test_the_msk_rows_are_judged_by_the_stack_state_of_the_page(monkeypatch, read, expected):
+    # The Prerequisites step says "CDC infrastructure is ready" from this same state.
+    import asyncio
+
+    _ui, captured, built, state = _render_prereq_screen(monkeypatch, verified=True)
+    if read is not None:
+        state.set_cdc_stack_phase("infra" if read == "error" else read)
+    if read == "error":
+        state.set_cdc_probe_error("denied")  # the last read failed: the state is not known
+    asyncio.run(captured["run_checks"](MigrationMode.CDC))
+    assert built[0]["cdc_stack_phase"] == expected
+
+
 def _resolvable_replication_objects_report(table):
     from dsql_migrator.core.prerequisites_postgres import (
         PostgresCdcFacts,
@@ -34941,7 +34965,9 @@ def test_g19_a_stack_whose_connectors_exist_is_not_checked(monkeypatch) -> None:
     assert run["gtid_reads"] == []
 
 
-def test_g19_a_postgres_start_is_unchanged(monkeypatch) -> None:
+def test_g19_a_postgres_start_reads_no_gtid(monkeypatch) -> None:
+    # It was pinned without a log_tail too, as the scope of the MySQL GTID work; the failed
+    # connector's log is now read with the app's identity for both engines (next test).
     from dsql_migrator.core.models import SourceType
 
     run = _run_start_cdc_capture(
@@ -34949,15 +34975,15 @@ def test_g19_a_postgres_start_is_unchanged(monkeypatch) -> None:
     )
     assert run["submitted"]
     assert run["gtid_reads"] == []
-    assert "log_tail" not in run["kwargs"]
     assert sorted(run["kwargs"]) == sorted([
         "stack_name", "params", "deployer", "on_log", "watermark", "seed_origin",
-        "template_body", "seed_mode", "pg_source_config", "pg_source_password",
+        "template_body", "seed_mode", "pg_source_config", "pg_source_password", "log_tail",
     ])
 
 
-def test_g19_a_mysql_start_reads_a_failed_connector_log_with_the_app_identity(
-    monkeypatch,
+@pytest.mark.parametrize("engine", ["mysql", "postgres"])
+def test_a_start_reads_a_failed_connector_log_with_the_app_identity(
+    monkeypatch, engine,
 ) -> None:
     from types import SimpleNamespace
 
@@ -34972,8 +34998,8 @@ def test_g19_a_mysql_start_reads_a_failed_connector_log_with_the_app_identity(
 
     monkeypatch.setattr(_mcc, "build_msk_connect_controller", _build)
     run = _run_start_cdc_capture(
-        monkeypatch, source_type=SourceType.MYSQL, start_mode="manual",
-        manual_binlog=_MANUAL,
+        monkeypatch, source_type=SourceType(engine),
+        **({"start_mode": "manual", "manual_binlog": _MANUAL} if engine == "mysql" else {}),
     )
     reader = run["kwargs"]["log_tail"]
     assert callable(reader) and reader("s", "c") == "tail s c"

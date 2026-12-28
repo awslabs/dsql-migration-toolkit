@@ -15,8 +15,7 @@ provisioned separately via CloudFormation. This module lets the control plane
     confirmation of its own -- the UI caller owns the type-the-name confirmation
     dialog. Keeping the guard in the UI keeps it reviewable and testable.
 
-Mirrors :class:`~dsql_migrator.ui.prerequisite_probes.SessionMskProbe`: the shared
-profile-aware :func:`build_session` builds boto3 clients lazily (so importing or
+The shared profile-aware :func:`build_session` builds boto3 clients lazily (so importing or
 constructing this never reaches AWS), the ``session`` arg is a test-injection
 seam, and every read method turns any access error into a falsy result so the UI
 degrades gracefully instead of crashing. Property 1 (read-only except the one

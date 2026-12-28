@@ -1758,6 +1758,56 @@ _SLOT_STATE_SQL = (
 )
 
 
+def _unusable_slot_reason(row) -> str:
+    """Why a :data:`_SLOT_STATE_SQL` row that is not ``reusable`` is left alone. Pure."""
+    if row[1]:
+        return "is in use (another CDC pipeline streams from it)"
+    if not row[2] and row[3]:
+        return f"belongs to database {str(row[3])[:63]}"
+    return "is not a logical pgoutput slot"
+
+
+def leftover_slot_refusal(
+    connection: object, *, slot_name: str, created_at_lsn: Optional[str] = None
+) -> "tuple[bool, Optional[str]]":
+    """``(the slot exists, why it must not be dropped as this tool's leftover or None)``.
+
+    Read-only. For a slot no cdc-stack holds any more: the name alone does not prove whose it
+    is, since another session can use the same CDC stack name. So it must be an inactive
+    logical pgoutput slot of this database and, when ``created_at_lsn`` is known (the start
+    point the Full Load recorded; nothing streamed from the slot since), still be there."""
+    row = connection.execute(  # type: ignore[attr-defined]
+        text(_SLOT_STATE_SQL), {"name": slot_name}
+    ).first()
+    if row is None:
+        return False, None
+    if not row[0]:
+        return True, _unusable_slot_reason(row)
+    if created_at_lsn:
+        position = connection.execute(  # type: ignore[attr-defined]
+            text(
+                "SELECT confirmed_flush_lsn::text FROM pg_replication_slots "
+                "WHERE slot_name = :name"
+            ),
+            {"name": slot_name},
+        ).first()
+        at = position[0] if position is not None else None
+        if _lsn_value(at) != _lsn_value(created_at_lsn):
+            return True, (
+                f"is at {at}, not at {created_at_lsn} where this migration's Full Load "
+                "created it (another migration with the same CDC stack name may use it)"
+            )
+    return True, None
+
+
+def manual_drop_sql(slot_name: str, publication_name: str) -> str:
+    """The statements that drop the slot and the publication by hand on the source. Pure."""
+    return (
+        f"SELECT pg_drop_replication_slot('{slot_name}'); "
+        f'DROP PUBLICATION IF EXISTS "{publication_name}";'
+    )
+
+
 def _stale_slot_or_refuse(
     connection: object, slot_name: str, *, on_log: Optional[Callable[[str], None]]
 ) -> bool:
@@ -1777,16 +1827,12 @@ def _stale_slot_or_refuse(
         return False
     if row[0]:
         return True
-    if row[1]:
-        reason = "is in use (another CDC pipeline streams from it)"
-        fix = "stop that pipeline, or give this migration its own CDC stack name"
-    else:
-        reason = (
-            f"belongs to database {str(row[3])[:63]}"
-            if not row[2] and row[3]
-            else "is not a logical pgoutput slot"
-        )
-        fix = "give this migration its own CDC stack name"
+    reason = _unusable_slot_reason(row)
+    fix = (
+        "stop that pipeline, or give this migration its own CDC stack name"
+        if row[1]
+        else "give this migration its own CDC stack name"
+    )
     if on_log is not None:
         on_log(f"refused before any write: replication slot {slot_name} {reason}")
     raise PgReplicationError(
@@ -1962,6 +2008,28 @@ def deprovision_pg_replication(
     drop_publication(connection, name=publication_name, on_log=on_log)
 
 
+def drop_leftover_pg_replication(
+    connection: object,
+    *,
+    slot_name: str,
+    publication_name: str,
+    created_at_lsn: Optional[str] = None,
+    on_log: Optional[Callable[[str], None]] = None,
+) -> None:
+    """:func:`deprovision_pg_replication` for a slot and publication left with no cdc-stack.
+
+    Refuses with :class:`PgReplicationError`, before any write, a slot that may be another
+    migration's (:func:`leftover_slot_refusal`); its publication then stays too."""
+    _exists, refusal = leftover_slot_refusal(
+        connection, slot_name=slot_name, created_at_lsn=created_at_lsn
+    )
+    if refusal is not None:
+        raise PgReplicationError(f"it {refusal}. Nothing was changed on the source")
+    deprovision_pg_replication(
+        connection, slot_name=slot_name, publication_name=publication_name, on_log=on_log
+    )
+
+
 __all__ = [
     "PgReplicationError",
     "PgPublicationMissingError",
@@ -2022,4 +2090,7 @@ __all__ = [
     "drop_publication",
     "provision_pg_replication",
     "deprovision_pg_replication",
+    "drop_leftover_pg_replication",
+    "leftover_slot_refusal",
+    "manual_drop_sql",
 ]

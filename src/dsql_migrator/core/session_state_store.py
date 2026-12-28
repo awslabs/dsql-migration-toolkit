@@ -202,6 +202,13 @@ class SessionSnapshot(BaseModel):
     # so older snapshots restore cleanly.
     cdc_stack_name: Optional[str] = None
     cdc_infra_inputs: dict[str, str] = Field(default_factory=dict)
+    # What a CDC delete still has to clean up, per cdc-stack: the replication slot, the
+    # source-credentials secret, a resource CloudFormation left behind. Kept across a restart
+    # because the stack may be gone by then, and nothing else says that these remain. Names
+    # and coordinates only, never a credential. Left OUT of the payload while empty.
+    cdc_cleanup_records: dict[str, dict] = Field(
+        default_factory=dict, exclude_if=lambda v: not v
+    )
     # The DLQ read position, per CloudWatch log group. Held only in process memory before,
     # so a Fargate task replacement (or any app restart) left the rebuilt controller
     # cursor-less -- and a cursor-less first read can look back no further than its blind

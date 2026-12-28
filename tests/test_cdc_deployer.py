@@ -604,10 +604,19 @@ def test_delete_stack_error_raises() -> None:
         _dep(client).delete_stack("mysql-dsql-cdc-stack")
 
 
-def test_recover_delete_failed_clears_enis_and_redeletes() -> None:
-    # A DELETE_FAILED stack blocked by leftover (detached) offset-seeder ENIs on
-    # the connector subnet auto-recovers: the available ENI is deleted, the delete
-    # is re-issued (retaining the still-stuck resources), and the stack ends gone.
+def test_delete_stack_retains_only_the_resources_it_is_given() -> None:
+    client = _FakeClient({"delete_stack": {}})
+    _dep(client).delete_stack("mysql-dsql-cdc-stack")
+    _dep(client).delete_stack("mysql-dsql-cdc-stack", retain=["ConnectorSubnetA"])
+    first, second = [c[1] for c in client.calls if c[0] == "delete_stack"]
+    assert "RetainResources" not in first
+    assert second["RetainResources"] == ["ConnectorSubnetA"]
+
+
+def test_failed_resources_and_their_detached_enis() -> None:
+    # A DELETE_FAILED stack blocked by leftover (detached) offset-seeder ENIs on the
+    # connector subnet: only the resources that failed are listed, and only the detached
+    # ENI is deleted, never the in-use one.
     client = _FakeClient(
         {
             "describe_stack_resources": {
@@ -624,6 +633,12 @@ def test_recover_delete_failed_clears_enis_and_redeletes() -> None:
                         "PhysicalResourceId": "sg-xyz",
                         "ResourceStatus": "DELETE_FAILED",
                     },
+                    {
+                        "LogicalResourceId": "MskCluster",
+                        "ResourceType": "AWS::MSK::ServerlessCluster",
+                        "PhysicalResourceId": "arn:msk",
+                        "ResourceStatus": "DELETE_COMPLETE",
+                    },
                 ]
             },
             "describe_network_interfaces": {
@@ -632,31 +647,35 @@ def test_recover_delete_failed_clears_enis_and_redeletes() -> None:
                     {"NetworkInterfaceId": "eni-2", "Status": "in-use"},
                 ]
             },
-            # After the re-delete the stack is gone -> describe_stacks raises.
-            "describe_stacks": {},
         },
-        raise_on={"describe_stacks": RuntimeError("does not exist")},
     )
-    result = _dep(client).recover_delete_failed("mysql-dsql-cdc-stack")
-    assert result == ""  # gone = recovered
-    # Deleted only the detached ENI, never the in-use one.
+    failed = _dep(client).failed_resources("mysql-dsql-cdc-stack")
+    assert failed == [
+        {"logical": "ConnectorSubnetA", "physical": "subnet-abc", "type": "AWS::EC2::Subnet"},
+        {
+            "logical": "ConnectorSecurityGroup",
+            "physical": "sg-xyz",
+            "type": "AWS::EC2::SecurityGroup",
+        },
+    ]
+    _dep(client).delete_detached_enis(failed)
     deleted = [c for c in client.calls if c[0] == "delete_network_interface"]
     assert [c[1]["NetworkInterfaceId"] for c in deleted] == ["eni-1"]
-    # Re-issued delete retaining the still-stuck logical resources.
-    redelete = next(c for c in client.calls if c[0] == "delete_stack")
-    assert set(redelete[1].get("RetainResources", [])) == {
-        "ConnectorSubnetA",
-        "ConnectorSecurityGroup",
-    }
 
 
-def test_recover_delete_failed_best_effort_on_error() -> None:
-    # If resource discovery errors, recovery returns DELETE_FAILED (caller surfaces
-    # the normal failure) rather than raising.
+def test_unreadable_failed_resources_are_not_none_failed() -> None:
     client = _FakeClient(
-        {}, raise_on={"describe_stack_resources": RuntimeError("boom")}
+        {}, raise_on={"describe_stack_resources": RuntimeError("AccessDenied")}
     )
-    assert _dep(client).recover_delete_failed("mysql-dsql-cdc-stack") == "DELETE_FAILED"
+    with pytest.raises(RuntimeError):
+        _dep(client).failed_resources("mysql-dsql-cdc-stack")
+
+
+def test_detached_eni_cleanup_is_best_effort() -> None:
+    client = _FakeClient(
+        {}, raise_on={"describe_network_interfaces": RuntimeError("AccessDenied")}
+    )
+    _dep(client).delete_detached_enis([{"type": "AWS::EC2::Subnet", "physical": "subnet-1"}])
 
 
 # ---------------------------------------------------------------------------

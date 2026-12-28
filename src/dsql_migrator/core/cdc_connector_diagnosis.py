@@ -162,7 +162,32 @@ _TLS_NOT_OFFERED_GUIDANCE = (
 )
 
 
+# The secret the source connector logs in with, as the two texts below name it;
+# :func:`name_source_secret` adds its name where the deployed stack's parameters are known.
+_SOURCE_SECRET = "the AWS Secrets Manager secret that the CDC stack was deployed with"
+# What to do about it: the credentials that pass on Connect need not be the ones in use, so
+# "verify them" alone leads back to the same failure.
+_SOURCE_LOGIN_REMEDY = (
+    "The connector reads the user and password from " + _SOURCE_SECRET + ". If the tool "
+    "created that secret (its name starts with mysql-dsql-migrator/cdc/), test the source "
+    "connection on the Connect step with the CDC user's current username and password, and "
+    "run the CDC prerequisite checks again. If it is a secret of your own, correct it in AWS "
+    "Secrets Manager. Then Stop CDC if the CDC step still shows the connectors (or Clean up "
+    "leftover connector on an incomplete pipeline), and Start CDC, which saves the username "
+    "and password you tested in the secret that the tool created."
+)
+
+
+def name_source_secret(text: str, secret_name: Optional[str]) -> str:
+    """``text`` with the source secret it refers to named; unchanged when it refers to none,
+    or when the name is not known. The name only, never a value. Pure."""
+    if not secret_name:
+        return text
+    return text.replace(_SOURCE_SECRET, f"{_SOURCE_SECRET} ('{secret_name}')")
+
+
 _NULL_REQUIRED_FIELD_NEEDLE = "null used for required field"
+_SLOT_NEEDLE = "replication slot"
 
 
 def _null_required_field_name(text: str) -> str:
@@ -350,15 +375,20 @@ _CONNECTOR_LOG_DIAGNOSES: tuple[tuple[str, str], ...] = (
     (
         "access denied for user",
         "{connector} failed: the source MySQL rejected the connector's credentials "
-        "(access denied). Verify the CDC user's username/password and that it has the "
-        "required REPLICATION privileges. Then Stop CDC if the CDC step still shows the "
-        "connectors (or Clean up leftover connector on an incomplete pipeline), and "
-        "Start CDC.",
+        "(access denied): the user or password is wrong, or the user lacks the required "
+        "REPLICATION privileges. " + _SOURCE_LOGIN_REMEDY,
     ),
     # --- PostgreSQL source ----------------------------------------------------
     # Every needle above is MySQL/MSK-flavoured, so a PostgreSQL source connector that
     # died got the content-free "<connector> entered FAILED state." and the operator had
     # to open the MSK Connect log group themselves.
+    (
+        # The server's own text. Above "failed testing connection", which the connector logs
+        # with it and whose text names wal_level first.
+        "password authentication failed for user",
+        "{connector} failed: the source PostgreSQL rejected the connector's user or "
+        "password. " + _SOURCE_LOGIN_REMEDY,
+    ),
     (
         # Names no "Re-snapshot every table instead": the Start dialog never offers it on a
         # stack whose connectors were started (G25, _cdc_ui._pg_stack_started), and every
@@ -426,7 +456,7 @@ _CONNECTOR_LOG_DIAGNOSES: tuple[tuple[str, str], ...] = (
         + ".",
     ),
     (
-        "replication slot",
+        _SLOT_NEEDLE,
         "{connector} failed while setting up its PostgreSQL replication slot. Check that "
         "the source's wal_level is 'logical', that the CDC user has REPLICATION (or is "
         "rds_replication on RDS/Aurora), and that max_replication_slots is not "
@@ -494,12 +524,15 @@ _CONNECTOR_LOG_HEADLINES: dict[str, str] = {
     ),
     "communications link failure": "the source MySQL could not be reached",
     "access denied for user": "the source MySQL rejected the CDC user's credentials",
+    "password authentication failed for user": (
+        "the source PostgreSQL rejected the CDC user's credentials"
+    ),
     "publication autocreation is disabled": "the PostgreSQL CDC publication does not exist",
     "filtered publication": (
         "the PostgreSQL CDC publication could not be created for the selected tables"
     ),
     _NULL_REQUIRED_FIELD_NEEDLE: "a change arrived without the value of a NOT NULL column",
-    "replication slot": "PostgreSQL replication slot setup failed",
+    _SLOT_NEEDLE: "PostgreSQL replication slot setup failed",
     "failed testing connection": "the connection test to the source database failed",
 }
 
@@ -669,7 +702,12 @@ def _episode_lines(log_tail: str) -> str:
             last_start = index
     if last_start is not None:
         lines = lines[last_start + 1:]
-    return "\n".join(line for line in lines if not _QUIET_LEVEL_RE.match(line))
+    return _without_quiet_lines("\n".join(lines))
+
+
+def _without_quiet_lines(text: str) -> str:
+    """``text`` without its INFO/DEBUG/TRACE lines. Pure."""
+    return "\n".join(ln for ln in text.splitlines() if not _QUIET_LEVEL_RE.match(ln))
 
 
 # In a log line (``prose``), the word right before an apostrophe that makes it a SQL literal
@@ -823,6 +861,8 @@ def diagnose_connector_log(
     for needle, guidance in _CONNECTOR_LOG_DIAGNOSES:
         if needle not in lowered:
             continue
+        if needle == _SLOT_NEEDLE and needle not in _without_quiet_lines(text).lower():
+            continue  # every PostgreSQL start logs "Obtained valid replication slot" at INFO
         headline = _CONNECTOR_LOG_HEADLINES[needle]
         statement = ""
         if needle == _UNPARSEABLE_DDL_NEEDLE:

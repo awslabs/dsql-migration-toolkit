@@ -255,7 +255,9 @@ Evaluation은 이런 항목을 검토 대상(**Review needed**)으로 표시합�
 #### PostgreSQL: 복제 슬롯과 `REPLICA IDENTITY`
 
 **비활성 복제 슬롯은 소스에 WAL을 계속 쌓아 두며**, 소스의 디스크를 가득 채울 수 있습니다. 슬롯의
-`wal_status`를 지켜보세요. CDC 인프라가 더 이상 필요 없으면 삭제하세요.
+`wal_status`를 지켜보세요. CDC 인프라가 더 이상 필요 없으면 삭제하세요. CDC 인프라를 배포한 적이 없어도
+Full Load가 만든 슬롯은 남아 있습니다. **Start over**로 삭제하세요
+([§1.6](01-setup.md#복제-슬롯-지켜보기)).
 
 복제하는 모든 테이블에 사용할 수 있는 `REPLICA IDENTITY`가 있어야 합니다. 파티션된 테이블은 모든
 파티션에도 있어야 합니다.
