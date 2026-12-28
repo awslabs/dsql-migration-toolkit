@@ -36,6 +36,7 @@ from dsql_migrator.core.batched_import import (
 )
 from dsql_migrator.core.exporter import ValueConverter
 from dsql_migrator.core.models import ColumnDef, TableDef
+from dsql_migrator.core.validation_sql import _checksum_kind
 
 _INT8, _TEXT, _BPCHAR, _VARCHAR = 20, 25, 1042, 1043
 
@@ -273,3 +274,9 @@ def test_full_load_and_cdc_hold_a_mysql_key_as_the_same_text() -> None:
             value = _DRIVER[driver_type](driver_value)
             loaded = converter.row_converter(["k"])((value,))["k"]
             assert _key_text(loaded) == text, (mysql_type, target)
+            if driver_type == "datetime":
+                # CHECKSUM compares it with MySQL's six digits, trimmed.
+                column = table.columns[0].model_copy(update={"target_type": target})
+                assert _checksum_kind(column) == "text_timestamp"
+                fixed = value.strftime("%Y-%m-%d %H:%M:%S.%f")
+                assert fixed.rstrip("0").rstrip(".") == text

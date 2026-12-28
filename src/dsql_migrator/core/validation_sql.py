@@ -46,9 +46,11 @@ from dsql_migrator.core.converter import (
 from dsql_migrator.core.exporter_mysql import _CHARACTER_TARGET_KINDS, _DURATION_TARGET_KINDS
 from dsql_migrator.core.models import ColumnDef, ForeignKeyDef, SourceType, TableDef
 from dsql_migrator.core.mysql_zero_dates import (
+    invalid_sql,
     temporal_base,
     unmapped_columns,
     zero_date_mapping,
+    zero_sql,
 )
 from dsql_migrator.core.source_dialect import dialect_for
 from dsql_migrator.core.source_dialect.base import text_safe
@@ -293,7 +295,8 @@ def _checksum_kind(column: "ColumnDef", source_is_postgres: bool = False) -> str
 
     Returns one of: ``"binary"`` (bytea/spatial WKB), ``"bit"`` (BIT(n) ->
     integer target), ``"boolean"``, ``"timestamp"`` / ``"timestamptz"`` /
-    ``"time"`` (temporal), ``"numeric"`` (DECIMAL), ``"float"`` (FLOAT/DOUBLE --
+    ``"time"`` (temporal), ``"text_timestamp"`` (a MySQL DATETIME / TIMESTAMP held as
+    text), ``"numeric"`` (DECIMAL), ``"float"`` (FLOAT/DOUBLE --
     rendered via ``to_jsonb`` for a PostgreSQL source, where one expression serves both
     ends, and excluded for a MySQL source whose float text is not that text),
     ``"json"`` (always excluded -- no byte-identical cross-engine
@@ -342,6 +345,15 @@ def _checksum_kind(column: "ColumnDef", source_is_postgres: bool = False) -> str
         and (applied_base in _DURATION_TARGET_KINDS or applied_base.startswith("interval"))
     ):
         return "duration"
+    # A MySQL DATETIME / TIMESTAMP remapped to text: Full Load and the sink store it without
+    # trailing zeros in the fraction ('...05.12', '...05'), while MySQL prints every declared
+    # digit ('...05.120', '...05.000000').
+    if (
+        not source_is_postgres
+        and base in ("datetime", "timestamp")
+        and applied_base in _CHARACTER_TARGET_KINDS
+    ):
+        return "text_timestamp"
     # PostgreSQL timetz must be detected on the FULL type string BEFORE the "(" split
     # below: format_type spells a precision inline as "time(6) with time zone", which
     # the split collapses to bare "time" (losing the zone). A timetz is rendered
@@ -519,6 +531,19 @@ def _mysql_checksum_expr(column: "ColumnDef", *, key: bool = False) -> Optional[
     if kind in ("timestamp", "timestamptz"):
         # Fixed 6-digit fraction, no zone -> matches PG to_char(... 'YYYY-MM-DD HH24:MI:SS.US').
         return f"DATE_FORMAT({value}, '%Y-%m-%d %H:%i:%s.%f')"
+    if kind == "text_timestamp":
+        # %f always prints a point and six digits, so a whole second keeps its own zeros.
+        trimmed = (
+            "TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM "
+            f"DATE_FORMAT({value}, '%Y-%m-%d %H:%i:%s.%f')))"
+        )
+        if not key:
+            return trimmed
+        # A key's zero or invalid date is loaded as MySQL prints it, with every digit.
+        return (
+            f"CASE WHEN {zero_sql(ident)} OR {invalid_sql(ident)} "
+            f"THEN CAST({ident} AS CHAR) ELSE {trimmed} END"
+        )
     if kind == "time":
         # TIME_FORMAT, not DATE_FORMAT: DATE_FORMAT reads a TIME as a DATETIME (today plus
         # the time), so 24:00:00 -- which Aurora DSQL's time holds and Full Load writes --

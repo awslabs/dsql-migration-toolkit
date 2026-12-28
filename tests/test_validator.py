@@ -1848,6 +1848,51 @@ def test_checksum_kind_prefers_applied_target_type() -> None:
     assert _checksum_kind(ColumnDef(name="t", mysql_type="datetime", target_type="timestamptz")) == "timestamptz"
 
 
+@pytest.mark.parametrize("target_type", ["text", "varchar(40)", "char(40)"])
+def test_checksum_of_a_mysql_datetime_held_as_text_drops_trailing_zeros(target_type) -> None:
+    """MySQL prints every declared digit ('...05.120', '...05.000000'). Full Load and CDC store
+    '...05.12' and '...05', so the table was a MISMATCH that no reload could fix."""
+    from dsql_migrator.core.validator import _mysql_checksum_expr, _pg_checksum_expr
+
+    for mysql_type in ("timestamp(3)", "datetime(6)", "datetime", "timestamp"):
+        column = ColumnDef(name="at", mysql_type=mysql_type, target_type=target_type)
+        # %f is six digits, so the text always has a point and no whole second loses a zero.
+        default = ColumnDef(name="at", mysql_type=mysql_type)
+        fixed = _mysql_checksum_expr(default)
+        assert fixed.startswith("DATE_FORMAT(") and fixed.endswith(".%f')")
+        assert _mysql_checksum_expr(column) == (
+            f"TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM {fixed}))"
+        )
+        assert _pg_checksum_expr(column).as_string(None) == '"at"::text'
+    # A DATE has no time, and a PostgreSQL source prints the text it loads.
+    day = ColumnDef(name="at", mysql_type="date", target_type=target_type)
+    assert "TRIM" not in _mysql_checksum_expr(day)
+    pg = ColumnDef(name="at", mysql_type="timestamp(3) without time zone", target_type=target_type)
+    assert _pg_checksum_expr(pg, True).as_string(None) == '"at"::text'
+
+
+def test_checksum_of_a_datetime_key_held_as_text_keeps_a_zero_date_as_stored() -> None:
+    """A key's zero or invalid date is loaded as the text MySQL prints, all its digits."""
+    from dsql_migrator.core.exporter import ValueConverter
+    from dsql_migrator.core.validator import _mysql_checksum_expr
+
+    column = ColumnDef(name="at", mysql_type="datetime(6)", target_type="text")
+    table = TableDef(name="t", columns=[column], primary_key=["at"])
+    for stored in ("0000-00-00 00:00:00.000000", "2020-02-31 01:02:03.400000"):
+        converter = ValueConverter(table, target_types={"at": "text"})
+        assert converter.row_converter(["at"])((stored,))["at"] == stored
+
+    expr = _mysql_checksum_expr(column, key=True)
+
+    zero = "(YEAR(`at`) = 0 OR MONTH(`at`) = 0 OR DAYOFMONTH(`at`) = 0)"
+    invalid = "DAYOFMONTH(`at`) > DAYOFMONTH(LAST_DAY(`at`))"
+    assert expr == (
+        f"CASE WHEN {zero} OR {invalid} THEN CAST(`at` AS CHAR) ELSE "
+        "TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM "
+        "DATE_FORMAT(`at`, '%Y-%m-%d %H:%i:%s.%f'))) END"
+    )
+
+
 def test_checksum_zerofill_int_renders_plain_numeric() -> None:
     """A MySQL INT ZEROFILL migrates to a plain integer, so the checksum must render its
     numeric value ('42'), not the zero-padded display form ('00042') that
