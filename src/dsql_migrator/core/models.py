@@ -1541,6 +1541,10 @@ class PrerequisiteCheckId(str, Enum):
     TARGET_IAM_AUTH = "TARGET_IAM_AUTH"
     TARGET_SCHEMA_READY = "TARGET_SCHEMA_READY"
     TARGET_COLUMNS_LOADABLE = "TARGET_COLUMNS_LOADABLE"
+    # Per table, only when it fails: a foreign key whose two columns Aurora DSQL cannot
+    # compare. It is added after the load (at cut over for a CDC migration), too late to
+    # change a column's type.
+    FOREIGN_KEY_TYPES = "FOREIGN_KEY_TYPES"
     # Does a value in a LOB column already EXCEED DSQL's 1 MiB per-value limit? The
     # Evaluation finding tells the operator to "check the largest value in each column",
     # and until this check there was no way to do that anywhere in the tool -- so the one

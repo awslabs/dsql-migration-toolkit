@@ -5148,6 +5148,127 @@ def _decimal_narrowing(data_type: exp.DataType) -> "Optional[tuple[bool, bool]]"
     return (exceeds, fractional) if exceeds or fractional else None
 
 
+def retyped_for_identity(column: ColumnDef) -> bool:
+    """Whether Aurora DSQL refuses a foreign key from ``column``, as the conversion types it,
+    to a bigint key: a numeric (a PostgreSQL ``numeric``, a MySQL ``bigint unsigned``) or a
+    boolean (a MySQL ``tinyint(1)``). An integer of any other width is accepted."""
+    declared = " ".join((column.mysql_type or "").lower().split())
+    base = re.split(r"[\s(]", declared, maxsplit=1)[0]
+    if column.type_kind == "domain":
+        return False  # retyping it would drop the domain
+    return (
+        base in ("numeric", "decimal")
+        or (base == "bigint" and "unsigned" in declared)
+        or declared.startswith("tinyint(1)")
+    )
+
+
+def key_references(
+    tables: "Iterable[TableDef]",
+) -> "dict[tuple[str, str], list[tuple[str, str]]]":
+    """``(table, column)`` -> the ``(table, column)`` pairs a foreign key points at it from,
+    for the referencing columns a bigint identity has to retype (:func:`retyped_for_identity`).
+    One pass over the foreign keys; a key that is not created on the target is left out."""
+    references: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for table in tables:
+        if not table.foreign_keys:
+            continue
+        columns = {column.name: column for column in table.columns}
+        for fk in table.foreign_keys:
+            if not fk.created_on_target:
+                continue
+            for name, referenced in zip(fk.columns, fk.referenced_columns):
+                column = columns.get(name)
+                if column is not None and retyped_for_identity(column):
+                    references.setdefault((fk.referenced_table, referenced), []).append(
+                        (table.name, name)
+                    )
+    return references
+
+
+def columns_following_identity(
+    references: "Mapping[tuple[str, str], Sequence[tuple[str, str]]]",
+    identity_tables: "Iterable[TableDef]",
+) -> "dict[str, frozenset[str]]":
+    """``{table: columns}`` to create as bigint because they reference the key of one of
+    ``identity_tables`` -- directly, or through a column that does (a one-to-one table's key
+    that other tables reference). ``references`` is :func:`key_references`."""
+    found: dict[str, set[str]] = {}
+    queue = [(table.name, table.auto_increment_column or "") for table in identity_tables]
+    while queue:
+        for table_name, column in references.get(queue.pop(), ()):
+            if column not in found.setdefault(table_name, set()):
+                found[table_name].add(column)
+                queue.append((table_name, column))
+    return {name: frozenset(columns) for name, columns in found.items() if columns}
+
+
+def default_identity_tables(
+    tables: "Iterable[TableDef]", *, is_postgres: bool = False
+) -> "list[TableDef]":
+    """The tables whose generated key is an identity when no strategy is chosen."""
+    return [
+        table
+        for table in tables
+        if default_primary_key_strategy(table, is_postgres=is_postgres)
+        is PrimaryKeyStrategy.IDENTITY_WITH_CACHE
+    ]
+
+
+def _follow_identity_key(
+    column_defs: "Mapping[str, exp.ColumnDef]", table: TableDef, columns: "Collection[str]"
+) -> list[ConversionWarning]:
+    """Create ``columns`` as bigint, with a note on each: the key it references is a bigint
+    identity, and Aurora DSQL refuses a foreign key from a numeric column to it (42804) --
+    after the load, when the column's type can no longer be changed."""
+    warnings: list[ConversionWarning] = []
+    for column in table.columns:
+        column_def = column_defs.get(column.name) if column.name in columns else None
+        kind = column_def.args.get("kind") if column_def is not None else None
+        if not isinstance(kind, exp.DataType) or kind.this not in (
+            exp.DataType.Type.DECIMAL,
+            exp.DataType.Type.BOOLEAN,
+        ):
+            continue
+        narrowing = _decimal_narrowing(kind) if kind.this is exp.DataType.Type.DECIMAL else None
+        was = kind.sql(dialect=_POSTGRES)
+        column_def.set("kind", exp.DataType.build("BIGINT"))
+        referenced = ", ".join(
+            dict.fromkeys(
+                f"{fk.referenced_table}.{fk.referenced_columns[fk.columns.index(column.name)]}"
+                for fk in table.foreign_keys
+                if fk.created_on_target and column.name in fk.columns
+            )
+        )
+        warnings.append(
+            ConversionWarning(
+                object_name=table.name,
+                column_name=column.name,
+                source_type=column.mysql_type,
+                target_type="bigint",
+                classification=Classification.MANUAL,
+                kind=(
+                    ConversionNoteKind.LOSS
+                    if narrowing is not None
+                    else ConversionNoteKind.RECOMMENDATION
+                ),
+                message=(
+                    f"The column '{column.name}' is created as bigint, not {was}, because it "
+                    f"references {referenced}, which is bigint on Aurora DSQL (a key that "
+                    "Aurora DSQL generates must be bigint). A foreign key needs both columns "
+                    "to have compatible types."
+                    + (
+                        " Full Load refuses a value that bigint cannot hold (above "
+                        "9223372036854775807, or with a fractional part)."
+                        if narrowing is not None
+                        else ""
+                    )
+                ),
+            )
+        )
+    return warnings
+
+
 def _foreign_key_warning(
     table: TableDef, *, preserve: bool = True, is_postgres: bool = False
 ) -> Optional[ConversionWarning]:
@@ -7998,14 +8119,14 @@ def _object_reimplementation_warnings(
 
 
 def _pg_column_type_warnings(
-    table: TableDef, *, identity_key: "Optional[str]"
+    table: TableDef, *, identity_key: "Optional[str]", bigint_columns: "Collection[str]" = ()
 ) -> "list[ConversionWarning]":
     """The notes on a PostgreSQL source table's column types, in column order: a
     converted ENUM, a substituted type, a type Aurora DSQL does not support, a character
     or numeric type clamped to DSQL's limits, a bare numeric stored at numeric(18,6).
     ``identity_key`` is the key the identity strategy makes a bigint identity, which
-    gets no numeric note. :meth:`SchemaConverter.convert_table` adds them for a
-    PostgreSQL source."""
+    gets no numeric note, nor do the ``bigint_columns`` that reference such a key.
+    :meth:`SchemaConverter.convert_table` adds them for a PostgreSQL source."""
     from dsql_migrator.core.converter_postgres import (
         clamp_pg_character,
         clamp_pg_numeric,
@@ -8142,8 +8263,9 @@ def _pg_column_type_warnings(
         # MySQL DECIMAL clamp warning.
         # The key the identity strategy makes bigint is no numeric any more: its
         # own narrowing note says what that costs (a numeric(18,6) note would sit
-        # beside a BIGINT DDL and advise a type that removes the identity).
-        if column.name == identity_key:
+        # beside a BIGINT DDL and advise a type that removes the identity). Nor is a
+        # column that references such a key.
+        if column.name == identity_key or column.name in bigint_columns:
             continue
         clamped, clamp_note = clamp_pg_numeric(column.mysql_type)
         if clamp_note is not None:
@@ -8219,6 +8341,7 @@ class SchemaConverter:
         index_names: "Optional[Mapping[str, str]]" = None,
         composite_size_checked: bool = True,
         source_zone: "Optional[SourceZone]" = None,
+        bigint_columns: "Collection[str]" = (),
     ) -> TableConversion:
         """Convert a single table definition to DSQL-compatible DDL.
 
@@ -8236,6 +8359,11 @@ class SchemaConverter:
 
         ``source_zone`` (default: the converter's own) is the source's time zone, which a
         clock default on a column without a time zone is written in (G149).
+
+        ``bigint_columns`` are the columns to create as bigint because they reference another
+        table's identity key (:func:`columns_following_identity`: like a name collision, only
+        visible across tables). A column that references the table's own identity key is added
+        here.
         """
         options = options or SchemaConvertOptions()
         is_postgres = self._source_type is SourceType.POSTGRES
@@ -8333,6 +8461,11 @@ class SchemaConverter:
             and identity_strategy_applies(table)
             else None
         )
+        bigint_columns = frozenset(bigint_columns)
+        if identity_key is not None:
+            bigint_columns |= columns_following_identity(key_references([table]), [table]).get(
+                table.name, frozenset()
+            )
         for column_def in (() if is_postgres else create.find_all(exp.ColumnDef)):
             # Drop any MySQL column COLLATE clause: DSQL/PostgreSQL does not have
             # MySQL collation names (e.g. utf8mb4_general_ci), and the reconstructed
@@ -8365,7 +8498,11 @@ class SchemaConverter:
             if mapping.enum_values is not None:
                 _add_enum_check(column_def, mapping.enum_values)
 
-            if mapping.message is not None and column_def.name != identity_key:
+            if (
+                mapping.message is not None
+                and column_def.name != identity_key
+                and column_def.name not in bigint_columns
+            ):
                 warnings.append(
                     ConversionWarning(
                         object_name=table.name,
@@ -8401,7 +8538,11 @@ class SchemaConverter:
         # needs the Full Load value path), so the DDL keeps the faithful source type and
         # the user is told to remodel before applying. Property 6 (no silent loss).
         if is_postgres:
-            warnings.extend(_pg_column_type_warnings(table, identity_key=identity_key))
+            warnings.extend(
+                _pg_column_type_warnings(
+                    table, identity_key=identity_key, bigint_columns=bigint_columns
+                )
+            )
 
             # PostgreSQL column DEFAULTs ARE carried to the target, verbatim
             # (_apply_pg_column_defaults attaches the source text; nothing re-renders it).
@@ -8423,6 +8564,9 @@ class SchemaConverter:
                         message=message,
                     )
                 )
+
+        if bigint_columns:
+            warnings.extend(_follow_identity_key(_column_defs(create), table, bigint_columns))
 
         # Apply DSQL structural constraints (Requirements 3.3, 3.5). Foreign keys
         # are never emitted by _build_source_ddl, so removal only requires
@@ -8615,9 +8759,19 @@ class SchemaConverter:
         # One namespace build for both (it is the costly part at thousands of tables).
         namespaces = _relation_namespaces(inventory, is_postgres=is_postgres)
         renames = index_renames(inventory, is_postgres=is_postgres, namespaces=namespaces)
+        # Which columns reference a key that becomes a bigint identity: also only visible
+        # across tables.
+        if "primary_key_strategy" not in options.model_fields_set:
+            identity_tables = default_identity_tables(inventory.tables, is_postgres=is_postgres)
+        elif options.primary_key_strategy is PrimaryKeyStrategy.IDENTITY_WITH_CACHE:
+            identity_tables = [t for t in inventory.tables if identity_strategy_applies(t)]
+        else:
+            identity_tables = []
+        followers = columns_following_identity(key_references(inventory.tables), identity_tables)
         conversions = [
             self.convert_table(
-                table, options, index_names=renames.get(table.name), source_zone=zone
+                table, options, index_names=renames.get(table.name), source_zone=zone,
+                bigint_columns=followers.get(table.name, ()),
             )
             for table in inventory.tables
         ]

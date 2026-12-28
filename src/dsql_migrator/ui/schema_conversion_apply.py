@@ -27,7 +27,7 @@ import logging
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from types import MappingProxyType
-from typing import Callable, Mapping, Optional, Protocol, Sequence
+from typing import Callable, Collection, Mapping, Optional, Protocol, Sequence
 
 from dsql_migrator.core.converter import (
     PrimaryKeyStrategy,
@@ -118,6 +118,7 @@ from dsql_migrator.core.ddl_text import (  # noqa: F401
     _object_stored_parts,
     _statement_level,
     _stored_parts,
+    bigint_references_from_ddl,
     composite_leading_from_ddl,
     edited_statements,
     identity_from_ddl,
@@ -127,6 +128,7 @@ from dsql_migrator.core.ddl_text import (  # noqa: F401
     object_create_kind,
     object_statement_role,
     primary_key_strategy_from_ddl,
+    script_column_types,
     split_glued_statements,
     split_sql_statements,
     split_target_ddl_fk_sections,
@@ -689,6 +691,7 @@ def build_composite_conversion(
     *,
     index_names: "Optional[Mapping[str, str]]" = None,
     size_checked: bool = True,
+    bigint_columns: "Collection[str]" = (),
 ) -> TableConversion:
     """Per-table conversion for ``table`` under a composite PK on ``leading``.
 
@@ -711,6 +714,7 @@ def build_composite_conversion(
         # The notes of a key already stored (hand-written, or sized more laxly before)
         # are its own whatever the estimate says now; only a NEW pick is refused.
         composite_size_checked=size_checked,
+        bigint_columns=bigint_columns,
     )
 
 
@@ -719,6 +723,7 @@ def build_identity_conversion(
     table: TableDef,
     *,
     index_names: "Optional[Mapping[str, str]]" = None,
+    bigint_columns: "Collection[str]" = (),
 ) -> TableConversion:
     """Per-table conversion for ``table`` under a server-generated identity key.
 
@@ -740,6 +745,7 @@ def build_identity_conversion(
             primary_key_strategy=PrimaryKeyStrategy.IDENTITY_WITH_CACHE,
         ),
         index_names=index_names,
+        bigint_columns=bigint_columns,
     )
 
 
@@ -748,6 +754,7 @@ def build_keep_conversion(
     table: TableDef,
     *,
     index_names: "Optional[Mapping[str, str]]" = None,
+    bigint_columns: "Collection[str]" = (),
 ) -> TableConversion:
     """Per-table conversion for ``table`` with the source key kept as a plain integer.
 
@@ -764,6 +771,7 @@ def build_keep_conversion(
             primary_key_strategy=PrimaryKeyStrategy.KEEP_INTEGER,
         ),
         index_names=index_names,
+        bigint_columns=bigint_columns,
     )
 
 
@@ -911,6 +919,13 @@ def applied_view_ddls(
     for name, stmt in helpers.items():
         ddls.setdefault(name, stmt)
     return ddls
+
+
+# The detail of a table SKIP mode left as it was while it created an index of it.
+_KEPT_TABLE_NEW_INDEXES = (
+    "The table already existed and was left unchanged; its missing index(es) were created. "
+    "A change to the table's own DDL needs Replace."
+)
 
 
 def _apply_success_detail(outcome: ApplyOutcome, mode: ApplyMode) -> str:
@@ -1408,7 +1423,8 @@ class DsqlSchemaApplier:
         upstream (``run_schema_apply`` never reaches here for an unconfirmed
         REPLACE), so the core applier is called with ``confirmed=True``. A statement result
         with a ``note`` (an earlier version's copy kept under another name) makes the
-        outcome a :class:`NotedApplyOutcome`.
+        outcome a :class:`NotedApplyOutcome`, and so does a table left as it was whose
+        missing indexes were created: CREATED, but the table's own DDL was not applied.
         """
         from dsql_migrator.core.models import ApplyStatus
 
@@ -1417,6 +1433,8 @@ class DsqlSchemaApplier:
         statements: list[StatementApplyResult] = []
         notes: list[str] = []
         outcome = ApplyOutcome.SKIPPED
+        kept_table = False
+        created_kinds: list[str] = []
         prerequisite_failed = False
         for ddl in ddls:
             label, kind = _describe_ddl(ddl)
@@ -1450,9 +1468,19 @@ class DsqlSchemaApplier:
             # (table/view) and its indexes only.
             if result.status is ApplyStatus.CREATED and kind != _SCHEMA_KIND:
                 outcome = ApplyOutcome.CREATED
+                created_kinds.append(kind)
+            elif result.status is ApplyStatus.SKIPPED and kind == _TABLE_KIND:
+                kept_table = True
 
         if any(s.status is ObjectApplyStatus.FAILED for s in statements):
             raise ObjectApplyError(object_name, statements, notes)
+        if (
+            on_conflict is ApplyMode.SKIP_IF_EXISTS
+            and kept_table
+            and created_kinds
+            and set(created_kinds) == {_INDEX_KIND}
+        ):
+            notes.append(_KEPT_TABLE_NEW_INDEXES)
         if notes:
             return NotedApplyOutcome(outcome, " ".join(notes))
         return outcome

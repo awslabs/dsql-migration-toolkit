@@ -81,8 +81,11 @@ from dsql_migrator.core.converter import (
     SchemaConverter,
     SchemaConvertOptions,
     TableConversion,
+    columns_following_identity,
+    default_identity_tables,
     index_renames as derive_index_renames,
     is_name_collision_placeholder,
+    key_references,
     relation_clash_names,
     parse_target_column_types,
     parse_target_value_specs,
@@ -151,6 +154,7 @@ from dsql_migrator.ui.data_migration._foreign_keys import (  # noqa: F401
     _FK_CONSTRAINT_NAME_RE,
     _FK_IDENT,
     _FK_PREGATE_WORKERS,
+    _INCOMPATIBLE_TYPES_SQLSTATE,
     _INDEX_HEAD_RE,
     _INDEX_NAME_RE,
     _INDEX_WAIT_BUDGET_SECONDS,
@@ -177,6 +181,7 @@ from dsql_migrator.ui.data_migration._foreign_keys import (  # noqa: F401
     _target_table_present,
     _wait_for_referenced_unique_index,
     apply_preserved_foreign_keys,
+    foreign_key_columns,
     foreign_keys_blocking_replace,
     foreign_keys_counted_before_add,
     foreign_keys_in_scope,
@@ -8105,9 +8110,19 @@ def _derived_table_conversion(
     ``DataMigrationInputs.table_conversions`` already documents ("a table absent here
     falls back to the deterministic conversion / source-derived types"). Uses the SOURCE
     engine's dialect, else a PostgreSQL-source table would be re-derived as MySQL DDL, and
-    the source's time zone Evaluation read, as the whole conversion does (G149).
+    the source's time zone Evaluation read, as the whole conversion does (G149). Its
+    columns that reference an identity key of another table are bigint, as there.
     """
     source_type = inputs.source_config.source_type
+    bigint_columns: "frozenset[str]" = frozenset()
+    if key_references([table]):
+        inventory_tables = inputs.inventory.tables
+        bigint_columns = columns_following_identity(
+            key_references(inventory_tables),
+            default_identity_tables(
+                inventory_tables, is_postgres=source_type is SourceType.POSTGRES
+            ),
+        ).get(table.name, bigint_columns)
     return SchemaConverter(source_type=source_type).convert_table(
         table,
         SchemaConvertOptions(),
@@ -8115,6 +8130,7 @@ def _derived_table_conversion(
         source_zone=resolve_source_zone(
             getattr(inputs.inventory, "server_settings", None) or {}, source_type
         ),
+        bigint_columns=bigint_columns,
     )
 
 

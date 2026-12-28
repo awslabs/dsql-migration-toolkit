@@ -234,6 +234,9 @@ Compare each flagged view with its source, side by side, before you apply it.
 Choose the **Primary key** strategy on each table's card before you apply. To change the key
 later, you must stop CDC, use **Replace** and reload the table ([The end state](#the-end-state)).
 
+A new choice generates the table's DDL again. If you edited that DDL, the tool asks before it
+discards your edits.
+
 | Strategy | Who generates the key on Aurora DSQL | When it is offered |
 |---|---|---|
 | **Server-generated (IDENTITY)** | Aurora DSQL | For a one-column key that the source generates. The default when the key fits `bigint`. |
@@ -245,6 +248,18 @@ later, you must stop CDC, use **Replace** and reload the table ([The end state](
 This strategy is for a MySQL `AUTO_INCREMENT` key, or a PostgreSQL `serial` or identity key. The key
 becomes a cached `bigint` identity. Full Load keeps the source's ids. New ids have gaps and are only
 loosely in order.
+
+**A `numeric` column that references the key becomes `bigint` too.** Aurora DSQL refuses a foreign
+key from a `numeric` column to a `bigint` one. This applies to a MySQL `BIGINT UNSIGNED` column and to
+a PostgreSQL `numeric` column.
+
+- The card and the **Conversion warnings** name each column that changes. A row whose value is above
+  9,223,372,036,854,775,807 does not load.
+- Apply the tables that reference the key again, with **Replace** if they already exist on Aurora DSQL.
+- The tool does not change a table whose DDL you edited. The card names the column. Change it to
+  `bigint` in the DDL.
+
+If the types of a foreign key do not match, the prerequisite check fails and the load does not start.
 
 The tool moves each identity past the loaded ids after a complete Full Load, and again at cut over.
 The application's first insert after cut over then cannot collide
@@ -528,8 +543,8 @@ application uses a `BIT(1)` column as a flag, you can change its type to `boolea
 - One in a composite key keeps its type, and nothing generates its values. The application must
   supply them.
 - A `BIGINT UNSIGNED` key is `numeric(20,0)`, and nothing generates its values either. You can choose
-  **Server-generated (IDENTITY)** instead. The key then becomes `bigint`, and a row whose key is above
-  9,223,372,036,854,775,807 does not load.
+  **Server-generated (IDENTITY)** instead. The key and the columns that reference it then become
+  `bigint`, and a row whose key is above 9,223,372,036,854,775,807 does not load.
 
 See [Choose the primary-key strategy](#choose-the-primary-key-strategy).
 

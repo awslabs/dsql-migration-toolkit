@@ -38,14 +38,18 @@ so the converter must not import it.
 from __future__ import annotations
 
 import bisect
+import functools
 import re
 from types import MappingProxyType
-from typing import Optional, Sequence
+from typing import Mapping, Optional, Sequence
 
 from dsql_migrator.core.converter import (
+    DDL_CACHE_SIZE,
     PrimaryKeyStrategy,
     parse_target_column_texts,
+    parse_target_column_types,
     parse_target_primary_key,
+    retyped_for_identity,
 )
 from dsql_migrator.core.models import TableDef
 from dsql_migrator.core.sql_text import sql_without_comments
@@ -546,6 +550,25 @@ def identity_from_ddl(table: TableDef, target_ddl: str) -> bool:
         return False
     upper = clause.upper()
     return "GENERATED" in upper and "AS IDENTITY" in upper
+
+
+def bigint_references_from_ddl(table: TableDef, target_ddl: str) -> "frozenset[str]":
+    """The foreign-key columns ``target_ddl`` declares bigint where the table's own
+    conversion would not (:func:`~dsql_migrator.core.converter.retyped_for_identity`): the
+    ones created as bigint because the key they reference is an identity."""
+    names = {name for fk in table.foreign_keys if fk.created_on_target for name in fk.columns}
+    retyped = [c.name for c in table.columns if c.name in names and retyped_for_identity(c)]
+    if not retyped:
+        return frozenset()
+    types = script_column_types(target_ddl or "")
+    return frozenset(name for name in retyped if types.get(name) == "bigint")
+
+
+@functools.lru_cache(maxsize=DDL_CACHE_SIZE)
+def script_column_types(script: str) -> "Mapping[str, str]":
+    """:func:`~dsql_migrator.core.converter.parse_target_column_types` of a whole target
+    script's CREATE TABLE. Cached by text: a render reads the same scripts each time."""
+    return MappingProxyType(parse_target_column_types(_first_create_table(script)))
 
 
 def _first_create_table(target_ddl: str) -> str:

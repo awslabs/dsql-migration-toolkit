@@ -178,6 +178,7 @@ from dsql_migrator.ui.data_migration._full_load_engine import (
 # The foreign-key pass's key selection and count (NiceGUI-free), from the module that
 # defines them, for the screen code below and the ``dm.<name>`` readers.
 from dsql_migrator.ui.data_migration._foreign_keys import (
+    foreign_key_columns,
     foreign_keys_counted_before_add,
     foreign_keys_in_scope,
     foreign_keys_pointing_in,
@@ -936,6 +937,25 @@ def build_data_migration_screen(
         if not names:
             migration_state.set_error("Select at least one table to migrate.")
             return
+        # The prerequisite checks report this too; the DDL can change after they ran.
+        _refused_keys = [
+            key.mismatch
+            for key in foreign_key_columns(
+                _applied_conversions, names, edited=conv_state.edited_target_ddls
+            )
+            if key.loaded and not key.types_match
+        ]
+        if _refused_keys:
+            _more = len(_refused_keys) - 5
+            migration_state.set_error(
+                f"The load did not start: {'; '.join(_refused_keys[:5])}"
+                + (f"; and {_more} more" if _more > 0 else "")
+                + ". Aurora DSQL refuses a foreign key between these types. In Step 2 "
+                "(Schema Conversion), change the column to the type of the column it "
+                "references, or delete the foreign key's ALTER TABLE statement. Then start "
+                "again."
+            )
+            return
         # The overlay of exactly the tables this run loads -- and it must be what the
         # Start dialog disclosed, if the run came from one.
         _overlay_fields = _overlay_inputs(
@@ -1453,6 +1473,9 @@ def build_data_migration_screen(
                         lob_limit_types=_prereq_limit_types,
                         cdc_stack_started=_stack_started,
                         applied_ddls=_prereq_applied_ddls,
+                        foreign_keys=foreign_key_columns(
+                            _applied_now, [table.name for table in tables]
+                        ),
                     )
                 )
             except Exception as exc:  # noqa: BLE001 - surface as inline feedback

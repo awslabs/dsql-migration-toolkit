@@ -48,6 +48,7 @@ from dsql_migrator.core.prerequisites import PrerequisiteChecker
 from dsql_migrator.core.target_connection import DsqlConnector
 from dsql_migrator.core.target_introspector import (
     TargetIntrospector,
+    target_column_types,
     target_required_columns_without_default,
 )
 from dsql_migrator.ui.connect import make_source_engine_factory
@@ -527,6 +528,15 @@ class SessionTargetProbe:
         return target_required_columns_without_default(
             qualified_name, connection_factory=self._connector.connect
         )
+
+    def column_types(
+        self, columns: Mapping[str, Sequence[str]]
+    ) -> Mapping[str, Mapping[str, str]]:
+        """Return the types the target holds now, in one catalog query; ``{}`` on any error."""
+        try:
+            return target_column_types(columns, connection_factory=self._connector.connect)
+        except Exception:  # noqa: BLE001 - the reachability rows report an unreadable target
+            return {}
 
 
 class SessionMskProbe:
