@@ -72,15 +72,20 @@ from step 2 until the application runs on Aurora DSQL.
 
 **To cut over with CDC**
 
-1. **Let CDC catch up.** On the Data Migration step, wait until the lag is at or near zero.
+1. **Let CDC catch up.** On the Data Migration step, wait until **Stream lag** is a few
+   seconds at most. A table without new writes shows `no change applied` instead.
 2. **Stop writes on the source.** Put the application in maintenance or read-only mode.
-3. **Wait for the final drain.** Wait until Stream lag shows `caught up` again, and at least 5 minutes after the
-   last source write. CDC can hold a change to a unique index that long, and the lag can take a
-   minute or two to show it.
-4. **Validate again.** Continue only on a match. The tool compares tables with dead letters by
-   checksum automatically.
+3. **Wait for the final drain.** Wait at least 5 minutes after the last source write. CDC can hold a
+   change to a unique index that long. Stream lag then shows `caught up` or `no change applied`,
+   because CDC reports lag only while it applies changes.
+   1. On the Data Migration step, choose **Refresh source/target counts**.
+   2. Check that no table is behind. If one is, wait and refresh again.
+   3. Check that **Pipeline health** shows both connectors running, and no stall. If it says that the
+      sink stalled or had stopped, see [§4.6](04-cdc-and-dsql-constraints.md#pipeline-health-and-change-flow).
+4. **Validate again** with **Row count + checksum**. This is the proof that every change arrived.
+   Continue only on a match.
 5. **Prepare Aurora DSQL.** First select *I have frozen source writes, both CDC connectors are RUNNING,
-   and CDC has drained to zero lag*, if it is shown. The tool does not check this for you. Then
+   and CDC has drained*, if it is shown. The tool does not check this for you. Then
    complete the items that the **Cut over** screen lists
    ([§10.4](#104-prepare-aurora-dsql-before-you-repoint)).
 6. **If you use dsql-fallback-replicator**, choose **Stop CDC**, then create its clone

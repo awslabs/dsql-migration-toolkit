@@ -409,6 +409,9 @@ def _fetch_migration_row_counts(migration_state, session, table_names, inventory
     # connection), instead of silently showing a dash that looks like a bug.
     source_available = False
     stats_at: dict = {}
+    # Stamped BEFORE the reads: the marks may not claim to cover a change applied while
+    # they were read (they are compared with the last lag datapoint's time).
+    fetched_at = datetime.now(timezone.utc)
     # Source side (MySQL): a scan-free row ESTIMATE (information_schema) + an
     # index-only MAX(pk). Both are negligible-load even on large-scale tables, so the
     # consistency view never runs a COUNT(*) full scan against the live production
@@ -491,7 +494,7 @@ def _fetch_migration_row_counts(migration_state, session, table_names, inventory
         target_counts,
         source_max_pk,
         target_max_pk,
-        datetime.now(timezone.utc),
+        fetched_at,
         source_available,
     )
 
@@ -2125,6 +2128,11 @@ class CdcActivitySummary:
     "Sink stalled" alarm on a healthy pipeline during demo testing. A REAL stall is
     permanent (an ejected consumer does not rejoin on its own), so requiring
     persistence costs nothing in detection and removes the false positive.
+
+    ``sink_stalled_at`` opens a stall EPISODE at its confirmation and stays set until
+    something shows that the sink applies again. The divergence alone also ends when the
+    SOURCE goes quiet (the user freezes writes, as Cut over asks) or a rate cannot be
+    read, and neither is a recovery: see :attr:`sink_stall_unresolved`.
     """
 
     source_poll_rate: Optional[float] = None
@@ -2134,10 +2142,32 @@ class CdcActivitySummary:
     sink_stall_confirmed: bool = False
     # Consecutive polls the divergence has held, carried forward by _apply_cdc_status.
     sink_stall_polls: int = 0
+    sink_stalled_at: Optional[datetime] = None
+    # When the divergence last ended without a sign that the sink applies again.
+    sink_stall_quiet_at: Optional[datetime] = None
+
+    @property
+    def sink_stall_unresolved(self) -> bool:
+        """The stall is no longer measured, but nothing shows that the sink applies again."""
+        return self.sink_stalled_at is not None and not self.sink_stall_confirmed
+
+
+def sink_not_applying(migration_state) -> bool:
+    """A sink stall is open: measured now, or over without a sign that the sink applies
+    again. Reads state only."""
+    activity = getattr(migration_state, "cdc_activity", None)
+    return bool(
+        getattr(activity, "sink_stall_confirmed", False)
+        or getattr(activity, "sink_stall_unresolved", False)
+    )
 
 
 def cdc_activity_summary(
-    health: dict, *, previous: Optional[CdcActivitySummary] = None
+    health: dict,
+    *,
+    previous: Optional[CdcActivitySummary] = None,
+    last_applied_at: Optional[datetime] = None,
+    now: Optional[datetime] = None,
 ) -> CdcActivitySummary:
     """Summarize per-connector health into an aggregate activity signal (pure).
 
@@ -2158,6 +2188,12 @@ def cdc_activity_summary(
     for :data:`_SINK_STALL_CONFIRM_POLLS` polls. Pass ``None`` for the first poll. The
     count resets the moment the sink sends anything -- and also when a rate becomes
     unknown, because an unreadable metric is not evidence of a stall.
+
+    A confirmed stall's episode ends only on evidence that the sink applies again: a send
+    rate above the floor or, once the divergence is over, a lag datapoint whose bucket
+    starts after it ended (``last_applied_at``: the sink emits one only while it works on
+    a change). The applied-row totals are NOT evidence: they carry no time, and CloudWatch
+    can deliver the work done before the stall after it.
     """
     polls = [h.poll_rate for h in health.values() if getattr(h, "poll_rate", None) is not None]
     sends = [h.send_rate for h in health.values() if getattr(h, "send_rate", None) is not None]
@@ -2175,13 +2211,31 @@ def cdc_activity_summary(
     # Only a TRUE divergence extends the streak; False or None (unknown rate) clears it.
     prior_polls = getattr(previous, "sink_stall_polls", 0) or 0
     streak = prior_polls + 1 if sink_stalled else 0
+    confirmed = streak >= _SINK_STALL_CONFIRM_POLLS
+    now = now or datetime.now(timezone.utc)
+    stalled_at = getattr(previous, "sink_stalled_at", None)
+    quiet_at = getattr(previous, "sink_stall_quiet_at", None)
+    if confirmed:
+        stalled_at = stalled_at or now
+    elif stalled_at is not None:
+        if previous.sink_stall_confirmed:
+            quiet_at = now
+        if (sink_send is not None and sink_send > _CDC_IDLE_RATE_THRESHOLD) or (
+            not sink_stalled
+            and last_applied_at is not None
+            and quiet_at is not None
+            and last_applied_at > quiet_at
+        ):
+            stalled_at = quiet_at = None
     return CdcActivitySummary(
         source_poll_rate=source_poll,
         sink_send_rate=sink_send,
         idle=idle,
         sink_stalled=sink_stalled,
         sink_stall_polls=streak,
-        sink_stall_confirmed=streak >= _SINK_STALL_CONFIRM_POLLS,
+        sink_stall_confirmed=confirmed,
+        sink_stalled_at=stalled_at,
+        sink_stall_quiet_at=quiet_at,
     )
 
 
@@ -2307,7 +2361,7 @@ def _settle_cdc_connector_diagnoses(migration_state, adjusted, health) -> None:
 def _fetch_cdc_status(migration_state, tables=None):
     """Read connector state + CloudWatch task health (BLOCKING network I/O).
 
-    Returns ``(statuses, health, dlq_errors, applied_ops, lag_ms, lag_series)`` from
+    Returns ``(statuses, health, dlq_errors, applied_ops, lag_points, lag_series)`` from
     the duck-typed ``MskConnectController``, or ``None`` when there is nothing to read
     or the read fails. This is the only part of the CDC poll that touches the network,
     so the live poller runs it on a worker thread (``run.io_bound``) -- keeping the
@@ -2366,14 +2420,15 @@ def _fetch_cdc_status(migration_state, tables=None):
             applied_ops = {}
     # Best-effort: read per-table end-to-end replication lag (ms) from the sink's
     # ReplicationLagMs metric -- a time-based, PK-agnostic lag for the "Stream lag"
-    # column (accurate, unlike the MAX(pk) leading-edge fallback). Never fatal.
-    lag_ms: dict = {}
+    # column (accurate, unlike the MAX(pk) leading-edge fallback). Never fatal. None = the
+    # read failed, which must not read as "the sink applied nothing" ({}).
+    lag_points: Optional[dict] = {}
     lag_reader = getattr(controller, "replication_lag_by_table", None)
     if callable(lag_reader) and stack and tables:
         try:
-            lag_ms = dict(lag_reader(stack, list(tables)) or {})
+            lag_points = lag_reader(stack, list(tables))
         except Exception:  # noqa: BLE001 - advisory, keep status even if it fails
-            lag_ms = {}
+            lag_points = None
     # Best-effort: pipeline-wide replication-lag TIME SERIES (max across tables per
     # 1-minute bucket over the trailing window) for the "Stream lag over time" trend
     # chart. Reuses the same CloudWatch metric the per-table read fetches; never fatal.
@@ -2474,7 +2529,7 @@ def _fetch_cdc_status(migration_state, tables=None):
                 seen_columns.add(key)
                 known.append(failure)
             migration_state.cdc_value_conversion_failures = known
-    return statuses, health, dlq_errors, applied_ops, lag_ms, lag_series
+    return statuses, health, dlq_errors, applied_ops, lag_points, lag_series
 
 
 def cdc_error_log_key(migration_state) -> str:
@@ -3044,7 +3099,7 @@ def _apply_cdc_status(migration_state, fetched) -> None:
     statuses, health, *rest = fetched
     dlq_errors = rest[0] if rest else []
     applied_ops = rest[1] if len(rest) > 1 else {}
-    lag_ms = rest[2] if len(rest) > 2 else {}
+    lag_points = rest[2] if len(rest) > 2 else {}
     lag_series = rest[3] if len(rest) > 3 else []
     # Store the scan-free per-table applied-ops (I/U/D) the sink reported so the
     # per-table monitor can show CDC progress without a COUNT(*). MERGE into the
@@ -3091,25 +3146,21 @@ def _apply_cdc_status(migration_state, fetched) -> None:
                 status=ActivityStatus.INFO,
                 detail=cdc_applied_rollup_detail(merged),
             )
-    # Store per-table replication lag (ms) for the time-based "Stream lag" column.
-    lag_setter = getattr(migration_state, "set_cdc_replication_lag_by_table", None)
-    if callable(lag_setter):
-        lag_setter(lag_ms or {})
+    # Record the per-table lag read behind the time-based "Stream lag" column.
+    now = datetime.now(timezone.utc)
+    lag_recorder = getattr(migration_state, "record_cdc_lag_read", None)
+    if callable(lag_recorder):
+        lag_recorder(lag_points, now=now)
     # Append one live sample to the rolling lag series behind the live chart (hybrid:
-    # seeded from the CloudWatch 1-min history, then extended each poll). current_ms =
-    # current worst-across-tables lag; 0 when caught up (metric emits but no recent
-    # datapoint); None when the metric is unavailable entirely (don't plot a fake 0).
+    # seeded from the CloudWatch 1-min history, then extended each poll). The sample is the
+    # current worst-across-tables lag. With no current reading there is NO sample: a 0 here
+    # drew a stopped sink, and a failed read, as "caught up".
     recorder = getattr(migration_state, "record_cdc_lag_sample", None)
     if callable(recorder):
-        if lag_ms:
-            current_ms = max(int(v) for v in lag_ms.values())
-        elif lag_series or getattr(migration_state, "cdc_replication_lag_series", None):
-            current_ms = 0
-        else:
-            current_ms = None
+        current = getattr(migration_state, "cdc_replication_lag_by_table", None) or {}
         recorder(
-            current_ms=current_ms,
-            now_epoch=int(datetime.now(timezone.utc).timestamp()),
+            current_ms=max(current.values(), default=None),
+            now_epoch=int(now.timestamp()),
             seed_series=lag_series or [],
         )
     adjusted = []
@@ -3219,13 +3270,20 @@ def _apply_cdc_status(migration_state, fetched) -> None:
     # signal) without re-deriving it on every render. The prior summary is passed in
     # so the consecutive-divergence streak behind sink_stall_confirmed carries over.
     previous = getattr(migration_state, "cdc_activity", None)
-    activity = cdc_activity_summary(health, previous=previous)
+    activity = cdc_activity_summary(
+        health,
+        previous=previous,
+        last_applied_at=max(
+            (point.at for point in (lag_points or {}).values()), default=None
+        ),
+        now=now,
+    )
     migration_state.set_cdc_activity(activity)
     _log_sink_stall_transition(previous, activity)
 
 
 def _log_sink_stall_transition(previous, current) -> None:
-    """Record a sink stall (and its recovery) in the durable activity log.
+    """Record a sink stall, and how it ended, in the durable activity log.
 
     Only on a TRANSITION: the CDC poll runs every few seconds, so logging the state
     itself would write hundreds of identical lines. The event matters because the
@@ -3233,16 +3291,24 @@ def _log_sink_stall_transition(previous, current) -> None:
     RUNNING with no errored task, so nothing else in the log would show that
     replication stopped, and the activity-log file survives the task that produced it.
 
-    Keys off ``sink_stall_confirmed``, not the raw per-poll ``sink_stalled``: a
-    single-poll divergence is a normal post-burst artefact of the trailing-window
-    rates, and logging it would put a FAILURE line in the durable log for a healthy
-    pipeline (which is exactly what happened before the confirm threshold existed).
+    Keys off the stall EPISODE (``sink_stalled_at``), not the raw per-poll
+    ``sink_stalled``: a single-poll divergence is a normal post-burst artefact of the
+    trailing-window rates, and logging it would put a FAILURE line in the durable log for a
+    healthy pipeline (which is exactly what happened before the confirm threshold
+    existed). Each episode writes at most three lines: the stall, once that it is no longer
+    measured without a sign of recovery, and the recovery -- never a SUCCESS because the
+    source went quiet or a rate could not be read.
 
     Best-effort: a logging failure must never break the status poll.
     """
-    was = bool(getattr(previous, "sink_stall_confirmed", False))
-    now = bool(getattr(current, "sink_stall_confirmed", False))
-    if was == now:
+    was = getattr(previous, "sink_stalled_at", None)
+    now = getattr(current, "sink_stalled_at", None)
+    went_quiet = (
+        now is not None
+        and getattr(previous, "sink_stall_quiet_at", None) is None
+        and getattr(current, "sink_stall_quiet_at", None) is not None
+    )
+    if (was is None) == (now is None) and not went_quiet:
         return
     from dsql_migrator.core.activity_log import (
         ActivityCategory,
@@ -3258,7 +3324,19 @@ def _log_sink_stall_transition(previous, current) -> None:
         else "rates unavailable"
     )
     try:
-        if now:
+        if went_quiet:
+            log_activity(
+                ActivityCategory.CDC,
+                "sink stall unresolved",
+                status=ActivityStatus.WARNING,
+                detail=(
+                    "The source went quiet or a rate could not be read "
+                    f"({rates}), but nothing shows that the sink applies changes again. "
+                    "Changes may still be waiting. Validate with Row count + checksum "
+                    "before you cut over."
+                ),
+            )
+        elif now is not None:
             log_activity(
                 ActivityCategory.CDC,
                 "sink stalled",
@@ -3275,7 +3353,12 @@ def _log_sink_stall_transition(previous, current) -> None:
                 ActivityCategory.CDC,
                 "sink recovered",
                 status=ActivityStatus.SUCCESS,
-                detail=f"The sink is applying changes again ({rates}).",
+                detail=(
+                    f"The sink is applying changes again ({rates})."
+                    if sink_rate is not None and sink_rate > _CDC_IDLE_RATE_THRESHOLD
+                    # A few changes, too slow for the send rate to show them.
+                    else "The sink applied changes after the stall."
+                ),
             )
     except Exception:  # pragma: no cover - monitoring must never break the poll
         pass

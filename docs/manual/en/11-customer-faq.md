@@ -539,8 +539,9 @@ For a CDC migration:
 
 1. Let CDC catch up.
 2. Stop writes on the source.
-3. Wait until Stream lag shows `caught up`, and at least 5 minutes after the last write.
-4. Run Validation again. Continue only on a match.
+3. Wait at least 5 minutes after the last write. Then refresh the counts, and check that no
+   table is behind and that the sink has not stalled.
+4. Run Validation again with **Row count + checksum**. Continue only on a match.
 5. Apply the foreign keys, and create the triggers and routines your application needs.
 6. Point the application at Aurora DSQL and test it.
 7. Delete the CDC infrastructure.

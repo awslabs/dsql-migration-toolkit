@@ -1718,6 +1718,42 @@ def clear_proven_split_tables(
     return cleared
 
 
+def clear_proven_sink_stall(
+    migration_state: object, job_manager: object, validation_state: "ValidationState"
+) -> bool:
+    """End a sink stall that only went quiet (``CdcActivitySummary.sink_stall_unresolved``)
+    once a CHECKSUM started after that matches EVERY captured table: nothing is waiting any
+    more. A stall still measured, a table without that proof or a failed look-up keeps it.
+    Logged. Never raises."""
+    from dsql_migrator.ui.data_migration._cdc_status import _migration_status_tables
+
+    try:
+        report = validation_state.result
+        items = {item.table: item for item in report.items} if report is not None else {}
+        tables = _migration_status_tables(migration_state, job_manager)
+        starts = [
+            validation_state.compared_from(table)
+            for table in tables
+            if value_verified(items.get(table))
+        ]
+        if not starts or len(starts) < len(tables) or None in starts:
+            return False
+        cleared = migration_state.clear_sink_stall(min(starts))  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 - the warning stays (the safe side)
+        return False
+    if cleared:
+        log_activity(
+            ActivityCategory.CDC,
+            "sink stall ended",
+            status=ActivityStatus.SUCCESS,
+            detail=(
+                "Every captured table matched by CHECKSUM in a comparison that started after "
+                "the source went quiet, so no change is waiting for the sink"
+            ),
+        )
+    return cleared
+
+
 @dataclass(frozen=True)
 class ValidationScope:
     """Human-facing description of WHAT a validation run covers (for the UI).
@@ -1819,7 +1855,7 @@ def _cdc_in_use(session: object) -> bool:
     """Return whether the chosen migration path includes streaming CDC.
 
     Branches the cut-over runbook (:func:`_render_cutover_section`): a CDC path
-    needs a "let it drain to zero lag" step before the final check, whereas a
+    needs a "let it drain" step before the final check, whereas a
     Full-Load-only path just needs a source write-freeze. Degrades to ``False``
     (the simpler Full-Load-only runbook) if the type cannot be resolved, so the
     guidance is never wrong about a drain the user doesn't have.
@@ -2172,8 +2208,8 @@ class ValidationState:
         # the keys not in place is not that decision, nor the other way round. Cleared with
         # the flag above.
         self.proceed_without_fk_validation: frozenset = frozenset()
-        # The operator's attestation that source writes are frozen and CDC has drained to
-        # zero lag -- the gate on the cut-over "Apply foreign keys" button for a CDC
+        # The operator's attestation that source writes are frozen and CDC has drained --
+        # the gate on the cut-over "Apply foreign keys" button for a CDC
         # migration (the ADD CONSTRAINT pass must not run while the sink still streams
         # rows out of parent-before-child order). It lives HERE, not in the render, because
         # the gate's entire memory used to be a per-render local: any ``refresh()`` --
@@ -2397,7 +2433,7 @@ class ValidationState:
         self.cutover_catalog_drift_waiver = None
 
     def set_cutover_cdc_drained_confirmed(self, confirmed: bool) -> None:
-        """Latch the operator's "source frozen, CDC drained to zero lag" attestation.
+        """Latch the operator's "source frozen, CDC drained" attestation.
 
         Session-only and never snapshotted (see ``__init__``): it gates the cut-over
         foreign-key apply, and it exists so the gate survives a ``refresh()`` instead of
@@ -3614,6 +3650,7 @@ def build_validation_screen(
             clear_proven_split_tables(
                 migration_state, job_manager, validation_state, result.items
             )
+            clear_proven_sink_stall(migration_state, job_manager, validation_state)
             if ai_post_event is not None:
                 ai_post_event(
                     text=(
@@ -3884,6 +3921,7 @@ def build_validation_screen(
                 clear_proven_split_tables(
                     migration_state, job_manager, validation_state, items
                 )
+                clear_proven_sink_stall(migration_state, job_manager, validation_state)
 
         validation_state.job_id = job_manager.submit(work, durable=False)
 
@@ -7477,8 +7515,8 @@ def drift_verdict(
             "Source has advanced since the snapshot — expected with CDC",
             "New writes have landed on the source since the consistency point. CDC "
             "is replicating them to the target, so this is the normal steady state, "
-            "not a gap. Before the final cut-over check, let CDC drain to zero lag "
-            "with source writes frozen, then re-validate.",
+            "not a gap. Before the final cut-over check, freeze source writes and let CDC "
+            "drain, then re-validate.",
         )
     return (
         "warning",

@@ -81,7 +81,7 @@ CDC が複製するのは行の変更で、DDL ではありません。ソース
 
 **CDC を停止してテーブルをロードし直すには** (Full load + CDC)
 
-1. Stream lag が `caught up` になるまで待ち、**Stop CDC** を選択します。CDC の停止中は、移行対象のテーブルに DDL を実行しないでください。
+1. [CDC が追いつく](#46-cdc-進捗のモニタリング-マイグレーションモニター)まで待ち、**Stop CDC** を選択します。CDC の停止中は、移行対象のテーブルに DDL を実行しないでください。
 2. テーブルの作り直しや列の削除が必要な場合は、ここで行います。
 3. **Drop & reload** でテーブルをロードし直します。
 4. **Start CDC** を選択します。
@@ -115,7 +115,7 @@ dead letter からソースの構造の変更がわかると、CDC ステップ�
 
 **テーブルを作り直すには** (Full load + CDC)
 
-1. Stream lag が `caught up` になるまで待ち、**Stop CDC** を選択します。
+1. [CDC が追いつく](#46-cdc-進捗のモニタリング-マイグレーションモニター)まで待ち、**Stop CDC** を選択します。
 2. Schema Conversion で新しい定義を確認し、**Replace** で適用します。
 3. **Drop & reload** でテーブルをロードします。
 4. **Start CDC** を選択します。
@@ -677,23 +677,38 @@ CDC の実行中、Data Migration ステップにライブモニターが表示�
 | *replicating…* (黄) | ターゲットはまだ追いついていません。 |
 | *rows missing* (赤) | 最新の行は届いていますが、それより前の行の一部がありません。 |
 | *data quarantined* (赤) | dead letter になった変更があります。 |
-| *refresh to check* | 先に **Refresh source/target counts** を選択してください。 |
+| *refresh to check* | 行数をまだ読み取っていないか、読み取った後に変更が適用されています。**Refresh source/target counts** を選択してください。 |
+| *validate to check* | ラグを読み取れないか、sink が停止していました。確認できるのは Validation だけです。 |
 
 ソースとターゲットの一致を証明できるのは、Validation だけです。
 
 ### Stream lag — 行数ではなく実時間の指標
 
-**Stream lag** は、ソースでコミットされてから Aurora DSQL に適用されるまでの時間です。モニターには、最近の最も大きい値が `8.5s behind` や `2m 10s behind` のように表示されます。1 秒未満の場合は `caught up` と表示されます。最も大きい遅れの推移は、グラフで確認できます。
+**Stream lag** は、ソースでコミットされてから Aurora DSQL に適用されるまでの時間です。sink がこの値を報告するのは、変更を適用している間だけです。最も大きい遅れの推移は、グラフで確認できます。sink が何も適用していないときは、グラフの線がそこで止まります。ゼロには下がりません。
 
-- **`caught up` だけでは、追いついた証拠になりません。** 最初のスナップショットがまだそのテーブルに達していない場合や、sink が何も適用していない場合にも表示されます。**Pipeline health** も確認してください。
+| Stream lag | 意味 |
+|---|---|
+| `8.5s behind`、`2m 10s behind` | 最新の変更が適用されるまでにかかった時間。 |
+| `caught up` | 最新の変更が 1 秒未満で適用されたか、最後に行数を更新したときに両側の最大の主キーが同じでした。 |
+| `no change applied for 9 min (last one was 2.5s late)` | その後、このテーブルに適用された変更はありません。待っている変更がないか、sink が停止しています。 |
+| `N behind (PK)` | 最後に行数を更新したとき、Aurora DSQL の最大の主キーがソースより N だけ遅れていました。単一列の整数キーのテーブルだけで使えます。 |
+| `—` | ツールは、適用された変更をまだ確認していません。 |
+| `unknown` | ツールがラグを読み取れません。ツールの IAM ロールに `cloudwatch:ListMetrics` と `cloudwatch:GetMetricData` の権限があることを確認してください。 |
+
+- **`caught up` だけでは、追いついた証拠になりません。** 最初のスナップショットがまだそのテーブルに達していない場合にも表示されます。証拠になるのは Validation だけです。
 - **sink が一意インデックスのために保留している変更** は、待っている間、そのテーブルの遅れとして数えられます。
-- **`N behind (PK)`** は、時間の値をまだ取得できないときに表示されます。単一列の整数キーのテーブルだけで使えます。
+
+次の 2 つが両方とも当てはまれば、**CDC は追いついています**。
+
+- Stream lag が数秒以内か、`no change applied` が 5 分以上続いている。
+- **Pipeline health** に両方のコネクタが実行中と表示され、sink が停止したという表示がない。
 
 **切り替えの前に**
 
 1. ソースへの書き込みを止めます。
-2. 最後の書き込みから少なくとも 5 分待ち、Stream lag が `caught up` になったことを確認します。保留された変更が表示されるまでに、1〜2 分かかることがあります。
-3. [切り替えの手順](10-cut-over.md#103-cdc-を使って切り替える) に従います。
+2. 最後の書き込みから少なくとも 5 分待ちます。sink は、変更をこの時間まで保留することがあります。
+3. **Refresh source/target counts** を選択します。遅れているテーブルがないことと、**Pipeline health** に sink が停止したという表示がないことを確認します。
+4. [切り替えの手順](10-cut-over.md#103-cdc-を使って切り替える) に従います。
 
 ### パイプラインの健全性と change flow
 
@@ -704,6 +719,12 @@ CDC の実行中、Data Migration ステップにライブモニターが表示�
 | *Streaming — changes are flowing* | CDC は正常に動作しています。 |
 | *At or below the idle floor* | トラフィックがほとんどないか、まったくありません。すべての変更が適用されたことを示すものではありません。 |
 | **Sink stalled — changes are NOT reaching DSQL** | ソースに変更がありますが、sink が適用していません。切り替えないでください。 |
+
+sink の停止中にソースの変更がなくなると (書き込みを止めた場合など)、通知は **The sink had stopped applying changes, and nothing shows that it resumed** に変わります。まだ待っている変更があるかもしれません。
+
+1. **Refresh source/target counts** を選択します。
+2. すべてのテーブルを **Row count + checksum** で検証します。すべて一致すれば、待っている変更はなく、通知も消えます。
+3. 一致しないテーブルがある場合は、**Stop CDC** を選択し、次に **Start CDC** を選択します。
 
 sink が止まっている場合は、CloudWatch のロググループ `/msk-connect/<stack>-cdc` で sink コネクタのログを開き、繰り返し出力されている行を探します。
 

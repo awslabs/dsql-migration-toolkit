@@ -37,6 +37,7 @@ from dsql_migrator.core.models import (
     PrerequisiteReport,
     TableSelection,
 )
+from dsql_migrator.core.msk_connect_controller import LagPoint
 
 from dsql_migrator.ui.data_migration._models import MigrationType
 
@@ -598,10 +599,14 @@ class DataMigrationState:
         # Per-table end-to-end replication lag (milliseconds) from the sink's
         # ``ReplicationLagMs`` CloudWatch metric (apply time minus source commit time).
         # Refreshed every CDC poll; drives the time-based "Stream lag" column (a far
-        # more accurate signal than the MAX(pk) leading-edge fallback). name -> ms;
-        # empty/absent when the metric is unavailable (older plugin) or the table is
-        # idle/caught up.
+        # more accurate signal than the MAX(pk) leading-edge fallback). name -> ms; a table
+        # with no CURRENT reading is absent (nothing applied lately, an older plugin, or a
+        # failed read), so absence never means "caught up".
         self.cdc_replication_lag_by_table: dict[str, int] = {}
+        # The newest datapoint of each table with its time, kept once it is no longer
+        # current, and whether the latest read failed (see record_cdc_lag_read).
+        self.cdc_lag_last: dict[str, LagPoint] = {}
+        self.cdc_lag_read_failed: bool = False
         # PostgreSQL CDC only: the source logical replication slot's WAL-retention health
         # (a cdc_postgres.SlotHealth), refreshed when the source is read for the
         # consistency view. Drives the WAL-pressure warning panel; None when unknown or
@@ -1317,6 +1322,21 @@ class DataMigrationState:
         with self._lock:
             self.cdc_activity = activity
 
+    def clear_sink_stall(self, proven_from: datetime) -> bool:
+        """End an unresolved sink stall that a comparison started at ``proven_from`` proves
+        over; ``False`` when none is open or it went quiet later than that."""
+        with self._lock:
+            activity = self.cdc_activity
+            if activity is None or not activity.sink_stall_unresolved:
+                return False
+            quiet_at = activity.sink_stall_quiet_at
+            if quiet_at is None or proven_from <= quiet_at:
+                return False
+            self.cdc_activity = replace(
+                activity, sink_stalled_at=None, sink_stall_quiet_at=None
+            )
+            return True
+
     def set_cdc_deploy_job_id(
         self, job_id: Optional[str], *, kind: Optional[str] = None
     ) -> None:
@@ -1326,11 +1346,14 @@ class DataMigrationState:
         progress UI can label the right stage set; cleared with the job id. A deploy
         (``"infra"``) or Start (``"start"``) job targets ``cdc_stack_name`` and takes that
         stack out of the finished-teardown notice (see
-        :meth:`_drop_redeployed_teardown_done_locked`).
+        :meth:`_drop_redeployed_teardown_done_locked`). A Start, Stop or Delete ends the
+        connectors the throughput summary describes, and with them a sink stall it holds.
         """
         with self._lock:
             self.cdc_deploy_job_id = job_id
             self.cdc_action_kind = kind if job_id is not None else None
+            if job_id is not None and kind in ("start", "stop", "delete"):
+                self.cdc_activity = None
             if job_id is not None and kind in ("infra", "start") and self.cdc_stack_name:
                 self._cdc_redeployed_stacks.add(self.cdc_stack_name)
                 self._drop_redeployed_teardown_done_locked()
@@ -1657,7 +1680,10 @@ class DataMigrationState:
             self.cdc_applied_logged_at = None
             self.cdc_ops_window_start = None
             self.cdc_replication_lag_by_table = {}
+            self.cdc_lag_last = {}
+            self.cdc_lag_read_failed = False
             self.cdc_replication_lag_series = []
+            self.cdc_activity = None
             # Slot health belongs to the previously-targeted stack's slot.
             self.cdc_slot_health = None
             self.cdc_slot_health_at = None
@@ -2531,16 +2557,27 @@ class DataMigrationState:
         with self._lock:
             return self._cdc_dlq_check_running_locked(_time.monotonic())
 
-    def set_cdc_replication_lag_by_table(self, lag_ms: "dict[str, int]") -> None:
-        """Record per-table replication lag in ms (from ``ReplicationLagMs``).
+    def record_cdc_lag_read(
+        self, points: "Optional[dict[str, LagPoint]]", *, now: Optional[datetime] = None
+    ) -> None:
+        """Record one poll's per-table lag read (``ReplicationLagMs``); ``None`` = it failed.
 
-        Time-based end-to-end lag read from CloudWatch on the live poll; drives the
-        "Stream lag" column. Replaces the prior map (empty when the metric is
-        unavailable or every table is idle/caught up).
+        ``cdc_replication_lag_by_table`` keeps only the CURRENT readings
+        (:meth:`LagPoint.is_fresh`), so a failed read leaves none. ``cdc_lag_last`` keeps
+        each table's newest datapoint past the read window: how long ago the sink last
+        applied a change to a quiet table.
         """
+        now = now or datetime.now(timezone.utc)
         with self._lock:
+            self.cdc_lag_read_failed = points is None
+            for table, point in (points or {}).items():
+                last = self.cdc_lag_last.get(table)
+                if last is None or point.at >= last.at:
+                    self.cdc_lag_last[table] = point
             self.cdc_replication_lag_by_table = {
-                str(k): int(v) for k, v in dict(lag_ms or {}).items()
+                table: point.ms
+                for table, point in (points or {}).items()
+                if point.is_fresh(now)
             }
 
     def record_cdc_lag_sample(
@@ -2564,8 +2601,8 @@ class DataMigrationState:
         * the buffer is trimmed to the last ``window_seconds`` and hard-capped at
           ``max_points`` so it stays bounded regardless of how long CDC runs.
 
-        ``current_ms`` is the current max lag in ms, ``0`` when caught up, or ``None``
-        to skip appending (metric unavailable / nothing to plot yet).
+        ``current_ms`` is the current max lag in ms, or ``None`` to append nothing: no
+        table has a current reading, so the line ends there (never a made-up ``0``).
         """
         with self._lock:
             buf = list(self.cdc_replication_lag_series)
@@ -2601,6 +2638,7 @@ class DataMigrationState:
             if bool(new) != bool(self.cdc_connector_running_names):
                 self.cdc_slot_health = None
                 self.cdc_slot_health_at = None
+                self.cdc_activity = None  # the other connectors' rates and stall
             self.cdc_connector_running_names = new
 
     def set_row_counts(

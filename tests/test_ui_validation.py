@@ -2266,7 +2266,7 @@ def test_cutover_section_cdc_includes_drain_and_teardown() -> None:
         ui, _cutover_summary(), _no_drift(), cdc_in_use=True
     )
     blob = " ".join(ui.texts)
-    # CDC runbook: drain to zero lag, then tear the pipeline down LAST via the
+    # CDC runbook: drain, then tear the pipeline down LAST via the
     # exact Start over option ("Delete all CDC infrastructure").
     assert "Steps to cut over (with CDC)" in blob
     assert "lag" in blob
@@ -2341,7 +2341,7 @@ def test_cutover_section_names_source_engine_for_postgres() -> None:
         cdc_in_use=True, source_engine="PostgreSQL",
     )
     cdc_blob = " ".join(ui_cdc.texts)
-    assert "PostgreSQL and DSQL now" in cdc_blob
+    assert "so PostgreSQL stops taking new writes" in cdc_blob
     assert "MySQL" not in cdc_blob
 
     # Default (MySQL) still reads "MySQL".
@@ -4358,7 +4358,7 @@ def test_drift_with_cdc_is_info_not_a_warning() -> None:
     assert "expected with CDC" in header
     # Says why it is fine AND what the pre-cut-over step is.
     assert "replicating" in body
-    assert "zero lag" in body
+    assert "freeze source writes and let CDC drain, then re-validate" in body
 
 
 def test_drift_without_cdc_warns_that_those_rows_are_not_on_the_target() -> None:

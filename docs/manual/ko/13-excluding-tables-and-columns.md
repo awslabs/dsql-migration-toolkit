@@ -884,8 +884,8 @@ ALTER TABLE "shop"."users" ALTER COLUMN "status" SET DEFAULT ('active'::text)
 **DEFAULT를 복원하려면**
 
 1. CDC 마이그레이션이라면 소스 쓰기를 멈추고 CDC가 남은 변경을 모두 적용할 때까지 기다립니다.
-2. "I have frozen source writes, both CDC connectors are RUNNING, and CDC has drained to zero lag"를
-   체크합니다. 도구는 지연(lag)을 볼 수 없으므로 실제로 그럴 때만 체크하세요.
+2. "I have frozen source writes, both CDC connectors are RUNNING, and CDC has drained"를
+   체크합니다. 도구가 대신 확인해 주지 않으므로 실제로 그럴 때만 체크하세요.
 3. **Restore DEFAULTs**를 선택합니다.
 4. **Needs your decision** 아래에 남은 컬럼마다 이유를 읽습니다. **Restore**를 선택하거나, 버튼이 없으면
    표시된 SQL 문을 직접 실행합니다.

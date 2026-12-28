@@ -5530,8 +5530,10 @@ def test_fetch_cdc_status_windows_applied_ops_from_full_load_watermark() -> None
 def test_fetch_cdc_status_reads_replication_lag_when_controller_exposes_reader() -> None:
     # _fetch scopes the ReplicationLagMs read to the migrated table set and _apply
     # stores it on state (drives the time-based "Stream lag" column).
+    from datetime import datetime, timezone
+
     from dsql_migrator.core.cdc import ConnectorState, ConnectorStatus
-    from dsql_migrator.core.msk_connect_controller import ConnectorHealth
+    from dsql_migrator.core.msk_connect_controller import ConnectorHealth, LagPoint
     from dsql_migrator.ui.data_migration import _apply_cdc_status, _fetch_cdc_status
 
     seen: dict = {}
@@ -5540,7 +5542,8 @@ def test_fetch_cdc_status_reads_replication_lag_when_controller_exposes_reader()
         def replication_lag_by_table(self, stack, tables, **_kw):
             seen["stack"] = stack
             seen["tables"] = list(tables)
-            return {"orders": 8500, "customers": 200}
+            now = datetime.now(timezone.utc)
+            return {"orders": LagPoint(8500, now), "customers": LagPoint(200, now)}
 
     state = DataMigrationState()
     state.set_cdc_stack_name("mysql-dsql-cdc-seoul-test")
@@ -5562,13 +5565,16 @@ def test_fetch_cdc_status_reads_replication_lag_when_controller_exposes_reader()
 def test_fetch_cdc_status_records_lag_sample() -> None:
     # _fetch reads the per-table lag + the CloudWatch series; _apply APPENDS one live
     # sample to the rolling buffer (current worst-across-tables lag = the latest point).
+    from datetime import datetime, timezone
+
     from dsql_migrator.core.cdc import ConnectorState, ConnectorStatus
-    from dsql_migrator.core.msk_connect_controller import ConnectorHealth
+    from dsql_migrator.core.msk_connect_controller import ConnectorHealth, LagPoint
     from dsql_migrator.ui.data_migration import _apply_cdc_status, _fetch_cdc_status
 
     class _CtrlWithLag(_FakeCdcController):
         def replication_lag_by_table(self, stack, tables, **_kw):
-            return {"orders": 8000, "customers": 3000}
+            now = datetime.now(timezone.utc)
+            return {"orders": LagPoint(8000, now), "customers": LagPoint(3000, now)}
 
         def replication_lag_series(self, stack, tables, **_kw):
             return [(1000, 5000)]  # ancient seed → trimmed; the live append survives
@@ -9038,10 +9044,11 @@ def test_migration_table_status_consistency_verdicts() -> None:
 def test_the_monitoring_legend_never_turns_a_live_metric_into_a_cutover_verdict() -> None:
     """"caught up" must not be sold as "safe to cut over", and green must not mean done.
 
-    The Stream lag legend said `“caught up” = the target is current (safe to cut over)` --
-    the only place the tool converted a live metric into a go/no-go. It is wrong in one
-    reachable state: a table an initial snapshot has not REACHED yet has no lag datapoint,
-    so it reads "caught up" while none of its changes have arrived. The Consistency legend
+    The Stream lag legend, the column's header tooltip and the chart's tooltip said that
+    “caught up” / a flat zero is "safe to cut over" -- a live metric turned into a go/no-go.
+    It is wrong: a stopped sink reports no lag either, and a table an initial snapshot has
+    not REACHED yet can read "caught up" while none of its changes have arrived. The
+    rendered tooltips are held in tests/test_cdc_lag_and_stall.py. The Consistency legend
     had the matching gap: it explained only that non-green means investigate, never that
     green does not prove the snapshot got here.
 

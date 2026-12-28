@@ -69,6 +69,14 @@ REASON_WEAK = "weak"
 _NAME_LIMIT = 6
 _PARTITION_LIMIT = 5
 
+# What the CDC step shows once CDC has caught up. Not only "caught up": the sink reports lag
+# only while it applies changes, so a quiet table never shows that again, and a busy one
+# stays a little behind.
+CDC_CAUGHT_UP_SIGN = (
+    "Stream lag is a few seconds at most, or shows no change applied for 5 minutes, and "
+    "Pipeline health shows no stall"
+)
+
 
 def _aware(value: Optional[datetime]) -> Optional[datetime]:
     if value is not None and value.tzinfo is None:
@@ -952,8 +960,8 @@ def repair_line(migration_type: object) -> str:
             "from), then re-check it."
         )
     return (
-        "If Validation then reports a table as different, let CDC catch up (Stream lag: "
-        "caught up), Stop CDC, reload the table on the Full Load step with 'Drop & reload', "
+        "If Validation then reports a table as different, let CDC catch up "
+        f"({CDC_CAUGHT_UP_SIGN}), Stop CDC, reload the table on the Full Load step with 'Drop & reload', "
         "then Start CDC and re-check it. An append reload cannot remove a row a lost DELETE "
         "left behind."
     )

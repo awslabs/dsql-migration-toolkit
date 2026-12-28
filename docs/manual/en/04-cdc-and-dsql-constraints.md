@@ -109,8 +109,8 @@ Instead of step 2, you can undo the change on the source.
 
 **To reload a table while CDC is stopped** (Full load + CDC)
 
-1. Wait until Stream lag shows `caught up`, then choose **Stop CDC**. Run no DDL on
-   migrated tables while CDC is stopped.
+1. Wait until [CDC has caught up](#46-monitoring-cdc-progress-the-migration-monitor), then
+   choose **Stop CDC**. Run no DDL on migrated tables while CDC is stopped.
 2. If the repair recreates the table or drops a column, do it now.
 3. Reload the table with **Drop & reload**.
 4. Choose **Start CDC**.
@@ -147,7 +147,8 @@ Aurora DSQL cannot change these in place, so you recreate the table:
 
 **To recreate a table** (Full load + CDC)
 
-1. Wait until Stream lag shows `caught up`, then choose **Stop CDC**.
+1. Wait until [CDC has caught up](#46-monitoring-cdc-progress-the-migration-monitor), then
+   choose **Stop CDC**.
 2. In Schema Conversion, check the new definition and apply it with **Replace**.
 3. Load the table with **Drop & reload**.
 4. Choose **Start CDC**.
@@ -884,29 +885,43 @@ never runs a `COUNT(*)` on the source. To update the two row-count columns, choo
 | *replicating…* (amber) | The target is still catching up. |
 | *rows missing* (red) | The newest rows arrived, but some earlier rows are missing. |
 | *data quarantined* (red) | Changes were dead-lettered. |
-| *refresh to check* | Choose **Refresh source/target counts** first. |
+| *refresh to check* | The counts are missing, or older than the last applied change. Choose **Refresh source/target counts**. |
+| *validate to check* | The lag could not be read, or the sink had stopped. Only Validation can tell. |
 
 Only Validation proves that the source and the target match.
 
 ### Stream lag — a real time measure, not a row count
 
 **Stream lag** is the time between the commit on the source and the apply on Aurora DSQL.
-The monitor shows the worst recent value, for example `8.5s behind` or `2m 10s behind`. Less
-than one second shows as `caught up`. A chart plots the worst lag over time.
+The sink reports it only while it applies changes. A chart plots the worst lag over time.
+When the sink applies nothing, the line stops. It does not fall to zero.
+
+| Stream lag | Meaning |
+|---|---|
+| `8.5s behind`, `2m 10s behind` | How late the newest change was applied. |
+| `caught up` | The newest change was applied in less than one second, or the highest primary keys were equal when you last refreshed the counts. |
+| `no change applied for 9 min (last one was 2.5s late)` | The sink applied nothing newer to this table. Either no change is waiting, or the sink has stopped. |
+| `N behind (PK)` | When you last refreshed the counts, the highest primary key on Aurora DSQL was N behind the source. This works only for a single-column integer key. |
+| `—` | The tool has not seen an applied change yet. |
+| `unknown` | The tool could not read the lag. Check that its IAM role allows `cloudwatch:ListMetrics` and `cloudwatch:GetMetricData`. |
 
 - **`caught up` is not proof on its own.** It can also mean that a first snapshot has not
-  reached the table yet, or that the sink applies nothing. Check **Pipeline health** too.
+  reached the table yet. Only Validation is proof.
 - **A change that the sink holds for a unique index** counts as lag on its table while it
   waits.
-- **`N behind (PK)`** appears when no time value is available yet. It works only for a
-  single-column integer key.
+
+**CDC has caught up** when both of these are true:
+
+- Stream lag is a few seconds at most, or shows `no change applied` for 5 minutes or more.
+- **Pipeline health** shows both connectors running, and no stall.
 
 **Before cut over**
 
 1. Stop writes on the source.
-2. Wait at least 5 minutes after the last write, until Stream lag shows `caught up`. A held
-   change can take a minute or two to show.
-3. Follow [the cut-over steps](10-cut-over.md#103-cut-over-with-cdc).
+2. Wait at least 5 minutes after the last write. The sink can hold a change that long.
+3. Choose **Refresh source/target counts**. Check that no table is behind, and that
+   **Pipeline health** shows no stall.
+4. Follow [the cut-over steps](10-cut-over.md#103-cut-over-with-cdc).
 
 ### Pipeline health and change flow
 
@@ -918,6 +933,15 @@ source connector reads and what the sink writes. The **Change flow** line says:
 | *Streaming — changes are flowing* | CDC is working. |
 | *At or below the idle floor* | There is little or no traffic. This does not prove that every change has applied. |
 | **Sink stalled — changes are NOT reaching DSQL** | The source has changes, but the sink applies none. Do not cut over. |
+
+If the source goes quiet during a stall, for example because you stopped writes, the notice
+changes to **The sink had stopped applying changes, and nothing shows that it resumed**.
+Changes may still be waiting.
+
+1. Choose **Refresh source/target counts**.
+2. Validate every table with **Row count + checksum**. When every table matches, nothing is
+   waiting and the notice goes away.
+3. If a table does not match, choose **Stop CDC**, then **Start CDC**.
 
 When the sink is stalled, open the sink connector log in the CloudWatch log group
 `/msk-connect/<stack>-cdc`, and look for a repeating line.
