@@ -274,6 +274,20 @@ def test_the_stale_scale_check_uses_the_applied_scale() -> None:
     assert stale_numeric_render_scales(left_out, {"c": "real"}, True) == []
 
 
+def test_the_stale_scale_check_reads_a_postgres_float_as_postgres_does() -> None:
+    # As MySQL spells it, a double is left out of the checksum: the check would skip it.
+    table = TableDef(
+        name="app.t",
+        columns=[ColumnDef(
+            name="c", mysql_type="double precision", target_type="numeric(15,6)")],
+        primary_key=["c"],
+    )
+    assert has_numeric_checksum_column(table, True) is True
+    assert stale_numeric_render_scales(table, {"c": "numeric(20,10)"}, True) == [
+        ("c", "double precision", "numeric(20,10)")
+    ]
+
+
 # ---------------------------------------------------------------------------
 # jsonb, uuid and boolean targets
 # ---------------------------------------------------------------------------

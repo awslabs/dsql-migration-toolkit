@@ -1194,9 +1194,9 @@ def test_id_less_builds_are_given_up_six_hours_after_their_submission() -> None:
 _GLYPHS = ("✓", "⚠", "ℹ", "…", "—")  # check, warning, info, ..., em dash
 
 
-def _render(job, *, now=None):
+def _render(job, *, now=None, listed=()):
     ui = _RecordingUi()
-    ib.render_index_builds(ui, job, now=now)
+    ib.render_index_builds(ui, job, now=now, listed=listed)
     for text in ui.texts:
         assert not any(glyph in text for glyph in _GLYPHS), text
     return ui
@@ -1331,6 +1331,14 @@ def test_a_failed_create_is_named_after_a_restart() -> None:
         f"{A}.ux_email (UNIQUE): 54000 too many indexes. Fix the cause Aurora DSQL reports and "
         "create the index again before you cut over. If the table still lists it, drop it "
         "first. Once an index is valid on Aurora DSQL, this step shows it as built.")
+
+
+def test_the_built_notice_does_not_say_all_beside_a_failure_named_above() -> None:
+    record = _record(completed=1, failures=[
+        _build("ux_email", unique=True, job_id=None, details="54000 too many indexes")])
+    ui = _render(_job(record), listed={(A, "ux_email")})
+    assert _tone_of(ui) == "info"
+    assert ui.texts == ["Secondary indexes built: 1 of 2"]
 
 
 def test_the_failure_notice_of_an_incomplete_load_does_not_say_the_data_loaded() -> None:
