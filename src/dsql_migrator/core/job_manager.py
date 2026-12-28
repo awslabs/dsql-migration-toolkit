@@ -295,6 +295,10 @@ class JobManager:
         ``IN_PROGRESS`` chunk is marked ``FAILED`` too. Already-``DONE`` chunks
         and the captured watermark are preserved, so the existing "retry failed
         tables" path resumes exactly the unfinished work (idempotent re-load).
+
+        Nothing is written back: every load reaches the same result, and the stored job
+        may be running in another app (two stacks in one account and Region share the
+        bucket, and a deployment starts the new task beside the old one).
         """
         store = self._store
         if store is None:
@@ -315,9 +319,6 @@ class JobManager:
                 self._records[job.job_id] = _JobRecord(
                     job=job, thread=None, error=error
                 )
-            # Persist the reconciled snapshots so the interrupted status sticks.
-            for record in self._records.values():
-                self._persist_locked(record)
 
     def _persist_locked(self, record: _JobRecord) -> None:
         """Persist ``record`` to the store, if any (a non-durable job never is). Must hold

@@ -353,8 +353,38 @@ def test_job_manager_restore_reconciles_interrupted_run() -> None:
     states = {c.chunk_id: c.status for c in job.chunks}
     assert states == {"done": "DONE", "busy": "FAILED"}
     assert "Interrupted" in (manager.get_error("J9") or "")
-    # The reconciled status is persisted back.
-    assert {p.job.job_id: p.job.status for p in store.load_all()}["J9"] == "FAILED"
+
+
+def test_job_manager_restore_leaves_the_stored_jobs_as_they_are() -> None:
+    # Two apps can share one store. The start of one marked the other's running job as
+    # interrupted in the store, and rewrote every finished one.
+    from dsql_migrator.core.job_store import InMemoryJobStore
+
+    class CountingStore(InMemoryJobStore):
+        saves = 0
+
+        def save(self, job: MigrationJob, error: "str | None") -> None:
+            self.saves += 1
+            super().save(job, error)
+
+    store = CountingStore()
+    busy = ChunkState(chunk_id="busy", status="IN_PROGRESS", attempts=1)
+    store.save(MigrationJob(job_id="RUN", status="RUNNING", chunks=[busy]), error=None)
+    store.save(MigrationJob(job_id="OLD", status="DONE"), error=None)
+    store.saves = 0
+
+    for _restart in range(2):
+        manager = JobManager(store=store)
+        assert manager.get_status("RUN").status == "FAILED"
+        assert manager.get_status("RUN").chunks[0].status == "FAILED"
+        assert "Interrupted" in (manager.get_error("RUN") or "")
+        assert manager.get_status("OLD").status == "DONE"
+
+    assert store.saves == 0
+    stored = {p.job.job_id: p for p in store.load_all()}
+    assert stored["RUN"].job.status == "RUNNING"
+    assert stored["RUN"].job.chunks[0].status == "IN_PROGRESS"
+    assert stored["RUN"].error is None
 
 
 def test_is_interrupted_by_restart_marker() -> None:
