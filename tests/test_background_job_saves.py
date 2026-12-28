@@ -27,7 +27,7 @@ from dsql_migrator.core.job_manager import JobManager
 from dsql_migrator.core.job_store import S3JobStore
 from dsql_migrator.core.models import Watermark
 from dsql_migrator.core.state_writer import StateWriter
-from tests.test_job_store import _OWNER_STS, _FakeS3, _job, _store
+from tests.test_job_store import _OWNER_STS, _FakeS3, _job, _S3Error, _store
 
 
 class _HeldS3(_FakeS3):
@@ -244,6 +244,40 @@ def test_a_save_that_s3_failed_is_tried_again_without_another_save(
     fake._put_error = None
     assert store.flush(5)
     assert [p.job.status for p in _store(fake).load_all()] == ["DONE"]
+
+
+def test_a_bucket_already_refused_does_not_hold_the_worker(monkeypatch, activity) -> None:
+    # The refusal is above every screen and in the activity log; the load only looked stuck.
+    monkeypatch.setattr(S3JobStore, "REFUSED_WAIT_SECONDS", 0.1)
+    refused = [True]
+
+    class _Refused(_FakeS3):
+        def head_bucket(self, **kwargs):  # noqa: ANN003, ANN201
+            if refused[0]:
+                raise _S3Error("403", "Forbidden")
+            return super().head_bucket(**kwargs)
+
+    fake = _Refused(buckets=("b",))
+    store = _background(fake, wait=4.0)
+    assert store.load_all() == []  # the restore at startup meets the refusal
+    assert store.bucket_refusal
+    manager = _manager(store)
+    after: list[float] = []
+
+    def _work(handle) -> None:  # noqa: ANN001
+        handle.update(lambda job: setattr(job, "watermark", _watermark()))
+        after.append(time.monotonic() - started)
+
+    started = time.monotonic()
+    job_id = manager.submit(_work)
+    assert manager.wait(job_id, 10)
+    assert after[0] < 2.0 and time.monotonic() - started < 3.0
+    assert [event["action"] for event in activity] == ["Job state is not saved: S3 bucket refused"]
+    # Each wait still tries the bucket once more, so one repaired meanwhile is used at once.
+    refused[0] = False
+    store.wait_saved(job_id)
+    _until(lambda: list(fake._objects) == [f"jobs/{job_id}.json"])
+    assert store.bucket_refusal is None
 
 
 def test_a_session_save_that_s3_failed_is_tried_again_too(monkeypatch) -> None:

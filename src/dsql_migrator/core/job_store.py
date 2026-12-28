@@ -297,8 +297,9 @@ class S3JobStore:
     #: operator named says to change).
     SETTING = "DSQL_MIGRATOR_JOB_STATE_BUCKET"
 
-    #: How long :meth:`wait_saved` waits for S3.
+    #: How long :meth:`wait_saved` waits for S3, and for a bucket known to be refused.
     SAVE_WAIT_SECONDS = 20.0
+    REFUSED_WAIT_SECONDS = 2.0
 
     def __init__(
         self,
@@ -539,8 +540,11 @@ class S3JobStore:
         the event loop, or under a lock.
 
         When S3 does not take it in that time, the activity log says so, once until it does.
-        The writer goes on trying. A refused bucket is in the activity log already."""
-        if self._writer is None or not self._writer.wait(self.SAVE_WAIT_SECONDS, job_id):
+        The writer goes on trying. A refused bucket is in the activity log already, and only
+        a repaired one takes the save: the wait is just long enough to try it once more."""
+        refused = self.bucket_refusal is not None
+        seconds = self.REFUSED_WAIT_SECONDS if refused else self.SAVE_WAIT_SECONDS
+        if self._writer is None or not self._writer.wait(seconds, job_id):
             return
         if self.bucket_refusal is not None:
             return
