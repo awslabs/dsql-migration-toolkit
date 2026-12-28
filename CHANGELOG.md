@@ -69,7 +69,7 @@ This release fixes wrong values and wrong results that a review of the whole too
 - **The tool and the CDC sink verify the certificate and the host name of the Aurora DSQL cluster.**
 - **On your machine or a single EC2 host, the tool answers only to `localhost` and `127.0.0.1`,** so that a web page you visit cannot reach it under another name.
 - **AI assist no longer receives the value that Aurora DSQL refused.**
-- **Tested live on Aurora DSQL:** a MySQL migration with CDC, with edited column types, and the converted SQL.
+- **Tested live on Aurora DSQL:** MySQL and PostgreSQL migrations with CDC and edited column types, and the converted SQL.
 
 ### Known issues
 
