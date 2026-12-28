@@ -1019,7 +1019,7 @@ def test_the_watch_logs_one_line_per_failed_build_and_one_at_the_end(monkeypatch
     assert w.lines[0][3] == (
         "Aurora DSQL's build of the UNIQUE index failed: could not "
         'create unique index "ux_email". The loaded rows most likely hold a duplicate key '
-        "for it, so the target does not enforce that constraint: remove the duplicates, "
+        "for it, so the index is not valid: remove the duplicates, "
         "drop the index if the table still lists it, and create it again before cutting "
         "over.")
     finished = T0 + timedelta(seconds=6 + 600)
@@ -1241,8 +1241,8 @@ def test_a_failed_unique_build_is_a_missing_constraint() -> None:
     assert ui.texts[1] == (
         "The data loaded, but Aurora DSQL could not build this index. "
         f'{A}.ux_email (UNIQUE): could not create unique index "ux_email". The loaded rows '
-        "most likely hold a duplicate key for the UNIQUE index, so the target does not "
-        "enforce that constraint: remove the duplicates, drop the index if the table still "
+        "most likely hold a duplicate key for the UNIQUE index, so the index is not valid: "
+        "remove the duplicates, drop the index if the table still "
         "lists it, and create it again before cutting over. Once an index is valid on Aurora "
         "DSQL, this step shows it as built.")
 

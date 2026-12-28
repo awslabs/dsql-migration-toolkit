@@ -4941,6 +4941,23 @@ def _rewrite_mysql_calls(
         # MySQL's ->> of a JSON null is the text 'null'; Aurora DSQL's is NULL.
         node.replace(json_null_text(document, steps))
 
+    for column in nodes(exp.Column):
+        held, parent = standing(column)
+        kind = kind_of(column)
+        if kind == "json" and not assigned(parent) and json_keyed(held, parent):
+            issue(
+                "A JSON column is compared, ordered, grouped, made distinct or read by MIN / MAX: "
+                "Aurora DSQL has no comparison of json values, and the statement fails there. Use "
+                "the text of the value you need instead, for example x ->> 'k', or change the "
+                "column to jsonb in Schema Conversion to compare, order or group whole documents."
+            )
+        elif kind == "other":
+            # A column changed to uuid or jsonb: Aurora DSQL has no MIN / MAX of either, and
+            # MySQL's was of the text.
+            single = isinstance(parent, exp.Distinct) and len(parent.expressions) == 1
+            if isinstance(parent.parent if single else parent, (exp.Min, exp.Max)):
+                held.replace(as_text(held.copy()))
+
     if unfollowed:
         issue(
             f"MySQL's {', '.join(dict.fromkeys(unfollowed))} (JSON_EXTRACT, -> or ->>) reads "

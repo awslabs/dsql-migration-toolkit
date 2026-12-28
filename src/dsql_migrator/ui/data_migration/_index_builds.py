@@ -83,8 +83,8 @@ _TERMINAL = ("DONE", "FAILED", "CANCELLED")
 
 # The remedy on one failed build's activity line (the line names the index).
 _REMEDY_UNIQUE = (
-    "The loaded rows most likely hold a duplicate key for it, so the target does not "
-    "enforce that constraint: remove the duplicates, drop the index if the table still "
+    "The loaded rows most likely hold a duplicate key for it, so the index is not "
+    "valid: remove the duplicates, drop the index if the table still "
     "lists it, and create it again before cutting over."
 )
 _REMEDY = (
@@ -632,11 +632,11 @@ def _notice_remedy(unique: int, others: int) -> str:
         )
     text = (
         "The loaded rows most likely hold a duplicate key for the UNIQUE index, so the "
-        "target does not enforce that constraint: remove the duplicates, drop the index if "
+        "index is not valid: remove the duplicates, drop the index if "
         "the table still lists it, and create it again before cutting over."
         if unique == 1
         else "The loaded rows most likely hold duplicate keys for the UNIQUE indexes, so the "
-        "target does not enforce those constraints: remove the duplicates, drop each index "
+        "indexes are not valid: remove the duplicates, drop each index "
         "the table still lists, and create it again before cutting over."
     )
     if others:

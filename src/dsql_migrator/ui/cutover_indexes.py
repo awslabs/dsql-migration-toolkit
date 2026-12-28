@@ -3,8 +3,10 @@
 
 """The UNIQUE indexes Cut over checks before the repoint (NiceGUI-free).
 
-A UNIQUE index is a constraint of the source, and Aurora DSQL does not enforce one whose
-build failed, still runs or never started. Validation compares rows, so it cannot tell. Cut
+A UNIQUE index is a constraint of the source. Aurora DSQL accepts duplicates while one is
+missing or still builds. One whose build failed is not valid: it refuses new duplicates, but
+the loaded ones stay, no query uses it and ON CONFLICT on its columns fails (42P10; measured
+on a live cluster, 2026-12-28). Validation compares rows, so it cannot tell. Cut
 over reads the catalog itself instead of a Full Load's record of its builds: an index Schema
 Conversion created is in no record.
 

@@ -161,7 +161,7 @@ def test_a_column_changed_to_another_kind_is_read_as_that_kind(column: str, targ
          "REPLACE(CAST(doc AS TEXT), 'a', 'b') FROM orders"),
         ({"doc": "jsonb"}, "SELECT LENGTH(doc) FROM orders", "SELECT OCTET_LENGTH(CAST(doc AS TEXT)) FROM orders"),
         ({"ref": "uuid"}, "SELECT CONCAT(d.top, '') FROM (SELECT MAX(ref) AS top FROM orders) d",
-         "SELECT CAST(d.top AS TEXT) || '' FROM (SELECT MAX(ref) AS top FROM orders) AS d"),
+         "SELECT CAST(d.top AS TEXT) || '' FROM (SELECT MAX(CAST(ref AS TEXT)) AS top FROM orders) AS d"),
         # A jsonb and a json are two types to Aurora DSQL, which no COALESCE takes (42804).
         ({"doc": "jsonb"}, "SELECT IFNULL(doc, JSON_ARRAY()) FROM orders",
          "SELECT COALESCE(CAST(doc AS TEXT), CAST(JSON_BUILD_ARRAY() AS TEXT)) FROM orders"),
@@ -314,3 +314,36 @@ def test_the_text_of_bytes_changed_to_a_uuid_is_flagged() -> None:
         assert "uid" in note and "bytes" in note
     assert _notes("SELECT uid FROM orders WHERE uid = '00112233-4455-6677-8899-aabbccddeeff'", uid="uuid") == []
     assert _notes("SELECT LENGTH(ref) FROM orders", ref="uuid") == []
+
+
+@pytest.mark.parametrize("declared", ["uuid", "jsonb"])
+@pytest.mark.parametrize("call, written", [
+    ("MAX(ref)", "MAX(CAST(ref AS TEXT))"),
+    ("MIN(DISTINCT ref)", "MIN(DISTINCT CAST(ref AS TEXT))"),
+    ("MAX(ref) OVER (PARTITION BY id)", "MAX(CAST(ref AS TEXT)) OVER (PARTITION BY id)"),
+])
+def test_min_and_max_of_a_uuid_or_jsonb_column_read_its_text(declared, call, written):
+    # Aurora DSQL has neither function for these types (42883, live 2026-12-28).
+    result = _result(f"SELECT {call} FROM orders", ref=declared)
+    assert result.converted_sql == f"SELECT {written} FROM orders"
+    assert not result.warnings
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT doc FROM orders ORDER BY doc", "SELECT doc, COUNT(*) FROM orders GROUP BY doc",
+    "SELECT DISTINCT doc FROM orders", "SELECT id FROM orders WHERE doc = '{}'",
+    "SELECT MAX(doc) FROM orders", "SELECT COUNT(DISTINCT doc) FROM orders",
+])
+def test_a_json_column_that_is_compared_is_flagged(sql):
+    # A json value has no comparison on Aurora DSQL; jsonb, uuid and text have one.
+    assert any("no comparison of json values" in w.message for w in _result(sql).warnings)
+    if "MAX" not in sql:
+        assert not any("json values" in w.message for w in _result(sql, doc="jsonb").warnings)
+
+
+@pytest.mark.parametrize("sql", [
+    "UPDATE orders SET doc = '{}' WHERE id = 1", "SELECT doc FROM orders WHERE doc IS NULL",
+    "SELECT doc->>'$.a' FROM orders ORDER BY doc->>'$.a'", "SELECT COUNT(doc) FROM orders",
+])
+def test_a_json_column_that_is_not_compared_is_not_flagged(sql):
+    assert not any("no comparison of json values" in w.message for w in _result(sql).warnings)

@@ -108,14 +108,13 @@ or the final drain, and before you point the application at Aurora DSQL.
 
 When you open the **Cut over** screen, the tool reads the unique indexes of the migrated tables on
 Aurora DSQL. If all of them are valid, the screen shows one line and you have nothing to do.
-Otherwise, *Before you repoint: unique indexes* names each index. Aurora DSQL does not enforce a
-unique index that is missing or not valid, so the application could store duplicate values.
+Otherwise, *Before you repoint: unique indexes* names each index.
 
-| Listed as | What to do |
-|---|---|
-| *Still building* | Wait until the index is valid. The screen checks again every minute. |
-| *Not valid* | Remove the duplicate rows. Then run the listed statements to drop the index and create it again. |
-| *Not on Aurora DSQL* | Run the listed statement. If you dropped the index on purpose, or created it under another name, leave it. |
+| Listed as | Meaning | What to do |
+|---|---|---|
+| *Still building* | The table accepts duplicate values until the build ends. | Wait until the index is valid. The screen checks again every minute. |
+| *Not valid* | The build failed, usually because the loaded rows hold duplicates. The index refuses new duplicates, but queries do not use it, and `INSERT … ON CONFLICT` on its columns fails. | Remove the duplicate rows. Then run the listed statements to drop the index and create it again. |
+| *Not on Aurora DSQL* | The table accepts duplicate values. | Run the listed statement. If you dropped the index on purpose, or created it under another name, leave it. |
 
 Then choose **Check again**. This item is a warning. It does not stop **I've cut over to DSQL**.
 

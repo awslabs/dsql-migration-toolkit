@@ -3813,19 +3813,20 @@ def _render_cutover_indexes_block(
                 if check.building
                 else ""
             )
-            body = [
-                "Aurora DSQL does not enforce a unique index that is missing or not valid, so "
-                "your application could store duplicate values."
-            ]
+            body = []
             if check.not_valid:
+                one = len(check.not_valid) == 1
                 body.append(
-                    f"Not valid: {bounded_table_names(check.not_valid)}. The usual cause is "
-                    "duplicate values in the loaded rows: remove them, then drop the index "
-                    "and create it again."
+                    f"Not valid: {bounded_table_names(check.not_valid)}. The loaded rows most "
+                    f"likely hold duplicate values. {'It refuses' if one else 'They refuse'} new "
+                    f"duplicates, but queries do not use {'it' if one else 'them'}, and an "
+                    f"INSERT ... ON CONFLICT on {'its' if one else 'their'} columns fails. Remove "
+                    f"the duplicates, then drop {'the index and create it' if one else 'each index and create it'} again."
                 )
             if check.missing:
                 body.append(
-                    f"Not on Aurora DSQL: {bounded_table_names(check.missing)}. Create "
+                    f"Not on Aurora DSQL: {bounded_table_names(check.missing)}. Your application "
+                    "can store duplicate values. Create "
                     f"{'it' if len(check.missing) == 1 else 'each one'}, unless you dropped "
                     "it on purpose or created it under another name."
                 )
