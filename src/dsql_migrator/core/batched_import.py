@@ -121,6 +121,7 @@ from datetime import date, datetime, timezone
 from datetime import time as time_of_day
 from decimal import Decimal
 from enum import Enum
+from itertools import islice
 from queue import Empty, Full, Queue
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
 
@@ -142,6 +143,7 @@ from dsql_migrator.core.occ import (
     is_occ_conflict,
     with_occ_retry,
 )
+from dsql_migrator.core.pg_names import pg_stored_name
 from dsql_migrator.core.target_connection import (
     DATE_OID,
     TIME_OID,
@@ -165,6 +167,7 @@ from dsql_migrator.core.value_range import (
     defuse_column_notes,
     unfit_column_note,
     unfit_columns,
+    without_column_notes,
 )
 
 # Dev row-trace logger (child of the ``dsql_migrator`` package logger, level set
@@ -442,6 +445,7 @@ class _BatchOutcome:
     rows_loaded: int = 0
     conflicts: int = 0
     error: Optional[str] = None
+    error_code: Optional[str] = None
 
 
 @dataclass
@@ -458,6 +462,7 @@ class _RunAggregate:
     batches_completed: int = 0
     failures: int = 0
     first_error: Optional[str] = None
+    first_error_code: Optional[str] = None
 
     def fold(self, outcome: "_BatchOutcome") -> None:
         if outcome.status == "DONE":
@@ -468,6 +473,7 @@ class _RunAggregate:
             self.failures += 1
             if self.first_error is None and outcome.error:
                 self.first_error = outcome.error
+                self.first_error_code = outcome.error_code
 
 
 def _shard_key(shard_id: Optional[int]) -> str:
@@ -543,28 +549,36 @@ class _BatchResumeTracker:
 
 
 class _SkipCounter:
-    """Thread-safe count of batches skipped as already-committed on resume.
+    """Thread-safe count of batches, and of their rows, skipped as already-committed on
+    resume.
 
-    Only the COUNT is ever needed (``BatchedImportResult.batches_skipped``), so a
-    resume that skips most of a billion-row table keeps a single int rather than a
-    per-batch id list. K shard readers increment concurrently, so it locks; the
-    single-reader path passes no lock and never contends.
+    Only the COUNTS are ever needed (``BatchedImportResult.batches_skipped`` and
+    ``rows_passed_over``), so a resume that skips most of a billion-row table keeps two
+    ints rather than a per-batch id list. K shard readers increment concurrently, so it
+    locks; the single-reader path passes no lock and never contends.
     """
 
     def __init__(self) -> None:
         self._n = 0
+        self._rows = 0
         self._lock = threading.Lock()
 
-    def add(self, *, locked: bool) -> None:
+    def add(self, rows: int = 0, *, locked: bool) -> None:
         if locked:
             with self._lock:
                 self._n += 1
+                self._rows += rows
         else:
             self._n += 1
+            self._rows += rows
 
     @property
     def value(self) -> int:
         return self._n
+
+    @property
+    def rows(self) -> int:
+        return self._rows
 
 
 class BatchedImportOptions(BaseModel):
@@ -636,10 +650,22 @@ class BatchedImportResult(BaseModel):
     conflicts: int = Field(default=0, ge=0)
     batches_completed: int = Field(default=0, ge=0)
     batches_skipped: int = Field(default=0, ge=0)
+    rows_passed_over: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "Rows of the skipped batches: a previous attempt of this load already put "
+            "them on the target, so neither rows_loaded nor conflicts counts them."
+        ),
+    )
     failures: int = Field(default=0, ge=0)
     first_error: Optional[str] = Field(
         default=None,
         description="Message of the first failed batch (for diagnosis), if any.",
+    )
+    first_error_code: Optional[str] = Field(
+        default=None,
+        description="SQLSTATE of the first failed batch's error, when it has one.",
     )
     cancelled: bool = Field(
         default=False,
@@ -1100,6 +1126,11 @@ class _ConnectionPool:
 # QuarantineRecord per row without bound. Beyond the cap the load fails loudly so the operator
 # fixes the root cause instead of the tool silently quarantining a huge fraction of the table.
 MAX_QUARANTINE_RECORDS = 1000
+# How many of a FAILED table's refused rows its error log lists: enough to act on, few enough
+# that one cause in hundreds of tables neither floods the log nor holds 1,000 records each.
+FIRST_REFUSED_ROWS = 20
+# PostgreSQL's code for a character it cannot store (invalid byte sequence, 0x00 included).
+NUL_CHARACTER_SQLSTATE = "22021"
 # Back-compat alias for the internal call sites and tests that already name it privately.
 _MAX_QUARANTINE_RECORDS = MAX_QUARANTINE_RECORDS
 
@@ -1298,6 +1329,45 @@ def _quarantined_row_identity(work: "_BatchWork", row: Mapping[str, object]) -> 
     return (work.table_name, digest)
 
 
+def _nul_text_columns(row: Mapping[str, object], columns: Sequence[str]) -> tuple[str, ...]:
+    """The columns of ``row`` whose string value holds a NUL character (0x00), which MySQL
+    text can hold and PostgreSQL text cannot."""
+    return tuple(
+        name for name in columns if isinstance(value := row.get(name), str) and "\x00" in value
+    )
+
+
+# A value as a data exception quotes it: up to the LAST quote, because the value can hold
+# quotes too, when that one ends the message or the server's own words follow it; else to the
+# end, because the message was cut inside the value.
+_QUOTED_VALUE = re.compile(
+    r'"(?:.*"(?=$| is out of range| is not a valid| not recognized)|.*)', re.DOTALL
+)
+
+
+def _without_refused_value(message: str, error_code: Optional[str]) -> str:
+    """``message`` without the value a data exception (SQLSTATE class 22) quotes; the column
+    note stays. Any other class quotes only names: a column, a constraint."""
+    if not str(error_code or "").startswith("22"):
+        return message
+    words = without_column_notes(message)
+    return _QUOTED_VALUE.sub('"..."', words) + message[len(words):]
+
+
+def first_refused_rows(
+    records: "Iterable[QuarantineRecord]", limit: int = FIRST_REFUSED_ROWS
+) -> "tuple[QuarantineRecord, ...]":
+    """The first ``limit`` quarantined rows of a load that FAILED, without the value a reason
+    may quote: the whole table is loaded again, so no one value has to be found at the
+    source."""
+    return tuple(
+        record.model_copy(
+            update={"message": _without_refused_value(record.message, record.error_code)}
+        )
+        for record in islice(records, limit)
+    )
+
+
 class BatchedImporter:
     """Built-in batched ``INSERT ... ON CONFLICT`` importer (fallback path).
 
@@ -1372,9 +1442,9 @@ class BatchedImporter:
         # P4d: {table: the stored name of its primary-key index, or None if unknown}, read
         # from the target catalog the first time a unique violation needs it.
         self._primary_key_indexes: dict[str, Optional[str]] = {}
-        # {table: {stored column name: ColumnRange}, or None if unknown}, read from the target
-        # catalog the first time a row is refused with 22003 / 22001 (_unfit_column_note).
-        self._column_ranges: "dict[str, Optional[dict[str, ColumnRange]]]" = {}
+        # {table: its columns' ranges and types}, read from the target catalog the first time
+        # a refused row needs them (_target_columns).
+        self._column_types: "dict[str, tuple[dict[str, ColumnRange], dict[str, str]]]" = {}
 
     def bind_load_stats(self, stats: LoadStats) -> None:
         """Count into ``stats`` from now on: the collector of the load unit (a table, or one
@@ -1535,7 +1605,8 @@ class BatchedImporter:
         with self._quarantine_lock:
             carried = list(self._quarantine) if resuming else []
             self._quarantine = carried
-            self._quarantine_total = len(carried) if resuming else 0
+            carried_count = len(carried)
+            self._quarantine_total = carried_count
             # The dropped rows' identities carry with their records (_quarantined_row_identity).
             self._quarantine_seen = set(self._quarantine_seen) if resuming else set()
         # OWN the resume high-water HERE (seeded from the prior attempt's watermark) rather
@@ -1593,6 +1664,8 @@ class BatchedImporter:
         # Report the TRUE total (the retained records are capped at _MAX_QUARANTINE_RECORDS).
         result.quarantined = quarantined_total
         result.quarantine_records = quarantined
+        # A row the previous attempt quarantined is in a passed-over batch, not on the target.
+        result.rows_passed_over = max(0, skip_counter.rows - carried_count)
         return result
 
     def _iter_work(
@@ -1663,7 +1736,7 @@ class BatchedImporter:
             index = next_index.get(shard_id, 0)
             for batch in _iter_batches(page, batch_size, MAX_BATCH_BYTES):
                 if index <= high_water:
-                    skip_counter.add(locked=skip_locked)
+                    skip_counter.add(len(batch), locked=skip_locked)
                 else:
                     yield _BatchWork(
                         chunk_id=batch_chunk_id(table.name, index, shard_id),
@@ -2002,16 +2075,7 @@ class BatchedImporter:
         rows are accumulated on the importer's quarantine sink (read via
         :meth:`import_rows`'s result).
         """
-        if self._quarantine_total >= self._max_quarantine:
-            # A systematic data error has already quarantined the cap's worth of rows; stop
-            # binary-splitting and quarantining unboundedly and fail loudly so the operator
-            # fixes the root cause (see _MAX_QUARANTINE_RECORDS) instead of the tool silently
-            # dropping a huge fraction of the table.
-            raise BatchedImportError(
-                f"table '{work.table_name}': quarantine cap ({self._max_quarantine}) "
-                "reached -- too many rows failed with a permanent data error; aborting so the "
-                "systematic cause is fixed rather than silently dropping more rows."
-            )
+        self._stop_at_quarantine_cap()
         try:
             return self._execute_for_mode(work, pool)
         except Exception as exc:  # noqa: BLE001 - classify retryable vs poison
@@ -2021,8 +2085,13 @@ class BatchedImporter:
             # candidate poison row. A structural/programming error (e.g. a missing
             # primary key -> BatchedImportError, with no sqlstate) is NOT a poison
             # row: propagate it so the batch fails clearly rather than quarantining
-            # every row.
+            # every row. The one refusal with no SQLSTATE that IS a row's: psycopg stops a
+            # string that holds a NUL character before it reaches Aurora DSQL.
             if getattr(exc, "sqlstate", None) is None:
+                if isinstance(exc, psycopg.DataError) and any(
+                    _nul_text_columns(row, work.columns) for row in work.rows
+                ):
+                    return self._load_without_nul_rows(work, exc, pool)
                 raise
             if len(work.rows) <= 1:
                 self._quarantine_one(work, exc, pool)
@@ -2034,6 +2103,47 @@ class BatchedImporter:
             right_inserted, right_conflicts = self._load_batch(right, pool)
             return left_inserted + right_inserted, left_conflicts + right_conflicts
 
+    def _stop_at_quarantine_cap(self) -> None:
+        """Raise once the cap's worth of rows is quarantined.
+
+        A systematic data error stops binary-splitting and quarantining unboundedly here and
+        fails loudly, so the operator fixes the root cause (see _MAX_QUARANTINE_RECORDS)
+        instead of the tool silently dropping a huge fraction of the table. The text starts
+        with that cause -- why the first row was refused -- because every reader of it cuts
+        long messages at the end.
+        """
+        if self._quarantine_total < self._max_quarantine:
+            return
+        with self._quarantine_lock:
+            first = first_refused_rows(self._quarantine, 1)
+        text = f"quarantine cap ({self._max_quarantine}) reached"
+        if first:
+            code = first[0].error_code
+            text += (
+                f"; the first row was refused{f' with {code}' if code else ''}: "
+                f"{first[0].message}"
+            )
+        error = BatchedImportError(text)
+        error.sqlstate = first[0].error_code if first else None  # type: ignore[attr-defined]
+        raise error
+
+    def _load_without_nul_rows(
+        self, work: _BatchWork, exc: BaseException, pool: _ConnectionPool
+    ) -> tuple[int, int]:
+        """Quarantine the batch's rows whose text holds a NUL character and load the rest.
+
+        The rows are told apart here rather than by the binary split: psycopg's refusal has
+        no SQLSTATE, so each failed statement also costs the connection.
+        """
+        kept = []
+        for row in work.rows:
+            if _nul_text_columns(row, work.columns):
+                self._stop_at_quarantine_cap()
+                self._quarantine_one(replace(work, rows=(row,)), exc, pool)
+            else:
+                kept.append(row)
+        return self._load_batch(replace(work, rows=tuple(kept)), pool) if kept else (0, 0)
+
     def _quarantine_one(
         self, work: _BatchWork, exc: BaseException, pool: Optional[_ConnectionPool] = None
     ) -> None:
@@ -2043,9 +2153,15 @@ class BatchedImporter:
         the retained list is capped at ``_MAX_QUARANTINE_RECORDS`` (a systematic error must not
         grow it without bound -- see :meth:`_load_batch`, which stops the load once the cap is
         reached). With ``pool``, a row refused with 22003 / 22001 also names the column that
-        cannot hold its value (:meth:`_unfit_column_note`).
+        cannot hold its value (:meth:`_unfit_column_note`). A string with a NUL character is
+        refused by psycopg, which gives no SQLSTATE: it gets PostgreSQL's own, 22021, and its
+        columns are named too.
         """
         row = work.rows[0]
+        code = getattr(exc, "sqlstate", None)
+        nul_columns = _nul_text_columns(row, work.columns) if code is None else ()
+        if nul_columns:
+            code = NUL_CHARACTER_SQLSTATE
         if work.key_columns:
             # Column names always, values only for a surrogate key: a natural-key PK can
             # itself be the sensitive datum, and this string is written to the durable
@@ -2067,11 +2183,17 @@ class BatchedImporter:
         # The server's words can echo a source value (22P02 quotes it): one shaped like
         # the column note would pre-fill a rule for a column the data picked.
         message = defuse_column_notes(message)
-        message += self._unfit_column_note(work, row, exc, pool)
+        if nul_columns:
+            types = self._target_columns(work.table_name, pool)[1]
+            message += unfit_column_note(
+                [(name, types.get(pg_stored_name(name), "text")) for name in nul_columns]
+            )
+        else:
+            message += self._unfit_column_note(work, row, exc, pool)
         record = QuarantineRecord(
             table=work.table_name,
             primary_key=primary_key,
-            error_code=getattr(exc, "sqlstate", None),
+            error_code=code,
             message=message,
         )
         with self._quarantine_lock:
@@ -2100,36 +2222,48 @@ class BatchedImporter:
         type character varying(n)" never name the column (live: the 22003 DETAIL names only
         "precision 18, scale 6"), so "Exclude column & reload" could not pre-fill a rule and the
         reason did not say which column to widen. The column is found from the refused row
-        this importer holds and the table's column types, read from the target catalog the
-        first time a row of that table needs them and kept (``None``: unknown, also kept, so
-        an unreadable catalog costs one attempt per table). Only an already-refused row gets
-        here: the load's hot path never pays for it. Names and types only, never a value.
+        this importer holds and the table's column types (:meth:`_target_columns`). Only an
+        already-refused row gets here: the load's hot path never pays for it. Names and types
+        only, never a value.
         """
         code = str(getattr(exc, "sqlstate", "") or "").strip().upper()
         if pool is None or code not in UNFIT_VALUE_SQLSTATES:
             return ""
-        cache = getattr(self, "_column_ranges", None)
-        if cache is None:  # an instance built without __init__ (a test's bare importer)
-            cache = self._column_ranges = {}
-        if work.table_name not in cache:
-            try:
-                with pool.lease() as connection:
-                    limits = read_column_value_limits(connection, work.table_name)
-                ranges = {
-                    name: spec
-                    for name, limit in limits.items()
-                    if (spec := column_range(*limit)) is not None
-                }
-                cache[work.table_name] = ranges
-            except Exception:  # noqa: BLE001 - unknown: the server's own words stay
-                cache[work.table_name] = None
-        ranges = cache[work.table_name]
+        ranges = self._target_columns(work.table_name, pool)[0]
         if not ranges:
             return ""
         try:
             return unfit_column_note(unfit_columns(row, ranges, code, work.columns))
         except Exception:  # noqa: BLE001 - naming the column must never cost the record
             return ""
+
+    def _target_columns(
+        self, table_name: str, pool: Optional[_ConnectionPool]
+    ) -> "tuple[dict[str, ColumnRange], dict[str, str]]":
+        """``({stored name: ColumnRange}, {stored name: type})`` of the table's columns on
+        Aurora DSQL, read the first time one of its refused rows needs them and kept. Both
+        are empty when unknown, which is kept too, so an unreadable catalog costs one attempt
+        per table."""
+        if pool is None:
+            return {}, {}
+        cache = getattr(self, "_column_types", None)
+        if cache is None:  # an instance built without __init__ (a test's bare importer)
+            cache = self._column_types = {}
+        if table_name not in cache:
+            ranges: dict[str, ColumnRange] = {}
+            types: dict[str, str] = {}
+            try:
+                with pool.lease() as connection:
+                    limits = read_column_value_limits(connection, table_name)
+                for name, limit in limits.items():
+                    spec = column_range(*limit)
+                    if spec is not None:
+                        ranges[name] = spec
+                    types[name] = spec.type_sql if spec is not None else limit[0].lower()
+            except Exception:  # noqa: BLE001 - unknown: the server's own words stay
+                ranges, types = {}, {}
+            cache[table_name] = (ranges, types)
+        return cache[table_name]
 
     def _execute_for_mode(
         self, work: _BatchWork, pool: _ConnectionPool
@@ -3043,7 +3177,10 @@ def _resolve_outcome(
         # _safe_error, not str(exc): this text becomes result.first_error and flows
         # into the per-table failure message / error log / activity log, so it must
         # not carry the driver DETAIL line's row values (Property 7).
-        return _BatchOutcome(chunk_id=chunk_id, status="FAILED", error=_safe_error(exc))
+        return _BatchOutcome(
+            chunk_id=chunk_id, status="FAILED", error=_safe_error(exc),
+            error_code=getattr(exc, "sqlstate", None),
+        )
     return _BatchOutcome(
         chunk_id=chunk_id,
         status="DONE",
@@ -3072,6 +3209,7 @@ def _aggregate_result(
         batches_skipped=batches_skipped,
         failures=agg.failures,
         first_error=agg.first_error,
+        first_error_code=agg.first_error_code,
         cancelled=cancelled,
         indexes_created=indexes_created,
     )

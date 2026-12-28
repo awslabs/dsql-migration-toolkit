@@ -57,10 +57,11 @@ _LOGGER = logging.getLogger("dsql_migrator.ui.data_migration._full_load_engine")
 def _error_code(exc: BaseException) -> Optional[str]:
     """Return a SQLSTATE-like error code from ``exc`` when available.
 
-    psycopg/DB-API errors expose ``sqlstate``; anything else yields ``None`` so
-    the record still captures the message without an code.
+    psycopg/DB-API errors expose ``sqlstate``, and a load's failed batches the code of
+    their first error (``target_code``); anything else yields ``None`` so the record still
+    captures the message without a code.
     """
-    code = getattr(exc, "sqlstate", None)
+    code = getattr(exc, "sqlstate", None) or getattr(exc, "target_code", None)
     return str(code) if code else None
 
 

@@ -870,12 +870,28 @@ def target_error_hint(exc: BaseException) -> Optional[str]:
     way. Returns ``None`` when the cause is unclear (the message already shows).
 
     ``exc`` may be the driver exception (``sqlstate`` set) OR a ``RuntimeError`` whose
-    text embeds the sanitized ``first_error``, so both the code and the text are checked.
+    text embeds the sanitized ``first_error`` (and whose ``target_code``, when set, is that
+    error's SQLSTATE), so both the code and the text are checked.
     """
     if certificate := _certificate_hint(str(exc)):
         return certificate
-    code = str(getattr(exc, "sqlstate", "") or "")
+    code = str(getattr(exc, "sqlstate", "") or getattr(exc, "target_code", "") or "")
     low = str(exc).lower()
+    # A NUL character in a string: psycopg refuses it before it reaches the target.
+    if "cannot contain nul" in low:
+        return (
+            "a text value holds a NUL character (0x00), which PostgreSQL text cannot store. "
+            "Remove the character at the source, or exclude the column, then load the table "
+            "again"
+        )
+    # The quarantine cap: the message gives the first row's reason, which can be of any kind
+    # (a value, a type, a permission), so no branch below may explain it.
+    if "quarantine cap" in low:
+        return (
+            "Aurora DSQL refused too many rows of this table, so its load stopped. Fix the "
+            "reason above (the column's type in Schema Conversion, or the values at the "
+            "source) or exclude the column, then use Retry unfinished tables"
+        )
     # 40001 -- optimistic-concurrency conflict the retry budget could not clear.
     if code == "40001" or "40001" in low or "oc001" in low or "concurrency" in low:
         return (

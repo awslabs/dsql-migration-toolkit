@@ -720,7 +720,8 @@ def test_the_card_gives_the_remedy_for_a_named_key_column() -> None:
     assert buttons == []
     assert hints == ["app.prices.id holds the value Aurora DSQL refused and cannot be "
                      "excluded: give it a type that holds the value in this table's Schema "
-                     "Conversion (Step 2), then reload this table."]
+                     "Conversion (Step 2), or correct the value at the source, then reload "
+                     "this table."]
     # Also without a recovery route on this screen.
     assert _card(lookup, key, route=None)[1] == hints
     # A column the route offers gets the button, and no such line.

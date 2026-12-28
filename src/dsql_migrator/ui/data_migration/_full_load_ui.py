@@ -3149,6 +3149,7 @@ def _quarantine_detail_row(
     reasons: "Sequence[str]" = (),
     action=None,
     hint: "Optional[str]" = None,
+    table_failed: bool = False,
 ) -> None:
     """Render one table's dropped rows: the table, every primary key, and the reason(s).
 
@@ -3162,7 +3163,8 @@ def _quarantine_detail_row(
     each repeating the same table name, reason and Reload button. Beyond that the chips are
     truncated with a "+N more" marker -- the full list is always in the downloadable error
     log, so the screen does not need to be exhaustive. ``hint``: what to do, under the
-    reasons (a named column no rule can exclude).
+    reasons (a named column no rule can exclude). ``table_failed``: the table did not load,
+    and these are the rows Aurora DSQL refused first, not its loss.
     """
     shown = list(primary_keys[:_QUARANTINE_PK_CHIP_LIMIT])
     hidden = max(0, len(primary_keys) - len(shown))
@@ -3178,7 +3180,11 @@ def _quarantine_detail_row(
                 # covers the truncated case where the chips alone under-report.
                 if primary_keys:
                     noun = "row" if len(primary_keys) == 1 else "rows"
-                    ui.badge(f"{len(primary_keys)} {noun} dropped").props("color=amber-8")
+                    if table_failed:
+                        dropped = f"first {len(primary_keys)} refused rows"
+                    else:
+                        dropped = f"{len(primary_keys)} {noun} dropped"
+                    ui.badge(dropped).props("color=amber-8")
                 else:
                     ui.badge("dropped").props("color=amber-8")
             if shown:
@@ -3943,6 +3949,7 @@ def _render_full_load_progress(
                     reasons=reasons,
                     action=_quar_actions(table_name, reason_text, columns),
                     hint=blocked_column_hint(table_name, blocked) or None,
+                    table_failed=table_name in _failed_tables,
                 )
 
 def _render_foreign_key_action(

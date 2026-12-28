@@ -15014,14 +15014,17 @@ def test_every_load_path_logs_quarantined_rows(monkeypatch) -> None:
 
     src = inspect.getsource(_engine)
     # FL-3: the three paths share ONE writer, which makes the audit entry. One definition
-    # + one call (in the writer) for the helper; one definition + one call per load path
-    # for the writer. tests/test_rr_fl3_quarantine_codec.py pins each path's bytes.
+    # + one call (in the writer) for the helper; one definition + two calls per load path
+    # for the writer: the rows a loaded table dropped, and the first rows refused in a table
+    # that FAILED (table_failed: no audit entry, the table is loaded again).
+    # tests/test_rr_fl3_quarantine_codec.py pins each path's bytes.
     assert src.count("_log_quarantined_row(") == 2, (
         "expected the helper plus its one call, in _record_quarantined_rows"
     )
-    assert src.count("_record_quarantined_rows(") == 4, (
-        "expected the writer plus a call in each of the three load paths"
+    assert src.count("_record_quarantined_rows(") == 7, (
+        "expected the writer plus two calls in each of the three load paths"
     )
+    assert src.count("table_failed=True") == 3
 
 
 def test_run_incomplete_names_the_tables_and_reasons(monkeypatch) -> None:
@@ -24890,14 +24893,19 @@ def test_a_table_loop_abort_also_writes_run_failed(monkeypatch) -> None:
     assert "no rows were written" in failed[0][2]["detail"]
     assert "foreign key" in failed[0][2]["detail"]
 
-    # Tables DID finish -> their per-table lines plus _finalize_run's "run incomplete"
-    # already tell the story, so a second run-level line would be duplicate reporting.
+    # Tables DID finish: the raise skips _finalize_run, so its "run incomplete" is never
+    # written and this is still the only terminal line -- but it must not say that nothing
+    # was written.
     events.clear()
     with pytest.raises(RuntimeError):
         engine.run_full_load(
             _Handle(done=1), [table], migrator=_Migrator(), error_log=ErrorLogStore()
         )
-    assert [e for e in events if e[1] == "run failed"] == [], events
+    failed = [e for e in events if e[1] == "run failed"]
+    assert len(failed) == 1, [e[1] for e in events]
+    assert "no rows were written" not in failed[0][2]["detail"]
+    assert "1 of 1 table(s) loaded" in failed[0][2]["detail"]
+    assert "foreign key" in failed[0][2]["detail"]
 
 
 def test_an_operator_stopped_run_writes_a_terminal_line(monkeypatch) -> None:

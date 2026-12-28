@@ -402,12 +402,14 @@ reload**로 다시 적재하세요.
 
 Aurora DSQL이 어떤 행을 거부하면, 도구는 그 행을 건너뛰고 나머지를 적재합니다. 건너뛴 행은
 **격리(quarantine)** 상태가 됩니다. 타깃에는 없고 오류 로그에 나온다는 뜻입니다. 흔한 이유는 1 MiB 한도를 넘는
-값이나 고유 인덱스의 중복 값입니다.
+값, 고유 인덱스의 중복 값, MySQL 텍스트 값에 든 NUL 문자(`0x00`)입니다. PostgreSQL 텍스트에는 NUL 문자를 담을 수
+없습니다.
 
 - **로그에 나오는 내용.** 테이블, 이유, 기본 키가 나오며 다른 값은 나오지 않습니다. 키 값도 정수, boolean,
   UUID일 때만 표시합니다. 이메일 주소 같은 다른 타입이면 `<withheld>`로 표시합니다.
-- **한도.** 격리된 행이 약 1,000개가 되면 테이블이 실패합니다. 공통 원인을 해결한 뒤 테이블을 다시 시도하세요.
-  여러 worker가 읽는 테이블은 더 일찍 한도에 닿을 수 있습니다.
+- **한도.** 격리된 행이 약 1,000개가 되면 테이블이 실패합니다. 테이블의 메시지에 첫 번째 행의 이유가 나오고, 오류
+  로그에는 처음 몇 행이 나옵니다. 공통 원인을 해결한 뒤 테이블을 다시 시도하세요. 여러 worker가 읽는 테이블은 더
+  일찍 한도에 닿을 수 있습니다.
 - **일시적인 오류로는 행을 격리하지 않습니다.** 배치가 재시도 횟수를 다 쓰면 테이블이 실패하며, 다시 시도할 수
   있습니다. 이 때문에 격리되는 행은 없습니다.
 
@@ -448,7 +450,8 @@ Aurora DSQL이 어떤 행을 거부하면, 도구는 그 행을 건너뛰고 나
 | 테이블에 *N dropped* | Aurora DSQL이 그 행을 거부했습니다. | [격리된 행 해결하기](#격리된-행-해결하기)를 봅니다. |
 | 재시도 후에도 테이블이 *Failed* | Aurora DSQL의 일시적인 오류가 너무 오래 이어졌습니다. | **Retry unfinished tables**를 선택합니다. |
 | *Failed*: 컬럼 "cannot be loaded without changing its values", 또는 컬럼이 `boolean`이나 `time`에 매핑됨 | 값이 컬럼 타입에 맞지 않습니다. | [맞지 않는 컬럼 해결하기](#맞지-않는-컬럼-해결하기)를 봅니다. |
-| *Failed*: "quarantine cap … reached" | 거부된 행이 너무 많습니다. 보통 공통된 이유가 하나 있습니다. | 그 이유를 해결한 뒤 **Retry unfinished tables**를 선택합니다. |
+| *Failed*: "quarantine cap … reached" | 거부된 행이 너무 많습니다. 보통 공통된 이유가 하나 있습니다. 메시지에 첫 번째 행의 이유가 나옵니다. | 그 이유를 해결하거나 컬럼을 제외한 뒤 **Retry unfinished tables**를 선택합니다. |
+| "a load worker process ended unexpectedly" | 대개 태스크의 메모리가 부족했습니다. | *Tables in parallel*이나 *Batches per table*을 낮추거나, [태스크 메모리를 늘립니다](07-performance-and-tuning.md#태스크-크기-정하기ecs-fargate). 그런 다음 **Retry unfinished tables**를 선택합니다. |
 | 정지, 크래시, 재시작 뒤에 테이블이 *Pending* 또는 *Failed* | 실행이 중단되었습니다. | 단계가 요청하면 **Connect**에서 두 연결을 확인합니다. 그런 다음 **Retry unfinished tables**를 선택합니다. |
 | *N selected tables do not exist on the target* | 스키마를 적용하지 않았거나 테이블이 삭제되었습니다. | 그 테이블의 Schema Conversion을 적용한 뒤 적재합니다. |
 | *Full Load finished — counts differ from the pre-load estimate* | 소스 행 수가 추정치이기 때문입니다. | 없습니다. 정확한 비교는 Validation으로 합니다. |

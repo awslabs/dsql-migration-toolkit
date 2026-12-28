@@ -28,10 +28,12 @@ from concurrent.futures import (
     TimeoutError as FuturesTimeoutError,
     as_completed,
 )
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from functools import partial
+from itertools import islice
 from typing import (
     Any, Callable, Collection, Iterable, Iterator, Mapping, NamedTuple, Optional, Protocol,
     Sequence, Union,
@@ -57,7 +59,9 @@ from dsql_migrator.core.introspector import (
 from dsql_migrator.core.job_manager import JobHandle
 from dsql_migrator.core.load_stats import LoadStats, LoadStatsBoard, retry_code
 from dsql_migrator.core.batched_import import (
+    FIRST_REFUSED_ROWS,
     MAX_QUARANTINE_RECORDS,
+    NUL_CHARACTER_SQLSTATE,
     BatchedImporter,
     BatchedImportOptions,
     IndexTargetUnreachable,
@@ -65,6 +69,7 @@ from dsql_migrator.core.batched_import import (
     _disable_prepared_statements,
     _effective_batch_size,
     _index_name_of,
+    first_refused_rows,
     is_unconfirmed_index_failure,
     safe_error_message,
 )
@@ -1138,6 +1143,23 @@ class FullLoadIncompleteError(RuntimeError):
     """
 
 
+class BatchesFailedError(RuntimeError):
+    """Batches of a table, or of one of its ranges, could not be loaded on Aurora DSQL.
+
+    The text gives the first failed batch's error. ``target_code`` is that error's SQLSTATE,
+    not called ``sqlstate`` because the source-drop classifiers read that name as the
+    source's. ``refused_rows``: the first rows the load quarantined before it failed, for the
+    error log.
+    """
+
+    def __init__(self, result: Any, table_name: str = "") -> None:
+        where = f" loading '{table_name}'" if table_name else ""
+        detail = f": {result.first_error}" if result.first_error else ""
+        super().__init__(f"{result.failures} batch(es) failed{where}{detail}")
+        self.target_code = getattr(result, "first_error_code", None)
+        self.refused_rows = first_refused_rows(getattr(result, "quarantine_records", ()) or ())
+
+
 # G147: a Full load + CDC record with no watermark -- its run ended before recording CDC's start
 # point (a restart during the capture or the fence; a failure there keeps no table, see
 # run_full_load) -- has no start point for a Retry to load under. The step disables Retry with
@@ -1400,6 +1422,8 @@ class _TableWorkerResult:
     error_message: Optional[str] = None
     error_code: Optional[str] = None
     quarantine_records: tuple = ()
+    # A FAILED unit's first refused rows (BatchesFailedError.refused_rows): why it failed.
+    refused_rows: tuple = ()
     # Post-load index DDLs that failed. Carried back to the parent so a fully-loaded
     # table still reports its missing indexes (a warning), rather than the worker
     # either swallowing them or failing the table over an access path.
@@ -2118,6 +2142,7 @@ def _migrate_one_table_in_process(args: _TableWorkerArgs) -> _TableWorkerResult:
             # (Property 7); the AI DBA gets it through ai_safe_error_text.
             error_message=_worker_error_message(exc, args.inputs),
             error_code=_error_code(exc),
+            refused_rows=getattr(exc, "refused_rows", ()),
             load_stats=stats.snapshot(),
         )
     finally:
@@ -2135,8 +2160,17 @@ def _worker_error_message(exc: BaseException, inputs: "DataMigrationInputs") -> 
     if isinstance(exc, OverlayRunError):
         return message
     source_type = getattr(getattr(inputs, "source_config", None), "source_type", SourceType.MYSQL)
-    hint = source_error_hint(exc, source_type) or target_error_hint(exc)
+    hint = _load_error_hint(exc, source_type)
     return f"{message} — {hint}" if hint else message
+
+
+def _load_error_hint(exc: BaseException, source_type: SourceType) -> Optional[str]:
+    """What to do about a table's failure: the source's hint (a dropped connection, too many
+    connections), else Aurora DSQL's (retries used up, a limit, a refused row). A failed
+    batch is always Aurora DSQL's, also when its text reads like a lost connection."""
+    if isinstance(exc, BatchesFailedError):
+        return target_error_hint(exc)
+    return source_error_hint(exc, source_type) or target_error_hint(exc)
 
 
 def _note_first_row(rows: Iterable, handed: list) -> Iterator:
@@ -2428,11 +2462,24 @@ def _migrate_shard_in_process(args: _ShardWorkerArgs) -> _TableWorkerResult:
                 rows_loaded=written[0], wrote_nothing=not handed[0],
                 load_stats=stats.snapshot(),
             )
+        # A re-read after a lost source connection passes over the rows its first attempt put
+        # on the target, or finds them there: they count once, as the rows this shard loaded.
+        loaded = max(written[0], result.rows_loaded)
+        skipped = max(
+            0,
+            result.rows_loaded
+            + result.conflicts
+            + (getattr(result, "rows_passed_over", 0) or 0)
+            - loaded,
+        )
         if result.failures:
+            failure = BatchesFailedError(result)
             return _TableWorkerResult(
                 table_name=name, status="FAILED", shard_index=args.shard_index,
-                error_message=f"{result.failures} batch(es) failed",
-                rows_loaded=result.rows_loaded, rows_skipped=result.conflicts,
+                error_message=_worker_error_message(failure, args.inputs),
+                error_code=_error_code(failure),
+                refused_rows=failure.refused_rows,
+                rows_loaded=loaded, rows_skipped=skipped,
                 wrote_nothing=not handed[0],
                 load_stats=stats.snapshot(),
             )
@@ -2442,7 +2489,7 @@ def _migrate_shard_in_process(args: _ShardWorkerArgs) -> _TableWorkerResult:
         )
         return _TableWorkerResult(
             table_name=name, status="DONE", shard_index=args.shard_index,
-            rows_loaded=result.rows_loaded, rows_skipped=result.conflicts,
+            rows_loaded=loaded, rows_skipped=skipped,
             quarantine_records=quarantine_recs,
             index_failures=tuple(getattr(result, "index_failures", ()) or ()),
             wrote_nothing=not handed[0],
@@ -2816,6 +2863,12 @@ def _quarantine_recovery_advice(error_code: object) -> str:
             "target column's type, then reload this table -- or use \"Exclude "
             "column & reload\" to migrate the table without that column."
         )
+    if code == NUL_CHARACTER_SQLSTATE:
+        return (
+            "The rest of the table loaded. PostgreSQL text cannot hold a NUL character "
+            "(0x00): remove it from the value at the source and reload this table, or use "
+            "\"Exclude column & reload\" to migrate the table without that column."
+        )
     if code == "23505":
         # P4d: only a secondary UNIQUE index gets here -- a duplicate of the row's own key is
         # skipped by the load's recovery, never quarantined.
@@ -2870,7 +2923,12 @@ def _log_quarantined_row(name: str, primary_key: object, message: object,
 
 
 def _record_quarantined_rows(
-    error_log: ErrorLogStore, job_id: str, name: str, records: "Iterable[Any]"
+    error_log: ErrorLogStore,
+    job_id: str,
+    name: str,
+    records: "Iterable[Any]",
+    *,
+    table_failed: bool = False,
 ) -> None:
     """Record each permanently-dropped row of ``name``: its error-log entry
     (:func:`~dsql_migrator.ui.data_migration._models.quarantine_message`, PK + reason only)
@@ -2879,6 +2937,10 @@ def _record_quarantined_rows(
     The one writer for all three load paths, taking both record shapes as each path read
     them: the thread path's ``QuarantineRecord`` (attributes, ``error_code`` optional) and
     the process workers' dicts (``.get``, so a missing field reads ``None``).
+
+    ``table_failed``: the rows Aurora DSQL refused first in a table that then FAILED. They get
+    no audit line: that line says the rest of the table loaded, and this one is loaded again.
+    Record them before the table's failure, because its last record is what the screen shows.
     """
     for record in records:
         if isinstance(record, dict):
@@ -2898,7 +2960,8 @@ def _record_quarantined_rows(
                 occurred_at=datetime.now(timezone.utc),
             ),
         )
-        _log_quarantined_row(name, primary_key, reason, error_code)
+        if not table_failed:
+            _log_quarantined_row(name, primary_key, reason, error_code)
 
 
 def _assert_overlay_in_place(
@@ -3262,16 +3325,16 @@ def _migrate_one_table(
         # the bare driver text.
         # An overlay failure is target-side and says what to do itself; its copied
         # SQLSTATE (possibly class 08) must not earn a "source connection lost" hint.
-        hint = None if isinstance(exc, OverlayRunError) else (
-            source_error_hint(
-                exc, getattr(migrator, "source_type", SourceType.MYSQL)
-            )
-            or target_error_hint(exc)
+        hint = None if isinstance(exc, OverlayRunError) else _load_error_hint(
+            exc, getattr(migrator, "source_type", SourceType.MYSQL)
         )
         if hint:
             message = f"{message} — {hint}"
         _LOGGER.warning("Full Load failed for table %s: %s", name, message)
         code = _error_code(exc)
+        _record_quarantined_rows(
+            error_log, job_id, name, getattr(exc, "refused_rows", ()), table_failed=True
+        )
         error_log.record(
             job_id,
             DataErrorRecord(
@@ -5609,6 +5672,14 @@ def _migrate_tables_in_parallel(
                             # leaving "one or more shards failed" with no diagnosable
                             # cause; logging each shard's status/rows makes the partial
                             # state and the failing shard(s) explicit.
+                            _record_quarantined_rows(
+                                error_log, job_id, name,
+                                islice(
+                                    (rec for r in shard_results[name] for rec in r.refused_rows),
+                                    FIRST_REFUSED_ROWS,
+                                ),
+                                table_failed=True,
+                            )
                             for r in shard_results[name]:
                                 if r.status == "FAILED":
                                     error_log.record(job_id, DataErrorRecord(
@@ -5625,15 +5696,20 @@ def _migrate_tables_in_parallel(
                                         ),
                                         occurred_at=datetime.now(timezone.utc),
                                     ))
+                            first_failed = next(
+                                r for r in shard_results[name] if r.status == "FAILED"
+                            )
                             log_activity(ActivityCategory.FULL_LOAD, "load table",
                                 status=ActivityStatus.FAILURE, target=name,
+                                error_code=first_failed.error_code,
                                 detail=_load_table_detail(
                                     migrator, name,
                                     rows_loaded=total_loaded,
                                     quarantined=len(all_quarantine),
                                     skipped=total_skipped,
                                 ) + " -- one or more shards FAILED, so the table is "
-                                "incomplete beyond any quarantined rows")
+                                "incomplete beyond any quarantined rows: "
+                                + (first_failed.error_message or "(no error message)"))
                             handle.update(lambda job, n=name: _fail_chunk(job, n))
                             _tally(_TableLoadOutcome.FAILED)
                         elif any_stopped:
@@ -5746,6 +5822,10 @@ def _migrate_tables_in_parallel(
                                 _record_anchor_lost(error_log, job_id, name)
                             _tally(_TableLoadOutcome.FAILED if _anchor_stop else _TableLoadOutcome.STOPPED)
                         else:  # FAILED
+                            _record_quarantined_rows(
+                                error_log, job_id, name, result.refused_rows,
+                                table_failed=True,
+                            )
                             error_log.record(job_id, DataErrorRecord(
                                 table=name, chunk_id=name,
                                 error_code=result.error_code,
@@ -6088,7 +6168,12 @@ def _finalize_run(
     # and bounded so a 500-table run cannot flood the rotated log.
     detail_parts = [
         f"{incomplete} of {total} table(s) did not fully load"
-        + (f"; {quarantined_rows} row(s) quarantined" if quarantined_rows else "")
+        + (
+            # A failed table's log lists only the first rows Aurora DSQL refused.
+            f"; {'at least ' if counts.real_failed else ''}{quarantined_rows} row(s) quarantined"
+            if quarantined_rows
+            else ""
+        )
         + (
             f"; {index_pending} loaded table(s) still need their secondary indexes"
             if index_pending
@@ -6102,12 +6187,15 @@ def _finalize_run(
     # on QUARANTINE_PREFIX, which only the Full Load's quarantine writer emits).
     from dsql_migrator.ui.data_migration._cdc_status import full_load_error_records
 
+    failed_tables = {c.chunk_id for c in _job_chunks(handle) if c.status == "FAILED"}
     for record in full_load_error_records(error_log, job_id):
         table = str(getattr(record, "table", "") or "?")
         message = str(getattr(record, "message", "") or "").strip()
         if not message or table in reasons_by_table:
             continue  # first reason per table is the representative one
-        reasons_by_table[table] = message[:200]
+        if table in failed_tables and is_quarantine_message(message):
+            continue  # a row it refused: the table's failure is recorded after it
+        reasons_by_table[table] = message[:300]
     if reasons_by_table:
         listed = "; ".join(
             f"{table}: {reason}"
@@ -6131,6 +6219,89 @@ def _finalize_run(
             quarantine_only=quarantine_only,
         )
     )
+
+
+def _job_chunks(handle: JobHandle) -> "list[ChunkState]":
+    """The job's chunks as they are now; none from a handle that cannot be read."""
+    try:
+        return list(handle.snapshot().chunks)
+    except Exception:  # noqa: BLE001 - what is reported must not depend on this read
+        return []
+
+
+_WORKER_DIED = (
+    "a load worker process ended unexpectedly, most often because the task ran out of memory"
+)
+_WORKER_DIED_REMEDY = (
+    "Lower Tables in parallel or Batches per table, or give the task more memory, then use "
+    "Retry unfinished tables"
+)
+
+
+def _end_aborted_table_loop(
+    handle: JobHandle,
+    job_id: str,
+    error_log: ErrorLogStore,
+    table_names: "Iterable[str]",
+    exc: BaseException,
+    *,
+    retry: bool = False,
+) -> None:
+    """Settle a run whose table loop raised, and write its one terminal activity line.
+
+    Nothing after the loop runs then (:func:`_finalize_run` included), so a table that was
+    loading stayed "In progress" and nothing said why the run ended. Each table that was
+    loading is FAILED with the reason; one that had not started stays PENDING, which the
+    screen explains and Retry unfinished tables loads. The caller re-raises ``exc``, except
+    for a worker process that died: its own text says neither what happened nor what to do,
+    so this raises :class:`FullLoadIncompleteError` instead.
+    """
+    names = set(table_names)
+    chunks = [chunk for chunk in _job_chunks(handle) if chunk.chunk_id in names]
+    worker_died = isinstance(exc, BrokenProcessPool)
+    reason = _WORKER_DIED if worker_died else safe_error_message(exc)
+    code = _error_code(exc)
+    loading = [chunk.chunk_id for chunk in chunks if chunk.status == "IN_PROGRESS"]
+    for name in loading:
+        error_log.record(
+            job_id,
+            DataErrorRecord(
+                table=name,
+                chunk_id=name,
+                error_code=code,
+                message=f"the load stopped before this table finished: {reason}",
+                occurred_at=datetime.now(timezone.utc),
+            ),
+        )
+        handle.update(lambda job, n=name: _fail_chunk(job, n))
+    # A killed process can take its "started" signal with it, so then a PENDING table proves
+    # nothing about what was written.
+    if not worker_died and all(chunk.status == "PENDING" for chunk in chunks):
+        detail = (
+            f"the {'retry' if retry else 'run'} ended BEFORE any table was "
+            f"{'reloaded' if retry else 'loaded'}, so no rows were written: {exc}"
+        )
+    else:
+        done = sum(chunk.status == "DONE" for chunk in chunks)
+        waiting = sum(chunk.status == "PENDING" for chunk in chunks)
+        detail = (
+            f"{reason}. {done} of {len(names)} table(s) loaded, "
+            f"{len(names) - done - waiting} did not finish and {waiting} did not start. "
+            + (_WORKER_DIED_REMEDY if worker_died
+               else "Retry unfinished tables loads the ones that are left")
+        )
+    log_activity(
+        ActivityCategory.FULL_LOAD,
+        "retry failed" if retry else "run failed",
+        status=ActivityStatus.FAILURE,
+        detail=detail,
+        error_code=code,
+        exc=exc,
+    )
+    if worker_died:
+        raise FullLoadIncompleteError(
+            f"Full Load incomplete: {_WORKER_DIED}. {_WORKER_DIED_REMEDY}."
+        ) from exc
 
 
 def _heartbeat_of(handle: "Optional[JobHandle]") -> Callable[[], None]:
@@ -6760,7 +6931,7 @@ def incomplete_load_message(
         )
     elif quarantined_rows:
         guidance = (
-            "some tables failed to load and "
+            "some tables failed to load and at least "
             f"{quarantined_rows} row(s) were quarantined; review the error log for each "
             "row's reason, then 'Retry unfinished tables', or 'Exclude column & reload' to "
             "load a table without that column."
@@ -7126,40 +7297,19 @@ def run_full_load(
             exc=exc,
         )
         raise
-    # The table loop can ALSO abort at run level, before any chunk leaves PENDING: its
-    # run-level DROP+recreate pre-pass raises there (traced live -- run_full_load ->
+    # The table loop can ALSO abort at run level: before any chunk leaves PENDING, when its
+    # run-level DROP+recreate pre-pass raises (traced live -- run_full_load ->
     # _migrate_tables_in_parallel -> recreate -> SchemaApplyError for a target foreign key
-    # that still referenced a table being replaced). A raise from here skips _finalize_run,
-    # so nothing wrote a terminal line -- the same dangling "run started" as the pre-loop
-    # case, which is why this bracket is not limited to the pre-passes above.
-    #
-    # Gated on nothing having finished: once tables HAVE loaded, their per-table "load table"
-    # lines plus _finalize_run's "run incomplete" already tell the story, and a second
-    # run-level line would be the duplicate-reporting this log has been cleaned of before.
+    # that still referenced a table being replaced), or partway, when a worker process is
+    # killed. A raise from here skips _finalize_run, so nothing else writes a terminal line
+    # or settles the tables that were loading.
     try:
         counts = _migrate_tables_in_parallel(
             handle, job_id, tables, migrator, error_log,
             watermark=watermark, fresh_watermark=True, load_stats=load_stats,
         )
-    except Exception as exc:  # noqa: BLE001 - logged, then re-raised unchanged
-        _done = 0
-        try:
-            _job = handle.snapshot() if hasattr(handle, "snapshot") else None
-            _done = sum(1 for c in getattr(_job, "chunks", ()) if c.status == "DONE")
-        except Exception:  # noqa: BLE001 - the audit line must not depend on this
-            _done = 0
-        if _done == 0:
-            log_activity(
-                ActivityCategory.FULL_LOAD,
-                "run failed",
-                status=ActivityStatus.FAILURE,
-                detail=(
-                    "the run ended BEFORE any table was loaded, so no rows were written: "
-                    f"{exc}"
-                ),
-                error_code=getattr(exc, "sqlstate", None),
-                exc=exc,
-            )
+    except Exception as exc:  # noqa: BLE001 - settled and logged, then re-raised
+        _end_aborted_table_loop(handle, job_id, error_log, table_names, exc)
         raise
     _recreate_dependent_views(migrator)
     # Foreign keys are NOT applied here any more -- they are an explicit operator action on
@@ -7892,19 +8042,27 @@ def run_full_load_retry(
             exc=exc,
         )
         raise
-    counts = _migrate_tables_in_parallel(
-        handle, job_id,
-        [t for t in reload_tables if t.name not in excluded],
-        migrator, error_log,
-        # The ORIGINAL start point (G137): every snapshot this retry opens is later than it.
-        watermark=watermark,
-        # P4a: after a table-set change the index pass completes only the current set's
-        # owed indexes -- a table no longer selected is left as is (G12) and does not make
-        # this retry incomplete. An unchanged set: every chunk of the record.
-        index_scope=(
-            None if run_table_names is None else set(run_table_names) | retry_names
-        ),
-    )
+    loop_tables = [t for t in reload_tables if t.name not in excluded]
+    try:
+        counts = _migrate_tables_in_parallel(
+            handle, job_id,
+            loop_tables,
+            migrator, error_log,
+            # The ORIGINAL start point (G137): every snapshot this retry opens is later than
+            # it.
+            watermark=watermark,
+            # P4a: after a table-set change the index pass completes only the current set's
+            # owed indexes -- a table no longer selected is left as is (G12) and does not make
+            # this retry incomplete. An unchanged set: every chunk of the record.
+            index_scope=(
+                None if run_table_names is None else set(run_table_names) | retry_names
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 - as run_full_load
+        _end_aborted_table_loop(
+            handle, job_id, error_log, [t.name for t in loop_tables], exc, retry=True
+        )
+        raise
     if index_only:
         # P4a: an index-only table that dropped rows is still a quarantine-incomplete table:
         # its earlier load's verdict stands (accept it, or reload it), as if reloaded.
@@ -9920,11 +10078,7 @@ class BatchedTableMigrator:
         if result.cancelled:
             raise _FullLoadStopped(table.name)
         if result.failures:
-            detail = f": {result.first_error}" if result.first_error else ""
-            raise RuntimeError(
-                f"{result.failures} batch(es) failed loading "
-                f"'{table.name}'{detail}"
-            )
+            raise BatchesFailedError(result, table.name)
         # Post-load completeness check for a clean replace: the target was
         # recreated empty, so its actual row count MUST be at least the rows just
         # loaded. A shortfall means rows were silently lost on the target (the

@@ -589,9 +589,10 @@ def test_only_the_one_writer_builds_the_message_and_its_audit_line() -> None:
 
 def test_every_load_path_goes_through_the_one_writer() -> None:
     # The thread path (_migrate_one_table) and, in the process pool's result loop, the
-    # shard aggregation and the whole-table result: three calls, nothing else.
+    # shard aggregation and the whole-table result, each twice: the rows a loaded table
+    # dropped, and the first rows a FAILED table's load was refused.
     calls = _calls_by_function("_record_quarantined_rows")
     assert sorted(calls.items()) == sorted({
-        f"{_ENGINE}:_migrate_one_table": 1,
-        f"{_ENGINE}:_migrate_tables_in_parallel": 2,
+        f"{_ENGINE}:_migrate_one_table": 2,
+        f"{_ENGINE}:_migrate_tables_in_parallel": 4,
     }.items()), calls
