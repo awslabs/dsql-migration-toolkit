@@ -396,6 +396,42 @@ def test_the_card_lists_a_failed_tables_first_refused_rows(status, badge) -> Non
     assert [b[0] for b in ui.buttons if b[0] == "Exclude column & reload"]
 
 
+@pytest.mark.parametrize("status", ["FAILED", "DONE"])
+def test_ai_assist_on_the_card_asks_about_what_happened_to_the_table(status) -> None:
+    # A gap cannot be accepted in a table that did not load, and its rows were not dropped.
+    from tests.test_ui_data_migration import _quar_render_ui
+
+    rows = [("app.a", "quarantined row pk[id=1]: DatatypeMismatch: a reason")]
+    failure = "BatchesFailedError: 2 batch(es) failed: quarantine cap (1000) reached"
+    job = MigrationJob(job_id="j1", chunks=[ChunkState(
+        chunk_id="app.a", status=status, attempts=1,
+        rows_quarantined=1 if status == "DONE" else 0)])
+    job.status, job.progress_pct = status, 100.0
+    latest = {"app.a": failure if status == "FAILED" else rows[0][1]}
+    asked: list = []
+
+    class _Ui(_quar_render_ui()[0]):
+        badge = _quar_render_ui()[0].label          # its double records no badge
+
+    ui = _Ui()
+    flu._render_full_load_progress(
+        ui, job, flu.build_full_load_table_rows(job, None, latest), quarantine_records=rows,
+        connections_ready=True,
+        ai_error_opener=lambda _n, _e, *, topic, seed: asked.append((topic, seed)),
+    )
+    ui.handlers["AI Assist"]()                      # the card's: the last one drawn
+    ((topic, seed),) = asked
+    tooltip = [b[2] for b in ui.buttons if b[0] == "AI Assist"][-1]
+    assert topic == "quarantine" and "DatatypeMismatch: a reason" in seed
+    if status == "FAILED":
+        assert seed.startswith("Aurora DSQL refused rows of app.a, so its load stopped")
+        assert "dropped" not in seed + tooltip and "accept the gap" not in seed
+        assert "first refused row" in ui.texts
+    else:
+        assert "permanently dropped" in seed and "accept the gap" in seed
+        assert "were dropped" in tooltip and "1 row dropped" in ui.texts
+
+
 # ---------------------------------------------------------------------------
 # A table read in ranges
 # ---------------------------------------------------------------------------

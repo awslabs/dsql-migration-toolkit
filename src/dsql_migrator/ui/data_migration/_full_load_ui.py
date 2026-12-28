@@ -3182,7 +3182,8 @@ def _quarantine_detail_row(
                 if primary_keys:
                     noun = "row" if len(primary_keys) == 1 else "rows"
                     if table_failed:
-                        dropped = f"first {len(primary_keys)} refused rows"
+                        count = "" if len(primary_keys) == 1 else f"{len(primary_keys)} "
+                        dropped = f"first {count}refused {noun}"
                     else:
                         dropped = f"{len(primary_keys)} {noun} dropped"
                     ui.badge(dropped).props("color=amber-8")
@@ -3618,18 +3619,25 @@ def _render_full_load_progress(
         # the per-table Reload. The AI chat is scoped to the quarantine reason so it is
         # not the generic "table failed" question -- these rows loaded, specific values
         # were dropped, and the useful advice is json-vs-text / chunk / accept-the-gap.
+        # In a table that did not load, they were not dropped and there is no gap to accept.
+        if table_name in _failed_tables:
+            seed = (
+                f"Aurora DSQL refused rows of {table_name}, so its load stopped: "
+                f'"{reason_text}". Why did that happen, and how do I fix it?'
+            )
+            tooltip = "Ask AI why Aurora DSQL refused these rows and how to fix it."
+        else:
+            seed = (
+                f"Rows in {table_name} were quarantined (permanently dropped) "
+                f'during Full Load: "{reason_text}". Why did that happen, and what '
+                "are my options — store the value differently (e.g. json vs text), "
+                "chunk it, or accept the gap?"
+            )
+            tooltip = "Ask AI why these rows were dropped and what your options are."
+
         def _render() -> None:
             _ai_btn(
-                table_name,
-                reason_text,
-                topic="quarantine",
-                seed=(
-                    f"Rows in {table_name} were quarantined (permanently dropped) "
-                    f'during Full Load: "{reason_text}". Why did that happen, and what '
-                    "are my options — store the value differently (e.g. json vs text), "
-                    "chunk it, or accept the gap?"
-                ),
-                tooltip="Ask AI why these rows were dropped and what your options are.",
+                table_name, reason_text, topic="quarantine", seed=seed, tooltip=tooltip
             )
             _quar_exclude_reload(table_name, reason_text, columns)()
             _quar_reload(table_name)()
