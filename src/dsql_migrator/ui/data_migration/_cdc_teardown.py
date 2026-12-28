@@ -423,7 +423,7 @@ def build_cdc_teardown_hooks(
                     "state": "unfinished",
                     "stack": stack,
                     "slot_only": bool(record.get("slot_only")),
-                    "submitted": bool(record.get("submitted")),
+                    "submitted": record.get("submitted"),
                     "left": cleanup_left(record),
                     "can_finish": cleanup_can_finish(record),
                     "connect_first": slot_is_left(record)
@@ -1044,8 +1044,10 @@ def build_cdc_teardown_hooks(
         from dsql_migrator.ui.data_migration._cdc_log import _log_cdc_event
 
         left = cleanup_left(record)
-        if not record.get("submitted"):
+        if record.get("submitted") is False:
             left.insert(0, "its delete did not start, so nothing was deleted.")
+        elif record.get("submitted") is None and left:
+            left.insert(0, "how its delete ended is not known; if the stack is gone:")
         if left:
             _log_cdc_event(
                 "CDC cleanup dismissed",

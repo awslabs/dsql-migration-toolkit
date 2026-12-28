@@ -39,14 +39,15 @@ def new_cleanup_record(
     captured: Optional[dict] = None,
     submitted_at: Optional[str] = None,
     slot_reused: bool = False,
-    submitted: bool = False,
+    submitted: Optional[bool] = None,
 ) -> dict:
     """The record of a delete that is about to be submitted. JSON-safe.
 
     ``slot_reused``: a Full Load has created the slot again since the delete was first
     submitted (``DataMigrationState.reuse_cdc_slot``), so it is no leftover.
-    ``submitted``: CloudFormation accepted a delete of this stack, or the stack is gone. Until
-    then the stack is whole and uses its slot and secret."""
+    ``submitted``: ``True`` when CloudFormation accepted a delete of this stack, or the stack
+    is gone; ``False`` when it did not, so the stack is whole and uses its slot and secret;
+    ``None`` until the job says. A restart can keep it ``None`` for good: then either may be."""
     captured = dict(captured or {})
     return {
         "stack": stack,
@@ -150,7 +151,7 @@ def cleanup_left(record: dict) -> "list[str]":
     stack whose delete never started, the slot and the secret are in use, not left."""
     left = []
     slot, publication = cleanup_slot_names(record)
-    submitted = record.get("submitted")
+    submitted = record.get("submitted") is not False
     if submitted and not record.get("captured") and not record.get("slot_reused"):
         # Gone before anything was read from it: which source it had is not known.
         left.append(

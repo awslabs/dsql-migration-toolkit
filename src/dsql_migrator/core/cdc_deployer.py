@@ -2096,11 +2096,11 @@ def _delete_existing_stack(
     stack_name: str,
     timeout: float,
     interval: float,
-    on_submitted: Callable[[], None],
+    on_submitted: Callable[[bool], None],
 ) -> list[dict]:
     """Delete a stack that exists and wait until it is gone (steps 1-3 of
     :func:`run_cdc_delete`); return the resources it had to leave in the account.
-    ``on_submitted``: CloudFormation accepted the delete."""
+    ``on_submitted``: whether CloudFormation accepted a delete of it."""
     # A stack mid-operation cannot be cleanly deleted yet. If a delete is ALREADY
     # underway (DELETE_IN_PROGRESS) just wait for it -- re-submitting is wasteful
     # and CloudFormation ignores it. For any OTHER in-flight operation (a
@@ -2114,6 +2114,7 @@ def _delete_existing_stack(
     # ``_IN_PROGRESS``, e.g. CREATE_/UPDATE_/UPDATE_ROLLBACK_IN_PROGRESS).
     in_flight = bool(status) and status.upper().endswith("_IN_PROGRESS")
     if in_flight and not already_deleting:
+        on_submitted(False)
         raise CdcDeployError(
             f"cdc-stack '{stack_name}' is '{status}' — an operation is still "
             "running, so it cannot be deleted yet. Wait for it to finish, then "
@@ -2132,9 +2133,13 @@ def _delete_existing_stack(
     if already_deleting:
         driver.log("Stack deletion already in progress — waiting for it to finish.")
     else:
-        deployer.delete_stack(stack_name)
+        try:
+            deployer.delete_stack(stack_name)
+        except CdcDeployError:
+            on_submitted(status == "DELETE_FAILED")  # then an earlier one was accepted
+            raise
         driver.log("Stack deletion submitted.")
-    on_submitted()
+    on_submitted(True)
     driver.stage("submit_delete", "DONE")
 
     # 3. wait for the stack to disappear
@@ -2194,13 +2199,13 @@ def run_cdc_delete(
     a DELETE_FAILED, or this app restarted mid-delete), with the slot and the secret still
     to clean up. ``on_step`` therefore tells the caller, as it happens, what a later run
     needs: ``("captured", {...})`` (:data:`_CLEANUP_PARAMS`, no credentials), then
-    ``("submitted", True)`` (CloudFormation accepted the delete, or the stack is gone; before
-    it nothing is deleted), ``("slot", done)``, ``("secret", done)`` and ``("retained",
-    [...])`` (resources left in the account with no stack). The later run passes ``captured``
-    and ``submitted_at`` (when the first delete was submitted: a secret written after it is a
-    newer deployment's) back, and they are used when the stack turns out to be gone.
-    ``only_statuses`` makes it that clean-up: a stack of this name in any other status
-    (deployed again, say) is not touched, and ``("in_use", {...})`` (its
+    ``("submitted", accepted)`` (``True``: CloudFormation accepted the delete, or the stack
+    is gone; ``False``: it did not, and nothing is deleted), ``("slot", done)``, ``("secret",
+    done)`` and ``("retained", [...])`` (resources left in the account with no stack). The
+    later run passes ``captured`` and ``submitted_at`` (when the first delete was submitted: a
+    secret written after it is a newer deployment's) back, and they are used when the stack
+    turns out to be gone. ``only_statuses`` makes it that clean-up: a stack of this name in
+    any other status (deployed again, say) is not touched, and ``("in_use", {...})`` (its
     :data:`_CLEANUP_PARAMS`) says that it is not one that is going away.
     ``created_at_lsn``: the Full Load's start point, for a slot no stack ever streamed from.
     ``drop_slot`` is asked when the stack is gone, just before the drop: ``False`` when a
@@ -2291,7 +2296,7 @@ def run_cdc_delete(
             retained = _delete_existing_stack(
                 driver, deployer, existing, stack_name=stack_name,
                 timeout=delete_timeout_seconds, interval=poll_interval_seconds,
-                on_submitted=lambda: _step("submitted", True),
+                on_submitted=lambda accepted: _step("submitted", accepted),
             )
             if driver.cancelled:
                 return

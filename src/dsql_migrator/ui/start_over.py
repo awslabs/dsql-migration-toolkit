@@ -508,7 +508,7 @@ def _cdc_teardown_banner_copy(
     independent of the render+poll wrapper. ``info`` is ``{"state":
     "running"|"failed"|"unfinished"|"done", "kind": "stop"|"delete"|"infra"|"cleanup"|
     "in_use", "stack": <name>}``; ``unfinished`` adds ``left`` (one text per thing left) and
-    ``submitted`` (False: the delete never started, so nothing is left).
+    ``submitted`` (False: the delete never started, so nothing is left; None: not known).
     """
     if not info:
         return None
@@ -552,7 +552,8 @@ def _cdc_teardown_banner_copy(
             "retain what the sink had not applied); a new Full Load start point on it needs "
             "Delete CDC infrastructure and deploy it again first.",
         )
-    if state == "unfinished" and not info.get("submitted", True):
+    submitted = info.get("submitted", True)
+    if state == "unfinished" and submitted is False:
         lines = [
             f"The delete of '{stack}' did not start, so the stack is as it was and MSK / NAT "
             f"keep billing. {_DELETE_IT}"
@@ -576,11 +577,30 @@ def _cdc_teardown_banner_copy(
         lines = [
             "The Full Load created a replication slot for CDC, and it is not dropped yet."
             if info.get("slot_only")
+            else f"The app restarted, so how the delete of '{stack}' ended is not known. MSK / "
+            "NAT keep billing while the stack exists."
+            if submitted is None
             else f"The delete of '{stack}' left something that is not cleaned up."
         ]
         if info.get("error"):
             lines.append(f"The last attempt failed: {str(info['error']).rstrip('.')}.")
-        if not info.get("can_finish"):
+        if submitted is None:
+            # The stack may be whole, and then it uses what is listed.
+            if not info.get("can_finish"):
+                lines.append("If the stack still exists, delete it again.")
+            else:
+                lines.append(
+                    "Connect to its source again on the Connect screen, then choose Finish "
+                    "cleanup."
+                    if info.get("connect_first")
+                    else "Choose Finish cleanup."
+                )
+                lines.append(
+                    "It finishes a delete that has begun, and changes nothing if the stack is "
+                    "in use."
+                )
+            lines.append("If the stack is gone, you can remove what it left yourself:")
+        elif not info.get("can_finish"):
             lines.append("Remove it yourself:")
         elif info.get("connect_first"):
             lines.append(
@@ -674,6 +694,7 @@ def _render_cdc_teardown_banner(
     on_dismiss: "Optional[Callable[[], None]]" = None,
     done_getter: "Optional[Callable[[], Optional[dict]]]" = None,
     on_done_dismiss: "Optional[Callable[[], None]]" = None,
+    on_change: "Optional[Callable[[], None]]" = None,
 ) -> None:
     """Persistent, cross-view banner for a CDC teardown (stop/delete).
 
@@ -694,9 +715,18 @@ def _render_cdc_teardown_banner(
     * ``unfinished`` -- the stack is gone but its slot, its secret or a resource is not
       cleaned up: a warning with the same two buttons, **Finish cleanup** (``on_retry``)
       only when the app can do something about it.
+
+    ``on_change`` saves the session (dirty-checked) after each poll and each button: the
+    delete reports its steps on a job thread, and after a restart only what was saved says
+    what it left.
     """
     if banner_getter is None and done_getter is None:
         return
+
+    def _refresh() -> None:
+        _banner.refresh()  # type: ignore[attr-defined]
+        if on_change is not None:
+            on_change()
 
     @ui.refreshable  # type: ignore[attr-defined,misc]
     def _banner() -> None:
@@ -730,7 +760,7 @@ def _render_cdc_teardown_banner(
 
                     def _close(_e=None) -> None:
                         on_done_dismiss()
-                        _banner.refresh()  # type: ignore[attr-defined]
+                        _refresh()
 
                     ui.button(icon="close", on_click=_close).props(  # type: ignore[attr-defined]
                         "flat dense round size=sm color=grey-7"
@@ -759,7 +789,7 @@ def _render_cdc_teardown_banner(
 
                     def _retry(_e=None) -> None:
                         on_retry()
-                        _banner.refresh()  # type: ignore[attr-defined]
+                        _refresh()
 
                     ui.button(  # type: ignore[attr-defined]
                         "Retry cleanup" if state == "failed" else "Finish cleanup",
@@ -770,7 +800,7 @@ def _render_cdc_teardown_banner(
 
                     def _dismiss(_e=None) -> None:
                         on_dismiss()
-                        _banner.refresh()  # type: ignore[attr-defined]
+                        _refresh()
 
                     ui.button("Dismiss", on_click=_dismiss).props(  # type: ignore[attr-defined]
                         "flat color=grey"
@@ -778,7 +808,7 @@ def _render_cdc_teardown_banner(
             return
         # running → re-arm a single-shot poll so the banner disappears (or flips to
         # the failed state) once the job settles.
-        ui.timer(_TEARDOWN_BANNER_POLL_SECONDS, _banner.refresh, once=True)  # type: ignore[attr-defined]
+        ui.timer(_TEARDOWN_BANNER_POLL_SECONDS, _refresh, once=True)  # type: ignore[attr-defined]
 
     _banner()
 

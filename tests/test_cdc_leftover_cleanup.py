@@ -210,8 +210,12 @@ def test_a_delete_removes_only_the_secret_the_app_made_for_the_stack(
     assert any(f"'{secret}'" in line for line in logs)
 
 
-@pytest.mark.parametrize("status", ["UPDATE_IN_PROGRESS", "UPDATE_COMPLETE"])
-def test_a_delete_that_was_refused_is_not_reported_as_submitted(status) -> None:
+@pytest.mark.parametrize("status, submitted", [
+    ("UPDATE_IN_PROGRESS", False),
+    ("UPDATE_COMPLETE", False),
+    ("DELETE_FAILED", True),  # an earlier delete of it was accepted
+])
+def test_a_delete_that_was_refused_is_reported_as_not_submitted(status, submitted) -> None:
     class _Refuses(_Deployer):
         def delete_stack(self, _stack, *, retain=()):
             raise CdcDeployError("DeleteStack failed: AccessDenied")
@@ -222,7 +226,7 @@ def test_a_delete_that_was_refused_is_not_reported_as_submitted(status) -> None:
             _Refuses(CdcStackDiscovery(status, dict(PG_PARAMS), True)),
             on_step=lambda name, value: steps.append((name, value)),
         )
-    assert steps == [("captured", PG_PARAMS)]
+    assert steps == [("captured", PG_PARAMS), ("submitted", submitted)]
 
 
 def test_the_clean_up_runs_for_a_stack_deleted_outside_the_app(

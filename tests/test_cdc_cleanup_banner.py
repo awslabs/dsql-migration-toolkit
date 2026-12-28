@@ -76,7 +76,7 @@ def rig(monkeypatch):
     """The hooks of a PostgreSQL session whose cdc-stack exists, and a scripted delete.
 
     ``rig.steps``: what the next delete reports before ``rig.fails`` makes it raise. It
-    also says that CloudFormation accepted the delete, unless ``rig.refused``."""
+    also says whether CloudFormation accepted the delete (not if ``rig.refused``)."""
     rig = _hooks(monkeypatch)
     rig.deployer = _Deployer()
     rig.steps, rig.fails, rig.runs, rig.events = [], None, [], []
@@ -86,8 +86,7 @@ def rig(monkeypatch):
         rig.runs.append(kwargs)
         for step in rig.steps:
             kwargs["on_step"](*step)
-        if not rig.refused:
-            kwargs["on_step"]("submitted", True)
+        kwargs["on_step"]("submitted", not rig.refused)
         if rig.fails:
             raise dep.CdcDeployError(rig.fails)
 
@@ -311,11 +310,18 @@ class _LiveHandle:
         pass
 
 
-def _restart(rig) -> None:
-    """The snapshot keeps the clean-up records, not the marker of the failed delete."""
+def _saved(rig) -> dict:
+    """The clean-up records of a session snapshot taken now."""
     import json
 
-    records = json.loads(json.dumps(rig.state.cdc_cleanup_records))
+    return json.loads(json.dumps(rig.state.cdc_cleanup_records))
+
+
+def _restart(rig, records=None) -> None:
+    """The snapshot keeps the clean-up records, not the marker of the failed delete; a job
+    that ran is read back as failed. ``records``: those of the last snapshot, if older."""
+    records = _saved(rig) if records is None else records
+    rig.jm.status = dict.fromkeys(rig.jm.status, "FAILED")
     rig.state.clear_cdc_teardown()
     rig.state.cdc_cleanup_records, rig.state._cdc_cleanup_tracked = {}, False
     rig.state.restore_cdc_cleanup(records)
@@ -393,6 +399,101 @@ def test_a_refused_delete_can_be_finished_after_the_console_deleted_the_stack(
     refused.deployer = _Deployer(None)
     text = _text(refused.hooks.cdc_teardown_banner())
     assert DROP_SQL in text and SECRET in text and NOT_DELETED not in text
+
+
+@pytest.mark.parametrize("ended", ["while it ran", "after it was done", "after it was refused"])
+def test_a_delete_whose_result_was_not_saved_is_not_said_to_have_ended_either_way(
+    refused, ended
+) -> None:
+    # The page saves the session when the operator chooses the delete; the job goes on alone.
+    refused.deployer = _Refuses("UPDATE_COMPLETE")
+    refused.state.set_cdc_deployed_source(cdc_stack_source(PG_PARAMS))  # the probe read it
+    refused.state.set_cdc_deployed_slot_name(SLOT)
+    job = refused.start_delete()
+    at_the_click = _saved(refused)
+    if ended == "after it was refused":
+        refused.run_real(job)
+    else:
+        refused.deployer = _Deployer(None)
+        steps = [("captured", PG_PARAMS), ("submitted", True)]
+        if ended == "after it was done":
+            steps += [("slot", True), ("secret", True)]
+        for step in steps:
+            refused.state.note_cdc_cleanup(refused.state.cdc_cleanup_records[STACK], *step)
+    _restart(refused, at_the_click)
+
+    info = refused.hooks.cdc_teardown_banner()
+    text = _text(info)
+    assert NOT_DELETED not in text and "did not start" not in text
+    assert "is not known" in text and "keep billing while the stack exists" in text
+    assert DROP_SQL in text and SECRET in text
+    # The stack may be whole and use both.
+    assert text.index("If the stack is gone") < text.index(DROP_SQL)
+    assert info["can_finish"] and "Finish cleanup" in text
+
+    refused.events.clear()
+    if ended == "after it was refused":
+        refused.hooks.cdc_teardown_retry()
+        refused.run_real(list(refused.jm.works)[-1])
+        assert refused.hooks.cdc_teardown_banner() is None
+        assert refused.hooks.cdc_teardown_done()["kind"] == "in_use"
+        return
+    refused.hooks.cdc_teardown_dismiss()
+    ((_action, _status, detail),) = refused.events
+    assert "did not start" not in detail and DROP_SQL in detail and SECRET in detail
+    assert detail.index("if the stack is gone") < detail.index(DROP_SQL)
+
+
+def test_a_stack_that_was_not_read_before_the_restart_may_still_exist(rig) -> None:
+    rig.start_delete()
+    _restart(rig)
+    info = rig.hooks.cdc_teardown_banner()
+    text = _text(info)
+    assert info["can_finish"] is False and "Finish cleanup" not in text
+    assert "If the stack still exists, delete it again" in text and DROP_SQL in text
+
+
+def test_the_page_that_shows_a_delete_saves_what_it_reports(rig, monkeypatch) -> None:
+    """The banner's poll and its buttons save the session: no other action has to."""
+    import sys
+
+    from dsql_migrator.ui import workflow as wf
+    from dsql_migrator.ui.session import SessionStore
+    from tests.test_s3_bucket_owner import _NoPanel
+    from tests.test_ui_connect_ai_status import _io_bound, _Ui
+
+    page, saved = _Ui(), []
+    monkeypatch.setitem(
+        sys.modules,
+        "nicegui",
+        SimpleNamespace(ui=page, run=SimpleNamespace(io_bound=_io_bound, cpu_bound=_io_bound)),
+    )
+    monkeypatch.setattr(wf, "build_ai_panel", lambda *_a, **_k: _NoPanel())
+    job = rig.start_delete()
+    page.timers.clear()
+    wf.build_workflow_sidebar(
+        SessionStore(),
+        SESSION,
+        app_title="t",
+        version="v",
+        connect_builder=lambda *_a: None,
+        on_state_change=lambda: saved.append(_saved(rig)),
+        cdc_teardown_banner_getter=rig.hooks.cdc_teardown_banner,
+        cdc_teardown_dismiss=rig.hooks.cdc_teardown_dismiss,
+    )
+    (poll,) = page.timers
+    record = rig.state.cdc_cleanup_records[STACK]
+    rig.deployer.stack = SimpleNamespace(stack_status="DELETE_IN_PROGRESS")
+    for step in (("captured", PG_PARAMS), ("submitted", True)):
+        rig.state.note_cdc_cleanup(record, *step)
+    poll.callback()
+    assert saved[-1][STACK]["submitted"] is True and saved[-1][STACK]["slot"] is True
+
+    rig.run(job, ("captured", PG_PARAMS), ("slot", False), ("secret", True))
+    page.timers[-1].callback()
+    assert saved[-1][STACK]["slot"] is True
+    page.find_button("Dismiss").click()
+    assert saved[-1] == {}
 
 
 def test_a_second_delete_that_is_refused_keeps_what_the_first_one_left(rig) -> None:

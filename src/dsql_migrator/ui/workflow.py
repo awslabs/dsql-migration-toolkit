@@ -1996,6 +1996,7 @@ def build_workflow_sidebar(
                 on_dismiss=cdc_teardown_dismiss,
                 done_getter=cdc_teardown_done_getter,
                 on_done_dismiss=cdc_teardown_done_dismiss,
+                on_change=on_state_change,
             )
             if view == _CONNECT_VIEW:
                 # Refresh only the nav (not main) so verifying a connection
