@@ -49,7 +49,7 @@ def _table(i: int) -> TableDef:
 class _Screen:
     """The Schema Conversion step of one session, with everything generated."""
 
-    def __init__(self, monkeypatch, *, tables: int, views: int = 0):
+    def __init__(self, monkeypatch, *, tables: int = 0, views: int = 0, inventory=None):
         import nicegui
         from nicegui import Client
         from nicegui.element import Element
@@ -81,7 +81,7 @@ class _Screen:
         self.session.set_target(
             TargetConnectionConfig(cluster_endpoint="c.dsql.us-east-1.on.aws", region="us-east-1")
         )
-        inventory = SourceInventory(
+        inventory = inventory or SourceInventory(
             tables=[_table(i) for i in range(tables)],
             views=[
                 ViewDef(name=f"app.v{i:04d}", definition="select 1 AS `id`") for i in range(views)

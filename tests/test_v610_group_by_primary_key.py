@@ -759,6 +759,39 @@ def test_the_schema_conversion_screen_reads_the_view_by_the_edited_key(monkeypat
     assert read and all(read)
 
 
+
+def test_a_key_edited_in_the_list_is_in_the_notes_of_its_views_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    import nicegui.background_tasks as tasks
+
+    from tests.test_schema_conversion_large_list import _Screen
+
+    monkeypatch.setattr(tasks, "create", lambda coroutine, **_k: coroutine.close())
+    table = _table("app.u", ["id"], id="bigint", country="varchar(9)", name="varchar(20)")
+    table.columns[1].nullable = False
+    body = "select `app`.`u`.`{0}` AS `{0}`,`app`.`u`.`name` AS `name` from `app`.`u` group by `app`.`u`.`{0}`"
+    views = [ViewDef(name=f"app.by_{key}", definition=body.format(key)) for key in ("id", "country")]
+    screen = _Screen(monkeypatch, inventory=SourceInventory(tables=[table], views=views))
+
+    def noted() -> "list[str]":
+        return [name for name, row in screen.rows.items() if "Review needed" in str(row.props.get("caption"))]
+
+    def edit(old: str, new: str) -> None:
+        row = screen.rows["app.u"]
+        row.set_value(True)
+        screen.click("Edit", row)
+        (editor,) = [e for e in screen.of("CodeMirror") if old in e.value and e.enabled and "disable" not in e.props]
+        editor.set_value(editor.value.replace(old, new))
+        screen.click("Done", row)
+
+    assert noted() == ["app.by_country"] and screen.renders == 1
+    edit('PRIMARY KEY ("id")', 'PRIMARY KEY ("country")')
+    assert noted() == ["app.by_id"] and screen.renders == 2
+    assert screen.rows["app.u"].value and screen.button("Edit", screen.rows["app.u"])
+    # An edit that changes no view's note draws its own row only.
+    edit("VARCHAR(20)", "VARCHAR(40)")
+    assert noted() == ["app.by_id"] and screen.renders == 2
+
+
 def test_the_advice_on_sql_mode_names_the_step_that_flags() -> None:
     inventory = SourceInventory(tables=_TABLES, server_settings={"sql_mode": "STRICT_TRANS_TABLES"})
     (item,) = [i for i in CompatibilityAssessor().assess(inventory).items if "Without ONLY_FULL_GROUP_BY" in i.risk]

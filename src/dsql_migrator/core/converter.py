@@ -5345,6 +5345,20 @@ def _foreign_key_warning(
     )
 
 
+def views_to_judge(
+    views: "Iterable[ViewDef]", before: "Mapping[str, TableKey]", after: "Mapping[str, TableKey]"
+) -> "list[ViewDef]":
+    """The MySQL ``views`` with a GROUP BY that read a table whose primary key is not the same
+    in two :func:`primary_key_index` results: their notes may differ."""
+    changed = {name: key for name, key in after.items() if key != before.get(name)}
+    return [
+        view for view in views
+        if changed and re.search(r"\bgroup\s+by\b", view.definition or "", re.I) and view_primary_keys(
+            view.definition, changed, schema=_split_qualified(view.name)[0]
+        )
+    ]
+
+
 def without_foreign_keys(
     result: SchemaConversionResult, inventory: SourceInventory, source_type: SourceType
 ) -> SchemaConversionResult:
@@ -8911,19 +8925,15 @@ class SchemaConverter:
         result: SchemaConversionResult,
         inventory: SourceInventory,
         primary_keys: "Mapping[str, TableKey]",
+        before: "Optional[Mapping[str, TableKey]]" = None,
     ) -> SchemaConversionResult:
         """The :meth:`convert` ``result`` of a MySQL ``inventory`` with the notes each view has
         where the tables have the ``primary_keys`` given (an edited CREATE TABLE's) and not those
-        of the source: ``result`` itself where no view with a GROUP BY reads such a table."""
-        defaults = primary_key_index(inventory.tables, inventory.views)
-        changed = {name: key for name, key in primary_keys.items() if key != defaults.get(name)}
-        judged = [
-            view
-            for view in inventory.views
-            if changed and re.search(r"\bgroup\s+by\b", view.definition or "", re.I) and view_primary_keys(
-                view.definition, changed, schema=_split_qualified(view.name)[0]
-            )
-        ]
+        ``result`` was judged by (``before``; default: the source's): ``result`` itself where no
+        view with a GROUP BY reads such a table."""
+        if before is None:
+            before = primary_key_index(inventory.tables, inventory.views)
+        judged = views_to_judge(inventory.views, before, primary_keys)
         if not judged:
             return result
         zone = (

@@ -120,7 +120,7 @@ from dsql_migrator.core.activity_log import (
 )
 from dsql_migrator.core.target_introspector import TargetTrigger, target_triggers
 from dsql_migrator.ui.ai_assist import ai_is_usable
-from dsql_migrator.ui.conversion_memo import ConversionMemo, render_conversion_wait
+from dsql_migrator.ui.conversion_memo import INLINE_VIEWS, ConversionMemo, render_conversion_wait
 from dsql_migrator.ui.design import (
     CODE_HEADER_CLASSES,
     CODE_HEADER_LABEL_CLASSES,
@@ -1946,12 +1946,20 @@ def build_schema_conversion_screen(
         return result.inventory if result is not None else None
 
     def _conversion(
-        inventory: SourceInventory, preserve_foreign_keys: Optional[bool] = None
+        inventory: SourceInventory,
+        preserve_foreign_keys: Optional[bool] = None,
+        *,
+        noted: bool = False,
     ) -> SchemaConversionResult:
         """The session's conversion of ``inventory``, under the foreign-key toggle unless the
         caller says otherwise. Converted once per inventory and live source engine (an
-        INJECTED converter, for tests, always wins), and shared with the later steps."""
-        return conv_state.conversion_memo.conversion(
+        INJECTED converter, for tests, always wins), and shared with the later steps.
+        ``noted``: for a reader of the views' notes, which follow the stored primary keys.
+        Another one does not wait until the views are judged by keys that have just changed."""
+        memo, edits = conv_state.conversion_memo, conv_state.edited_target_ddls
+        if not noted and memo.views_to_judge(inventory, _source_type(), edits):
+            edits = {}
+        return memo.conversion(
             inventory,
             _source_type(),
             preserve_foreign_keys=(
@@ -1960,7 +1968,7 @@ def build_schema_conversion_screen(
                 else preserve_foreign_keys
             ),
             converter=converter,
-            edits=conv_state.edited_target_ddls,
+            edits=edits,
         )
 
     def _prepare_apply() -> Optional[tuple[SchemaApplier, ApplyMode, bool]]:
@@ -3018,7 +3026,8 @@ def build_schema_conversion_screen(
             target_config = getattr(session, "target_config", None)
             inputs = ConversionReportInputs(
                 evaluation_result=result,
-                conversion=_conversion(result.inventory),  # warm: this render drew the row
+                # Warm: this render drew the row.
+                conversion=_conversion(result.inventory, noted=True),
                 source_type=_source_type(),
                 exported_at=_utc_stamp(),
                 generated_node_ids=scope,
@@ -3344,7 +3353,8 @@ def build_schema_conversion_screen(
                 return
 
             if render_conversion_wait(
-                ui, refresh, conv_state, inventory, _source_type(), converter
+                ui, refresh, conv_state, inventory, _source_type(), converter,
+                conv_state.edited_target_ddls,
             ):
                 return
 
@@ -3426,7 +3436,7 @@ def build_schema_conversion_screen(
                 ).props("outline")
 
             def get_conversion() -> SchemaConversionResult:
-                return _conversion(inventory)
+                return _conversion(inventory, noted=True)
 
             eval_result = eval_state.result
             # A catalog read from a DIFFERENT cluster must not be browsed as if it were
@@ -3721,7 +3731,7 @@ def build_schema_conversion_screen(
                         object_name,
                         deterministic,
                         conv_state.get_edited_target_ddl(object_name),
-                        index_renames=get_conversion().index_renames.get(object_name),
+                        index_renames=_conversion(inventory).index_renames.get(object_name),
                     )
 
                 def _footer_visible(md: str) -> bool:
@@ -5125,6 +5135,20 @@ def _render_browser_and_preview(
                 source_type=source_type, source_zone=source_zone,
             )
 
+        def _on_edited() -> bool:
+            """Whether the edit changed the notes of a view, which follow the primary keys of
+            the tables it reads (or may have: many are checked in a worker): the screen is then
+            drawn again."""
+            if (
+                conv_state.conversion_memo.views_to_judge(
+                    inventory, source_type, conv_state.edited_target_ddls
+                ) <= INLINE_VIEWS
+                and result_provider().views == conversion_result.views
+            ):
+                return False
+            refresh()
+            return True
+
         # An object is an AI candidate when the assessment flagged it
         # MANUAL/UNSUPPORTED, OR the deterministic converter did not
         # produce a target DDL (views/triggers/routines/events/etc.).
@@ -5170,6 +5194,7 @@ def _render_browser_and_preview(
             index_renames=conversion_result.index_renames.get(preview.object_name),
             is_user_edit=functools.partial(_is_user_edit, preview.object_name),
             on_reset=_on_reset if source_table is not None else None,
+            on_edited=_on_edited,
         )
 
     def _matching(group: "list[DdlPreview]") -> "list[DdlPreview]":
@@ -6278,6 +6303,7 @@ def _render_preview(
     index_renames: "Optional[Mapping[str, str]]" = None,
     is_user_edit: "Optional[Callable[[Optional[str]], bool]]" = None,
     on_reset: "Optional[Callable[[], Optional[Awaitable[None]]]]" = None,
+    on_edited: "Optional[Callable[[], bool]]" = None,
 ) -> None:
     """Render one object's source-vs-target DDL diff (Req 10.2, 11.5).
 
@@ -6371,6 +6397,7 @@ def _render_preview(
                 index_renames=index_renames,
                 is_user_edit=is_user_edit,
                 on_reset=on_reset,
+                on_edited=on_edited,
             )
 
     if preview.warnings:
@@ -7066,6 +7093,7 @@ def _render_editable_target(
     index_renames: "Optional[Mapping[str, str]]" = None,
     is_user_edit: "Optional[Callable[[Optional[str]], bool]]" = None,
     on_reset: "Optional[Callable[[], Optional[Awaitable[None]]]]" = None,
+    on_edited: "Optional[Callable[[], bool]]" = None,
 ) -> None:
     """Render the source/target DDL diff with an inline Edit toggle.
 
@@ -7084,6 +7112,7 @@ def _render_editable_target(
     inline -- or through ``on_reset``, for a table: its key choice, and the tables that
     reference the key, can change with it. ``is_user_edit`` tells the user's own edit from
     a script the primary-key picker stored (default: every stored script is one).
+    ``on_edited``, called when the editor closes, returns whether it drew the screen again.
     """
     editor_box = ui.column().classes("w-full gap-2")  # type: ignore[attr-defined]
 
@@ -7116,8 +7145,10 @@ def _render_editable_target(
         # The apply handler may have already rebuilt this editor via a full
         # refresh (which deletes this slot), so re-render best-effort: a
         # torn-down editor_box must not raise "parent slot deleted".
+        if getattr(editor_box, "is_deleted", False) is True:
+            return
         try:
-            render(editing=False)
+            close_editor()
         except Exception:  # noqa: BLE001 - editor already rebuilt by the refresh
             logger.debug("Inline editor re-render skipped: slot already rebuilt")
 
@@ -7127,6 +7158,10 @@ def _render_editable_target(
         conv_state.clear_edited_target_ddl(preview.object_name)
         render(editing=False)
         return None
+
+    def close_editor() -> None:
+        if on_edited is None or not on_edited():
+            render(editing=False)
 
     drawn = False
 
@@ -7240,7 +7275,7 @@ def _render_editable_target(
                 _render_fk_section(ui, fk_ddl)
                 with ui.row().classes("items-center gap-2 w-full no-wrap"):  # type: ignore[attr-defined]
                     ui.button(  # type: ignore[attr-defined]
-                        "Done", on_click=lambda: render(editing=False)
+                        "Done", on_click=close_editor
                     ).props("outline dense no-caps color=primary icon=check")
                     ui.button(  # type: ignore[attr-defined]
                         "Reset to generated", on_click=reset_click

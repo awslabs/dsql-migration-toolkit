@@ -756,6 +756,114 @@ def test_a_large_schema_shows_the_notice_again_only_when_it_is_converted_again(
     assert pending()
 
 
+def _grouped_views(count: int) -> SourceInventory:
+    """``count`` views with a GROUP BY on the key of app.users, and one on that of app.orders."""
+    body = "select `app`.`{0}`.`id` AS `id`,`app`.`{0}`.`{1}` AS `n` from `app`.`{0}` group by `app`.`{0}`.`id`"
+    return _small().model_copy(update={"views": [
+        *(ViewDef(name=f"app.v{i:02d}", definition=body.format("users", "active")) for i in range(count)),
+        ViewDef(name="app.w", definition=body.format("orders", "placed_at")),
+    ]})
+
+
+def _wider_key(table: str) -> str:
+    return f'CREATE TABLE "app"."{table}" ("active" boolean, "id" bigint, PRIMARY KEY ("active", "id"))'
+
+
+@pytest.fixture
+def judged(monkeypatch):
+    """``(the view, on the main thread)`` of each view converted again for a changed key."""
+    seen: list = []
+    real = SchemaConverter.with_primary_keys
+
+    def with_primary_keys(self, *args):
+        convert = self.convert_view
+        self.convert_view = lambda view, **kwargs: seen.append(
+            (view.name, threading.current_thread() is threading.main_thread())
+        ) or convert(view, **kwargs)
+        return real(self, *args)
+
+    monkeypatch.setattr(SchemaConverter, "with_primary_keys", with_primary_keys)
+    return seen
+
+
+def _noted(s: _Session) -> "list[str]":
+    result = s.conv.conversion_memo.conversion(s.inventory, MYSQL, edits=s.conv.edited_target_ddls)
+    return [view.view for view in result.views if view.warnings]
+
+
+def test_many_views_of_a_table_with_a_changed_key_are_judged_in_a_worker(
+    monkeypatch, conversions, judged
+) -> None:
+    s = _Session(monkeypatch, _grouped_views(21))
+    s.conv.conversion_memo.conversion(s.inventory, MYSQL)
+    s.conv.generated_node_ids = ["view:app.v00"]
+    assert WAITING not in s.render("schema")
+    s.conv.set_edited_target_ddl("app.users", _wider_key("users"))
+    texts = s.render("schema")
+    assert WAITING in texts and "checking 21 views with a GROUP BY" in " ".join(texts)
+    assert conversion_pending(s.conv, s.inventory, MYSQL, edits=s.conv.edited_target_ddls)
+    assert judged == []  # nothing ran in the render
+    # The later steps read no view's note.
+    assert WAITING not in s.render("data") and WAITING not in s.render("cutover")
+    s.render("schema")
+    _run_timers(s.ui)
+    assert judged == [(f"app.v{i:02d}", False) for i in range(21)]
+    s.conv.preserve_foreign_keys = False
+    assert WAITING not in s.render("schema")
+    # An edit of another table waits for none of them, and judges its own view only.
+    s.conv.set_edited_target_ddl("app.orders", _wider_key("orders").replace('"active"', '"placed_at"'))
+    assert WAITING not in s.render("schema")
+    assert judged[21:] == [("app.w", True)]
+    assert _noted(s) == [view.name for view in s.inventory.views]
+    assert len(conversions) == 1
+
+
+def test_a_restored_key_change_is_judged_in_the_worker_of_the_first_conversion(monkeypatch, judged) -> None:
+    s = _Session(monkeypatch, _grouped_views(60))
+    s.conv.set_edited_target_ddl("app.users", _wider_key("users"))
+    assert WAITING in s.render("schema")
+    _run_timers(s.ui)
+    assert len(judged) == 60 and not any(main for _view, main in judged)
+    assert WAITING not in s.render("schema") and len(judged) == 60
+
+
+def test_an_apply_does_not_wait_for_the_notes_of_a_key_just_typed(monkeypatch, judged) -> None:
+    s = _Session(monkeypatch, _grouped_views(21))
+    s.conv.conversion_memo.conversion(s.inventory, MYSQL)
+    content, _runner = s.screen("schema")
+    cells = dict(zip(content.__code__.co_freevars, content.__closure__ or ()))
+    s.conv.set_edited_target_ddl("app.users", _wider_key("users"))
+    conversion = cells["_conversion"].cell_contents
+    assert [t.table for t in conversion(s.inventory).tables] == ["app.users", "app.orders"]
+    assert judged == []
+    assert conversion(s.inventory, noted=True).views[0].warnings and judged
+
+
+def test_views_that_cannot_be_judged_again_keep_their_notes(monkeypatch) -> None:
+    def fails(*_args, **_kwargs):
+        raise ValueError("no")
+
+    s = _Session(monkeypatch, _grouped_views(21))
+    s.conv.conversion_memo.conversion(s.inventory, MYSQL)
+    monkeypatch.setattr(SchemaConverter, "with_primary_keys", fails)
+    s.conv.set_edited_target_ddl("app.users", _wider_key("users"))
+    assert WAITING in s.render("schema")
+    _run_timers(s.ui)
+    assert WAITING not in s.render("schema") and _noted(s) == []
+
+
+def test_a_failed_conversion_is_not_waited_for_again_with_a_changed_key(monkeypatch) -> None:
+    def fails(*_args, **_kwargs):
+        raise ValueError("this schema cannot be converted")
+
+    s = _Session(monkeypatch, _grouped_views(60))
+    s.conv.set_edited_target_ddl("app.users", _wider_key("users"))
+    monkeypatch.setattr(SchemaConverter, "convert", fails)
+    assert WAITING in s.render("schema")
+    _run_timers(s.ui)
+    assert not conversion_pending(s.conv, s.inventory, MYSQL, edits=s.conv.edited_target_ddls)
+
+
 def test_a_small_schema_waits_behind_the_notice_while_another_conversion_runs() -> None:
     conv, small = SimpleNamespace(conversion_memo=ConversionMemo()), _small()
     assert not conversion_pending(conv, small, MYSQL)
