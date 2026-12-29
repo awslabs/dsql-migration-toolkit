@@ -214,7 +214,7 @@ ALTER TABLE &quot;shop&quot;.&quot;lines&quot; ADD CONSTRAINT &quot;fk_parent&qu
 <tr><td><b>id</b><td>binary(16)<td class="info">BYTEA<td>NOT NULL → NOT NULL<td><span class="muted">none</span> → <span class="muted">none</span><td><td><td><td>
 </table>
 <h3>Conversion warnings</h3>
-<ul><li><span class="c bad">Unsupported</span> Aurora DSQL cannot use a bytea column in a key (&quot;datatype bytea is not supported in a key&quot;): the primary key includes id (BINARY/VARBINARY/BLOB or spatial, which convert to bytea), so the generated CREATE TABLE will be REJECTED as-is and neither the table nor its data migrates — change the key column to a keyable type (store it as text, a uuid, or a hash) before applying.</ul>
+<ul><li><span class="c bad">Unsupported</span> Aurora DSQL cannot use a bytea column in a key (&quot;datatype bytea is not supported in a key&quot;): the primary key includes id (BINARY/VARBINARY/BLOB or spatial, which convert to bytea), so the generated CREATE TABLE will be REJECTED as-is and neither the table nor its data migrates — change id to uuid in the target DDL before applying, and the columns that reference it too. Full Load and CDC write the 16 bytes as the uuid that holds them in that order; one that the application wrote with UUID_TO_BIN(x, 1) shows the parts of its time swapped.</ul>
 <details><summary>DDL</summary><pre>CREATE SCHEMA IF NOT EXISTS &quot;shop&quot;;
 
 CREATE TABLE &quot;shop&quot;.&quot;tokens&quot; (

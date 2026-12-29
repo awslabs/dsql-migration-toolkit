@@ -112,9 +112,9 @@ _SOURCE_TRUNCATE = re.compile(r"Cannot apply a source TRUNCATE", re.IGNORECASE)
 # The same shape for the sink's value-fit guard (ValueFit, plugin v51+): it refuses, before
 # sending anything to DSQL, a number its Aurora DSQL column would ACCEPT and silently change (a
 # number other than 0/1 for a boolean, more decimal places than numeric(p,s) keeps, a fraction
-# for an integer column). No server error, so no SQLSTATE. Mapped by classify_schema_drift (to
-# SchemaDriftKind.VALUE_DOES_NOT_FIT) because those values used to land changed with no signal
-# at all. Anchored on the sink's exact leading phrase (ValueFit.REASON_PREFIX) and only
+# for an integer column), and bytes for a uuid that are not 16. No server error, so no
+# SQLSTATE. Mapped by classify_schema_drift (to SchemaDriftKind.VALUE_DOES_NOT_FIT) because
+# those values used to land changed with no signal at all. Anchored on the sink's exact leading phrase (ValueFit.REASON_PREFIX) and only
 # consulted when no SQLSTATE was reported, so it can never reclassify a real server rejection.
 # Aurora DSQL's own 22001 / 22003 (a value its column REJECTS: too long, out of range) share
 # the kind -- the same cause and recreate remedy -- but keep their real SQLSTATE as the code;

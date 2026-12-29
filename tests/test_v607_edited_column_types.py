@@ -109,7 +109,7 @@ def test_a_column_the_edit_keeps_has_its_mysql_type() -> None:
         ("status", "interval", "time interval enum"),
         # No MySQL column type holds these: read as text only.
         ("ref", "uuid", "other"),
-        ("uid", "uuid", "other binary"),
+        ("uid", "uuid", "other uuid binary"),
         ("note", "jsonb", "other"),
         ("doc", "jsonb", "other"),  # json_extract_path() takes a json only
         ("coupon", "inet", "other"),
@@ -195,9 +195,6 @@ def test_a_statement_is_written_for_the_type_aurora_dsql_has(
 @pytest.mark.parametrize(
     ("changed", "sql", "code"),
     [
-        # No bytea is compared with, or stored in, a uuid.
-        ({"uid": "uuid"}, "SELECT id FROM orders WHERE uid = 0x00112233445566778899AABBCCDDEEFF", "BIT_STRING"),
-        ({"uid": "uuid"}, "INSERT INTO orders (id, uid) VALUES (1, 0x00112233445566778899AABBCCDDEEFF)", "BIT_STRING"),
         # A number changed to text is compared with one as any text is.
         ({"qty": "text"}, "SELECT id FROM orders WHERE qty = 5", "MYSQL_SEMANTICS"),
     ],
@@ -348,3 +345,57 @@ def test_a_json_column_that_is_compared_is_flagged(sql):
 ])
 def test_a_json_column_that_is_not_compared_is_not_flagged(sql):
     assert not any("no comparison of json values" in w.message for w in _result(sql).warnings)
+
+
+_UUID = "'00112233-4455-6677-8899-aabbccddeeff'"
+_HEX = "0x00112233445566778899AABBCCDDEEFF"
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("SELECT BIN_TO_UUID(uid) FROM orders", "SELECT CAST(uid AS TEXT) FROM orders"),
+        ("SELECT BIN_TO_UUID(uid, 0) FROM orders", "SELECT CAST(uid AS TEXT) FROM orders"),
+        # MySQL compares the UUID without case, and Aurora DSQL's text of one is lower case.
+        ("SELECT id FROM orders WHERE BIN_TO_UUID(uid) = '00112233-4455-6677-8899-AABBCCDDEEFF'",
+         f"SELECT id FROM orders WHERE CAST(uid AS TEXT) = {_UUID}"),
+        (f"SELECT id FROM orders WHERE uid = UUID_TO_BIN({_UUID})",
+         f"SELECT id FROM orders WHERE uid = CAST({_UUID} AS UUID)"),
+        ("SELECT id FROM orders WHERE uid IN (UUID_TO_BIN(?), UUID_TO_BIN(ref))",
+         "SELECT id FROM orders WHERE uid IN (CAST(? AS UUID), CAST(ref AS UUID))"),
+        ("INSERT INTO orders (id, uid) VALUES (1, UUID_TO_BIN(UUID()))",
+         "INSERT INTO orders (id, uid) VALUES (1, GEN_RANDOM_UUID())"),
+        (f"SELECT id FROM orders WHERE uid = {_HEX}", f"SELECT id FROM orders WHERE uid = CAST({_UUID} AS UUID)"),
+        (f"SELECT CASE uid WHEN {_HEX} THEN 1 ELSE 0 END FROM orders",
+         f"SELECT CASE uid WHEN CAST({_UUID} AS UUID) THEN 1 ELSE 0 END FROM orders"),
+        (f"INSERT INTO orders (id, uid) VALUES (1, {_HEX})",
+         f"INSERT INTO orders (id, uid) VALUES (1, CAST({_UUID} AS UUID))"),
+        (f"UPDATE orders SET uid = _binary {_HEX} WHERE id = 1",
+         f"UPDATE orders SET uid = CAST({_UUID} AS UUID) WHERE id = 1"),
+    ],
+)
+def test_the_bytes_of_a_column_changed_to_uuid_are_written_as_the_uuid(sql: str, expected: str) -> None:
+    assert _convert(sql, uid="uuid") == (expected, [])
+
+
+@pytest.mark.parametrize(
+    ("sql", "named", "swapped"),
+    [
+        ("SELECT HEX(uid) FROM orders", "HEX(uid)", False),
+        ("SELECT id FROM orders WHERE uid = UNHEX(?)", "UNHEX(?)", False),
+        ("SELECT id FROM orders WHERE uid = 0x0011", "x'0011'", False),
+        ("SELECT BIN_TO_UUID(uid, 1) FROM orders", "BIN_TO_UUID(uid, 1)", True),
+        ("INSERT INTO orders (id, uid) VALUES (1, UUID_TO_BIN(?, TRUE))", "UUID_TO_BIN(?, TRUE)", True),
+    ],
+)
+def test_other_forms_of_its_bytes_are_manual_and_name_the_text_of_a_uuid(sql: str, named: str, swapped: bool) -> None:
+    (note,) = [n for n in _notes(sql, uid="uuid") if "36 characters with hyphens" in n]
+    assert note.startswith(f"{named}: Schema Conversion changed this column of bytes to uuid")
+    assert ("swaps the parts of the UUID's time" in note) is swapped
+
+
+def test_a_column_of_bytes_that_stays_one_is_written_as_before() -> None:
+    assert _convert(f"SELECT id FROM orders WHERE uid = {_HEX}") == (
+        "SELECT id FROM orders WHERE uid = CAST('\\x00112233445566778899AABBCCDDEEFF' AS BYTEA)", [])
+    for sql in ("SELECT BIN_TO_UUID(uid) FROM orders", "SELECT HEX(uid) FROM orders"):
+        assert _convert(sql)[1] == ["UNTRANSLATED_CALL"]

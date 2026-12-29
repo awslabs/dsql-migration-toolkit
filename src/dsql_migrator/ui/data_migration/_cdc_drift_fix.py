@@ -174,7 +174,8 @@ _DRIFT_LABELS: dict[str, tuple[str, str]] = {
         "MySQL TINYINT(1) can hold up to 127 with no source change at all), and a fraction, or "
         "more decimal places than an integer or numeric column keeps, would be rounded "
         "(usually after the source type was widened, or a narrower type was chosen in Schema "
-        "Conversion). Values that fit keep flowing",
+        "Conversion); a uuid column holds a BINARY or VARBINARY value of 16 bytes only. Values "
+        "that fit keep flowing",
     ),
     # 42P10: every insert and update for the table is lost (deletes, keyed by WHERE, still
     # apply), so the banner is `error` -- but NOT target-side: the table exists, and the
@@ -488,14 +489,37 @@ def _value_fit_runbook(
     )
 
 
-def _edited_type_runbook(shown: str, migration_state, *, is_pg: bool, cdc_only: bool) -> str:
+def _bytes_as_uuid_known(migration_state, tables) -> bool:
+    """Does one of ``tables`` have a MySQL binary column that is a uuid on Aurora DSQL, as far
+    as the Step 1 inventory, the applied DDL and the target catalog read tell? Never raises."""
+    from dsql_migrator.core.cdc import BINARY_AS_UUID
+    from dsql_migrator.ui.cdc_catalog_drift_gate import _raw_baseline
+    from dsql_migrator.ui.data_migration._cdc_ui import _edited_type_columns_known
+
+    try:
+        inventory = getattr(_raw_baseline(migration_state), "inventory", None)
+        return any(
+            kind == BINARY_AS_UUID
+            for _table, _column, _type, kind in _edited_type_columns_known(
+                migration_state, inventory, sorted(tables), uncaptured=None, either=True
+            )
+        )
+    except Exception:  # noqa: BLE001 - advice only: the runbook then says less
+        return False
+
+
+def _edited_type_runbook(
+    shown: str, migration_state, *, tables, is_pg: bool, cdc_only: bool
+) -> str:
     """What to do when a refused column's type was chosen in Schema Conversion and the source
-    did not change: give it its converted type, or, on a sink plugin that cannot write by the
-    column's type (core.cdc ``plugin_writes_by_column_type``; an unknown one too), redeploy.
-    Pure apart from the state read."""
+    did not change: give it its converted type, or, on a sink plugin that cannot write every
+    such type (core.cdc ``edited_types_refused``; an unknown one too), redeploy. Pure apart
+    from the state read."""
     from dsql_migrator.core.cdc import (
         COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION,
+        FULL_LOAD_FORM_MIN_PLUGIN_VERSION,
         plugin_writes_by_column_type,
+        plugin_writes_full_load_forms,
     )
 
     text = (
@@ -503,15 +527,24 @@ def _edited_type_runbook(shown: str, migration_state, *, is_pg: bool, cdc_only: 
         "Schema Conversion, set it back there to the type the conversion gave it (varchar or "
         "text for a text column) before you recreate the table."
     )
-    if plugin_writes_by_column_type(
-        getattr(migration_state, "cdc_deployed_plugin_version", None)
+    deployed = getattr(migration_state, "cdc_deployed_plugin_version", None)
+    if not plugin_writes_by_column_type(deployed):
+        cannot = (
+            f"{COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION} cannot write text into a uuid, JSON, date "
+            "or number column, nor delete by a key changed to text"
+        )
+    elif not plugin_writes_full_load_forms(deployed) and _bytes_as_uuid_known(
+        migration_state, tables
     ):
+        cannot = (
+            f"{FULL_LOAD_FORM_MIN_PLUGIN_VERSION} cannot write a BINARY or VARBINARY value into "
+            "a uuid column"
+        )
+    else:
         return text
     return (
-        f"{text} Or keep your type: a sink plugin older than "
-        f"{COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION} cannot write text into a uuid, JSON, date or "
-        "number column, nor delete by a key changed to text, so Delete CDC infrastructure and "
-        "deploy it again with this version of the tool."
+        f"{text} Or keep your type: a sink plugin older than {cannot}, so Delete CDC "
+        "infrastructure and deploy it again with this version of the tool."
         + _fix_engine_sentence(is_pg=is_pg, cdc_only=cdc_only)
     )
 
@@ -800,7 +833,8 @@ def _ddl_runbook(drift, migration_type, *, is_pg: bool, migration_state=None) ->
     if "type-change" in by_kind:
         parts.append(
             _edited_type_runbook(
-                names("type-change"), migration_state, is_pg=is_pg, cdc_only=cdc_only
+                names("type-change"), migration_state, tables=by_kind["type-change"],
+                is_pg=is_pg, cdc_only=cdc_only,
             )
         )
     if "source-truncate" in by_kind:

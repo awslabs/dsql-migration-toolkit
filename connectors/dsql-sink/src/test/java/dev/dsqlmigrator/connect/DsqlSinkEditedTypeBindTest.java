@@ -559,6 +559,88 @@ class DsqlSinkEditedTypeBindTest {
     assertTrue(!cause.getMessage().contains("secret"), cause::getMessage);
   }
 
+  // --- A MySQL BINARY(16) held as a uuid -----------------------------------------------------------
+
+  private static SinkRecord bytesKey(String connector, String op, String hex, String value) {
+    return change(
+        connector, op, Schema.BYTES_SCHEMA, HexFormat.of().parseHex(hex),
+        Schema.OPTIONAL_STRING_SCHEMA, value);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "00112233445566778899aabbccddeeff,00112233-4455-6677-8899-aabbccddeeff",
+    "00000000000000000000000000000000,00000000-0000-0000-0000-000000000000",
+    "ffffffffffffffffffffffffffffffff,ffffffff-ffff-ffff-ffff-ffffffffffff",
+    "20616161616161616161616161616100,20616161-6161-6161-6161-616161616100",
+    "00000000000000000000000000000020,00000000-0000-0000-0000-000000000020",
+  })
+  void sixteenBytesForAUuidColumnAreThatUuid(String hex, String uuid) throws Exception {
+    items("bigint", "uuid");
+    byte[] bytes = HexFormat.of().parseHex(hex);
+    task()
+        .put(
+            List.of(
+                change(
+                    "mysql", "c", Schema.INT64_SCHEMA, 1L, Schema.OPTIONAL_BYTES_SCHEMA, bytes)));
+    assertEquals(Bind.plain(UUID.fromString(uuid)), onlyCommittedBinds().get(1));
+    items("uuid", "text");
+    for (String op : List.of("c", "u", "d")) { // a delete's key is that of the row it left
+      dsql.committed.clear();
+      task().put(List.of(bytesKey("mysql", op, hex, "x")));
+      assertEquals(Bind.plain(UUID.fromString(uuid)), onlyCommittedBinds().get(0), op);
+    }
+  }
+
+  @Test
+  void aNullForAUuidColumnStaysNull() throws Exception {
+    items("bigint", "uuid");
+    task()
+        .put(
+            List.of(
+                change(
+                    "mysql", "c", Schema.INT64_SCHEMA, 1L, Schema.OPTIONAL_BYTES_SCHEMA, null)));
+    assertNull(onlyCommittedBinds().get(1).value());
+  }
+
+  @Test
+  void twoChangesOfOneSuchKeyAreOneRowOfABatch() throws Exception {
+    items("uuid", "text");
+    String hex = "00112233445566778899aabbccddeeff";
+    task().put(List.of(bytesKey("mysql", "c", hex, "old"), bytesKey("mysql", "u", hex, "new")));
+    assertEquals(Bind.plain("new"), onlyCommittedBinds().get(1));
+  }
+
+  @Test
+  void bytesOfAnotherLengthAreDeadLetteredByNameAndTheOthersAreWritten() throws Exception {
+    items("uuid", "text");
+    String good = "00112233445566778899aabbccddeeff";
+    task().put(List.of(bytesKey("mysql", "c", "736563726574", "x"), bytesKey("mysql", "c", good, "y")));
+    assertEquals(1, dlq.causes.size());
+    String reason = dlq.causes.get(0).getMessage();
+    assertTrue(
+        reason.startsWith(
+            ValueFit.REASON_PREFIX + "id' of type uuid: a uuid holds exactly 16 bytes"),
+        reason);
+    assertTrue(!reason.contains("736563") && !reason.contains("secret"), reason);
+    assertEquals(1, dsql.committed.size(), dsql.committed::toString);
+    // Its row never reached the target: the delete is reported the same way, not sent as bytea.
+    dlq.causes.clear();
+    dsql.committed.clear();
+    task().put(List.of(bytesKey("mysql", "d", "736563726574", "x")));
+    assertTrue(dsql.committed.isEmpty(), dsql.committed::toString);
+    SQLException cause = (SQLException) dlq.causes.get(0);
+    assertEquals("22P02", cause.getSQLState());
+    assertTrue(cause.getMessage().startsWith("Column id: a uuid holds"), cause::getMessage);
+  }
+
+  @Test
+  void bytesForAByteaColumnStayBytes() throws Exception {
+    items("bytea", "text");
+    task().put(List.of(bytesKey("mysql", "c", "00112233445566778899aabbccddeeff", "x")));
+    assertBytes("00112233445566778899aabbccddeeff", onlyCommittedBinds().get(0));
+  }
+
   // --- Numbers -------------------------------------------------------------------------------------
 
   private static SinkRecord insert(String connector, Schema schema, Object value) {

@@ -2597,6 +2597,11 @@ _TRANSLATED_EXPRESSION_DEFAULTS: dict[str, str] = {
     "UTC_DATE()": "((now() AT TIME ZONE 'UTC')::date)",
 }
 
+# The bytes of a new UUID, as a BINARY(16) column's DEFAULT writes them.
+_NEW_UUID_BYTES_RE = re.compile(
+    r"uuid_to_bin\s*\(\s*uuid\s*\(\s*\)\s*(?:,\s*(?:0|1|true|false)\s*)?\)", re.IGNORECASE
+)
+
 # The clock defaults carried above, by what they read (G149): the date and time (NOW() and
 # its synonyms), the date (CURDATE()) or the time of day (CURTIME()) of the SESSION's zone.
 # Only defaults those maps carry, so the zone never decides whether one is dropped.
@@ -3216,10 +3221,13 @@ def _column_default_sql(
                 target_type,
                 enum_values,
             )
+        advice = "use a DSQL expression default if the semantics match."
+        if is_uuid_sized(column) and _NEW_UUID_BYTES_RE.fullmatch(expression):
+            advice = "change the column to uuid and give it DEFAULT gen_random_uuid()."
         return None, (
             f"MySQL expression default {raw} has no Aurora DSQL equivalent, so the column "
             "is created without a default. Set the value explicitly in the application, or "
-            "use a DSQL expression default if the semantics match."
+            f"{advice}"
         )
 
     # --- literal defaults ----------------------------------------------------------
@@ -7350,6 +7358,24 @@ def bytea_key_parts(
     )
 
 
+_UUID_SIZED_RE = re.compile(r"\s*(?:var)?binary\s*\(\s*16\s*\)\s*", re.IGNORECASE)
+
+
+def is_uuid_sized(column: ColumnDef) -> bool:
+    """Whether ``column`` is a MySQL ``BINARY(16)`` or ``VARBINARY(16)``, whose 16 bytes a
+    uuid holds: a type Aurora DSQL takes in a key."""
+    return _UUID_SIZED_RE.fullmatch(column.mysql_type) is not None
+
+
+def uuid_sized_key_columns(table: TableDef) -> "tuple[list[str], list[str]]":
+    """``(primary key columns, index columns)`` of the table's bytea key that are
+    :func:`is_uuid_sized`."""
+    sized = {column.name for column in table.columns if is_uuid_sized(column)}
+    primary, indexes, _unique = bytea_key_parts(table)
+    indexed = (c for index in table.indexes if index.name in indexes for c in index.columns)
+    return [c for c in primary if c in sized], list(dict.fromkeys(c for c in indexed if c in sized))
+
+
 def _bytea_key_note(
     table: TableDef, *, is_postgres: bool, key_type_phrase: str
 ) -> Optional[ConversionWarning]:
@@ -7372,6 +7398,7 @@ def _bytea_key_note(
             name: f"{c.mysql_type} ({pg_domain_base_clause(c)})" for name, c in domains.items()
         }
     indexes_by_name = {index.name: index for index in table.indexes}
+    uuid_keys, uuid_indexed = ([], []) if is_postgres else uuid_sized_key_columns(table)
     # The domain columns the note is about, in its own order: the key's, then each index's.
     named = [
         c
@@ -7388,11 +7415,21 @@ def _bytea_key_note(
             if any(name in domains for name in pk_bytea)
             else f"{', '.join(pk_bytea)} {key_type_phrase}"
         )
+        fix = (
+            "change the key column to a keyable type (store it as text, "
+            "a uuid, or a hash) before applying"
+        )
+        if uuid_keys == pk_bytea:
+            fix = (
+                f"change {', '.join(uuid_keys)} to uuid in the target DDL before applying, and "
+                "the columns that reference it too"
+            )
+        elif uuid_keys:
+            fix += f" ({', '.join(uuid_keys)}: a uuid)"
         parts.append(
             f"the primary key includes {listed}, so the "
             "generated CREATE TABLE will be REJECTED as-is and neither the table nor its "
-            "data migrates — change the key column to a keyable type (store it as text, "
-            "a uuid, or a hash) before applying"
+            f"data migrates — {fix}"
         )
     if index_bytea:
 
@@ -7416,6 +7453,11 @@ def _bytea_key_note(
                 "UNIQUE, so that uniqueness is NOT enforced on the target and duplicate "
                 "values are accepted after cut over"
             )
+        if uuid_indexed:
+            index_part += (
+                f"; change {', '.join(uuid_indexed)} to uuid in the target DDL to have an index "
+                "there"
+            )
         parts.append(index_part)
     return ConversionWarning(
         object_name=table.name,
@@ -7433,6 +7475,13 @@ def _bytea_key_note(
                 else ""
             )
             + f"): {'; also, '.join(parts)}."
+            + (
+                " Full Load and CDC write the 16 bytes as the uuid that holds them in that "
+                "order; one that the application wrote with UUID_TO_BIN(x, 1) shows the parts of "
+                "its time swapped."
+                if uuid_keys or uuid_indexed
+                else ""
+            )
         ),
     )
 

@@ -83,6 +83,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -173,7 +174,9 @@ from dsql_migrator.core.validation_sql import (  # noqa: F401
     build_pg_pk_token_sql,
     has_numeric_checksum_column,
     integer_pk_column,
+    is_binary_uuid_key,
     pk_paging_columns,
+    reconcilable_pk_column,
     stale_numeric_render_scales,
     text_read_as,
 )
@@ -196,6 +199,13 @@ SourceEngineFactory = Callable[[SourceConnectionConfig], Engine]
 TargetConnectionFactory = Callable[[TargetConnectionConfig], Any]
 
 
+def _bytes_key_text(value: object) -> str:
+    """A binary key as Aurora DSQL's text of the uuid it is stored as. Of another length, no row
+    has it there: the text of a bytea."""
+    data = bytes(value)  # type: ignore[call-overload]
+    return str(uuid.UUID(bytes=data)) if len(data) == 16 else f"\\x{data.hex()}"
+
+
 def _norm_pk(value: object) -> str:
     """Canonical primary-key string for cross-engine set comparison (int-safe).
 
@@ -208,8 +218,11 @@ def _norm_pk(value: object) -> str:
     A MySQL TIME key (the driver's ``timedelta``) is spelled as the target's text of the
     time of day it was stored as (``01:00:00.5``, ``24:00:00``; see
     :func:`~dsql_migrator.core.validation_sql.build_pg_pk_token_sql`): ``str()`` printed
-    ``1:00:00.500000``, which no target key ever equalled.
+    ``1:00:00.500000``, which no target key ever equalled. A uuid is its text: ``int()``
+    takes one too.
     """
+    if isinstance(value, uuid.UUID):
+        return str(value)
     if isinstance(value, timedelta) and timedelta(0) <= value <= timedelta(days=1):
         seconds, micros = divmod(value // timedelta(microseconds=1), 10**6)
         hours, rest = divmod(seconds, 3600)
@@ -662,14 +675,18 @@ def _source_pk_tokens(
     Bounded by ``LIMIT :sample_size`` -- at most ``sample_size`` rows are read, in
     PK order, via the primary-key index. Both PK and token are stringified for
     cross-engine comparison against the target, a FLOAT or DOUBLE key as Full Load writes it
-    into a numeric or a text type.
+    into a numeric or a text type, and a binary key held as a uuid by that uuid.
     """
     statement = text(build_mysql_pk_token_sql(table, pk_column))
     rows = connection.execute(statement, {"sample_size": sample_size})  # type: ignore[attr-defined]
     column = next((c for c in table.columns if c.name == pk_column), None)
-    written = column and _float_function(column.mysql_type, _type_base(column.target_type))
-    if written:
-        rows = ((written(row[0]), row[1]) for row in rows)
+    spell: Optional[Callable[[Any], object]] = None
+    if is_binary_uuid_key(table, pk_column):
+        spell = _bytes_key_text
+    elif column:
+        spell = _float_function(column.mysql_type, _type_base(column.target_type))
+    if spell:
+        rows = ((spell(row[0]), row[1]) for row in rows)
     return _tokens_by_key(rows)
 
 
@@ -1574,13 +1591,15 @@ _RECONCILE_SAMPLE_CAP = 50
 def _iter_source_pks(
     connection: _SourceConnection, table: TableDef, pk_column: str, page_size: int,
     on_page: Optional[Callable[[], None]] = None,
-) -> "Iterator[int]":
+) -> "Iterator[int | bytes]":
     """Yield every source PK in ascending order via bounded keyset pagination.
 
     Reads one ``page_size``-row page at a time (``WHERE pk > :last ORDER BY pk
     LIMIT N``), advancing the keyset, so the table is never materialized. Only
-    the integer PK column is read (Property 7). Read-only.
+    the PK column is read (Property 7): an integer, or the bytes of a key that is a uuid
+    on the target. Read-only.
     """
+    read: Callable = bytes if is_binary_uuid_key(table, pk_column) else int
     first_sql = text(build_mysql_pk_first_page_sql(table, pk_column))
     next_sql = text(build_mysql_pk_next_page_sql(table, pk_column))
     last: object = None
@@ -1595,7 +1614,7 @@ def _iter_source_pks(
         for row in result:  # type: ignore[attr-defined]
             count += 1
             last = row[0]
-            yield int(row[0])
+            yield read(row[0])
         if count < page_size:
             return
 
@@ -1622,19 +1641,26 @@ def _pk_integer(key_text: str) -> "int | Decimal":
         return int(number) if number.is_finite() and number == int(number) else number
 
 
+def _uuid_bytes(key_text: str) -> bytes:
+    """The bytes of a uuid key read as text."""
+    return bytes.fromhex(key_text.replace("-", ""))
+
+
 def _iter_target_pks(
     connection: Any, table: TableDef, pk_column: str, page_size: int,
     on_page: Optional[Callable[[], None]] = None,
     proof: Optional[_NullProofAccumulator] = None,
-) -> "Iterator[int | Decimal]":
+) -> "Iterator[int | Decimal | bytes]":
     """Yield every target PK in ascending order via bounded keyset pagination.
 
     Mirrors :func:`_iter_source_pks` on the psycopg target: one bounded page per
     round-trip, keyset-advanced, so a billion-row table never lands in RAM. The keys come
     back as text (G141), the cursor as it came, each yielded as :func:`_pk_integer`: a
-    boolean key (a MySQL TINYINT(1) on Aurora DSQL) as 0 / 1. ``proof`` (TARGET ONLY) is
-    completed only when the consumer exhausts the stream.
+    boolean key (a MySQL TINYINT(1) on Aurora DSQL) as 0 / 1, and a uuid of a binary source
+    key as its bytes. ``proof`` (TARGET ONLY) is completed only when the consumer exhausts the
+    stream.
     """
+    read: Callable = _uuid_bytes if is_binary_uuid_key(table, pk_column) else _pk_integer
     columns = proof.columns if proof is not None else ()
     first_sql = build_pg_pk_first_page_sql(table, pk_column, page_size, columns)
     next_sql = build_pg_pk_next_page_sql(table, pk_column, page_size, columns)
@@ -1659,7 +1685,7 @@ def _iter_target_pks(
             proof.add_page(rows)
         for row in rows:
             last = row[0]
-            yield _pk_integer(row[0])
+            yield read(row[0])
         if len(rows) < page_size:
             if proof is not None:
                 proof.complete = True
@@ -1880,12 +1906,13 @@ def reconcile_pk_streams(
     *,
     sample_cap: int = _RECONCILE_SAMPLE_CAP,
     should_cancel: Optional["CancelCheck"] = None,
+    spell: "Callable[[Any], str]" = str,
 ) -> ReconcileResult:
     """Merge two ascending PK streams into a :class:`ReconcileResult` (pure).
 
-    Both inputs MUST yield integer primary keys in ascending order (the keyset
-    streams do). A classic sorted-merge walks both at once with O(1) extra memory
-    beyond the bounded sample lists: a PK on the source but not the target is
+    Both inputs MUST yield primary keys of one type (integers, or bytes) in ascending order
+    (the keyset streams do); ``spell`` is a key's text in the samples. A classic sorted-merge
+    walks both at once with O(1) extra memory beyond the bounded sample lists: a PK on the source but not the target is
     ``missing_on_target`` (a lost / not-yet-replicated row); a PK on the target
     but not the source is ``extra_on_target`` (a delete CDC has not applied). The
     divergence COUNTS are exact and unbounded-safe; only the example PK lists are
@@ -1922,13 +1949,13 @@ def reconcile_pk_streams(
             source_count += 1
             missing += 1
             if len(missing_sample) < sample_cap:
-                missing_sample.append(str(s))
+                missing_sample.append(spell(s))
             s = next(source_pks, sentinel)
         elif s is sentinel or (t is not sentinel and t < s):  # type: ignore[operator]
             target_count += 1
             extra += 1
             if len(extra_sample) < sample_cap:
-                extra_sample.append(str(t))
+                extra_sample.append(spell(t))
             t = next(target_pks, sentinel)
         else:  # s == t: present on both, advance both
             source_count += 1
@@ -2976,14 +3003,14 @@ class Validator:
             ]
 
         # Full PK-set reconciliation (the "no mismatched records" check): stream
-        # every PK from both sides and merge. Only for single-column integer PKs
-        # (well-defined cross-engine order); other tables fall back to
+        # every PK from both sides and merge. Only for a single-column PK of a
+        # well-defined cross-engine order (integer, bytes held as a uuid); others fall back to
         # count/checksum (reconcile stays None). Bounded keyset paging -- never a
         # full materialization (Property 7: PK values only). Its target stream is the
         # table's row count only when the target enforces that same key (G138); a
         # re-keyed target is counted by its own key below.
         reconcile_result: Optional[ReconcileResult] = None
-        pk_column = integer_pk_column(table)
+        pk_column = reconcilable_pk_column(table)
         reuse_reconcile_count = (
             pk_column is not None
             and target_key == (pk_column,)
@@ -3005,6 +3032,7 @@ class Validator:
                         self._reconcile_page_size, on_page=page, proof=acc,
                     ),
                     should_cancel=should_cancel,
+                    spell=_bytes_key_text if is_binary_uuid_key(table, pk_column) else str,
                 ),
                 proof if reuse_reconcile_count else None,
             )

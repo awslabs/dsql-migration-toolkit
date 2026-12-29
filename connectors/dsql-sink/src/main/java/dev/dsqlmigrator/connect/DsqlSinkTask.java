@@ -113,9 +113,10 @@ import software.amazon.awssdk.services.cloudwatch.model.StandardUnit;
  *
  * <p>Two kinds of row are refused BEFORE any write, so they never cost a chunk rollback or a
  * per-row replay: a bytea value over DSQL's per-value byte limit ({@link #oversizedColumn}), and a
- * number its target column would silently change -- a number other than 0/1 for a boolean,
- * more decimal places than a {@code numeric(p,s)} keeps, or a fraction for an integer column
- * ({@link ValueFit}, fed by a per-table catalog read cached on this task).
+ * value its target column would silently change or cannot hold -- a number other than 0/1 for a
+ * boolean, more decimal places than a {@code numeric(p,s)} keeps, a fraction for an integer
+ * column, bytes for a uuid that are not 16 ({@link ValueFit}, fed by a per-table catalog read
+ * cached on this task).
  *
  * <p><b>How a value binds (plugin v61).</b> The same pre-write pass -- for a delete too -- keeps
  * the table's column types with the event ({@link Applicable#types}), so no catalog read ever
@@ -2138,6 +2139,8 @@ public class DsqlSinkTask extends SinkTask {
    * <ul>
    *   <li>Text for a bytea column is the bytes it means ({@link ByteaText}); text that means none
    *       stays text and is refused ({@link ValueFit}).
+   *   <li>16 bytes of a MySQL column for a uuid column are the uuid that holds them in that order;
+   *       bytes of another length stay bytes and are refused ({@link ValueFit}).
    *   <li>A boolean or a BIT(1) for a numeric, real or double precision column is 1 or 0.
    *   <li>For a text, varchar or char column a MySQL TIMESTAMP is its date and time in UTC, with
    *       no offset (else Aurora DSQL stores {@code ...+00}), a MySQL BIT(1) or PostgreSQL bit(1)
@@ -2182,6 +2185,10 @@ public class DsqlSinkTask extends SinkTask {
 
   /** {@link #asFullLoadSends} for the types of a MySQL source. */
   private static Object fromMySql(Object value, ValueFit.TargetType type) {
+    if (type.isUuid() && value instanceof byte[] bytes && bytes.length == ValueFit.UUID_BYTES) {
+      java.nio.ByteBuffer halves = java.nio.ByteBuffer.wrap(bytes);
+      return new java.util.UUID(halves.getLong(), halves.getLong());
+    }
     if (type.kind() != ValueFit.Kind.CHARACTER) {
       return value;
     }
@@ -3027,6 +3034,14 @@ public class DsqlSinkTask extends SinkTask {
                   || event.isDelete()
               ? types.get(ValueRange.storedName(bindColumn(event, i)))
               : null;
+      if (type != null
+          && type.isUuid()
+          && value instanceof byte[] bytes
+          && bytes.length != ValueFit.UUID_BYTES) {
+        throw new SQLException( // a delete's key: an insert or update was refused before
+            "Column " + bindColumn(event, i) + ": " + ValueFit.Rule.NOT_A_UUID.phrase(type),
+            "22P02");
+      }
       if (type != null && value instanceof String text && type.bindsStringUntyped()) {
         if (type.isBytea()) {
           throw new SQLException( // a delete's key: an insert or update was refused before

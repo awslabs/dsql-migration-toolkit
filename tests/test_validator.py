@@ -425,7 +425,9 @@ def _keyset_page(pks: list[int], *, last: object, page: int) -> list[tuple]:
     the validator's page-by-page streaming is exercised end-to-end (multi-page
     when ``page`` is small).
     """
-    start = 0 if last is None else _bisect_after(pks, int(last))
+    if last is not None and isinstance(pks[0], int):
+        last = int(last)
+    start = 0 if last is None else _bisect_after(pks, last)
     return [(pk,) for pk in pks[start : start + page]]
 
 

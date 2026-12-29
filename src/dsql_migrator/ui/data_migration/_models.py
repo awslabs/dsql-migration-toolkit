@@ -3241,6 +3241,9 @@ _SOURCE_TYPED_KEY_TYPES = frozenset({
     "timestamp without time zone", "timestamp with time zone", "uuid", "bytea", "binary",
     "varbinary",
 })
+_SOURCE_BINARY_TYPES = frozenset({
+    "binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob",
+})
 # Aurora DSQL types besides the character ones that take the varchar an older sink sends.
 _VARCHAR_WRITABLE_TYPES = frozenset({"name", "citext"})
 _TYPE_MODIFIERS = re.compile(r"\([^)]*\)|\b(?:unsigned|zerofill)\b", re.IGNORECASE)
@@ -3263,17 +3266,17 @@ def cdc_edited_type_columns(
     live_column_types: "Optional[Mapping[str, Mapping[str, str]]]" = None,
     uncaptured: "Optional[Mapping[str, Iterable[str]]]" = None,
     either: bool = False,
-) -> "list[tuple[str, str, str, bool]]":
-    """``(table, column, target type, key as text)`` for each column of the tables of
-    ``table_names`` (once, in order) whose changes a sink plugin older than core.cdc
-    ``COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION`` dead-letters (core.cdc ``edited_type_warning``).
-    Pure.
+) -> "list[tuple[str, str, str, object]]":
+    """``(table, column, target type, kind)`` for each column of the tables of ``table_names``
+    (once, in order) whose changes an older sink plugin dead-letters, as core.cdc
+    ``edited_type_warning`` takes them. Pure.
 
     - A source text column (:data:`_SOURCE_TEXT_TYPES`) whose Aurora DSQL type is not a
       character type: uuid, jsonb, date, numeric, ... (``False``). A network address is left to
       its own check (:func:`cdc_network_type_tables`).
     - A primary-key column of a number, date, time, boolean, uuid or binary type that is a
       character type on Aurora DSQL (``True``).
+    - A MySQL binary column that is a uuid there (``BINARY_AS_UUID``).
 
     Schema Conversion gives neither by itself, so each is a type someone chose. A column is
     judged by the target catalog (``live_column_types``) and the applied DDL (``applied``), each
@@ -3281,11 +3284,13 @@ def cdc_edited_type_columns(
     reload that re-created the table; ``either`` (before a load, which may append or re-create)
     takes the first that says so, the catalog's type first. ``uncaptured`` columns are never
     sent, so not counted."""
+    from dsql_migrator.core.cdc import BINARY_AS_UUID
+
     live = live_column_types or {}
     conversions = applied or {}
     left_out = uncaptured or {}
     tables = {t.name: t for t in getattr(inventory, "tables", None) or ()}
-    found: "list[tuple[str, str, str, bool]]" = []
+    found: "list[tuple[str, str, str, object]]" = []
     for name in dict.fromkeys(table_names):
         table = tables.get(name)
         known = [k for k in (live.get(name), _applied_column_types(conversions, name)) if k]
@@ -3297,10 +3302,15 @@ def cdc_edited_type_columns(
             if column.name in skipped:
                 continue
             source = _source_base_type(column.base_type or column.mysql_type)
+            types = [str(k[column.name]) for k in known if column.name in k]
+            if source in _SOURCE_BINARY_TYPES:
+                hits = [t for t in types if t.lower() == "uuid"]
+                if hits and (either or len(hits) == len(types)):
+                    found.append((name, column.name, hits[0], BINARY_AS_UUID))
+                    continue
             as_text = source in _SOURCE_TEXT_TYPES or column.type_kind == "enum"
             if not as_text and not (column.name in keys and source in _SOURCE_TYPED_KEY_TYPES):
                 continue
-            types = [str(k[column.name]) for k in known if column.name in k]
             hits = [
                 t for t in types
                 if _is_character_type(t) is not as_text and not (

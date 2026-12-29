@@ -1806,7 +1806,8 @@ class ByteaKeyRule(Rule):
     not created -- a UNIQUE one then stops enforcing uniqueness. Evaluation used to read
     these tables AUTO ("No DSQL compatibility issues") with a 100 'Ready' score while the
     very next step graded the same table UNSUPPORTED; the common MySQL key of a
-    ``UUID_TO_BIN()`` value in ``BINARY(16)`` is exactly this case.
+    ``UUID_TO_BIN()`` value in ``BINARY(16)`` is exactly this case, and the one with a fix
+    in Schema Conversion: a uuid holds the same 16 bytes.
 
     The detection and the risk text are the converter's own (``bytea_key_parts`` and
     ``_bytea_key_warning`` / ``_pg_bytea_key_warning``), the :class:`PartitionedTableRule`
@@ -1824,6 +1825,7 @@ class ByteaKeyRule(Rule):
             _bytea_key_warning,
             _pg_bytea_key_warning,
             bytea_key_parts,
+            uuid_sized_key_columns,
         )
 
         note_for = _pg_bytea_key_warning if self._is_postgres else _bytea_key_warning
@@ -1835,7 +1837,18 @@ class ByteaKeyRule(Rule):
             pk_bytea, _indexes, unique_bytea = bytea_key_parts(
                 table, is_postgres=self._is_postgres
             )
-            if pk_bytea:
+            uuid_keys, uuid_indexed = (
+                ([], []) if self._is_postgres else uuid_sized_key_columns(table)
+            )
+            if pk_bytea and pk_bytea == uuid_keys:
+                recommendation = (
+                    f"In Schema Conversion, change {', '.join(uuid_keys)} to uuid in the target "
+                    "DDL, and every column that references it (a foreign key needs one type on "
+                    "both sides). The source does not change. The application then reads and "
+                    "writes the text of the uuid instead of 16 bytes."
+                )
+                effort = EffortLevel.MEDIUM
+            elif pk_bytea:
                 recommendation = (
                     "Plan a re-key before migrating: no conversion option changes a bytea "
                     "key, so this table cannot be created on Aurora DSQL as it is. Give it "
@@ -1856,6 +1869,12 @@ class ByteaKeyRule(Rule):
                         " A UNIQUE one must be enforced another way (in the application, "
                         "or by a UNIQUE index on such a derived value), or the target "
                         "accepts duplicates."
+                    )
+                if uuid_indexed:
+                    recommendation += (
+                        f" {', '.join(uuid_indexed)} can have an index as a uuid: change the "
+                        "type in Schema Conversion (with that of the key it references, if it "
+                        "does), then add the index to the target DDL."
                     )
                 effort = EffortLevel.MEDIUM if unique_bytea else EffortLevel.SIMPLE
             findings.append(

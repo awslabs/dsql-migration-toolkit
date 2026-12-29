@@ -343,6 +343,17 @@ class ValueFitTest {
   }
 
   @Test
+  void onlyBytesThatAreNotSixteenAreRefusedForAUuid() {
+    ValueFit.TargetType uuid = ValueFit.TargetType.fromCatalog("uuid", null, null);
+    ValueFit.TargetType bytea = ValueFit.TargetType.fromCatalog("bytea", null, null);
+    for (int length : new int[] {0, 1, 15, 17, 32}) {
+      assertEquals(ValueFit.Rule.NOT_A_UUID, rule(new byte[length], uuid), "length " + length);
+      assertNull(rule(new byte[length], bytea), "length " + length);
+    }
+    assertNull(rule(new byte[16], uuid));
+  }
+
+  @Test
   void everyUnguardedTypeIsKeptToBindAStringAndIsNeverRefused() throws Exception {
     // FAILS WITHOUT THE FIX (plugin v60): only the network-address types were kept, so a string
     // for a column made uuid, jsonb or date bound as varchar (42804).
@@ -461,6 +472,7 @@ class ValueFitTest {
                   case DURATION -> "duration";
                   // Not in the contract: Full Load leaves such text to Aurora DSQL.
                   case NOT_BYTEA -> "not-bytea";
+                  case NOT_A_UUID -> "not-a-uuid"; // from bytes only
                 };
         assertEquals(f[7], verdict, line);
         rows++;

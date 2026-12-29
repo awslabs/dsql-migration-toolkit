@@ -2312,7 +2312,8 @@ class ReconcileResult(BaseModel):
     sample PK lists are bounded (``*_sample``) so a large divergence never bloats
     the report, and ``sample_truncated`` flags that more PKs diverge than are
     listed. Only primary-key VALUES are carried, never row column values
-    (Property 7); reconciliation is limited to single-column, integer-like PKs so
+    (Property 7); reconciliation is limited to a single-column PK that is an integer, or
+    16 bytes held as a uuid (``validation_sql.reconcilable_pk_column``), so
     the merge order is well-defined cross-engine and never scans a large table.
     """
 
@@ -2376,8 +2377,8 @@ class TableValidationResult(BaseModel):
     # Full PK-set reconciliation for this table (record-level missing/extra), when
     # the reconciliation pass ran and the table's PK is eligible. None otherwise.
     reconcile: Optional["ReconcileResult"] = None
-    # True when this table's primary key is a SINGLE INTEGER column, i.e. record-level
-    # reconciliation COULD run for it (see ``integer_pk_column``). Independent of
+    # True when this table's primary key is a single column that both ends order alike, i.e.
+    # record-level reconciliation COULD run for it (``reconcilable_pk_column``). Independent of
     # whether it actually ran: a fast-sweep count-verified table is still applicable.
     # Lets the report distinguish "reconciliation was requested but no table was
     # eligible" (a false-match risk: a row-count match does NOT prove the record sets

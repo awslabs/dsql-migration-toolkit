@@ -81,6 +81,7 @@ from dsql_migrator.core.converter import (
 from dsql_migrator.core.ddl_text import (
     PRIMARY_KEY_STRATEGY_LABELS,
     primary_key_strategy_from_ddl,
+    rekeyed_table,
 )
 from dsql_migrator.core.models import (
     Classification,
@@ -1041,7 +1042,7 @@ def table_record(
     )
     applied_index_names = [index_name(statement) for statement in applied.index_ddls]
     indexes, added_indexes = _index_records(
-        table,
+        rekeyed_table(table, ddl, is_postgres=is_postgres) if stored_script else table,
         applied.index_ddls,
         applied_index_names,
         is_postgres=is_postgres,

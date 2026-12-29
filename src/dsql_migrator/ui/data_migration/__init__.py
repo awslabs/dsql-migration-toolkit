@@ -4535,9 +4535,9 @@ def _pre_load_cdc_warning(
             ),
         }
     if edited_types:
-        from dsql_migrator.core.cdc import plugin_writes_by_column_type
+        from dsql_migrator.core.cdc import plugin_writes_full_load_forms
 
-        if plugin_writes_by_column_type(context["sink_plugin"]):
+        if plugin_writes_full_load_forms(context["sink_plugin"]):
             return None
         context["uncaptured"] = _network_uncaptured(migration_state, inventory, selected)
     return warning(

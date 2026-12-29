@@ -2247,10 +2247,11 @@ INET_NETMASK_MIN_PLUGIN_VERSION = "v60"
 COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION = "v61"
 # The sink plugin version that writes a value the way Full Load does where Debezium's form is
 # another one: a PostgreSQL hstore, bit(1) or char(n) as text (the stack's source sends their
-# source type too), a bit(n) as an integer, a float or a boolean as numeric; and MySQL's own
-# text for an ENUM or SET label, and nearly so for a JSON document. An older sink stores another
-# value, or dead-letters the change (:func:`plugin_writes_full_load_forms`,
-# core.prerequisites_postgres ``altered_columns_of``).
+# source type too), a bit(n) as an integer, a float or a boolean as numeric; MySQL's own text
+# for an ENUM or SET label, and nearly so for a JSON document; and the 16 bytes of a MySQL
+# binary value as a uuid (:func:`edited_type_warning`). An older sink stores another value, or
+# dead-letters the change (:func:`plugin_writes_full_load_forms`, core.prerequisites_postgres
+# ``altered_columns_of``).
 FULL_LOAD_FORM_MIN_PLUGIN_VERSION = "v62"
 # The sink plugin bumps from the newest one that changed what the sink writes up to the
 # bundled one, oldest first, with what a stack deployed with the version before each misses.
@@ -2268,7 +2269,7 @@ SINK_PLUGIN_BUMPS: "tuple[tuple[str, Optional[str]], ...]" = (
     ("v60", "a dead letter for a row with both an out-of-range number and a too-long value "
             "names the columns of both"),
     ("v61", None),  # writes a value by its column's type; keeps unchanged arrays and hstore
-    ("v62", None),  # writes labels, JSON, hstore, bits, char(n) and floats as Full Load does
+    ("v62", None),  # writes labels, JSON, hstore, bits, floats, char(n), uuid bytes as Full Load
 )
 POSTGRES_WRITE_BUMPS = frozenset({"v60"})  # an inet value held as text gets its netmask
 # The oldest sink plugin version that writes every change as the bundled one does, whatever
@@ -2364,6 +2365,22 @@ def plugin_writes_full_load_forms(plugin_version: object) -> bool:
     ``False``. Pure.
     """
     return _plugin_at_least(plugin_version, FULL_LOAD_FORM_MIN_PLUGIN_VERSION)
+
+
+# The last item of an ``edited_type_warning`` entry for a MySQL binary column held as a uuid.
+BINARY_AS_UUID = "binary as uuid"
+
+
+def edited_types_refused(
+    entries: "Iterable[tuple[str, str, str, object]]", sink_plugin: object
+) -> "list[tuple[str, str, str, object]]":
+    """Those of ``entries`` (:func:`edited_type_warning`) whose changes ``sink_plugin``
+    dead-letters: bytes held as a uuid before :data:`FULL_LOAD_FORM_MIN_PLUGIN_VERSION`, the
+    others before :data:`COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION`. Pure."""
+    if plugin_writes_full_load_forms(sink_plugin):
+        return []
+    text = not plugin_writes_by_column_type(sink_plugin)
+    return [e for e in dict.fromkeys(entries) if text or e[3] == BINARY_AS_UUID]
 
 
 def plugin_writes_as_bundled(plugin_version: object, *, postgres: bool = False) -> bool:
@@ -3284,28 +3301,30 @@ def _edited_type_entry(table: str, column: str, target_type: str, is_key: bool) 
 
 
 def edited_type_warning(
-    entries: "Iterable[tuple[str, str, str, bool]]",
+    entries: "Iterable[tuple[str, str, str, object]]",
     *,
     sink_plugin: object = None,
     before_load: bool = False,
     cdc_only: bool = False,
 ) -> "Optional[tuple[str, str]]":
-    """``(header, body)`` of the warning that a sink plugin older than
-    :data:`COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION` (``sink_plugin``) dead-letters the changes of
-    ``entries``, or ``None`` when it writes them or there are none. Pure.
+    """``(header, body)`` of the warning that the sink plugin ``sink_plugin`` dead-letters the
+    changes of ``entries`` (:func:`edited_types_refused`), or ``None`` when it writes them or
+    there are none. Pure.
 
-    ``entries`` are ``(table, column, target type, key as text)``: a source text column whose
-    Aurora DSQL type is not text, varchar or char (every insert and update refused, 42804), or
-    with the last item true a primary-key column of another type held as text (every delete
-    refused, 42883). Not a refusal: every other table streams, and one whose rows do not change
-    never meets it. At most five columns of each kind are named (:func:`_bounded_names`).
+    ``entries`` are ``(table, column, target type, kind)``, by kind: ``False`` a source text
+    column whose Aurora DSQL type is not text, varchar or char (every insert and update refused,
+    42804), ``True`` a primary-key column of another type held as text (every delete refused,
+    42883), :data:`BINARY_AS_UUID` a MySQL binary column held as a uuid (42804). Not a refusal:
+    every other table streams, and one whose rows do not change never meets it. At most five
+    columns of each kind are named (:func:`_bounded_names`).
     ``before_load``: nothing is loaded yet, so neither way out costs a stream position or a
     reload. ``cdc_only``: no Full Load step is there to reload the table."""
-    if plugin_writes_by_column_type(sink_plugin):
-        return None
-    listed = list(dict.fromkeys(entries))
-    written = [_edited_type_entry(t, c, kind, False) for t, c, kind, key in listed if not key]
-    keyed = [_edited_type_entry(t, c, kind, True) for t, c, kind, key in listed if key]
+    listed = edited_types_refused(entries, sink_plugin)
+    written = [_edited_type_entry(t, c, kind, False) for t, c, kind, how in listed if how is False]
+    keyed = [_edited_type_entry(t, c, kind, True) for t, c, kind, how in listed if how is True]
+    binary = [
+        _edited_type_entry(t, c, kind, False) for t, c, kind, how in listed if how == BINARY_AS_UUID
+    ]
     if not listed:
         return None
     facts = []
@@ -3323,6 +3342,12 @@ def edited_type_warning(
             "cannot find a row by such a key, so every delete would go to the dead-letter "
             "queue and the row would stay on Aurora DSQL."
         )
+    if binary:
+        facts.append(
+            f"{_bounded_names(binary)}: the source column holds bytes. A sink plugin older than "
+            f"{FULL_LOAD_FORM_MIN_PLUGIN_VERSION} cannot write bytes into a uuid, so every change "
+            "that carries one would go to the dead-letter queue."
+        )
     if before_load:
         redeploy = (
             "Before you load, Delete CDC infrastructure and deploy it again with this version "
@@ -3338,6 +3363,7 @@ def edited_type_warning(
     return CDC_EDITED_TYPE_HEADER, (
         f"{' '.join(facts)} {deployed_sink_plugin_sentence(sink_plugin)} {redeploy} Or set the "
         f"column back to its converted type in Schema Conversion{reload}."
+        + (" Aurora DSQL refuses bytea in a key, so a key stays uuid." if binary else "")
     )
 
 

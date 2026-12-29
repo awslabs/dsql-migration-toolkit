@@ -193,6 +193,7 @@ from dsql_migrator.ui.schema_conversion_apply import (  # noqa: F401
     applied_view_ddls,
     apply_progress_text,
     bigint_references_from_ddl,
+    bytea_notes_from_ddl,
     apply_unit_digest,
     build_apply_objects,
     build_composite_conversion,
@@ -224,6 +225,7 @@ from dsql_migrator.ui.schema_conversion_apply import (  # noqa: F401
     split_sql_statements,
     split_target_ddl_fk_sections,
     statement_label,
+    with_uuid_defaults,
 )
 
 # Tree node id prefixes, so a selected node maps back to a source object.
@@ -462,7 +464,10 @@ def effective_table_notes(
 
     ``identity_columns`` are the table's columns that reference an identity key now
     (:meth:`IdentityReferences.following`) and ``generated_ddl`` the conversion's DDL: a
-    stored script that creates one as bigint, where the conversion did not, has its note."""
+    stored script that creates one as bigint, where the conversion did not, has its note.
+
+    The note on a bytea key is judged by the types the stored script gives the columns
+    (:func:`~dsql_migrator.core.ddl_text.bytea_notes_from_ddl`)."""
     swap = (
         stored_strategy_notes(
             table, stored, source_type=source_type, index_names=index_names,
@@ -471,10 +476,21 @@ def effective_table_notes(
         if stored
         else None
     )
-    if swap is None:
-        return list(notes)
-    removed, added = swap
-    return [w for w in notes if w not in removed] + added
+    kept = list(notes)
+    if swap is not None:
+        removed, added = swap
+        kept = [w for w in notes if w not in removed] + added
+    rekeyed = (
+        bytea_notes_from_ddl(
+            table, stored, is_postgres=source_type is SourceType.POSTGRES, index_names=index_names
+        )
+        if stored
+        else None
+    )
+    if rekeyed is None:
+        return kept
+    bytea_key, current = rekeyed
+    return [w for w in kept if w != bytea_key] + current
 
 
 def stored_strategy_notes(
@@ -1511,9 +1527,10 @@ class SchemaConversionState:
 
         A blank/whitespace-only edit clears the override (treated as "apply the
         generated DDL as-is") so the user can revert by emptying the field -- and so does
-        the comment a refused composite key yields, which is no DDL to apply.
+        the comment a refused composite key yields, which is no DDL to apply. A column changed
+        from bytea to uuid has its DEFAULT written as one (:func:`with_uuid_defaults`).
         """
-        ddl = without_composite_placeholder(ddl)
+        ddl = with_uuid_defaults(without_composite_placeholder(ddl))
         if ddl.strip():
             self.edited_target_ddls[object_name] = ddl
         else:

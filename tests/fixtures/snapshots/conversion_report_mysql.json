@@ -768,7 +768,7 @@
         {
           "classification": "UNSUPPORTED",
           "kind": "LOSS",
-          "message": "Aurora DSQL cannot use a bytea column in a key (\"datatype bytea is not supported in a key\"): the primary key includes id (BINARY/VARBINARY/BLOB or spatial, which convert to bytea), so the generated CREATE TABLE will be REJECTED as-is and neither the table nor its data migrates — change the key column to a keyable type (store it as text, a uuid, or a hash) before applying."
+          "message": "Aurora DSQL cannot use a bytea column in a key (\"datatype bytea is not supported in a key\"): the primary key includes id (BINARY/VARBINARY/BLOB or spatial, which convert to bytea), so the generated CREATE TABLE will be REJECTED as-is and neither the table nor its data migrates — change id to uuid in the target DDL before applying, and the columns that reference it too. Full Load and CDC write the 16 bytes as the uuid that holds them in that order; one that the application wrote with UUID_TO_BIN(x, 1) shows the parts of its time swapped."
         }
       ],
       "ddl": {
