@@ -131,7 +131,7 @@ class DsqlSinkNetworkTypeBindTest {
   }
 
   /** An insert (op c) of net.hosts row {@code id}. */
-  private static SinkRecord host(long offset, long id, String addr) {
+  static SinkRecord host(long offset, long id, String addr) {
     Struct envelope =
         new Struct(HOST_ENVELOPE)
             .put("op", "c")
@@ -307,7 +307,7 @@ class DsqlSinkNetworkTypeBindTest {
     private static String family(String type) {
       return switch (type.replaceAll("\\(.*", "")) {
         case "text", "character varying", "character" -> "character";
-        case "smallint", "integer", "bigint", "numeric", "double precision" -> "number";
+        case "smallint", "integer", "bigint", "numeric", "real", "double precision" -> "number";
         case "json", "jsonb" -> "json";
         default -> type;
       };
@@ -413,6 +413,7 @@ class DsqlSinkNetworkTypeBindTest {
     }
 
     Connection connection() {
+      pending.clear(); // a new session has no transaction
       return proxy(
           Connection.class,
           (self, m, a) ->

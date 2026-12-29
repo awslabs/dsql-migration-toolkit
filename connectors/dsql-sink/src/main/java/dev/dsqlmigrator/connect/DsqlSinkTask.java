@@ -519,7 +519,7 @@ public class DsqlSinkTask extends SinkTask {
    * <p>A failure to OPEN it is transient ({@link #connectFailure}), whatever its SQLSTATE.
    */
   private Connection connection() throws SQLException {
-    if (connection != null && !connection.isClosed() && connection.isValid(2)) {
+    if (usable()) {
       return connection;
     }
     // reWriteBatchedInserts=true: pgjdbc collapses a batch of single-row INSERTs
@@ -542,7 +542,7 @@ public class DsqlSinkTask extends SinkTask {
     Connection conn;
     try {
       conn = openConnection(url, props);
-    } catch (SQLException e) {
+    } catch (SQLException | RuntimeException e) {
       // The next connect signs a new token: Aurora DSQL may have refused this one (signed with
       // credentials that expired within the 13 minutes it is cached).
       tokenProvider.invalidate();
@@ -551,6 +551,23 @@ public class DsqlSinkTask extends SinkTask {
     conn.setAutoCommit(false); // batch within a transaction (<=3000 rows)
     this.connection = conn;
     return conn;
+  }
+
+  /**
+   * Whether the cached connection still answers. pgjdbc's own state can be broken (an unchecked
+   * exception while it read an earlier answer): its check then throws one too, and the connection
+   * is dropped like any other that does not answer.
+   */
+  private boolean usable() throws SQLException {
+    if (connection == null) {
+      return false;
+    }
+    try {
+      return !connection.isClosed() && connection.isValid(2);
+    } catch (RuntimeException e) {
+      discardConnection();
+      return false;
+    }
   }
 
   /**
@@ -1849,7 +1866,11 @@ public class DsqlSinkTask extends SinkTask {
     try {
       return loadColumnRanges(key[0], key[1]);
     } catch (SQLException | RuntimeException e) {
-      rollbackQuietly();
+      if (e instanceof RuntimeException) {
+        discardConnection(); // the driver's state is unknown
+      } else {
+        rollbackQuietly();
+      }
       log.debug(
           "Column ranges of table {} could not be read; its dead letter names no column "
               + "(sqlstate={})",
@@ -3075,7 +3096,7 @@ public class DsqlSinkTask extends SinkTask {
       if (connection != null && !connection.isClosed()) {
         connection.rollback();
       }
-    } catch (SQLException e) {
+    } catch (SQLException | RuntimeException e) {
       // A failed rollback, whatever its SQLSTATE, may leave the session holding the aborted
       // transaction (pgjdbc's isValid() still answers true in one, and Aurora DSQL keeps a
       // connection open across an XX000): drop it, so the next transaction opens a new session
@@ -3090,10 +3111,40 @@ public class DsqlSinkTask extends SinkTask {
    * ({@link #beforeRetry}). Every in-process retry of the sink runs through it: a chunk
    * ({@link #applyChunk}), one row ({@link #commitOne}) and the two catalog reads
    * ({@link #readTargetTypes}, {@link #readSourceKeyIndex}).
+   *
+   * <p>An unchecked exception is the driver's: its connection is dropped, and the work runs once
+   * more on a new one, so a row is never refused for what an earlier one did to the driver. A
+   * second one is the work's own: a chunk is then applied row by row, and a single row is
+   * dead-lettered ({@link #driverFailure}).
    */
   private <T> T retried(OccRetry.SqlWork<T> work) throws SQLException {
-    return OccRetry.withRetry(
-        work, this::beforeRetry, config.maxRetries(), config.retryBackoffMs());
+    for (int attempt = 1; ; attempt++) {
+      try {
+        return OccRetry.withRetry(
+            work, this::beforeRetry, config.maxRetries(), config.retryBackoffMs());
+      } catch (ConnectException e) {
+        throw e; // the sink's own
+      } catch (RuntimeException e) {
+        discardConnection();
+        if (attempt == 2) {
+          throw driverFailure(e);
+        }
+      }
+    }
+  }
+
+  /**
+   * A permanent failure with SQLSTATE HY000 (a general error) for an unchecked exception of the
+   * driver. It names the exception's class and not its message, which can hold a value.
+   */
+  private static SQLException driverFailure(RuntimeException e) {
+    SQLException failure =
+        new SQLException(
+            "The PostgreSQL driver failed on this statement, on two connections: "
+                + e.getClass().getName(),
+            "HY000");
+    failure.setStackTrace(e.getStackTrace());
+    return failure;
   }
 
   /**
@@ -3146,12 +3197,12 @@ public class DsqlSinkTask extends SinkTask {
       if (connection != null && !connection.isClosed()) {
         connection.rollback();
       }
-    } catch (SQLException e) {
+    } catch (SQLException | RuntimeException e) {
       // SQLSTATE only: the driver message is not logged (Property 7).
       log.warn(
           "Could not roll back the failed attempt before its retry (sqlstate={}); the retry "
               + "opens a new connection",
-          e.getSQLState());
+          e instanceof SQLException sql ? sql.getSQLState() : null);
       discardConnection();
     }
   }
@@ -3168,7 +3219,7 @@ public class DsqlSinkTask extends SinkTask {
     if (stale != null) {
       try {
         stale.close();
-      } catch (SQLException ignored) {
+      } catch (SQLException | RuntimeException ignored) {
         // best-effort; the field is already cleared so the next call reconnects
       }
     }
@@ -3219,7 +3270,7 @@ public class DsqlSinkTask extends SinkTask {
       if (connection != null && !connection.isClosed()) {
         connection.close();
       }
-    } catch (SQLException ignored) {
+    } catch (SQLException | RuntimeException ignored) {
       // best-effort
     }
   }
