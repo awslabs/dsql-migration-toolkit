@@ -608,6 +608,7 @@ class _DriverError(Exception):
         ("22007", "timestamp", ValidationMode.CHECKSUM, True),
         ("22008", "timestamptz", ValidationMode.CHECKSUM, True),
         ("22003", "integer", ValidationMode.CHECKSUM, True),
+        ("22P02", "numeric", ValidationMode.CHECKSUM, True),
         ("22P02", "text", ValidationMode.CHECKSUM, False),
         ("22007", "text", ValidationMode.CHECKSUM, False),
         ("42501", "jsonb", ValidationMode.CHECKSUM, False),
@@ -645,6 +646,24 @@ def test_a_source_value_the_new_type_refuses_leaves_the_table_unverified_with_a_
     assert "secret" not in item.error
     assert (f"Column(s) doc are {target_type} on Aurora DSQL" in item.error) is named
     assert ("choose Re-check" in item.error) is named
+
+
+@pytest.mark.parametrize("source_type, facts", [
+    ("text", {}), ("varchar(20)", {}), ("character(9)", {}), ("citext", {}),
+    ("app.mood", {"type_kind": "enum"}), ("app.amount", {"type_kind": "domain", "base_type": "text"}),
+])
+def test_a_text_that_numeric_refuses_is_named_whatever_text_type_it_has(source_type, facts) -> None:
+    from dsql_migrator.core.validator import _unreadable_text_hint
+
+    table = TableDef(name="app.t", primary_key=["id"], columns=[
+        # A number changed to numeric cannot be the value that was refused.
+        ColumnDef(name="id", mysql_type="integer", target_type="numeric(12,2)"),
+        ColumnDef(name="v", mysql_type=source_type, target_type="numeric(12,2)", **facts),
+        ColumnDef(name="w", mysql_type="text", target_type="decimal(9)"),
+        ColumnDef(name="d", mysql_type="text", target_type="date"),
+    ])
+    hint = _unreadable_text_hint(_DriverError("22P02", "invalid input syntax"), table)
+    assert hint.startswith("Column(s) v, w are numeric; d are date on Aurora DSQL, and ")
 
 
 # ---------------------------------------------------------------------------

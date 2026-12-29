@@ -151,6 +151,7 @@ from dsql_migrator.core.validation_sql import (  # noqa: F401
     _param_safe,
     _pg_checksum_expr,
     _pg_table_identifier,
+    _source_family,
     _text_mysql_table,
     _type_base,
     build_mysql_checksum_sql,
@@ -329,7 +330,13 @@ def _unreadable_text_hint(exc: BaseException, table: TableDef) -> Optional[str]:
     table. ``None`` for any other error."""
     names: dict[str, list[str]] = {}
     for column in table.columns:
-        read_as = "jsonb" if _checksum_kind(column, True) == "text_json" else text_read_as(column)
+        kind = _checksum_kind(column, True)
+        if kind == "text_json":
+            read_as: Optional[str] = "jsonb"
+        elif kind == "numeric" and _source_family(column, True) == "character":
+            read_as = "numeric"
+        else:
+            read_as = text_read_as(column)
         if read_as is not None:
             names.setdefault(read_as, []).append(column.name)
     # Class 22, data exception: what a cast raises for a value it cannot read.
