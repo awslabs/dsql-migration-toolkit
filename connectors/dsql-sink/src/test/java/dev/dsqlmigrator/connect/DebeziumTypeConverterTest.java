@@ -1092,6 +1092,31 @@ class DebeziumTypeConverterTest {
     assertThrowsWith("array", INT32, java.util.List.of(java.util.List.of("nested")));
   }
 
+  @Test
+  void anArrayOfMoreThanOneDimensionIsRefusedInsteadOfStoringJavasNameOfIt() {
+    // What Debezium 2.7.4 sends for '{{a,b},{c,d}}'::text[].
+    for (String identity :
+        java.util.List.of(
+            "[Ljava.lang.String;@23355756", "[[Ljava.lang.String;@1b", "[Ljava.util.UUID;@7e0ea639",
+            "[I@1b28cdfa")) {
+      assertThrowsWith(
+          "more than one dimension",
+          Schema.OPTIONAL_STRING_SCHEMA,
+          java.util.List.of(identity, identity));
+      assertThrowsWith(
+          "more than one dimension",
+          named(Schema.OPTIONAL_STRING_SCHEMA, DebeziumTypeConverter.JSON_TYPE),
+          java.util.List.of(identity));
+    }
+    // Text that only looks like one is a value.
+    assertEquals(
+        "[\"[a, b]\", \"[I@home\", \"[Ljava.lang.String;\", \"x[I@1b28cdfa\"]",
+        DebeziumTypeConverter.pgArrayAsJsonb(
+                java.util.List.of("[a, b]", "[I@home", "[Ljava.lang.String;", "x[I@1b28cdfa"),
+                Schema.OPTIONAL_STRING_SCHEMA)
+            .getValue());
+  }
+
   private static void assertThrowsWith(
       String expectedInMessage, Schema elementSchema, java.util.List<?> value) {
     org.apache.kafka.connect.errors.DataException thrown =

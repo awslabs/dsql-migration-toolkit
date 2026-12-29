@@ -623,6 +623,10 @@ final class DebeziumTypeConverter {
     return pgObject("jsonb", out.append("]").toString());
   }
 
+  // Java's text of an array object: "[Ljava.lang.String;@23355756", "[[I@1b28cdfa".
+  private static final java.util.regex.Pattern JAVA_ARRAY =
+      java.util.regex.Pattern.compile("\\[+(L[\\w.$]+;|[BCDFIJSZ])@[0-9a-f]{1,8}");
+
   /**
    * Render ONE array element exactly as PostgreSQL's {@code to_jsonb} would, given the element's
    * Debezium logical-type name ({@code null} for a plain primitive).
@@ -631,6 +635,11 @@ final class DebeziumTypeConverter {
     if (element == null) {
       out.append("null");
       return;
+    }
+    if (element instanceof String text && JAVA_ARRAY.matcher(text).matches()) {
+      throw unrenderableArrayElement(
+          "an array inside a PostgreSQL array (a value of more than one dimension)",
+          "Debezium sends the name of a Java object in its place, not its elements");
     }
     if (elementType != null) {
       switch (elementType) {
