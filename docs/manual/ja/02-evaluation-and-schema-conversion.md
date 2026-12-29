@@ -428,6 +428,8 @@ MySQL の表示幅 (`INT(11)`) と `ZEROFILL` は、数値の表示方法を変�
 | `FLOAT`, `FLOAT(M,D)`, `FLOAT UNSIGNED` | `real` | AUTO | 値は正確にコピーされます。`(M,D)` と `UNSIGNED` は削除されます。そのため、新しい値は小数点以下 `D` 桁に丸められず、負の値も受け付けられます。 |
 | `DOUBLE`, `DOUBLE(M,D)`, `DOUBLE UNSIGNED` (`REAL`, `DOUBLE PRECISION`) | `double precision` | AUTO | `FLOAT` と同じです。 |
 
+**`numeric` に変更した `FLOAT`。** 9 桁以上の数は、末尾の桁が変わることがあります。たとえば、`123456792` は `123456790` として格納されます。正確な数を保つには、代わりに `double precision` に変更してください。
+
 #### 日付と時刻
 
 <!-- type-map: mysql -->
@@ -479,6 +481,15 @@ MySQL のテキスト列のほとんどは、このような照合順序を使�
 
 - このような列を含む **主キー** があると、テーブルは UNSUPPORTED になります。
 - このような列を含む **インデックス** は作成されません。
+
+列が 16 バイトの値を保持する `BINARY(16)` または `VARBINARY(16)` の場合は、`uuid` に変更してください。
+
+**バイナリの UUID を `uuid` として格納するには**、Schema Conversion で列の型を変更します。この列を参照する列も、すべて変更してください。
+
+- **インデックス。** ツールが作成しなかったインデックスには、変換ノートに表示されるステートメントを追加します。
+- **既定値。** `UUID_TO_BIN(UUID())` の代わりに `DEFAULT gen_random_uuid()` を使います。
+- **バイトの順序。** バイトの順序は変わりません。そのため、`UUID_TO_BIN(x, 1)` で格納した値は、`x` とは異なる UUID として読み取られます。
+- **ほかの長さ。** 16 バイトではない値は拒否されます。
 
 ### PostgreSQL → Aurora DSQL
 
@@ -558,7 +569,7 @@ MySQL のテキスト列のほとんどは、このような照合順序を使�
 | ユーザー定義の enum (`CREATE TYPE … AS ENUM`) | `text` (値の CHECK 付き) | MANUAL `PG_UNSUPPORTED_TYPE` | — | 使用できる値は CHECK で引き続き制限されます。既定値はテキストとして保たれます。並べ替えは、enum の順序ではなくアルファベット順になります。 |
 | 複合型 (`CREATE TYPE … AS (…)`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL で届く | 列を `text` に変更してください。Full Load は、`(1,abc)` のような値のテキスト形式をコピーします。 |
 | ドメイン (`CREATE DOMAIN`) | ソースと同じ | MANUAL `PG_UNSUPPORTED_TYPE` | — | ツールはドメインを作成しません。自分でドメインを作成するか、列をその基本型に変更してください。[ドメイン](#ドメイン) を参照してください。サイズの確認 (`OVERSIZED_LOB`) は基本型に従います。 |
-| Aurora DSQL にない型に基づくドメイン (`CREATE DOMAIN … AS money`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | 列の型を変更してください。たとえば、`money` に基づくドメインなら `numeric(23,4)`、それ以外なら `text` にします。[ドメイン](#ドメイン) を参照してください。 |
+| Aurora DSQL にない型に基づくドメイン (`CREATE DOMAIN … AS money`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | 列の型を変更してください。たとえば、`money` に基づくドメインなら `numeric(23,4)`、`hstore` に基づくドメインなら `jsonb`、それ以外なら `text` にします。[ドメイン](#ドメイン) を参照してください。 |
 
 ##### ドメイン
 
@@ -596,8 +607,8 @@ MySQL のテキスト列のほとんどは、このような照合順序を使�
 | PostgreSQL の型 | Aurora DSQL の型 | 分類 | CDC | 知っておくべきこと |
 |---|---|---|---|---|
 | `inet`, `cidr`, `macaddr`, `macaddr8` | `inet`, `cidr`, `macaddr`, `macaddr8` | AUTO | — | 同じ型です。演算子、関数、インデックスもそのまま使えます。`inet` のキー列は `inet` のままにしてください。CDC を使う場合は、[CDC でのネットワークアドレス](#cdc-でのネットワークアドレス) を参照してください。 |
-| `bit(n)` で n が 2 以上のもの | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | ビット列 (`'10101010'`) として保たれます。ビット演算子は使えなくなります。 |
-| `bit(1)` (`bit`), `bit varying(n)` (`varbit(n)`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | 別の値で届く | `bit(n)` と同じです。CDC は、`bit(1)` の値を `true` または `false` として書き込みます。短い `bit varying(n)` の値は、n 桁になるまで先頭をゼロで埋めて書き込みます。 |
+| `bit(n)` (`bit`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | ビット列 (`'10101010'`) として保たれます。ビット演算子は使えなくなります。 |
+| `bit varying(n)` (`varbit(n)`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | 別の値で届く | `bit(n)` と同じです。CDC は、n より短い値の先頭を n 桁になるまでゼロで埋めます。`bit varying(1)` の値は、`true` または `false` として書き込みます。 |
 | `bit varying` (`varbit`)、長さの指定なし | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | dead letter になる | `bit(n)` と同じです。 |
 | `tsvector`, `tsquery` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL で届く | 全文検索の演算子とインデックスは使えなくなります。 |
 
@@ -635,7 +646,7 @@ MySQL のテキスト列のほとんどは、このような照合順序を使�
 | `"char"`, `name`, `oid` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | PostgreSQL のシステム型です。列をそれぞれ `char(1)`、`varchar(63)`、`bigint` に変更してください。 |
 | `jsonpath`, `pg_lsn`, `xid`, `regclass` (および `regtype`, `regproc`, …) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL で届く | PostgreSQL のシステム型です。列を `text` に変更してください。 |
 | 拡張機能の型: `citext`, `ltree`, PostGIS の `geometry` と `geography` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL には拡張機能がありません。列を `text` に変更すると、Full Load が値のテキスト形式をコピーします。変更後の `citext` 列は、大文字と小文字を区別して比較されます。CDC では、`geometry` と `geography` の[`UPDATE` が変更しない大きな値](06-limitations.md#update-が変更しない大きな値)を保つために、ソースの設定が必要です。 |
-| 拡張機能の型: `hstore` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | 別の値で届く | 列を `text` に変更してください。Full Load は値のテキスト形式 (`"color"=>"red"`) を、CDC は JSON (`{"color":"red"}`) を書き込みます。 |
+| 拡張機能の型: `hstore` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | 列を `text` に変更すると、値のテキスト形式 (`"color"=>"red"`) が保たれます。または `jsonb` に変更すると、値は JSON (`{"color": "red"}`) として格納されます。 |
 | 拡張機能の型: pgvector の `vector`, `halfvec`, `sparsevec` と、`cube` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL で届く | 列を `jsonb` または `text` に変更してください (`sparsevec` は `text`)。どの型を選んでも、CDC では移行できません。 |
 
 #### 照合順序とインデックスを作れない列
@@ -680,7 +691,7 @@ MySQL のテキスト列のほとんどは、このような照合順序を使�
 | 主キーがない (`NO_PRIMARY_KEY`) | ソースで主キーを追加します。主キーに昇格できる一意キーがあれば、検出結果に示されます。 |
 | スケジュールイベント (`EVENT_UNSUPPORTED`) | 移行されません。スケジュールをデータベースの外に移します。たとえば、Amazon EventBridge Scheduler から、イベントの SQL を実行する AWS Lambda 関数を起動できます。 |
 | PostgreSQL のマテリアライズドビューと外部テーブル (`PG_UNSUPPORTED_RELATION`) | 移行されません。マテリアライズドビューは、ジョブで更新するテーブルとして作り直します。外部テーブルのデータへのアクセスは、アプリケーションに移します。 |
-| Aurora DSQL がインデックスを作れない列の主キー (`BYTEA_KEY`、`PG_UNINDEXABLE_COLUMN`) | ソースでテーブルのキーを変更します。たとえば、値のテキスト形式やハッシュをキーにします。該当する型は [§2.3](#23-型マッピング-リファレンス) にあります。このような列のインデックスについては、表の後の説明を参照してください。 |
+| Aurora DSQL がインデックスを作れない列の主キー (`BYTEA_KEY`、`PG_UNINDEXABLE_COLUMN`) | MySQL の `BINARY(16)` のキーは `uuid` に変更します ([手順](#その他))。ほかの型の場合は、ソースでテーブルのキーを変更します。たとえば、値のテキスト形式やハッシュをキーにします。該当する型は [§2.3](#23-型マッピング-リファレンス) にあります。このような列のインデックスについては、表の後の説明を参照してください。 |
 | Aurora DSQL のデータベースの上限の超過 (`TABLE_COUNT_LIMIT`、`SCHEMA_COUNT_LIMIT`、`VIEW_COUNT_LIMIT`) | 既存のオブジェクトを含めて、ターゲットのテーブルが 1,000 個、スキーマが 1,000 個、ビューが 5,000 個のいずれかを超えます。移行を複数のクラスターに分けてください。 |
 | テーブルの上限の超過 (`TOO_MANY_COLUMNS`、`TOO_MANY_KEY_COLUMNS`) | 列が 255 個を超えているか、主キーの列が 8 個を超えています。ソースで変更してください。 |
 | MySQL で、63 バイトを超え、互いに衝突する名前 (`IDENTIFIER_LENGTH`、`NAME_COLLISION`) | 名前の先頭 63 バイトが同じです。ソースで名前を変更してください。このような列が 2 つあると、テーブルは適用に失敗します。このようなテーブルまたはビューが 2 つあると、どちらも作成されません。 |

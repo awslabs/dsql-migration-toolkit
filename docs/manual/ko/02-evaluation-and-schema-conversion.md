@@ -552,6 +552,9 @@ MySQL의 표시 폭(`INT(11)`)과 `ZEROFILL`은 MySQL이 숫자를 출력하는 
 | `FLOAT`, `FLOAT(M,D)`, `FLOAT UNSIGNED` | `real` | AUTO | 값은 정확히 복사됩니다. `(M,D)`와 `UNSIGNED`는 제거됩니다. 그래서 새 값은 소수 `D`자리로 반올림되지 않으며, 음수도 받아들입니다. |
 | `DOUBLE`, `DOUBLE(M,D)`, `DOUBLE UNSIGNED` (`REAL`, `DOUBLE PRECISION`) | `double precision` | AUTO | `FLOAT`과 같습니다. |
 
+**`numeric`으로 바꾼 `FLOAT`.** 아홉 자리 이상인 수는 끝자리가 바뀔 수 있습니다. 예를 들어 `123456792`는
+`123456790`으로 저장됩니다. 정확한 수를 유지하려면 컬럼을 `double precision`으로 바꾸세요.
+
 #### 날짜와 시간
 
 <!-- type-map: mysql -->
@@ -612,6 +615,17 @@ Evaluation은 이런 테이블을 MANUAL로 분류합니다. `_bin`이나 `_cs` 
 
 - 이런 컬럼이 **기본 키**에 있으면 테이블이 UNSUPPORTED가 됩니다.
 - 이런 컬럼의 **인덱스**는 만들지 않습니다.
+
+컬럼이 16바이트 값을 담는 `BINARY(16)`이나 `VARBINARY(16)`이라면 `uuid`로 바꾸세요.
+
+**바이너리 UUID를 `uuid`로 저장하려면** Schema Conversion에서 컬럼의 타입을 바꾸세요. 이 컬럼을 참조하는
+컬럼도 모두 바꾸세요.
+
+- **인덱스.** 도구가 만들지 않은 인덱스는 변환 노트에 나오는 문을 추가하세요.
+- **기본값.** `UUID_TO_BIN(UUID())` 대신 `DEFAULT gen_random_uuid()`를 쓰세요.
+- **바이트 순서.** 바이트의 순서는 그대로입니다. 그래서 `UUID_TO_BIN(x, 1)`이 저장한 값은 `x`와 다른
+  UUID로 읽힙니다.
+- **다른 길이.** 16바이트가 아닌 값은 거부됩니다.
 
 ### PostgreSQL → Aurora DSQL
 
@@ -701,7 +715,7 @@ Aurora DSQL에서 이런 행을 업데이트하세요.
 | 사용자 정의 enum (`CREATE TYPE … AS ENUM`) | `text`, 값을 제한하는 CHECK 포함 | MANUAL `PG_UNSUPPORTED_TYPE` | — | CHECK가 허용 값을 유지하고, 기본값은 텍스트로 유지됩니다. 정렬은 enum의 순서가 아니라 알파벳순이 됩니다. |
 | 복합(composite) 타입 (`CREATE TYPE … AS (…)`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL로 도착 | 컬럼을 `text`로 바꾸세요. 그러면 Full Load가 `(1,abc)` 같은 값의 텍스트 형태를 복사합니다. |
 | 도메인 (`CREATE DOMAIN`) | 소스와 같음 | MANUAL `PG_UNSUPPORTED_TYPE` | — | 도구는 도메인을 만들지 않습니다. 도메인을 직접 만들거나, 컬럼을 기본 타입으로 바꾸세요. [도메인](#도메인)을 참고하세요. 크기 확인(`OVERSIZED_LOB`)은 기본 타입을 따릅니다. |
-| Aurora DSQL에 없는 타입의 도메인 (`CREATE DOMAIN … AS money`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | 컬럼의 타입을 바꾸세요. 예를 들어 `money`의 도메인이면 `numeric(23,4)`로, 그 밖에는 `text`로 바꿉니다. [도메인](#도메인)을 참고하세요. |
+| Aurora DSQL에 없는 타입의 도메인 (`CREATE DOMAIN … AS money`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | 컬럼의 타입을 바꾸세요. 예를 들어 `money`의 도메인이면 `numeric(23,4)`로, `hstore`의 도메인이면 `jsonb`로, 그 밖에는 `text`로 바꿉니다. [도메인](#도메인)을 참고하세요. |
 
 ##### 도메인
 
@@ -745,8 +759,8 @@ Aurora DSQL에서 이런 행을 업데이트하세요.
 | PostgreSQL 타입 | Aurora DSQL 타입 | 분류 | CDC | 알아 둘 점 |
 |---|---|---|---|---|
 | `inet`, `cidr`, `macaddr`, `macaddr8` | `inet`, `cidr`, `macaddr`, `macaddr8` | AUTO | — | 같은 타입이며 연산자, 함수, 인덱스도 그대로 쓸 수 있습니다. `inet` 키 컬럼은 `inet`으로 두세요. CDC를 쓴다면 [CDC를 쓸 때의 네트워크 주소](#cdc를-쓸-때의-네트워크-주소)를 참고하세요. |
-| `bit(n)`, n이 2 이상 | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | 비트 문자열(`'10101010'`)로 유지됩니다. 비트 연산자는 더 이상 쓸 수 없습니다. |
-| `bit(1)` (`bit`), `bit varying(n)` (`varbit(n)`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | 바뀐 값으로 도착 | `bit(n)`과 같습니다. CDC는 `bit(1)` 값을 `true`나 `false`로 씁니다. n보다 짧은 `bit varying(n)` 값은 n자리까지 앞에 0을 채웁니다. |
+| `bit(n)` (`bit`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | 비트 문자열(`'10101010'`)로 유지됩니다. 비트 연산자는 더 이상 쓸 수 없습니다. |
+| `bit varying(n)` (`varbit(n)`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | 바뀐 값으로 도착 | `bit(n)`과 같습니다. CDC는 n보다 짧은 값의 앞에 n자리까지 0을 채웁니다. `bit varying(1)` 값은 `true`나 `false`로 씁니다. |
 | `bit varying` (`varbit`), 길이 없음 | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | dead letter로 보냄 | `bit(n)`과 같습니다. |
 | `tsvector`, `tsquery` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL로 도착 | 전문 검색 연산자와 인덱스는 더 이상 쓸 수 없습니다. |
 
@@ -789,7 +803,7 @@ primary key is stored as text on Aurora DSQL*).
 | `"char"`, `name`, `oid` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | PostgreSQL 시스템 타입입니다. 컬럼을 각각 `char(1)`, `varchar(63)`, `bigint`로 바꾸세요. |
 | `jsonpath`, `pg_lsn`, `xid`, `regclass` (와 `regtype`, `regproc`, …) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL로 도착 | PostgreSQL 시스템 타입입니다. 컬럼을 `text`로 바꾸세요. |
 | 확장 타입: `citext`, `ltree`, PostGIS `geometry`, `geography` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL에는 확장이 없습니다. 컬럼을 `text`로 바꾸면 Full Load가 값의 텍스트 형태를 복사합니다. 이때 `citext` 컬럼의 비교는 대소문자를 구분하게 됩니다. CDC를 쓰면 `geometry`와 `geography`는 소스에 설정을 해야 [`UPDATE`가 바꾸지 않은 큰 값](06-limitations.md#update가-바꾸지-않은-큰-값)이 유지됩니다. |
-| 확장 타입: `hstore` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | 바뀐 값으로 도착 | 컬럼을 `text`로 바꾸세요. Full Load는 값의 텍스트 형태(`"color"=>"red"`)를 쓰고, CDC는 JSON(`{"color":"red"}`)으로 씁니다. |
+| 확장 타입: `hstore` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | 컬럼을 `text`로 바꾸세요. 값의 텍스트 형태(`"color"=>"red"`)가 유지됩니다. 또는 `jsonb`로 바꾸면 값이 JSON(`{"color": "red"}`)으로 저장됩니다. |
 | 확장 타입: pgvector `vector`, `halfvec`, `sparsevec`, 그리고 `cube` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL로 도착 | 컬럼을 `jsonb`나 `text`로 바꾸세요(`sparsevec`은 `text`). 어떤 타입을 골라도 CDC는 이 컬럼을 옮기지 못합니다. |
 
 #### Collation과 인덱싱할 수 없는 컬럼
@@ -840,7 +854,7 @@ primary key is stored as text on Aurora DSQL*).
 | 기본 키 없음(`NO_PRIMARY_KEY`) | 소스에서 기본 키를 추가하세요. 기본 키로 승격할 수 있는 고유 키가 있으면 항목이 알려 줍니다. |
 | 예약 이벤트(`EVENT_UNSUPPORTED`) | 마이그레이션되지 않습니다. 스케줄을 데이터베이스 밖으로 옮기세요. 예를 들어 Amazon EventBridge Scheduler가 이벤트의 SQL을 실행하는 AWS Lambda 함수를 시작하게 할 수 있습니다. |
 | PostgreSQL materialized view와 foreign table(`PG_UNSUPPORTED_RELATION`) | 마이그레이션되지 않습니다. materialized view는 작업(job)이 갱신하는 테이블로 다시 만드세요. foreign table의 데이터 접근은 애플리케이션으로 옮기세요. |
-| Aurora DSQL이 인덱싱할 수 없는 컬럼의 기본 키(`BYTEA_KEY`, `PG_UNINDEXABLE_COLUMN`) | 소스에서 테이블의 키를 바꾸세요. 예를 들어 값의 텍스트 형태나 해시를 키로 씁니다. 해당 타입은 [§2.3](#23-타입-매핑-참조)에 있습니다. 인덱스의 경우는 이 표 다음을 보세요. |
+| Aurora DSQL이 인덱싱할 수 없는 컬럼의 기본 키(`BYTEA_KEY`, `PG_UNINDEXABLE_COLUMN`) | MySQL `BINARY(16)` 키는 `uuid`로 바꾸세요([방법](#기타)). 다른 타입이라면 소스에서 테이블의 키를 바꾸세요. 예를 들어 값의 텍스트 형태나 해시를 키로 씁니다. 해당 타입은 [§2.3](#23-타입-매핑-참조)에 있습니다. 인덱스의 경우는 이 표 다음을 보세요. |
 | Aurora DSQL 데이터베이스 한도 초과(`TABLE_COUNT_LIMIT`, `SCHEMA_COUNT_LIMIT`, `VIEW_COUNT_LIMIT`) | 타깃에 이미 있는 것을 포함해 테이블 1,000개, 스키마 1,000개, 뷰 5,000개 중 하나를 넘게 됩니다. 마이그레이션을 여러 클러스터로 나누세요. |
 | 테이블 한도 초과(`TOO_MANY_COLUMNS`, `TOO_MANY_KEY_COLUMNS`) | 테이블의 컬럼이 255개를 넘거나, 기본 키의 컬럼이 8개를 넘습니다. 소스에서 바꾸세요. |
 | MySQL에서 63바이트를 넘어 서로 충돌하는 이름(`IDENTIFIER_LENGTH`, `NAME_COLLISION`) | 이름의 앞 63바이트가 같습니다. 소스에서 이름을 바꾸세요. 컬럼 둘이 이러면 테이블 적용이 실패합니다. 테이블이나 뷰 둘이 이러면 둘 다 만들지 않습니다. |

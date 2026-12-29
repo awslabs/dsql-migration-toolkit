@@ -573,6 +573,10 @@ See [Choose the primary-key strategy](#choose-the-primary-key-strategy).
 | `FLOAT`, `FLOAT(M,D)`, `FLOAT UNSIGNED` | `real` | AUTO | Values are copied exactly. `(M,D)` and `UNSIGNED` are dropped: new values are not rounded to `D` decimals, and negative ones are accepted. |
 | `DOUBLE`, `DOUBLE(M,D)`, `DOUBLE UNSIGNED` (`REAL`, `DOUBLE PRECISION`) | `double precision` | AUTO | As for `FLOAT`. |
 
+**`FLOAT` changed to `numeric`.** A number of nine digits or more can change in its last digits:
+`123456792` is stored as `123456790`. To keep the exact number, change the column to `double precision`
+instead.
+
 #### Date and time
 
 <!-- type-map: mysql -->
@@ -634,6 +638,17 @@ key or index (`BYTEA_KEY`). `BINARY`, `VARBINARY`, `BLOB` and spatial columns be
 
 - **A primary key** over such a column makes the table UNSUPPORTED.
 - **An index** over such a column is not created.
+
+If the column is a `BINARY(16)` or `VARBINARY(16)` that holds 16-byte values, change it to `uuid`.
+
+**To store a binary UUID as `uuid`**, change the column's type in Schema Conversion. Also change every
+column that references it.
+
+- **Indexes.** For an index that the tool left out, add the statement that the conversion note shows.
+- **Default.** In place of `UUID_TO_BIN(UUID())`, use `DEFAULT gen_random_uuid()`.
+- **Byte order.** The bytes keep their order. A value that `UUID_TO_BIN(x, 1)` stored therefore reads as
+  a different UUID than `x`.
+- **Other lengths.** A value that is not 16 bytes long is refused.
 
 ### PostgreSQL → Aurora DSQL
 
@@ -728,7 +743,7 @@ function that returns the column with `RETURN QUERY` as `varchar` needs a `::var
 | A user-defined enum (`CREATE TYPE … AS ENUM`) | `text`, with a CHECK on the values | MANUAL `PG_UNSUPPORTED_TYPE` | — | The CHECK keeps the allowed values, and a default is kept as text. Sorting becomes alphabetical instead of the enum's order. |
 | A composite type (`CREATE TYPE … AS (…)`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | Arrives NULL | Change the column to `text`. Full Load then copies the value's text form, such as `(1,abc)`. |
 | A domain (`CREATE DOMAIN`) | As on the source | MANUAL `PG_UNSUPPORTED_TYPE` | — | The tool does not create domains. Create the domain yourself, or change the column to its base type. See [Domains](#domains). The size check (`OVERSIZED_LOB`) follows the base type. |
-| A domain over a type Aurora DSQL lacks (`CREATE DOMAIN … AS money`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Change the column's type, for example to `numeric(23,4)` for a domain over `money`, or to `text`. See [Domains](#domains). |
+| A domain over a type Aurora DSQL lacks (`CREATE DOMAIN … AS money`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Change the column's type, for example to `numeric(23,4)` for a domain over `money`, to `jsonb` for one over `hstore`, or to `text`. See [Domains](#domains). |
 
 ##### Domains
 
@@ -774,8 +789,8 @@ The following cases need more attention:
 | PostgreSQL type | Aurora DSQL type | Classification | CDC | What to know |
 |---|---|---|---|---|
 | `inet`, `cidr`, `macaddr`, `macaddr8` | `inet`, `cidr`, `macaddr`, `macaddr8` | AUTO | — | The same type, with its operators, functions and indexes. Keep an `inet` key column as `inet`. For CDC, see [Network addresses](#network-addresses-with-cdc). |
-| `bit(n)`, with n of 2 or more | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | Kept as the bit string (`'10101010'`). Bit operators no longer apply. |
-| `bit(1)` (`bit`), `bit varying(n)` (`varbit(n)`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | Arrives altered | As for `bit(n)`. CDC writes a `bit(1)` value as `true` or `false`. It pads a short `bit varying(n)` value with leading zeros, up to n. |
+| `bit(n)` (`bit`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | Kept as the bit string (`'10101010'`). Bit operators no longer apply. |
+| `bit varying(n)` (`varbit(n)`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | Arrives altered | As for `bit(n)`. CDC pads a value shorter than n with leading zeros, up to n. It writes a `bit varying(1)` value as `true` or `false`. |
 | `bit varying` (`varbit`), with no length | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | Dead-lettered | As for `bit(n)`. |
 | `tsvector`, `tsquery` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | Arrives NULL | Full-text search operators and indexes no longer apply. |
 
@@ -822,7 +837,7 @@ specifics](06-limitations.md#postgresql-specifics) gives the full steps.
 | `"char"`, `name`, `oid` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | PostgreSQL system types. Change the column to `char(1)`, `varchar(63)` or `bigint`. |
 | `jsonpath`, `pg_lsn`, `xid`, `regclass` (and `regtype`, `regproc`, …) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | Arrives NULL | PostgreSQL system types. Change the column to `text`. |
 | Extension types: `citext`, `ltree`, PostGIS `geometry` and `geography` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Aurora DSQL has no extensions. Change the column to `text`, and Full Load copies the value's text form. A `citext` column then compares case-sensitively. With CDC, `geometry` and `geography` need a setting on the source to keep [a large value an `UPDATE` leaves unchanged](06-limitations.md#large-values-an-update-leaves-unchanged). |
-| Extension type: `hstore` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | Arrives altered | Change the column to `text`. Full Load writes the value's text form (`"color"=>"red"`), and CDC writes it as JSON (`{"color":"red"}`). |
+| Extension type: `hstore` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Change the column to `text`, which keeps the value's text form (`"color"=>"red"`). Or change it to `jsonb`, which holds the value as JSON (`{"color": "red"}`). |
 | Extension types: pgvector `vector`, `halfvec`, `sparsevec`, and `cube` | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | Arrives NULL | Change the column to `jsonb` or `text` (`text` for `sparsevec`). CDC cannot carry it, whichever type you choose. |
 
 #### Collations and unindexable columns
@@ -874,7 +889,7 @@ Read [Both engines](#both-engines), then [MySQL only](#mysql-only) or
 | No primary key (`NO_PRIMARY_KEY`) | Add one on the source. If the table has a unique key that you can promote, the finding names it. |
 | Scheduled events (`EVENT_UNSUPPORTED`) | Not migrated. Move the schedule outside the database. For example, Amazon EventBridge Scheduler can start an AWS Lambda function that runs the event's SQL. |
 | PostgreSQL materialized views and foreign tables (`PG_UNSUPPORTED_RELATION`) | Not migrated. Rebuild a materialized view as a table that a job refreshes. Move a foreign table's data access to the application. |
-| A primary key on a column Aurora DSQL cannot index (`BYTEA_KEY`, `PG_UNINDEXABLE_COLUMN`) | Re-key the table on the source, for example on a text or hash form of the value. [§2.3](#23-type-mapping-reference) lists such types. For an index over one, see after this table. |
+| A primary key on a column Aurora DSQL cannot index (`BYTEA_KEY`, `PG_UNINDEXABLE_COLUMN`) | Change a MySQL `BINARY(16)` key to `uuid` ([how](#others)). For another type, re-key the table on the source, for example on a text or hash form of the value. [§2.3](#23-type-mapping-reference) lists such types. For an index over one, see after this table. |
 | Over an Aurora DSQL database limit (`TABLE_COUNT_LIMIT`, `SCHEMA_COUNT_LIMIT`, `VIEW_COUNT_LIMIT`) | The target would hold more than 1,000 tables, 1,000 schemas or 5,000 views, counting what it already holds. Split the migration across clusters. |
 | Over a table limit (`TOO_MANY_COLUMNS`, `TOO_MANY_KEY_COLUMNS`) | The table has more than 255 columns, or a primary key over more than 8 columns. Change it on the source. |
 | Names over 63 bytes that collide, on MySQL (`IDENTIFIER_LENGTH`, `NAME_COLLISION`) | The names have the same first 63 bytes. Rename them on the source. Two such columns make the table fail to apply. Two such tables or views are both left out. |
