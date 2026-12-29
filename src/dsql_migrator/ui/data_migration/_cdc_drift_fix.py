@@ -489,23 +489,29 @@ def _value_fit_runbook(
     )
 
 
-def _bytes_as_uuid_known(migration_state, tables) -> bool:
-    """Does one of ``tables`` have a MySQL binary column that is a uuid on Aurora DSQL, as far
-    as the Step 1 inventory, the applied DDL and the target catalog read tell? Never raises."""
-    from dsql_migrator.core.cdc import BINARY_AS_UUID
+def _newest_sink_only_known(migration_state, tables) -> "list[str]":
+    """What a sink plugin older than core.cdc ``FULL_LOAD_FORM_MIN_PLUGIN_VERSION`` alone cannot
+    do for the columns of ``tables`` whose type was edited, as far as the Step 1 inventory, the
+    applied DDL and the target catalog read tell. Never raises."""
+    from dsql_migrator.core.cdc import BINARY_AS_UUID, SINGLE_FLOAT_KEY
     from dsql_migrator.ui.cdc_catalog_drift_gate import _raw_baseline
     from dsql_migrator.ui.data_migration._cdc_ui import _edited_type_columns_known
 
     try:
         inventory = getattr(_raw_baseline(migration_state), "inventory", None)
-        return any(
-            kind == BINARY_AS_UUID
-            for _table, _column, _type, kind in _edited_type_columns_known(
+        kinds = {
+            kind for _table, _column, _type, kind in _edited_type_columns_known(
                 migration_state, inventory, sorted(tables), uncaptured=None, either=True
             )
-        )
+        }
     except Exception:  # noqa: BLE001 - advice only: the runbook then says less
-        return False
+        return []
+    return [
+        text for kind, text in (
+            (BINARY_AS_UUID, "write a BINARY or VARBINARY value into a uuid column"),
+            (SINGLE_FLOAT_KEY, "delete by a FLOAT or real key changed to text"),
+        ) if kind in kinds
+    ]
 
 
 def _edited_type_runbook(
@@ -533,13 +539,10 @@ def _edited_type_runbook(
             f"{COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION} cannot write text into a uuid, JSON, date "
             "or number column, nor delete by a key changed to text"
         )
-    elif not plugin_writes_full_load_forms(deployed) and _bytes_as_uuid_known(
-        migration_state, tables
+    elif not plugin_writes_full_load_forms(deployed) and (
+        newer := _newest_sink_only_known(migration_state, tables)
     ):
-        cannot = (
-            f"{FULL_LOAD_FORM_MIN_PLUGIN_VERSION} cannot write a BINARY or VARBINARY value into "
-            "a uuid column"
-        )
+        cannot = f"{FULL_LOAD_FORM_MIN_PLUGIN_VERSION} cannot {', nor '.join(newer)}"
     else:
         return text
     return (

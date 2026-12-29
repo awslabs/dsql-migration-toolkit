@@ -2248,8 +2248,9 @@ COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION = "v61"
 # The sink plugin version that writes a value the way Full Load does where Debezium's form is
 # another one: a PostgreSQL hstore, bit(1) or char(n) as text (the stack's source sends their
 # source type too), a bit(n) as an integer, a float or a boolean as numeric; MySQL's own text
-# for an ENUM or SET label, and nearly so for a JSON document; and the 16 bytes of a MySQL
-# binary value as a uuid (:func:`edited_type_warning`). An older sink stores another value, or
+# for an ENUM or SET label, and nearly so for a JSON document; the 16 bytes of a MySQL binary
+# value as a uuid; and that finds a row by a real or FLOAT key held as text
+# (:func:`edited_type_warning`). An older sink stores another value, or
 # dead-letters the change (:func:`plugin_writes_full_load_forms`, core.prerequisites_postgres
 # ``altered_columns_of``).
 FULL_LOAD_FORM_MIN_PLUGIN_VERSION = "v62"
@@ -2367,20 +2368,25 @@ def plugin_writes_full_load_forms(plugin_version: object) -> bool:
     return _plugin_at_least(plugin_version, FULL_LOAD_FORM_MIN_PLUGIN_VERSION)
 
 
-# The last item of an ``edited_type_warning`` entry for a MySQL binary column held as a uuid.
+# The last item of an ``edited_type_warning`` entry for a MySQL binary column held as a uuid, and
+# for a FLOAT (MySQL) or real (PostgreSQL) key held as text.
 BINARY_AS_UUID = "binary as uuid"
+SINGLE_FLOAT_KEY = "single-precision key"
 
 
 def edited_types_refused(
     entries: "Iterable[tuple[str, str, str, object]]", sink_plugin: object
 ) -> "list[tuple[str, str, str, object]]":
     """Those of ``entries`` (:func:`edited_type_warning`) whose changes ``sink_plugin``
-    dead-letters: bytes held as a uuid before :data:`FULL_LOAD_FORM_MIN_PLUGIN_VERSION`, the
-    others before :data:`COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION`. Pure."""
+    dead-letters: bytes held as a uuid and a single-precision key held as text before
+    :data:`FULL_LOAD_FORM_MIN_PLUGIN_VERSION`, the others before
+    :data:`COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION`. Pure."""
     if plugin_writes_full_load_forms(sink_plugin):
         return []
     text = not plugin_writes_by_column_type(sink_plugin)
-    return [e for e in dict.fromkeys(entries) if text or e[3] == BINARY_AS_UUID]
+    return [
+        e for e in dict.fromkeys(entries) if text or e[3] in (BINARY_AS_UUID, SINGLE_FLOAT_KEY)
+    ]
 
 
 def plugin_writes_as_bundled(plugin_version: object, *, postgres: bool = False) -> bool:
@@ -3314,7 +3320,8 @@ def edited_type_warning(
     ``entries`` are ``(table, column, target type, kind)``, by kind: ``False`` a source text
     column whose Aurora DSQL type is not text, varchar or char (every insert and update refused,
     42804), ``True`` a primary-key column of another type held as text (every delete refused,
-    42883), :data:`BINARY_AS_UUID` a MySQL binary column held as a uuid (42804). Not a refusal:
+    42883), :data:`BINARY_AS_UUID` a MySQL binary column held as a uuid (42804),
+    :data:`SINGLE_FLOAT_KEY` a FLOAT or real key held as text (as ``True``). Not a refusal:
     every other table streams, and one whose rows do not change never meets it. At most five
     columns of each kind are named (:func:`_bounded_names`).
     ``before_load``: nothing is loaded yet, so neither way out costs a stream position or a
@@ -3324,6 +3331,9 @@ def edited_type_warning(
     keyed = [_edited_type_entry(t, c, kind, True) for t, c, kind, how in listed if how is True]
     binary = [
         _edited_type_entry(t, c, kind, False) for t, c, kind, how in listed if how == BINARY_AS_UUID
+    ]
+    single = [
+        _edited_type_entry(t, c, kind, True) for t, c, kind, how in listed if how == SINGLE_FLOAT_KEY
     ]
     if not listed:
         return None
@@ -3335,13 +3345,17 @@ def edited_type_warning(
             f"{COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION} cannot write text into such a column, so "
             "every insert and update of the table would go to the dead-letter queue."
         )
-    if keyed:
-        facts.append(
-            f"{_bounded_names(keyed)}: the key is stored as text and its source type is "
-            f"another one. A sink plugin older than {COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION} "
-            "cannot find a row by such a key, so every delete would go to the dead-letter "
-            "queue and the row would stay on Aurora DSQL."
-        )
+    for keys, source, writer in (
+        (keyed, "another one", COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION),
+        (single, "FLOAT or real", FULL_LOAD_FORM_MIN_PLUGIN_VERSION),
+    ):
+        if keys:
+            facts.append(
+                f"{_bounded_names(keys)}: the key is stored as text and its source type is "
+                f"{source}. A sink plugin older than {writer} "
+                "cannot find a row by such a key, so every delete would go to the dead-letter "
+                "queue and the row would stay on Aurora DSQL."
+            )
     if binary:
         facts.append(
             f"{_bounded_names(binary)}: the source column holds bytes. A sink plugin older than "

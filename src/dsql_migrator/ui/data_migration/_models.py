@@ -3275,7 +3275,7 @@ def cdc_edited_type_columns(
       character type: uuid, jsonb, date, numeric, ... (``False``). A network address is left to
       its own check (:func:`cdc_network_type_tables`).
     - A primary-key column of a number, date, time, boolean, uuid or binary type that is a
-      character type on Aurora DSQL (``True``).
+      character type on Aurora DSQL (``True``, or ``SINGLE_FLOAT_KEY`` for a FLOAT or real one).
     - A MySQL binary column that is a uuid there (``BINARY_AS_UUID``).
 
     Schema Conversion gives neither by itself, so each is a type someone chose. A column is
@@ -3284,7 +3284,7 @@ def cdc_edited_type_columns(
     reload that re-created the table; ``either`` (before a load, which may append or re-create)
     takes the first that says so, the catalog's type first. ``uncaptured`` columns are never
     sent, so not counted."""
-    from dsql_migrator.core.cdc import BINARY_AS_UUID
+    from dsql_migrator.core.cdc import BINARY_AS_UUID, SINGLE_FLOAT_KEY
 
     live = live_column_types or {}
     conversions = applied or {}
@@ -3318,7 +3318,8 @@ def cdc_edited_type_columns(
                 )
             ]
             if hits and (either or len(hits) == len(types)):
-                found.append((name, column.name, hits[0], not as_text))
+                kind = SINGLE_FLOAT_KEY if source in ("float", "real") else not as_text
+                found.append((name, column.name, hits[0], kind))
     return found
 
 

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -42,6 +43,7 @@ from dsql_migrator.core.prerequisites_postgres import (
     check_postgres_cdc_prerequisites,
     uncarryable_columns_of,
 )
+from dsql_migrator.ui.data_migration._models import cdc_edited_type_columns
 from tests.test_sink_plugin_v60 import _advisories
 
 _NOTHING_FOUND = PostgresCdcFacts(cdc_uncarryable_columns={})
@@ -110,6 +112,65 @@ def test_a_postgresql_stack_is_told_its_own_cases(monkeypatch) -> None:
         assert other not in hit["body"]
     assert _advisories(monkeypatch, "v62", SourceType.POSTGRES) == []
     assert _advisories(monkeypatch, "v62", SourceType.MYSQL) == []
+
+
+_FLOAT_KEYS = [
+    ("float", SourceType.MYSQL), ("float(7,2)", SourceType.MYSQL), ("real", SourceType.POSTGRES),
+]
+
+
+def _float_key(declared: str, target: str = "TEXT") -> "tuple[SourceInventory, dict]":
+    ddl = f"CREATE TABLE app.items (id INTEGER, v {target} PRIMARY KEY)"
+    return SourceInventory(tables=[_table(declared, key=True)]), {
+        "app.items": SimpleNamespace(target_ddl=ddl)}
+
+
+@pytest.mark.parametrize("declared, source_type", _FLOAT_KEYS)
+def test_a_v61_stack_is_told_that_it_deletes_by_no_single_precision_key(
+    monkeypatch, declared, source_type
+) -> None:
+    # Such a sink binds the key as a real: "operator does not exist: text = real" (42883).
+    (hit,) = _advisories(monkeypatch, "v61", source_type)
+    name = "FLOAT" if source_type is SourceType.MYSQL else "real"
+    assert f"a {name} key column changed to text (every delete)" in hit["body"]
+
+    inventory, applied = _float_key(declared)
+    entries = cdc_edited_type_columns(["app.items"], inventory=inventory, applied=applied)
+    assert entries == [("app.items", "v", "text", cdc.SINGLE_FLOAT_KEY)]
+    for older in ("v60", "v61", None):
+        _header, body = cdc.edited_type_warning(entries, sink_plugin=older)
+        assert '"app"."items" (key column "v", text)' in body
+        assert "its source type is FLOAT or real. A sink plugin older than v62 cannot find a row" in body
+        assert "every delete would go to the dead-letter queue" in body
+    assert cdc.edited_type_warning(entries, sink_plugin="v62") is None
+
+
+def test_v61_finds_a_row_by_every_other_number_held_as_text() -> None:
+    for declared in ("double", "double precision", "int", "numeric(10,2)"):
+        inventory, applied = _float_key(declared)
+        entries = cdc_edited_type_columns(["app.items"], inventory=inventory, applied=applied)
+        assert [kind for *_rest, kind in entries] == [True], declared
+        assert cdc.edited_type_warning(entries, sink_plugin="v61") is None
+    inventory, applied = _float_key("real", "REAL")
+    assert cdc_edited_type_columns(["app.items"], inventory=inventory, applied=applied) == []
+
+
+def test_the_runbook_of_a_refused_delete_names_the_single_precision_key() -> None:
+    from dsql_migrator.ui.data_migration import DataMigrationState
+    from dsql_migrator.ui.data_migration._cdc_drift_fix import _edited_type_runbook
+
+    inventory, applied = _float_key("real")
+
+    def text(plugin: str) -> str:
+        state = DataMigrationState()
+        state.set_cdc_deployed_plugin_version(plugin)
+        state.applied_conversions = lambda: (applied, None)
+        state.cdc_catalog_baseline = lambda: SimpleNamespace(inventory=inventory)
+        return _edited_type_runbook(
+            "app.items", state, tables={"app.items"}, is_pg=True, cdc_only=False)
+
+    assert "older than v62 cannot delete by a FLOAT or real key changed to text, so" in text("v61")
+    assert "Delete CDC infrastructure" not in text("v62")
 
 
 def test_the_stack_sends_the_source_types_the_sink_reads() -> None:

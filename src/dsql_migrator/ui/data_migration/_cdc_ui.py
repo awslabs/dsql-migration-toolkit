@@ -3370,6 +3370,8 @@ def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
             cases.append("a real, double precision, bit or boolean column changed to a number "
                          "type")
             cases.append("an array inside an array")
+            if plugin_writes_by_column_type(deployed):
+                cases.append("a real key column changed to text (every delete)")
         else:
             cases.append("an ENUM or SET label with a comma, a backslash or a line break")
             cases.append("a JSON column (held as json or text, every document: the spaces are "
@@ -3378,6 +3380,8 @@ def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
             cases.append("a FLOAT or DOUBLE column changed to numeric")
             cases.append("a BIT(1) column changed to numeric, real or double precision")
             cases.append("a BINARY or VARBINARY column changed to uuid")
+            if plugin_writes_by_column_type(deployed):
+                cases.append("a FLOAT key column changed to text (every delete)")
     if not cases:
         return ""
     text = (
