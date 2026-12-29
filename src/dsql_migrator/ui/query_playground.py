@@ -647,8 +647,9 @@ def _edited_mysql_type(mysql_type: str, applied: str, scale: "Optional[int]") ->
     type ``applied`` (a ``decimal`` of ``scale`` digits): its own when that is the default type,
     or one of the same kind (an ENUM made ``varchar`` is still an ENUM). Else the new type, and
     after it what MySQL still reads the column as: ``enum`` or ``set``, whose number is a position
-    in its list, or ``binary``, the bytes of a type Aurora DSQL reads as text."""
-    from dsql_migrator.core.mysql_view_sql import _mysql_kind
+    in its list, or ``binary``, the bytes of a type Aurora DSQL reads as text (``uuid binary``: a
+    uuid, which holds the same 16 bytes)."""
+    from dsql_migrator.core.mysql_view_sql import UUID_BYTES, _mysql_kind
 
     read_as = _MYSQL_TYPE_OF.get(applied, "other")
     kind = _mysql_kind(read_as)
@@ -666,7 +667,9 @@ def _edited_mysql_type(mysql_type: str, applied: str, scale: "Optional[int]") ->
     member = re.match(r"(enum|set)\s*\(", mysql_type)
     if member:
         return f"{read_as} {member[1]}"
-    return f"{read_as} binary" if kind == "other" and _mysql_kind(mysql_type) == "binary" else read_as
+    if kind == "other" and _mysql_kind(mysql_type) == "binary":
+        return f"{read_as}{UUID_BYTES if applied == 'uuid' else ' binary'}"
+    return read_as
 
 
 @lru_cache(maxsize=1024)

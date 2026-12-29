@@ -38,6 +38,7 @@ import datetime
 import decimal
 import functools
 import re
+import uuid
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from typing import Any, Callable, NamedTuple, Optional
 
@@ -1481,6 +1482,27 @@ def _bytes_as_text_note(name: str) -> str:
         "not hold bytes, and Aurora DSQL reads that type's text: for a uuid, 36 characters with hyphens "
         "instead of 16 bytes. A length, a part or a hash of it is another value. Check what the "
         "statement needs."
+    )
+
+
+# How the type of a BINARY or BLOB column Schema Conversion changed to uuid ends.
+UUID_BYTES = " uuid binary"
+
+
+def _uuid_bytes_note(written_as: str, *, swapped: bool) -> str:
+    """The note on ``written_as``, which reads or gives the bytes of a column changed to uuid
+    in a form Aurora DSQL has not. ``swapped``: BIN_TO_UUID() / UUID_TO_BIN() with a second
+    argument."""
+    swap = (
+        " The second argument swaps the parts of the UUID's time. The uuid column holds them swapped, "
+        "so its text is not the UUID that MySQL shows here."
+        if swapped
+        else ""
+    )
+    return (
+        f"{written_as}: Schema Conversion changed this column of bytes to uuid. Aurora DSQL reads and writes "
+        "it as text: 36 characters with hyphens ('00112233-4455-6677-8899-aabbccddeeff'), which are the 16 "
+        f"bytes in their order. Write the value in that form.{swap}"
     )
 
 
@@ -5438,13 +5460,69 @@ def _rewrite_mysql_calls(
     # A bit-value or hexadecimal literal (b'1', 0x41; MySQL 8 stores a view's b'1' as 0x01) is
     # a number beside a number and bytes beside bytes, and so is _binary'x' bytes: written as
     # what it is compared with, or stored in. Elsewhere it is left, and reported.
+    stores = {
+        id(item): (item, declared) for items, types in inserted()
+        for item, declared in zip(items, types)
+    }
+
+    def stored_type(node: exp.Expression) -> Optional[str]:
+        """The type of the column an INSERT or UPDATE stores ``node`` in, if it does."""
+        held, parent = standing(node)
+        if assigned(parent) and parent.expression is held:
+            return column_type(parent.this) if column_type is not None else None
+        return stores.get(id(node), (None, None))[1]
+
+    # A BINARY or BLOB column changed to uuid holds the 16 bytes in their order: the function
+    # that shows them as a UUID is its text, and the UUID or the bytes it is compared with, or
+    # stored from, are a uuid. What is left of such bytes is reported.
+    def uuid_bytes(value: Optional[exp.Expression]) -> bool:
+        value = value.unnest() if value is not None else None
+        return isinstance(value, exp.Column) and column_type is not None and (
+            (column_type(value) or "").endswith(UUID_BYTES)
+        )
+
+    def meets_uuid_bytes(node: exp.Expression) -> bool:
+        declared = stored_type(node)
+        if declared is not None:
+            return declared.endswith(UUID_BYTES)
+        held, parent = standing(node)
+        if isinstance(parent, exp.If) and isinstance(parent.parent, exp.Case) and held.arg_key == "this":
+            return uuid_bytes(parent.parent.this)  # CASE id WHEN 0x...
+        return any(uuid_bytes(other) for other in compared_with(held, parent) or ())
+
+    for node in nodes(exp.Anonymous, exp.Hex, exp.Unhex, exp.BitString, exp.HexString, exp.Introducer):
+        name = (node.name or "").upper() if isinstance(node, exp.Anonymous) else ""
+        first, second = seq_get(node.expressions, 0), seq_get(node.expressions, 1)
+        if name == "BIN_TO_UUID" or isinstance(node, exp.Hex):
+            concerned = uuid_bytes(first if name else node.this)
+        else:
+            concerned = (name == "UUID_TO_BIN" or not isinstance(node, exp.Anonymous)) and meets_uuid_bytes(node)
+        if not concerned:
+            continue
+        swapped = second is not None and _integer_literal(second) != 0 and second != exp.false()
+        value = _literal_bytes(node)
+        if name == "BIN_TO_UUID" and not swapped:
+            for other in compared_with(*standing(node)) or ():
+                if isinstance(other, exp.Literal) and other.is_string:
+                    other.replace(exp.Literal.string(other.name.lower()))  # MySQL ignores the case
+            node.replace(written(exp.Cast(this=first, to=exp.DataType.build("TEXT"))))
+        elif name == "UUID_TO_BIN" and first is not None and not swapped:
+            node.replace(
+                first if isinstance(first, exp.Uuid)
+                else written(exp.Cast(this=first, to=exp.DataType.build("UUID")))
+            )
+        elif value is not None and len(value) == 16:
+            node.replace(written(exp.Cast(
+                this=exp.Literal.string(str(uuid.UUID(bytes=value))), to=exp.DataType.build("UUID")
+            )))
+        else:
+            issue(_uuid_bytes_note(node.sql(dialect=_MySqlViewDialect), swapped=swapped))
+
     def meets(literal: exp.Expression) -> "tuple[set[Optional[str]], Optional[str]]":
         """The kinds of the values a literal is computed with, compared with or stored beside,
         and the type of the column it is stored in, if it is."""
         held, parent = standing(literal)
-        stored_in = stores.get(id(literal), (None, None))[1]
-        if assigned(parent) and parent.expression is held:
-            stored_in = column_type(parent.this) if column_type is not None else None
+        stored_in = stored_type(literal)
         if isinstance(parent, exp.DefaultColumnConstraint):
             declared = parent.find_ancestor(exp.ColumnDef).args.get("kind")
             stored_in = declared.sql(dialect=_MySqlViewDialect) if declared is not None else None
@@ -5466,10 +5544,6 @@ def _rewrite_mysql_calls(
         }, None
 
     byte_literals = nodes(exp.BitString, exp.HexString, exp.Introducer)
-    stores = {
-        id(item): (item, declared) for items, types in inserted()
-        for item, declared in zip(items, types)
-    }
     for node in byte_literals:
         value = _literal_bytes(node)
         introduced = isinstance(node, exp.Introducer)
