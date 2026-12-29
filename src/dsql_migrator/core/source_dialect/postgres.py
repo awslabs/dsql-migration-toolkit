@@ -2243,7 +2243,7 @@ class PostgresSourceDialect(SourceDialect):
         # every WHERE here: they are the native ones, and a text-read key's cursor text
         # binds back to its type. ``members`` is always empty: a PostgreSQL enum key
         # compares by its declared order natively. A ``real`` key's value goes back as text
-        # too (G144): for a numeric target psycopg reads it as the float of its shortest
+        # too: for a numeric target psycopg reads it as the float of its shortest
         # decimal ('0.3' for 0.300000012) and binds that float as a float8, which is not the
         # stored float4. Below it (about half the values), the next page returned the
         # cursor's own row and the read stopped (PostgreSQL 16 and 17: 10,000 of 20,000 rows);
