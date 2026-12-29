@@ -24,6 +24,8 @@ from dsql_migrator.core.validation_sql import (
     _checksum_kind,
     _checksum_omits_column,
     _mysql_checksum_expr,
+    _PG_DATED_CLOCK_PATTERN,
+    _PG_DECIMAL_PATTERN,
     _pg_checksum_expr,
     _TYPE_FAMILIES,
     build_pg_pk_token_sql,
@@ -204,7 +206,7 @@ def test_a_time_target_is_compared_as_a_time_and_an_infinite_source_is_not_null(
     [
         ("integer", 'CAST(CAST("c" AS text) AS integer)::text'),
         ("boolean", 'CAST(CAST("c" AS text) AS boolean)::text'),
-        ("date", 'CAST(CAST("c" AS text) AS date)::text'),
+        ("date", _with_era(*['CAST(CAST("c" AS text) AS timestamp)'] * 2)),
         ("numeric(12,2)", 'round((CAST("c" AS text))::numeric, 6)::text'),
         ("jsonb", '(CAST(CAST("c" AS text) AS jsonb))::text'),
         ("text", '"c"::text'),
@@ -249,6 +251,37 @@ def test_a_float_key_on_a_numeric_is_read_as_the_token_renders_it() -> None:
     table = TableDef(name="app.t", columns=[_column("real", "bigint")], primary_key=["c"])
     statement = build_pg_pk_token_sql(table, "c", 5, True).as_string(None)
     assert statement.startswith('SELECT CASE WHEN ("c")::text IN ')
+
+
+def test_the_days_of_an_interval_that_a_time_does_not_hold_show() -> None:
+    """to_char(.., 'HH24:MI:SS') printed '1 day 02:00:00' as 02:00:00. A time prints the same
+    text as an interval of its length."""
+    assert _pg("interval", "time") == _pg("time without time zone", "interval") == '"c"::text'
+
+
+def _postgres_pattern(pattern: str) -> "re.Pattern[str]":
+    return re.compile(pattern.replace("[:space:]", r"\s"))
+
+
+def test_a_text_that_holds_a_date_is_told_from_a_time_of_day() -> None:
+    """Every spelling that PostgreSQL 13 and 16 read as a time."""
+    dated = _postgres_pattern(_PG_DATED_CLOCK_PATTERN)
+    for value in ("2024-01-02 10:11:12", "2024/1/2 10:11", "2024.01.02 10:11", "2-Jan-2024 10:11",
+                  "J2451187 04:05:06", " 2024-01-02  04:05 PM", "2024-01-02\t10:11:12+09"):
+        assert dated.search(value), value
+    for value in ("10:11:12", " 10:11 ", "101112", "10:11:12.5 +09:00", "10:11 PM", "allballs",
+                  "10:11:12 -05:30", "10:11:12 Etc/GMT-5", "\n10:11\n", "10:11:12.123457+00"):
+        assert not dated.search(value), value
+
+
+def test_only_a_decimal_number_of_a_text_is_read_as_a_numeric() -> None:
+    """A real reads the others too, and a numeric of PostgreSQL 13 refuses them, which would
+    fail the statement."""
+    decimal = _postgres_pattern(_PG_DECIMAL_PATTERN)
+    for value in ("7", "-7.50", "+.5", "5.", " 1e30\n", "1.2345679e+09"):
+        assert decimal.search(value), value
+    for value in ("nan", "NaN", "inf", "-Infinity", "0x1F", "1_000", "", ".", "1e"):
+        assert not decimal.search(value), value
 
 
 # ---------------------------------------------------------------------------

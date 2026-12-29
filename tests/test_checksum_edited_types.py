@@ -398,6 +398,21 @@ def _with_era(value: str, clock: str) -> str:
     )
 
 
+def _undated(clock: str) -> str:
+    return (
+        "CASE WHEN (\"c\")::text ~ '[^[:space:]][[:space:]]+[0-9]' THEN (\"c\")::text "
+        f"ELSE {clock} END"
+    )
+
+
+def _float_of_text(cast: str) -> str:
+    return (
+        f'CASE WHEN ("c")::text = ({cast})::text OR ("c")::text !~ '
+        "'^[[:space:]]*[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?[[:space:]]*$' "
+        f'THEN {_exact(cast)} ELSE trim_scale((("c")::text)::numeric)::text END'
+    )
+
+
 @pytest.mark.parametrize(
     ("target_type", "expected"),
     [
@@ -406,16 +421,17 @@ def _with_era(value: str, clock: str) -> str:
          _with_era('CAST("c" AS timestamp)', 'CAST("c" AS timestamp)')),
         ("timestamptz", _with_era(
             'CAST("c" AS timestamptz)', "CAST(\"c\" AS timestamptz) AT TIME ZONE 'UTC'")),
-        ("time", "to_char(CAST(\"c\" AS time), 'HH24:MI:SS.US')"),
-        ("timetz", "(CAST(\"c\" AS timetz) AT TIME ZONE 'UTC')::text"),
+        # What the type drops shows: a date before the clock, a time of day, a float's digits.
+        ("time", _undated("to_char(CAST(\"c\" AS time), 'HH24:MI:SS.US')")),
+        ("timetz", _undated("(CAST(\"c\" AS timetz) AT TIME ZONE 'UTC')::text")),
         ("bytea", "encode(CAST(\"c\" AS bytea), 'hex')"),
-        ("date", 'CAST("c" AS date)::text'),
+        ("date", _with_era('CAST("c" AS timestamp)', 'CAST("c" AS timestamp)')),
         ("interval", 'CAST("c" AS interval)::text'),
         ("integer", 'CAST("c" AS int)::text'),
         ("bigint", 'CAST("c" AS bigint)::text'),
         ("smallint", 'CAST("c" AS smallint)::text'),
-        ("double precision", 'to_jsonb(CAST("c" AS double precision))::text'),
-        ("real", 'to_jsonb(CAST("c" AS real))::text'),
+        ("double precision", _float_of_text('CAST("c" AS double precision)')),
+        ("real", _float_of_text('CAST("c" AS real)')),
         ("inet", 'CAST("c" AS inet)::text'),
     ],
 )

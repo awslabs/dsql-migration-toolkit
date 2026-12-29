@@ -272,9 +272,10 @@ _PG_KINDS: "dict[str, dict[str, str]]" = {
     "varbit": {"character": "plain"},
     # Read as the applied type first (text_read_as).
     "character": {
-        **dict.fromkeys(("character", "integer", "date", "interval", "inet", "cidr", "macaddr",
+        **dict.fromkeys(("character", "integer", "interval", "inet", "cidr", "macaddr",
                          "macaddr8"), "plain"),
-        **_KIND_BY_APPLIED, "uuid": "text_uuid", "jsonb": "text_json",
+        **_KIND_BY_APPLIED, "date": "timestamp", "float": "text_float", "uuid": "text_uuid",
+        "jsonb": "text_json",
     },
     "date": {"date": "plain", "timestamp": "timestamp", "timestamptz": "timestamptz",
              "character": "plain"},
@@ -284,7 +285,8 @@ _PG_KINDS: "dict[str, dict[str, str]]" = {
                     "date": "timestamptz_date", "time": "cast_time", "character": "plain"},
     "time": {"time": "time", "timetz": "timetz", "interval": "plain", "character": "plain"},
     "timetz": {"timetz": "timetz", "time": "cast_time", "character": "plain"},
-    "interval": {"interval": "plain", "time": "time", "character": "plain"},
+    # As an interval's text, which a time of day prints the same: a day or a month shows.
+    "interval": {"interval": "plain", "time": "plain", "character": "plain"},
     "bytea": {"bytea": "binary", "character": "plain"},
     "uuid": {"uuid": "plain", "character": "plain"},
     "json": {"json": "json", "jsonb": "text_json", "character": "plain"},
@@ -311,6 +313,13 @@ _PG_TEXT_READ_AS = frozenset({
 _MYSQL_PATTERN_LENGTH = 1000
 
 _ZONE_PATTERN = "( ?(Z|[-+][0-9]{2}(:?[0-9]{2})?))?"
+
+# A PostgreSQL text that a real or a numeric reads as a decimal number (not NaN, inf or 0x1F).
+_PG_DECIMAL_PATTERN = (
+    "^[[:space:]]*[-+]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][-+]?[0-9]+)?[[:space:]]*$"
+)
+# A digit after a space inside a text that PostgreSQL reads as a time: a date is before it.
+_PG_DATED_CLOCK_PATTERN = "[^[:space:]][[:space:]]+[0-9]"
 
 
 def checksum_target_types(create_ddl: str) -> dict[str, str]:
@@ -812,6 +821,14 @@ def _pg_era_timestamp(
     ).format(col=column, clock=wall_clock)
 
 
+def _pg_undated(text: "sql.Composable", clock: "sql.Composable") -> "sql.Composed":
+    """``clock``, read from ``text``, or the text itself when it holds a date too: a time drops
+    that, and it has to show."""
+    return sql.SQL(
+        "CASE WHEN ({text})::text ~ {dated} THEN ({text})::text ELSE {clock} END"
+    ).format(text=text, dated=sql.Literal(_PG_DATED_CLOCK_PATTERN), clock=clock)
+
+
 def _pg_exact_number(value: "sql.Composable") -> "sql.Composed":
     """The number that ``value``, of any number type, holds, without zeros at the end.
 
@@ -843,8 +860,11 @@ def _pg_checksum_expr(
     read_as = text_read_as(column) if source_is_postgres else None
     if column.type_kind == "enum" and (read_as is not None or kind == "numeric"):
         ident = sql.SQL("CAST({col} AS text)").format(col=ident)  # an enum has no other cast
+    stored = ident
     if read_as is not None:
-        ident = sql.SQL("CAST({col} AS {kind})").format(col=ident, kind=sql.SQL(read_as))
+        # A date as a timestamp: the time of day that it drops has to show.
+        cast = "timestamp" if read_as == "date" else read_as
+        ident = sql.SQL("CAST({col} AS {kind})").format(col=ident, kind=sql.SQL(cast))
     if kind in ("binary", "parsed_bytea"):
         return sql.SQL("encode({col}, 'hex')").format(col=ident)
     if kind == "parsed_macaddr":
@@ -881,6 +901,16 @@ def _pg_checksum_expr(
         ).format(col=ident)
     if kind == "exact_number":
         return _pg_exact_number(ident)
+    if kind == "text_float":
+        # The text's own number, so a digit that the float lost shows. What is spelled as the
+        # float prints itself (every value of the target) is the number that the float holds.
+        return sql.SQL(
+            "CASE WHEN ({text})::text = ({col})::text OR ({text})::text !~ {decimal} "
+            "THEN {number} ELSE trim_scale((({text})::text)::numeric)::text END"
+        ).format(
+            text=stored, col=ident, decimal=sql.Literal(_PG_DECIMAL_PATTERN),
+            number=_pg_exact_number(ident),
+        )
     if kind == "bit_integer":
         return sql.SQL("({col})::bigint::text").format(col=ident)  # the number the bits mean
     if kind == "timestamp_date" and source_is_postgres:
@@ -917,7 +947,8 @@ def _pg_checksum_expr(
             "to_char({col}, 'YYYY-MM-DD HH24:MI:SS.US')"
         ).format(col=ident)
     if kind == "time":
-        return sql.SQL("to_char({col}, 'HH24:MI:SS.US')").format(col=ident)
+        clock = sql.SQL("to_char({col}, 'HH24:MI:SS.US')").format(col=ident)
+        return clock if read_as is None else _pg_undated(stored, clock)
     if kind == "duration":
         # The same signed microseconds from the interval (or its text, read as one).
         return sql.SQL(
@@ -930,7 +961,8 @@ def _pg_checksum_expr(
         # false-mismatch a CDC-written value against the source. Shift BOTH sides to the UTC
         # offset first (timetz AT TIME ZONE 'UTC' stays a timetz, re-expressed at +00), so an
         # equal instant renders identically regardless of which write path produced it.
-        return sql.SQL("({col} AT TIME ZONE 'UTC')::text").format(col=ident)
+        clock = sql.SQL("({col} AT TIME ZONE 'UTC')::text").format(col=ident)
+        return clock if read_as is None else _pg_undated(stored, clock)
     if kind == "numeric":
         # Pin the render scale on both engines. A DECLARED scale (numeric(p,s), incl.
         # numeric(p) == scale 0, and every MySQL DECIMAL(p,s)) keeps that exact scale; a
