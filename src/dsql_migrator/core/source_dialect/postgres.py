@@ -553,9 +553,10 @@ _PG_CDC_UNCARRYABLE_COLUMNS_SQL = (
 )
 
 
-# The array and PostGIS columns of the selected tables that hold out-of-line (TOASTed) values
-# and are not on REPLICA IDENTITY FULL: an UPDATE that leaves such a value unchanged does not
-# carry it (graded by ``loses_unchanged_large_value``). Catalog-only, and one round trip:
+# The array, bytea and PostGIS columns of the selected tables that hold out-of-line (TOASTed)
+# values and are not on REPLICA IDENTITY FULL: an UPDATE that leaves such a value unchanged does
+# not carry it (graded by ``loses_unchanged_large_value``). Every column of a table with
+# ``beside_unread_name``, which that rule explains. Catalog-only, and one round trip:
 # pg_relation_size reads the TOAST table's file size, not its rows. A partitioned table is
 # judged by its partitions, whose own identity and storage count. ``a.attstorage``: 'p' is
 # never stored out of line, and 'm' only when the row does not fit a page, so its size alone
@@ -568,11 +569,17 @@ _PG_CDC_UNCHANGED_LARGE_VALUES_SQL = (
     "COALESCE(et.typname, bt.typname) AS base_name, "
     "(a.attnotnull OR (t.typtype = 'd' AND t.typnotnull)) AS not_null, "
     "(a.attstorage IN ('x', 'e')) AS moved_out, "
-    "c.relkind AS relkind "
+    "c.relkind AS relkind, "
+    "names.unread AS beside_unread_name "
     "FROM pg_catalog.pg_attribute a "
     "JOIN pg_catalog.pg_class c ON c.oid = a.attrelid "
     "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
     "JOIN pg_catalog.pg_type t ON t.oid = a.atttypid "
+    "CROSS JOIN LATERAL (SELECT EXISTS ("
+    "  SELECT 1 FROM pg_catalog.pg_attribute o "
+    "  WHERE o.attrelid = c.oid AND o.attnum > 0 AND NOT o.attisdropped "
+    "    AND o.attgenerated = '' AND o.attstorage <> 'p' "
+    "    AND o.attname::text ~ '[^\\x01-\\x7F]') AS unread) names "
     + _PG_DOMAIN_CHAIN_LATERAL
     + "JOIN pg_catalog.pg_type bt "
     "  ON bt.oid = CASE WHEN t.typtype = 'd' THEN dom.base_oid ELSE t.oid END "
@@ -582,7 +589,8 @@ _PG_CDC_UNCHANGED_LARGE_VALUES_SQL = (
     "  AND a.attgenerated = '' AND a.attstorage <> 'p' "
     "  AND c.relkind IN ('r', 'p') "
     "  AND n.nspname || '.' || c.relname = ANY(:names) "
-    "  AND (et.oid IS NOT NULL OR bt.typname IN ('geometry', 'geography')) "
+    "  AND (et.oid IS NOT NULL OR bt.typname IN ('bytea', 'geometry', 'geography') "
+    "       OR names.unread) "
     "  AND EXISTS ("
     "    SELECT 1 FROM ("
     "      SELECT c.oid AS relid WHERE c.relkind = 'r' "
@@ -2825,17 +2833,18 @@ class PostgresSourceDialect(SourceDialect):
             if large_rows is not None:
                 large_values = {}
                 for r in large_rows:
-                    qname, column, base, is_domain = str(r[0]), str(r[1]), r[5], bool(r[3])
-                    if not loses_unchanged_large_value(
-                        is_array=bool(r[4]), base_type_name=base, domain=is_domain,
-                        nullable=not bool(r[6]),
-                    ):
+                    qname, column = str(r[0]), str(r[1])
+                    kind = dict(
+                        is_array=bool(r[4]), base_type_name=r[5], domain=bool(r[3]),
+                        beside_unread_name=bool(r[9]),
+                    )
+                    if not loses_unchanged_large_value(**kind):
                         continue
                     lost = UnchangedLargeValueColumn(
                         column=column,
                         declared_type=str(r[2]),
                         nullable=not bool(r[6]),
-                        refused=left_out_when_unchanged(bool(r[4]), base, is_domain),
+                        left_out=left_out_when_unchanged(**kind),
                     )
                     if lost.stops_connector and bool(r[7]):
                         # Does it hold such a value already? The first rows answer, never a

@@ -285,34 +285,51 @@ def classify_uncarryable_cdc_column(
 # An UPDATE that leaves an out-of-line (TOASTed) value unchanged does not carry it, only a
 # marker. cdc-stack.yaml's re-select looks the value up again for the types whose marker the
 # connector can put in the event: every string type, and the arrays of these elements.
-# bytea and uuid[] (sink plugin v61) are left out by the sink, so Aurora DSQL keeps the value.
-# Every other array and PostGIS's two types arrive NULL. Run against the bundled Debezium
-# 2.7.4 classes.
+# bytea and uuid[] (sink plugin v61) are left out by the sink: Aurora DSQL keeps the value of
+# the row, but refuses a NOT NULL column that is left out, and an UPDATE of the key inserts a
+# new row, whose value is then NULL. Every other array and PostGIS's two types arrive NULL. Run
+# against the bundled Debezium 2.7.4 classes.
 _CDC_RESELECTED_ARRAY_ELEMENTS = frozenset(
     {"text", "varchar", "json", "jsonb", "int4", "int8", "date"}
+)
+_CDC_RESELECTED_SCALARS = frozenset(
+    {"text", "varchar", "bpchar", "json", "jsonb", "citext", "hstore"}
 )
 _CDC_NOT_RESELECTED_SCALARS = frozenset({"geometry", "geography"})
 
 
-def left_out_when_unchanged(is_array: bool, base_type_name: Optional[str], domain: bool) -> bool:
-    """Whether the sink leaves an array column out of an UPDATE whose large value did not
-    change: ``uuid[]``, whose marker it knows. A domain over one has another type name. Pure."""
-    return is_array and not domain and base_type_name == "uuid"
+def left_out_when_unchanged(
+    *, is_array: bool, base_type_name: Optional[str], domain: bool = False,
+    beside_unread_name: bool = False,
+) -> bool:
+    """Whether the sink leaves this column out of an UPDATE whose large value did not change:
+    the event has a marker the sink knows, and the connector does not look the value up again.
+
+    ``beside_unread_name``: a column of the table that can hold a large value has a name with a
+    character outside ASCII. The connector's SELECT for the row then fails, for every type it
+    looks up. A domain over an array has a type name of its own, and no marker. Pure."""
+    if is_array:
+        looked_up = _CDC_RESELECTED_ARRAY_ELEMENTS if beside_unread_name else frozenset()
+        return not domain and base_type_name in looked_up | {"uuid"}
+    looked_up = _CDC_RESELECTED_SCALARS if beside_unread_name else frozenset()
+    return base_type_name in looked_up | {"bytea"}
 
 
 def loses_unchanged_large_value(
     *, is_array: bool, base_type_name: Optional[str], domain: bool = False,
-    nullable: bool = True,
+    beside_unread_name: bool = False,
 ) -> bool:
-    """Whether CDC loses this column's value, or the UPDATE, when the UPDATE leaves a large
+    """Whether CDC can lose this column's value, or the UPDATE, when an UPDATE leaves a large
     value unchanged.
 
     ``base_type_name`` is the element of an array, else the type itself, through a domain.
     ``domain``: the column's own type is a domain. The connector recognises an array by its
-    type name, so no domain over an array is looked up again. ``nullable`` decides for a
-    ``uuid[]`` alone: Aurora DSQL refuses a row that leaves out a NOT NULL column. Pure."""
-    if left_out_when_unchanged(is_array, base_type_name, domain):
-        return not nullable
+    type name, so no domain over an array is looked up again. Pure."""
+    if left_out_when_unchanged(
+        is_array=is_array, base_type_name=base_type_name, domain=domain,
+        beside_unread_name=beside_unread_name,
+    ):
+        return True
     if is_array:
         return domain or base_type_name not in _CDC_RESELECTED_ARRAY_ELEMENTS
     return base_type_name in _CDC_NOT_RESELECTED_SCALARS
@@ -562,17 +579,28 @@ class UnchangedLargeValueColumn:
 
     column: str
     declared_type: str
-    # NOT NULL on the source: the change then stops the source connector.
     nullable: bool = True
-    # A NOT NULL uuid[]: the sink leaves the column out, and Aurora DSQL refuses the UPDATE.
-    refused: bool = False
+    # The sink leaves the column out (:func:`left_out_when_unchanged`), where another arrives
+    # NULL.
+    left_out: bool = False
     # A NOT NULL column in which a stored out-of-line value was found. False: none was seen in
     # the rows read, or it was not looked for.
     stored: bool = False
 
     @property
     def stops_connector(self) -> bool:
-        return not self.nullable and not self.refused
+        """The change has NULL for a required field."""
+        return not self.nullable and not self.left_out
+
+    @property
+    def refused(self) -> bool:
+        """Aurora DSQL refuses the UPDATE, which leaves out a NOT NULL column."""
+        return not self.nullable and self.left_out
+
+    @property
+    def lost_on_key_change(self) -> bool:
+        """The row keeps the value; a new row, which an UPDATE of the key makes, has NULL."""
+        return self.nullable and self.left_out
 
 
 @dataclass(frozen=True)
@@ -1585,7 +1613,8 @@ def check_columns_replicable(
 
     The same row reports the columns CDC carries except when an UPDATE leaves a large value
     unchanged (``facts.unchanged_large_values``). WARN too: it is FAIL only for a NOT NULL
-    column that already holds such a value, where that UPDATE stops CDC for every table.
+    column that already holds such a value, where that UPDATE stops CDC for every table, and
+    INFO when only an UPDATE of the primary key loses a value.
     """
     # Only columns this migration still writes: an excluded column is never captured.
     skip = set(excluded or ())
@@ -1634,7 +1663,11 @@ def check_columns_replicable(
         return PrerequisiteResult(
             check_id=PrerequisiteCheckId.COLUMN_REPLICABLE,
             title=_COLUMN_REPLICABLE_TITLE,
-            status=PrerequisiteStatus.FAIL if blocks else PrerequisiteStatus.WARN,
+            status=(
+                PrerequisiteStatus.FAIL if blocks
+                else PrerequisiteStatus.INFO if all(c.lost_on_key_change for c in large)
+                else PrerequisiteStatus.WARN
+            ),
             required=blocks,
             target=table.name,
             detail=detail,
@@ -1692,8 +1725,9 @@ def _unchanged_large_value_texts(
     when an UPDATE leaves a large one unchanged. The statement is only named: the tool sets
     REPLICA IDENTITY on a re-keyed table alone."""
     stopping = [c for c in columns if c.stops_connector]
-    nulled = [c for c in columns if not c.stops_connector and not c.refused]
+    nulled = [c for c in columns if c.nullable and not c.left_out]
     refused = [c for c in columns if c.refused]
+    kept = [c for c in columns if c.lost_on_key_change]
     stored = [c for c in stopping if c.stored]
     detail = [
         "PostgreSQL stores a large value (about 2 KB or more) outside the row, and an UPDATE "
@@ -1723,6 +1757,12 @@ def _unchanged_large_value_texts(
             "carries no value there, so Aurora DSQL refuses the whole UPDATE (SQLSTATE 23502) "
             "and it goes to the dead-letter queue."
         )
+    if kept:
+        detail.append(
+            f"For {_describe_columns(kept)}, Aurora DSQL keeps the value, unless the UPDATE "
+            "changes the primary key: the row then has NULL there, and nothing is "
+            "dead-lettered. Validation with CHECKSUM finds the difference."
+        )
 
     in_key = set(table.primary_key or ())
     exclude = (
@@ -1730,11 +1770,17 @@ def _unchanged_large_value_texts(
         if any(c.column not in in_key for c in columns)
         else ""
     )
+    needless = (
+        "Nothing is needed if no UPDATE changes the primary key of a row with such a value. "
+        "Otherwise, "
+        if len(kept) == len(columns)
+        else ""
+    )
     if facts.full_identity_refused.get(table.name):
         remediation = (
-            f"Before the Full Load, {exclude}migrate this table with Full load only. Do not set "
-            "REPLICA IDENTITY FULL here: the table has a generated column, and PostgreSQL 18 "
-            "and later would then refuse every UPDATE and DELETE on it."
+            f"{needless or 'Before the Full Load, '}{exclude}migrate this table with Full load "
+            "only. Do not set REPLICA IDENTITY FULL here: the table has a generated column, and "
+            "PostgreSQL 18 and later would then refuse every UPDATE and DELETE on it."
         )
         return " ".join(detail), remediation, bool(stored)
     leaves = sorted(
@@ -1751,13 +1797,119 @@ def _unchanged_large_value_texts(
     else:
         statement = f"ALTER TABLE {_quoted(table.name)} REPLICA IDENTITY FULL on the source"
     remediation = (
-        f"Run {statement} before the Full Load (for CDC only, before Start CDC), then re-run "
-        "these checks. Every UPDATE made after it carries the value; one made before it does "
+        f"{needless}{'run' if needless else 'Run'} {statement} before the Full Load (for CDC "
+        "only, before Start CDC), then re-run these checks. Every UPDATE made after it carries the value; one made before it does "
         "not. The source then writes more WAL, and an UPDATE carries the row before and after "
         f"the change, which counts toward CDC's 4 MiB limit. You can instead {exclude}"
         "migrate this table with Full load only."
     )
     return " ".join(detail), remediation, bool(stored)
+
+
+def unread_name_columns(table: TableDef) -> "list[str]":
+    """The published columns of ``table`` whose name has a character outside ASCII. The bundled
+    Debezium 2.7.4 reads such a name from a change as other characters. Pure."""
+    return [c.name for c in table.columns if not c.generated and not c.name.isascii()]
+
+
+def check_column_names(
+    table: TableDef,
+    *,
+    key_columns: "Iterable[str]" = (),
+    excluded: "Iterable[str]" = (),
+    older_sink: bool = False,
+) -> Optional[PrerequisiteResult]:
+    """The columns whose NAME the bundled PostgreSQL source connector misreads; ``None`` for a
+    table without one.
+
+    * Two names that differ only in the case of ASCII letters: the connector looks a column up
+      in lower case, and stops at the first change of the table. FAIL.
+    * A name with a character outside ASCII (:func:`unread_name_columns`). The sink restores it
+      since plugin v62, so only a value column of an ``older_sink`` is a WARN. The record key
+      has no such column, whatever the sink: FAIL. And ``column.exclude.list`` does not match
+      it, so an ``excluded`` one is captured: WARN.
+
+    ``table`` has every column, the excluded ones too: leaving one out at capture changes none
+    of this. Run against the bundled plugins. Pure."""
+    from dsql_migrator.core.cdc import FULL_LOAD_FORM_MIN_PLUGIN_VERSION, _cdc_ascii_fold
+
+    by_fold: dict[str, list[str]] = {}
+    for column in table.columns:
+        if not column.generated:
+            by_fold.setdefault(_cdc_ascii_fold(column.name), []).append(column.name)
+    twins = [name for names in by_fold.values() if len(names) > 1 for name in names]
+    unread = unread_name_columns(table)
+    # A table re-keyed on more than its source primary key is still keyed on that one, and the
+    # sink takes the other columns from the row.
+    keys = change_key_columns(table, key_columns)
+    if set(table.primary_key or ()) <= set(keys):
+        keys = list(table.primary_key or ())
+    keyed = [name for name in unread if name in keys]
+    values = [name for name in unread if name not in keys]
+    captured = [name for name in values if name in set(excluded or ())]
+    detail: list[str] = []
+    remedies: list[str] = []
+    if twins:
+        detail.append(
+            f"{_names(twins)} have the same name in lower case. The PostgreSQL source connector "
+            "stops at the first change of this table, and CDC stops for every captured table."
+        )
+    if keyed or (values and older_sink) or captured:
+        detail.append(
+            "The PostgreSQL source connector misreads a column name that has a character "
+            "outside ASCII."
+        )
+    if keyed:
+        types = {c.name: c.mysql_type for c in table.columns}
+        detail += _uncarried_key_sentences(
+            [
+                UncarryableCdcColumn(name, types[name], UNCARRYABLE_COLUMN_ARRIVES_NULL)
+                for name in keyed
+            ],
+            keys,
+        )
+    if twins or keyed:
+        renamed = [_names(keyed)] if keyed else []
+        if twins:
+            renamed.append(f"one of {_names(twins)}")
+        remedies.append(
+            f"Rename {' and '.join(renamed)} on the source before you migrate this table, or "
+            "leave the table out of the selection and migrate it with Full load only. To "
+            "exclude the column in Exclude tables & columns does not help."
+        )
+    elif values and older_sink:
+        detail.append(
+            "The deployed sink plugin is older than this version's and does not correct "
+            f"{_names(values)}, so every insert and update of this table goes to the "
+            "dead-letter queue."
+        )
+        remedies.append(
+            "Delete the CDC infrastructure, re-run these checks, and deploy it again with this "
+            f"version of the tool, whose sink ({FULL_LOAD_FORM_MIN_PLUGIN_VERSION}) writes "
+            "these columns."
+        )
+    elif captured:
+        detail.append(
+            f"{_names(captured)} {_is_are(captured)} excluded, but the connector does not leave "
+            f"{'it' if len(captured) == 1 else 'them'} out, and CDC writes the values to Aurora "
+            "DSQL."
+        )
+        remedies.append(
+            "To keep the values out of Aurora DSQL, rename the column on the source before you "
+            "migrate this table, or migrate the table with Full load only."
+        )
+    if not remedies:
+        return None
+    blocks = bool(twins or keyed)
+    return PrerequisiteResult(
+        check_id=PrerequisiteCheckId.COLUMN_REPLICABLE,
+        title="CDC can read every column name",
+        status=PrerequisiteStatus.FAIL if blocks else PrerequisiteStatus.WARN,
+        required=blocks,
+        target=table.name,
+        detail=" ".join(detail),
+        remediation=" ".join(remedies),
+    )
 
 
 def change_key_columns(table: TableDef, key_columns: "Iterable[str]" = ()) -> "list[str]":
@@ -2855,9 +3007,11 @@ __all__ = [
     "PostgresCdcFacts",
     "UncarryableCdcColumn",
     "UnchangedLargeValueColumn",
+    "check_column_names",
     "classify_uncarryable_cdc_column",
     "left_out_when_unchanged",
     "loses_unchanged_large_value",
+    "unread_name_columns",
     "cdc_drops_extension_type",
     "CDC_CARRIED_EXTENSION_TYPES",
     "CDC_UNCARRYABLE_CANDIDATE_ARRAY_ELEMENTS",

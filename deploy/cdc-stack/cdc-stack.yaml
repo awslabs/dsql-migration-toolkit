@@ -2364,7 +2364,8 @@ Resources:
         #   * read again: every string type (text, varchar, json, jsonb, citext, hstore, ...)
         #     and text[], varchar[], json[], jsonb[], integer[], bigint[] and date[].
         #   * bytea and uuid[]: the sink recognizes the placeholder and leaves the column out,
-        #     so Aurora DSQL keeps the value (it refuses the row when the column is NOT NULL).
+        #     so Aurora DSQL keeps the value. It refuses the row when the column is NOT NULL,
+        #     and an UPDATE of the primary key inserts a new row, with NULL there.
         #   * every other array (real[], numeric(p,s)[], ...), a domain over an array,
         #     PostGIS geometry and geography, and scalar numeric: the column arrives NULL. If
         #     it is NOT NULL, the connector stops.

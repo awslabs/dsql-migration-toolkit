@@ -1866,6 +1866,20 @@ class PrerequisiteChecker:
                 for table in tables
             )
         if request.mode == MigrationMode.CDC and request.source_type is SourceType.POSTGRES:
+            from dsql_migrator.core import prerequisites_postgres
+
+            # On the tables with their excluded columns: an exclusion changes no name.
+            for table in tables:
+                if prerequisites_postgres.unread_name_columns(table):
+                    judged_older_sink = older_sink
+                named = prerequisites_postgres.check_column_names(
+                    table,
+                    key_columns=(request.message_key_columns or {}).get(table.name) or (),
+                    excluded=exclusions.get(table.name) or (),
+                    older_sink=older_sink,
+                )
+                if named is not None:
+                    results.append(named)
             # PostgreSQL CDC readiness: logical replication (pgoutput) needs
             # wal_level=logical, a slot-creating role, slot/wal-sender headroom, a writer
             # source, and a usable REPLICA IDENTITY per captured table. The facts are
@@ -1873,8 +1887,6 @@ class PrerequisiteChecker:
             # engine-separated prerequisites_postgres module. MSK is engine-neutral (PG
             # CDC uses the same MSK pipeline) so it still runs; the MySQL binlog/GTID
             # checks do not apply and are SKIP.
-            from dsql_migrator.core import prerequisites_postgres
-
             if not source_ok:
                 # No facts can be read, so each readiness check is listed once as not
                 # checked, under the same ids and titles as the Full Load preview (one

@@ -6,7 +6,8 @@
 The bundled connector looks the value up again only for some types. For most arrays and for
 PostGIS columns the change arrives without it, so CDC writes NULL over the value the Full Load
 copied, and on a NOT NULL column the source connector stops. The sink knows the marker of a
-``uuid[]`` and leaves the column out (plugin v61), which a NOT NULL column refuses.
+``bytea`` and a ``uuid[]`` and leaves the column out: a NOT NULL column refuses that, and the new
+row that an UPDATE of the primary key makes has NULL there.
 Checked against the bundled Debezium 2.7.4 classes: which types are looked up again, that a
 domain over an array never is, the exception on a NOT NULL column, and that every value arrives
 under REPLICA IDENTITY FULL.
@@ -26,6 +27,7 @@ from dsql_migrator.core.prerequisites_postgres import (
     UncarryableCdcColumn,
     UnchangedLargeValueColumn,
     check_columns_replicable,
+    left_out_when_unchanged,
     loses_unchanged_large_value,
 )
 from dsql_migrator.core.source_dialect.postgres import (
@@ -55,17 +57,19 @@ def test_every_other_array_type_is_reported(element) -> None:
     assert loses_unchanged_large_value(is_array=True, base_type_name=element)
 
 
-def test_a_uuid_array_is_reported_only_when_it_is_not_null() -> None:
-    # The sink leaves the column out, so Aurora DSQL keeps the value -- unless the column is
-    # NOT NULL: then it refuses the row.
-    assert not loses_unchanged_large_value(is_array=True, base_type_name="uuid")
-    assert loses_unchanged_large_value(is_array=True, base_type_name="uuid", nullable=False)
+@pytest.mark.parametrize("kind", [("uuid", True), ("bytea", False)])
+def test_a_type_that_the_sink_leaves_out_is_reported(kind) -> None:
+    # Aurora DSQL keeps the value of the row, but a new row (an UPDATE of the key) has none, and
+    # a NOT NULL column refuses the change.
+    asked = dict(base_type_name=kind[0], is_array=kind[1])
+    assert left_out_when_unchanged(**asked) and loses_unchanged_large_value(**asked)
 
 
 def test_a_domain_over_an_array_is_reported_whatever_the_array_holds() -> None:
     # The connector recognises the array types by name, and a domain has its own.
     for element in ("text", "uuid"):
-        assert loses_unchanged_large_value(is_array=True, base_type_name=element, domain=True)
+        asked = dict(is_array=True, base_type_name=element, domain=True)
+        assert loses_unchanged_large_value(**asked) and not left_out_when_unchanged(**asked)
 
 
 @pytest.mark.parametrize("base", ["geometry", "geography"])
@@ -73,11 +77,20 @@ def test_postgis_columns_are_reported(base) -> None:
     assert loses_unchanged_large_value(is_array=False, base_type_name=base)
 
 
-@pytest.mark.parametrize("base", ["text", "varchar", "jsonb", "bytea", "hstore", "citext"])
-def test_a_scalar_the_connector_looks_up_again_or_the_sink_leaves_out_is_not_reported(
-    base,
-) -> None:
+@pytest.mark.parametrize("base", ["text", "varchar", "jsonb", "hstore", "citext"])
+def test_a_scalar_the_connector_looks_up_again_is_not_reported(base) -> None:
     assert not loses_unchanged_large_value(is_array=False, base_type_name=base)
+
+
+def test_nothing_is_looked_up_again_beside_a_name_that_the_connector_misreads() -> None:
+    # Its SELECT for the row names a column that the source does not have, so it fails.
+    for base, is_array in (("text", False), ("jsonb", False), ("text", True), ("int4", True)):
+        asked = dict(is_array=is_array, base_type_name=base, beside_unread_name=True)
+        assert left_out_when_unchanged(**asked) and loses_unchanged_large_value(**asked)
+    for base, is_array in (("int4", False), ("numeric", False), ("float4", True)):
+        assert not left_out_when_unchanged(
+            is_array=is_array, base_type_name=base, beside_unread_name=True
+        )
 
 
 # --- the probe -------------------------------------------------------------------------------
@@ -122,11 +135,15 @@ class _Source:
         return next(i for i, s in enumerate(self.statements) if needle in s)
 
 
-# qname, column, declared type, domain, is_array, base name, not_null, moved out, relkind
-_NULLABLE = ("app.items", "embedding", "real[]", False, True, "float4", False, True, "r")
-_NOT_NULL = ("app.items", "scores", "double precision[]", False, True, "float8", True, True, "r")
-_UUIDS = ("app.items", "refs", "uuid[]", False, True, "uuid", True, True, "r")
-_TAGS = ("app.items", "tags", "text[]", False, True, "text", True, True, "r")
+# qname, column, declared type, domain, is_array, base name, not_null, moved out, relkind,
+# beside a name the connector misreads
+_NULLABLE = ("app.items", "embedding", "real[]", False, True, "float4", False, True, "r", False)
+_NOT_NULL = (
+    "app.items", "scores", "double precision[]", False, True, "float8", True, True, "r", False
+)
+_UUIDS = ("app.items", "refs", "uuid[]", False, True, "uuid", True, True, "r", False)
+_TAGS = ("app.items", "tags", "text[]", False, True, "text", True, True, "r", False)
+_DOC = ("app.items", "doc", "bytea", False, False, "bytea", False, True, "r", False)
 
 
 def _probe(source: _Source) -> PostgresCdcFacts:
@@ -134,17 +151,18 @@ def _probe(source: _Source) -> PostgresCdcFacts:
 
 
 def test_the_probe_reports_the_affected_columns_of_a_table_with_out_of_line_values() -> None:
-    nullable_uuids = (*_UUIDS[:1], "links", *_UUIDS[2:6], False, *_UUIDS[7:])
-    source = _Source([_NULLABLE, _TAGS, _UUIDS, nullable_uuids], sampled=())
+    source = _Source([_NULLABLE, _TAGS, _UUIDS, _DOC], sampled=())
     assert _probe(source).unchanged_large_values == {
         "app.items": (
             UnchangedLargeValueColumn(column="embedding", declared_type="real[]"),
             UnchangedLargeValueColumn(
-                column="refs", declared_type="uuid[]", nullable=False, refused=True
+                column="refs", declared_type="uuid[]", nullable=False, left_out=True
             ),
+            UnchangedLargeValueColumn(column="doc", declared_type="bytea", left_out=True),
         )
     }
-    # Neither a nullable column nor a uuid[] can stop the connector, so no row is read.
+    # Neither a nullable column nor one the sink leaves out can stop the connector, so no row
+    # is read.
     assert not any("pg_column_size" in s for s in source.statements)
 
 
@@ -168,7 +186,7 @@ def test_only_a_not_null_column_is_sampled_for_a_stored_large_value(found) -> No
 
 
 def test_a_partitioned_table_is_sampled_with_its_partitions() -> None:
-    source = _Source([(*_NOT_NULL[:8], "p")], sampled=(True,))
+    source = _Source([(*_NOT_NULL[:8], "p", False)], sampled=(True,))
     assert _probe(source).unchanged_large_values["app.items"][0].stored
     assert 'FROM "app"."items" LIMIT 1000' in source.statements[source.index("pg_column_size")]
 
@@ -181,10 +199,15 @@ def test_a_sample_that_times_out_leaves_the_column_unproven() -> None:
 
 def test_a_column_kept_in_the_row_when_it_fits_is_not_taken_as_proof() -> None:
     # STORAGE MAIN keeps a value of several KB inside the row, so its size proves nothing.
-    source = _Source([(*_NOT_NULL[:7], False, "r")], sampled=(True,))
+    source = _Source([(*_NOT_NULL[:7], False, "r", False)], sampled=(True,))
     (column,) = _probe(source).unchanged_large_values["app.items"]
     assert not column.stored
     assert not any("pg_column_size" in s for s in source.statements)
+
+
+def test_the_probe_reports_a_looked_up_type_beside_a_name_the_connector_misreads() -> None:
+    (column,) = _probe(_Source([(*_TAGS[:9], True)])).unchanged_large_values["app.items"]
+    assert column.column == "tags" and column.refused and not column.stops_connector
 
 
 def test_the_catalog_read_skips_full_identity_and_tables_without_out_of_line_data() -> None:
@@ -243,10 +266,11 @@ def test_a_nullable_column_warns_and_names_the_statement() -> None:
     assert "each partition" not in row.remediation, "not a partitioned table"
 
 
-def test_a_not_null_uuid_array_has_the_update_refused() -> None:
+@pytest.mark.parametrize("kind", ["uuid[]", "bytea"])
+def test_a_not_null_column_that_is_left_out_has_the_update_refused(kind) -> None:
     row = _row(
         UnchangedLargeValueColumn(
-            column="refs", declared_type="uuid[]", nullable=False, refused=True
+            column="refs", declared_type=kind, nullable=False, left_out=True
         )
     )
     # The connector does not stop: the change arrives, and Aurora DSQL refuses it.
@@ -255,6 +279,31 @@ def test_a_not_null_uuid_array_has_the_update_refused() -> None:
     assert "dead-letter queue" in row.detail
     assert "stops" not in row.detail and "writes NULL" not in row.detail
     assert _FULL in row.remediation
+
+
+_DOCUMENT = UnchangedLargeValueColumn(column="doc", declared_type="bytea", left_out=True)
+
+
+def test_a_value_that_only_an_update_of_the_key_loses_is_named_without_a_warning() -> None:
+    row = _row(_DOCUMENT)
+    # Large bytea values are ordinary, and few applications change a primary key.
+    assert row.status is PrerequisiteStatus.INFO and row.required is False
+    assert "`doc` (bytea)" in row.detail and "changes the primary key" in row.detail
+    assert "NULL" in row.detail and "CHECKSUM" in row.detail
+    assert "writes NULL over" not in row.detail and "23502" not in row.detail
+    assert row.remediation.startswith("Nothing is needed if no UPDATE changes the primary key")
+    assert f"Otherwise, run {_FULL}" in row.remediation
+    # PostgreSQL 18 with a generated column: the one way out left.
+    row = _row(_DOCUMENT, full_identity_refused={"app.items": True})
+    assert "Otherwise, exclude the column" in row.remediation
+    assert "ALTER TABLE" not in row.remediation
+
+
+def test_a_value_that_every_update_loses_is_a_warning_beside_it() -> None:
+    row = _row(_EMBEDDING, _DOCUMENT)
+    assert row.status is PrerequisiteStatus.WARN
+    assert "writes NULL over" in row.detail and "changes the primary key" in row.detail
+    assert row.remediation.startswith(f"Run {_FULL}")
 
 
 def test_a_not_null_column_warns_that_cdc_would_stop_for_every_table() -> None:
