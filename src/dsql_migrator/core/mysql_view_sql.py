@@ -282,13 +282,19 @@ def mysql_bit_string_note(tree: exp.Expression) -> Optional[str]:
         else ""
     )
     as_bytea = f" ('\\x{first.hex().upper()}'::bytea)" if first is not None else ""
+    held = next((_literal_bytes(node) for node in literals if node.meta.get(_MAY_BE_UUID)), None)
+    as_uuid = (
+        f" Beside a column that Schema Conversion changed to uuid, write '{uuid.UUID(bytes=held)}' instead."
+        if held is not None
+        else ""
+    )
     return (
         f"{listed} {f'is a MySQL {kind} literal' if one else f'are MySQL {kind} literals'}, "
         f"written as {'a bit string' if one else 'bit strings'}: Aurora DSQL does not "
         "support the bit type and refuses a bit value (0A000). MySQL reads such a literal "
         "as a number where a number is meant and as a binary string elsewhere: write "
         f"{'it' if one else 'each'} {as_number}as a bytea string{as_bytea} for a BINARY, "
-        "VARBINARY or BLOB value."
+        f"VARBINARY or BLOB value.{as_uuid}"
     )
 
 
@@ -1487,6 +1493,10 @@ def _bytes_as_text_note(name: str) -> str:
 
 # How the type of a BINARY or BLOB column Schema Conversion changed to uuid ends.
 UUID_BYTES = " uuid binary"
+# Marks a literal of 16 bytes left in a statement that reads such a column.
+_MAY_BE_UUID = "may_be_uuid"
+# COALESCE / IFNULL and NULLIF: one type for all their values.
+_FIRST_KNOWN = (exp.Coalesce, exp.Nullif)
 
 
 def _uuid_bytes_note(written_as: str, *, swapped: bool) -> str:
@@ -5477,9 +5487,14 @@ def _rewrite_mysql_calls(
     # stored from, are a uuid. What is left of such bytes is reported.
     def uuid_bytes(value: Optional[exp.Expression]) -> bool:
         value = value.unnest() if value is not None else None
+        if isinstance(value, _FIRST_KNOWN):
+            return any(uuid_bytes(item) for item in chosen_from(value))
         return isinstance(value, exp.Column) and column_type is not None and (
             (column_type(value) or "").endswith(UUID_BYTES)
         )
+
+    def chosen_from(choice: exp.Expression) -> "list[Optional[exp.Expression]]":
+        return [choice.this, choice.args.get("expression"), *choice.expressions]
 
     def meets_uuid_bytes(node: exp.Expression) -> bool:
         declared = stored_type(node)
@@ -5488,13 +5503,23 @@ def _rewrite_mysql_calls(
         held, parent = standing(node)
         if isinstance(parent, exp.If) and isinstance(parent.parent, exp.Case) and held.arg_key == "this":
             return uuid_bytes(parent.parent.this)  # CASE id WHEN 0x...
+        if isinstance(parent, _FIRST_KNOWN):  # COALESCE(id, 0x...)
+            return uuid_bytes(parent)
+        if isinstance(parent, exp.Tuple):  # (id, n) = (0x..., 1): the value at its place
+            place = next(at for at, item in enumerate(parent.expressions) if item is held)
+            rows = [other.unnest() for other in compared_with(*standing(parent)) or () if other is not None]
+            return any(
+                uuid_bytes(seq_get(row.expressions, place)) for row in rows if isinstance(row, exp.Tuple)
+            )
         return any(uuid_bytes(other) for other in compared_with(held, parent) or ())
 
     for node in nodes(exp.Anonymous, exp.Hex, exp.Unhex, exp.BitString, exp.HexString, exp.Introducer):
         name = (node.name or "").upper() if isinstance(node, exp.Anonymous) else ""
         first, second = seq_get(node.expressions, 0), seq_get(node.expressions, 1)
         if name == "BIN_TO_UUID" or isinstance(node, exp.Hex):
-            concerned = uuid_bytes(first if name else node.this)
+            read = first if name else node.this
+            # The least and the greatest of its texts are those of its bytes (written below).
+            concerned = uuid_bytes(read.this if name and isinstance(read, (exp.Min, exp.Max)) else read)
         else:
             concerned = (name == "UUID_TO_BIN" or not isinstance(node, exp.Anonymous)) and meets_uuid_bytes(node)
         if not concerned:
@@ -5517,6 +5542,10 @@ def _rewrite_mysql_calls(
             )))
         else:
             issue(_uuid_bytes_note(node.sql(dialect=_MySqlViewDialect), swapped=swapped))
+    left = [node for node in nodes(exp.BitString, exp.HexString) if len(_literal_bytes(node) or b"") == 16]
+    if left and any(uuid_bytes(column) for column in nodes(exp.Column)):
+        for node in left:
+            node.meta[_MAY_BE_UUID] = True
 
     def meets(literal: exp.Expression) -> "tuple[set[Optional[str]], Optional[str]]":
         """The kinds of the values a literal is computed with, compared with or stored beside,

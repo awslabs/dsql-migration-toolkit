@@ -372,6 +372,16 @@ _HEX = "0x00112233445566778899AABBCCDDEEFF"
          f"INSERT INTO orders (id, uid) VALUES (1, CAST({_UUID} AS UUID))"),
         (f"UPDATE orders SET uid = _binary {_HEX} WHERE id = 1",
          f"UPDATE orders SET uid = CAST({_UUID} AS UUID) WHERE id = 1"),
+        (f"SELECT id FROM orders WHERE (uid, id) = ({_HEX}, 1)",
+         f"SELECT id FROM orders WHERE (uid, id) = (CAST({_UUID} AS UUID), 1)"),
+        (f"SELECT id FROM orders WHERE (id, uid) IN ((1, {_HEX}), (2, UUID_TO_BIN(?)))",
+         f"SELECT id FROM orders WHERE (id, uid) IN ((1, CAST({_UUID} AS UUID)), (2, CAST(? AS UUID)))"),
+        (f"SELECT id FROM orders WHERE COALESCE(uid, {_HEX}) = {_HEX}",
+         f"SELECT id FROM orders WHERE COALESCE(uid, CAST({_UUID} AS UUID)) = CAST({_UUID} AS UUID)"),
+        (f"SELECT IFNULL(uid, _binary {_HEX}) FROM orders",
+         f"SELECT COALESCE(uid, CAST({_UUID} AS UUID)) FROM orders"),
+        (f"SELECT NULLIF(uid, {_HEX}) FROM orders", f"SELECT NULLIF(uid, CAST({_UUID} AS UUID)) FROM orders"),
+        ("SELECT BIN_TO_UUID(MIN(uid)) FROM orders", "SELECT CAST(MIN(CAST(uid AS TEXT)) AS TEXT) FROM orders"),
     ],
 )
 def test_the_bytes_of_a_column_changed_to_uuid_are_written_as_the_uuid(sql: str, expected: str) -> None:
@@ -392,6 +402,19 @@ def test_other_forms_of_its_bytes_are_manual_and_name_the_text_of_a_uuid(sql: st
     (note,) = [n for n in _notes(sql, uid="uuid") if "36 characters with hyphens" in n]
     assert note.startswith(f"{named}: Schema Conversion changed this column of bytes to uuid")
     assert ("swaps the parts of the UUID's time" in note) is swapped
+
+
+@pytest.mark.parametrize("sql", [
+    f"SELECT id FROM orders GROUP BY id HAVING MAX(uid) = {_HEX}",
+    f"SELECT IF(id = 1, uid, {_HEX}) FROM orders",
+])
+def test_the_note_of_a_literal_left_beside_a_column_changed_to_uuid_names_the_uuid(sql: str) -> None:
+    # Aurora DSQL refuses the bytea string that the note names for other columns there.
+    (note,) = [n for n in _notes(sql, uid="uuid") if "bytea string" in n]
+    assert note.endswith(f" Beside a column that Schema Conversion changed to uuid, write {_UUID} instead.")
+    assert not any("changed to uuid" in n for n in _notes(sql))
+    assert not any("changed to uuid" in n for n in _notes(sql.replace(_HEX, "0x0011"), uid="uuid"))
+    assert not any("changed to uuid" in n for n in _notes(f"SELECT {_HEX} FROM orders", uid="uuid"))
 
 
 def test_a_column_of_bytes_that_stays_one_is_written_as_before() -> None:
