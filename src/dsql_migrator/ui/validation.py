@@ -5565,8 +5565,9 @@ def _render_options(
         ).tooltip(  # type: ignore[attr-defined]
             "Streams and compares every primary key on both sides to find the "
             "exact rows missing on the target (lost / not-yet-replicated) or extra "
-            "on the target (a delete CDC has not applied). Single-column integer "
-            "keys only; other tables fall back to count/checksum."
+            "on the target (a delete CDC has not applied). Only for a key of one "
+            "integer column, or one MySQL binary column changed to uuid; other tables fall "
+            "back to count/checksum."
         )
         ui.switch(  # type: ignore[attr-defined]
             "Check for orphan records",
@@ -7926,7 +7927,8 @@ def _render_tables(
         ui.label(  # type: ignore[attr-defined]
             f"“n/a” in Missing/Extra: {len(skipped)} table(s) have a composite or "
             f"non-integer primary key, so they are compared by {_by} "
-            "(record-level reconciliation needs a single integer key)."
+            "(record-level reconciliation needs a key of one integer column, or one MySQL "
+            "binary column changed to uuid)."
         ).classes("text-xs text-gray-500")
     # Fast sweep honesty: tables whose counts matched were NOT deep-checked, so the
     # operator knows the "match" for them is by row count, not a proven identical

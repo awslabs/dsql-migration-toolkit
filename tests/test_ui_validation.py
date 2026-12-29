@@ -597,6 +597,18 @@ def test_reconcile_skipped_tables_fires_when_zero_reconciled_but_requested() -> 
     assert reconcile_skipped_tables(_all_inapplicable_report(requested=False)) == ()
 
 
+def test_the_page_names_both_kinds_of_key_that_it_reconciles() -> None:
+    from dsql_migrator.ui.validation import _render_options, _render_tables
+
+    ui = _ScreenUi()
+    _render_options(ui, ValidationState(), StepStatus.DONE)
+    _render_tables(ui, _all_inapplicable_report())
+    (switch,) = [t for t in ui.tooltips() if "every primary key" in t]
+    (footnote,) = [t for t in ui.texts if "in Missing/Extra" in t]
+    for text in (switch, footnote):
+        assert "one integer column, or one MySQL binary column changed to uuid" in text
+
+
 def test_reconcile_requested_but_no_table_eligible_is_not_a_clean_pass() -> None:
     # FIX 1(c) (i): reconciliation requested + an all-UUID/composite-PK schema must
     # surface "reconcile inapplicable for all tables" -- NOT "turned off", NOT a clean
