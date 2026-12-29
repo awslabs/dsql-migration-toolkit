@@ -555,8 +555,9 @@ _PG_CDC_UNCARRYABLE_COLUMNS_SQL = (
 
 # The array, bytea and PostGIS columns of the selected tables that hold out-of-line (TOASTed)
 # values and are not on REPLICA IDENTITY FULL: an UPDATE that leaves such a value unchanged does
-# not carry it (graded by ``loses_unchanged_large_value``). Every column of a table with
-# ``beside_unread_name``, which that rule explains. Catalog-only, and one round trip:
+# not carry it (graded by ``loses_unchanged_large_value``). Every column of a table that has a
+# name with a character outside ASCII: the types decide whether that matters. ``columns``: every
+# stored column, whose sizes _pg_kept_outside_sql adds up. Catalog-only, and one round trip:
 # pg_relation_size reads the TOAST table's file size, not its rows. A partitioned table is
 # judged by its partitions, whose own identity and storage count. ``a.attstorage``: 'p' is
 # never stored out of line, and 'm' only when the row does not fit a page, so its size alone
@@ -570,16 +571,17 @@ _PG_CDC_UNCHANGED_LARGE_VALUES_SQL = (
     "(a.attnotnull OR (t.typtype = 'd' AND t.typnotnull)) AS not_null, "
     "(a.attstorage IN ('x', 'e')) AS moved_out, "
     "c.relkind AS relkind, "
-    "names.unread AS beside_unread_name "
+    "names.stored AS columns "
     "FROM pg_catalog.pg_attribute a "
     "JOIN pg_catalog.pg_class c ON c.oid = a.attrelid "
     "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
     "JOIN pg_catalog.pg_type t ON t.oid = a.atttypid "
-    "CROSS JOIN LATERAL (SELECT EXISTS ("
-    "  SELECT 1 FROM pg_catalog.pg_attribute o "
-    "  WHERE o.attrelid = c.oid AND o.attnum > 0 AND NOT o.attisdropped "
-    "    AND o.attgenerated = '' AND o.attstorage <> 'p' "
-    "    AND o.attname::text ~ '[^\\x01-\\x7F]') AS unread) names "
+    "CROSS JOIN LATERAL ("
+    "  SELECT bool_or(o.attgenerated = '' AND o.attstorage <> 'p' "
+    "                 AND o.attname::text ~ '[^\\x01-\\x7F]') AS non_ascii, "
+    "    array_agg(o.attname::text) FILTER (WHERE o.attgenerated <> 'v') AS stored "
+    "  FROM pg_catalog.pg_attribute o "
+    "  WHERE o.attrelid = c.oid AND o.attnum > 0 AND NOT o.attisdropped) names "
     + _PG_DOMAIN_CHAIN_LATERAL
     + "JOIN pg_catalog.pg_type bt "
     "  ON bt.oid = CASE WHEN t.typtype = 'd' THEN dom.base_oid ELSE t.oid END "
@@ -590,7 +592,7 @@ _PG_CDC_UNCHANGED_LARGE_VALUES_SQL = (
     "  AND c.relkind IN ('r', 'p') "
     "  AND n.nspname || '.' || c.relname = ANY(:names) "
     "  AND (et.oid IS NOT NULL OR bt.typname IN ('bytea', 'geometry', 'geography') "
-    "       OR names.unread) "
+    "       OR names.non_ascii) "
     "  AND EXISTS ("
     "    SELECT 1 FROM ("
     "      SELECT c.oid AS relid WHERE c.relkind = 'r' "
@@ -602,14 +604,48 @@ _PG_CDC_UNCHANGED_LARGE_VALUES_SQL = (
     "      AND pg_catalog.pg_relation_size(l.reltoastrelid) > 0) "
     "ORDER BY qname, a.attnum"
 )
-# How many rows of a table are read to find a NOT NULL column that already holds an
-# out-of-line value, and the size that proves one: a row keeps no value larger than about
-# 2 KB. pg_column_size reports the stored size without reading the out-of-line value.
-_PG_LARGE_VALUE_SAMPLE_ROWS = 1000
+# The size that proves an out-of-line value: a row keeps none larger than about 2 KB.
+# pg_column_size reports the stored size without reading the out-of-line value.
 _PG_LARGE_VALUE_BYTES = 2048
 # The time limit of each of these reads (milliseconds): they are advice, so a busy source
 # must not hold the checks.
 _PG_LARGE_VALUE_TIMEOUT_MS = 5000
+
+
+def _pg_kept_outside_sql(
+    source: str, asked: "Sequence[tuple[str, Sequence[str]]]", columns: "Sequence[str]", rows: int
+) -> str:
+    """Per ``(column, beside)`` of ``asked``: whether one of the first ``rows`` rows of ``source``
+    keeps the value of ``column`` outside the row, and one of ``beside`` too when there are any.
+    ``columns``: every column of the table. The names are quoted already.
+
+    Judged by the stored sizes, as no function before PostgreSQL 17 tells: from a row over about
+    2 KB PostgreSQL moves the largest values out, one after another, until the rest fits, and
+    keeps an 18-byte pointer for each (never for a value of 24 bytes or less). So a value of
+    1.5 KB can be outside, and one of 32 bytes in a row of many such values. ``edge`` is the size
+    from which this row's values are. 4: a value outside is reported without its header. 1,900:
+    room for the padding between the values."""
+    names = list(dict.fromkeys(name for column, beside in asked for name in (column, *beside)))
+    ref = {name: f"s.c{i}" for i, name in enumerate(names)}
+    judged = []
+    for column, beside in asked:
+        found = f"{ref[column]} >= s.edge"
+        if beside:
+            found += f" AND greatest({', '.join(ref[name] for name in beside)}) >= s.edge"
+        judged.append(f"bool_or({found})")
+
+    def size(name: str) -> str:
+        return f"pg_catalog.pg_column_size({name})"
+
+    picked = ", ".join(f"{size(name)} AS c{i}" for i, name in enumerate(names))
+    upto = "OVER (ORDER BY v RANGE BETWEEN UNBOUNDED PRECEDING AND 4 FOLLOWING)"
+    return (
+        f"SELECT {', '.join(judged)} FROM (SELECT {picked}, "
+        f"(SELECT min(h.v) FROM (SELECT v, sum(v) {upto} + 18 * (count(*) OVER () - count(*) "
+        f"{upto}) AS held FROM unnest(ARRAY[{', '.join(map(size, columns))}]) v "
+        "WHERE v IS NOT NULL) h WHERE h.v > 24 AND h.held > 1900) AS edge "
+        f"FROM {source} LIMIT {rows}) s"
+    )
 
 
 def _qualified_default_calls(default: str, functions: "Sequence[tuple[str, str]]") -> str:
@@ -2556,6 +2592,79 @@ class PostgresSourceDialect(SourceDialect):
         except (TypeError, ValueError):
             return None
 
+    def _unchanged_large_values(self, catalog_rows, read) -> "dict[str, tuple]":
+        """``PostgresCdcFacts.unchanged_large_values`` from the rows of
+        :data:`_PG_CDC_UNCHANGED_LARGE_VALUES_SQL`. ``read`` runs one bounded statement and
+        returns its rows, or ``None``.
+
+        A NOT NULL column, and one that is only lost beside a name the connector misreads, is
+        looked up in the first rows of the table, never in a scan: does it hold such a value?"""
+        from dsql_migrator.core.prerequisites_postgres import (
+            LARGE_VALUE_SAMPLE_ROWS,
+            UnchangedLargeValueColumn,
+            left_out_when_unchanged,
+            looked_up_when_unchanged,
+            loses_unchanged_large_value,
+        )
+
+        by_table: dict[str, list] = {}
+        for r in catalog_rows:
+            by_table.setdefault(str(r[0]), []).append(r)
+        quoted = self.text_identifier
+        out: dict[str, tuple] = {}
+        for qname, rows in by_table.items():
+            # FROM ONLY for a plain table: an inheritance child's rows are not its own.
+            source = f"{'' if str(rows[0][8]) == 'p' else 'ONLY '}{self.text_table(qname)}"
+            kinds = {
+                str(r[1]): dict(is_array=bool(r[4]), base_type_name=r[5], domain=bool(r[3]))
+                for r in rows
+            }
+            looked_up = {name for name, kind in kinds.items() if looked_up_when_unchanged(**kind)}
+            misread = [name for name in kinds if name in looked_up and not name.isascii()]
+            lost: dict[str, UnchangedLargeValueColumn] = {}
+            asked: dict[str, "Sequence[str]"] = {}
+            for r in rows:
+                name = str(r[1])
+                kind = dict(kinds[name], beside_unread_name=bool(misread))
+                if not loses_unchanged_large_value(**kind):
+                    continue
+                lost[name] = column = UnchangedLargeValueColumn(
+                    column=name,
+                    declared_type=str(r[2]),
+                    nullable=not bool(r[6]),
+                    left_out=left_out_when_unchanged(**kind),
+                )
+                if name in looked_up:
+                    asked[name] = () if name in misread else misread
+                elif column.refused:
+                    asked[name] = ()
+                elif column.stops_connector and bool(r[7]):
+                    # It blocks, so only a size that proves such a value counts.
+                    sample = read(
+                        f"SELECT bool_or(pg_catalog.pg_column_size(s.c) > "
+                        f"{_PG_LARGE_VALUE_BYTES}) FROM (SELECT {quoted(name)} AS c "
+                        f"FROM {source} LIMIT {LARGE_VALUE_SAMPLE_ROWS}) s"
+                    )
+                    if sample:
+                        lost[name] = replace(column, stored=bool(sample[0][0]))
+            if asked:
+                sample = read(
+                    _pg_kept_outside_sql(
+                        source,
+                        [(quoted(n), [quoted(b) for b in beside]) for n, beside in asked.items()],
+                        [quoted(str(name)) for name in rows[0][9]],
+                        LARGE_VALUE_SAMPLE_ROWS,
+                    )
+                )
+                for name, found in zip(asked, sample[0] if sample else ()):
+                    if found or name not in looked_up:
+                        lost[name] = replace(lost[name], stored=bool(found))
+                    else:
+                        del lost[name]
+            if lost:
+                out[qname] = tuple(lost.values())
+        return out
+
     def probe_cdc_prerequisites(
         self, connection: object, table_names, *, publication_name="", slot_name=""
     ):
@@ -2569,10 +2678,7 @@ class PostgresSourceDialect(SourceDialect):
             CDC_UNCARRYABLE_CANDIDATE_SCALARS,
             PostgresCdcFacts,
             UncarryableCdcColumn,
-            UnchangedLargeValueColumn,
             classify_uncarryable_cdc_column,
-            left_out_when_unchanged,
-            loses_unchanged_large_value,
         )
 
         # ROLL BACK after a failed statement. All ~13 statements share one connection,
@@ -2831,34 +2937,7 @@ class PostgresSourceDialect(SourceDialect):
             # The columns whose large value an UPDATE of other columns loses.
             large_rows = _bounded_rows(_PG_CDC_UNCHANGED_LARGE_VALUES_SQL, {"names": names})
             if large_rows is not None:
-                large_values = {}
-                for r in large_rows:
-                    qname, column = str(r[0]), str(r[1])
-                    kind = dict(
-                        is_array=bool(r[4]), base_type_name=r[5], domain=bool(r[3]),
-                        beside_unread_name=bool(r[9]),
-                    )
-                    if not loses_unchanged_large_value(**kind):
-                        continue
-                    lost = UnchangedLargeValueColumn(
-                        column=column,
-                        declared_type=str(r[2]),
-                        nullable=not bool(r[6]),
-                        left_out=left_out_when_unchanged(**kind),
-                    )
-                    if lost.stops_connector and bool(r[7]):
-                        # Does it hold such a value already? The first rows answer, never a
-                        # scan: a miss leaves the finding a warning. FROM ONLY for a plain
-                        # table: an inheritance child's rows are not this table's.
-                        only = "" if str(r[8]) == "p" else "ONLY "
-                        sample = _bounded_rows(
-                            f"SELECT bool_or(pg_catalog.pg_column_size(s.c) > "
-                            f"{_PG_LARGE_VALUE_BYTES}) FROM (SELECT "
-                            f"{self.text_identifier(column)} AS c FROM {only}"
-                            f"{self.text_table(qname)} LIMIT {_PG_LARGE_VALUE_SAMPLE_ROWS}) s"
-                        )
-                        lost = replace(lost, stored=bool(sample and sample[0][0]))
-                    large_values[qname] = (*large_values.get(qname, ()), lost)
+                large_values = self._unchanged_large_values(large_rows, _bounded_rows)
         return PostgresCdcFacts(
             wal_level=str(wal_level) if wal_level is not None else None,
             is_superuser=is_super,

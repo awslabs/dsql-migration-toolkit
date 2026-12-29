@@ -293,9 +293,19 @@ _CDC_RESELECTED_ARRAY_ELEMENTS = frozenset(
     {"text", "varchar", "json", "jsonb", "int4", "int8", "date"}
 )
 _CDC_RESELECTED_SCALARS = frozenset(
-    {"text", "varchar", "bpchar", "json", "jsonb", "citext", "hstore"}
+    {"text", "varchar", "bpchar", "json", "jsonb", "xml", "citext", "hstore"}
 )
 _CDC_NOT_RESELECTED_SCALARS = frozenset({"geometry", "geography"})
+
+
+def looked_up_when_unchanged(
+    *, is_array: bool, base_type_name: Optional[str], domain: bool = False
+) -> bool:
+    """Whether the connector reads the value of such a column from the source again. A domain
+    over an array has a type name of its own, and is not looked up. Pure."""
+    if is_array:
+        return not domain and base_type_name in _CDC_RESELECTED_ARRAY_ELEMENTS
+    return base_type_name in _CDC_RESELECTED_SCALARS
 
 
 def left_out_when_unchanged(
@@ -305,14 +315,16 @@ def left_out_when_unchanged(
     """Whether the sink leaves this column out of an UPDATE whose large value did not change:
     the event has a marker the sink knows, and the connector does not look the value up again.
 
-    ``beside_unread_name``: a column of the table that can hold a large value has a name with a
-    character outside ASCII. The connector's SELECT for the row then fails, for every type it
-    looks up. A domain over an array has a type name of its own, and no marker. Pure."""
+    ``beside_unread_name``: a column of a type that the connector looks up has a name with a
+    character outside ASCII. When the UPDATE leaves large values of both unchanged, the
+    connector's one SELECT for the row fails. A domain over an array has no marker. Pure."""
+    if beside_unread_name and looked_up_when_unchanged(
+        is_array=is_array, base_type_name=base_type_name, domain=domain
+    ):
+        return True
     if is_array:
-        looked_up = _CDC_RESELECTED_ARRAY_ELEMENTS if beside_unread_name else frozenset()
-        return not domain and base_type_name in looked_up | {"uuid"}
-    looked_up = _CDC_RESELECTED_SCALARS if beside_unread_name else frozenset()
-    return base_type_name in looked_up | {"bytea"}
+        return not domain and base_type_name == "uuid"
+    return base_type_name == "bytea"
 
 
 def loses_unchanged_large_value(
@@ -331,7 +343,9 @@ def loses_unchanged_large_value(
     ):
         return True
     if is_array:
-        return domain or base_type_name not in _CDC_RESELECTED_ARRAY_ELEMENTS
+        return not looked_up_when_unchanged(
+            is_array=is_array, base_type_name=base_type_name, domain=domain
+        )
     return base_type_name in _CDC_NOT_RESELECTED_SCALARS
 
 
@@ -579,6 +593,10 @@ class UncarryableCdcColumn:
     unchecked: bool = False
 
 
+# How many rows of a table are read to find a large value in a NOT NULL column.
+LARGE_VALUE_SAMPLE_ROWS = 1000
+
+
 @dataclass(frozen=True)
 class UnchangedLargeValueColumn:
     """A column of a table with out-of-line values whose value CDC loses when an UPDATE
@@ -590,9 +608,9 @@ class UnchangedLargeValueColumn:
     # The sink leaves the column out (:func:`left_out_when_unchanged`), where another arrives
     # NULL.
     left_out: bool = False
-    # A NOT NULL column in which a stored out-of-line value was found. False: none was seen in
-    # the rows read, or it was not looked for.
-    stored: bool = False
+    # For a NOT NULL column: whether one of the rows read keeps its value outside the row.
+    # None: not looked for, or not read.
+    stored: Optional[bool] = None
 
     @property
     def stops_connector(self) -> bool:
@@ -603,6 +621,11 @@ class UnchangedLargeValueColumn:
     def refused(self) -> bool:
         """Aurora DSQL refuses the UPDATE, which leaves out a NOT NULL column."""
         return not self.nullable and self.left_out
+
+    @property
+    def none_found(self) -> bool:
+        """Such a column in which the rows read hold no such value: a small one is always sent."""
+        return self.refused and self.stored is False
 
     @property
     def lost_on_key_change(self) -> bool:
@@ -1621,7 +1644,8 @@ def check_columns_replicable(
     The same row reports the columns CDC carries except when an UPDATE leaves a large value
     unchanged (``facts.unchanged_large_values``). WARN too: it is FAIL only for a NOT NULL
     column that already holds such a value, where that UPDATE stops CDC for every table, and
-    INFO when only an UPDATE of the primary key loses a value.
+    INFO when only an UPDATE of the primary key loses a value, or when no such value was found
+    in the column whose UPDATE Aurora DSQL would refuse.
     """
     # Only columns this migration still writes: an excluded column is never captured.
     skip = set(excluded or ())
@@ -1672,7 +1696,8 @@ def check_columns_replicable(
             title=_COLUMN_REPLICABLE_TITLE,
             status=(
                 PrerequisiteStatus.FAIL if blocks
-                else PrerequisiteStatus.INFO if all(c.lost_on_key_change for c in large)
+                else PrerequisiteStatus.INFO
+                if all(c.lost_on_key_change or c.none_found for c in large)
                 else PrerequisiteStatus.WARN
             ),
             required=blocks,
@@ -1733,12 +1758,13 @@ def _unchanged_large_value_texts(
     REPLICA IDENTITY on a re-keyed table alone."""
     stopping = [c for c in columns if c.stops_connector]
     nulled = [c for c in columns if c.nullable and not c.left_out]
-    refused = [c for c in columns if c.refused]
+    refused = [c for c in columns if c.refused and not c.none_found]
+    small = [c for c in columns if c.none_found]
     kept = [c for c in columns if c.lost_on_key_change]
     stored = [c for c in stopping if c.stored]
     detail = [
-        "PostgreSQL stores a large value (about 2 KB or more) outside the row, and an UPDATE "
-        "that does not change it does not send it to CDC."
+        "PostgreSQL stores the largest values of a row outside it when the row is over about "
+        "2 KB, and an UPDATE that does not change such a value does not send it to CDC."
     ]
     if stopping:
         holds = (
@@ -1748,8 +1774,9 @@ def _unchanged_large_value_texts(
             else ""
         )
         detail.append(
-            f"{_describe_columns(stopping)} {_is_are(stopping)} NOT NULL, so such an UPDATE "
-            "stops the PostgreSQL source connector, and CDC stops for every captured table."
+            f"{_describe_columns(stopping)} {_is_are(stopping)} NOT NULL: an UPDATE that leaves "
+            "such a value there unchanged stops the PostgreSQL source connector, and CDC stops "
+            "for every captured table."
             + holds
         )
     if nulled:
@@ -1760,9 +1787,16 @@ def _unchanged_large_value_texts(
         )
     if refused:
         detail.append(
-            f"{_describe_columns(refused)} {_is_are(refused)} NOT NULL, and such an UPDATE "
-            "carries no value there, so Aurora DSQL refuses the whole UPDATE (SQLSTATE 23502) "
-            "and it goes to the dead-letter queue."
+            f"{_describe_columns(refused)} {_is_are(refused)} NOT NULL: an UPDATE that leaves "
+            "such a value there unchanged carries no value, so Aurora DSQL refuses the whole "
+            "UPDATE (SQLSTATE 23502) and it goes to the dead-letter queue."
+        )
+    if small:
+        detail.append(
+            f"{_describe_columns(small)} {_is_are(small)} NOT NULL, and no such value was found "
+            f"there in the first {LARGE_VALUE_SAMPLE_ROWS:,} rows. If another row holds one, "
+            "Aurora DSQL refuses an UPDATE that leaves it unchanged (SQLSTATE 23502), and the "
+            "UPDATE goes to the dead-letter queue."
         )
     if kept:
         detail.append(
@@ -1777,10 +1811,14 @@ def _unchanged_large_value_texts(
         if any(c.column not in in_key for c in columns)
         else ""
     )
+    harmless = []
+    if small:
+        harmless.append(f"no row holds such a value in {_names([c.column for c in small])}")
+    if kept:
+        harmless.append("no UPDATE changes the primary key of a row with such a value")
     needless = (
-        "Nothing is needed if no UPDATE changes the primary key of a row with such a value. "
-        "Otherwise, "
-        if len(kept) == len(columns)
+        f"Nothing is needed if {' and '.join(harmless)}. Otherwise, "
+        if len(small) + len(kept) == len(columns)
         else ""
     )
     if facts.full_identity_refused.get(table.name):
@@ -3034,6 +3072,7 @@ __all__ = [
     "check_column_names",
     "classify_uncarryable_cdc_column",
     "left_out_when_unchanged",
+    "looked_up_when_unchanged",
     "loses_unchanged_large_value",
     "unread_name_columns",
     "cdc_drops_extension_type",

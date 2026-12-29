@@ -15,6 +15,7 @@ under REPLICA IDENTITY FULL.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -28,11 +29,13 @@ from dsql_migrator.core.prerequisites_postgres import (
     UnchangedLargeValueColumn,
     check_columns_replicable,
     left_out_when_unchanged,
+    looked_up_when_unchanged,
     loses_unchanged_large_value,
 )
 from dsql_migrator.core.source_dialect.postgres import (
     PostgresSourceDialect,
     _PG_CDC_UNCHANGED_LARGE_VALUES_SQL,
+    _pg_kept_outside_sql,
 )
 
 _FULL = 'ALTER TABLE "app"."items" REPLICA IDENTITY FULL'
@@ -77,20 +80,31 @@ def test_postgis_columns_are_reported(base) -> None:
     assert loses_unchanged_large_value(is_array=False, base_type_name=base)
 
 
-@pytest.mark.parametrize("base", ["text", "varchar", "jsonb", "hstore", "citext"])
+@pytest.mark.parametrize("base", ["text", "varchar", "jsonb", "xml", "hstore", "citext"])
 def test_a_scalar_the_connector_looks_up_again_is_not_reported(base) -> None:
     assert not loses_unchanged_large_value(is_array=False, base_type_name=base)
 
 
 def test_nothing_is_looked_up_again_beside_a_name_that_the_connector_misreads() -> None:
     # Its SELECT for the row names a column that the source does not have, so it fails.
-    for base, is_array in (("text", False), ("jsonb", False), ("text", True), ("int4", True)):
+    for base, is_array in (
+        ("text", False), ("jsonb", False), ("xml", False), ("text", True), ("int4", True)
+    ):
         asked = dict(is_array=is_array, base_type_name=base, beside_unread_name=True)
         assert left_out_when_unchanged(**asked) and loses_unchanged_large_value(**asked)
     for base, is_array in (("int4", False), ("numeric", False), ("float4", True)):
         assert not left_out_when_unchanged(
             is_array=is_array, base_type_name=base, beside_unread_name=True
         )
+
+
+def test_only_a_type_that_the_connector_looks_up_makes_its_name_matter() -> None:
+    # A bytea, numeric or real[] column is in no look-up, so its name cannot fail one.
+    for base, is_array in (("text", False), ("xml", False), ("text", True)):
+        assert looked_up_when_unchanged(is_array=is_array, base_type_name=base)
+    for base, is_array in (("bytea", False), ("numeric", False), ("float4", True), ("uuid", True)):
+        assert not looked_up_when_unchanged(is_array=is_array, base_type_name=base)
+    assert not looked_up_when_unchanged(is_array=True, base_type_name="text", domain=True)
 
 
 # --- the probe -------------------------------------------------------------------------------
@@ -135,15 +149,20 @@ class _Source:
         return next(i for i, s in enumerate(self.statements) if needle in s)
 
 
+_STORED = ["id", "n", "a", "b"]
 # qname, column, declared type, domain, is_array, base name, not_null, moved out, relkind,
-# beside a name the connector misreads
-_NULLABLE = ("app.items", "embedding", "real[]", False, True, "float4", False, True, "r", False)
+# every stored column of the table
+_NULLABLE = ("app.items", "embedding", "real[]", False, True, "float4", False, True, "r", _STORED)
 _NOT_NULL = (
-    "app.items", "scores", "double precision[]", False, True, "float8", True, True, "r", False
+    "app.items", "scores", "double precision[]", False, True, "float8", True, True, "r", _STORED
 )
-_UUIDS = ("app.items", "refs", "uuid[]", False, True, "uuid", True, True, "r", False)
-_TAGS = ("app.items", "tags", "text[]", False, True, "text", True, True, "r", False)
-_DOC = ("app.items", "doc", "bytea", False, False, "bytea", False, True, "r", False)
+_UUIDS = ("app.items", "refs", "uuid[]", False, True, "uuid", True, True, "r", _STORED)
+_HASH = ("app.items", "hash", "bytea", False, False, "bytea", True, True, "r", _STORED)
+_TAGS = ("app.items", "tags", "text[]", False, True, "text", True, True, "r", _STORED)
+_BODY = ("app.items", "body", "text", False, False, "text", False, True, "r", _STORED)
+_DOC = ("app.items", "doc", "bytea", False, False, "bytea", False, True, "r", _STORED)
+_NAME = ("app.items", "이름", "text", False, False, "text", False, True, "r", _STORED)
+_PRICE = ("app.items", "값", "numeric(10,2)", False, False, "numeric", False, False, "r", _STORED)
 
 
 def _probe(source: _Source) -> PostgresCdcFacts:
@@ -151,19 +170,55 @@ def _probe(source: _Source) -> PostgresCdcFacts:
 
 
 def test_the_probe_reports_the_affected_columns_of_a_table_with_out_of_line_values() -> None:
-    source = _Source([_NULLABLE, _TAGS, _UUIDS, _DOC], sampled=())
+    source = _Source([_NULLABLE, _TAGS, _UUIDS, _DOC], sampled=(True,))
     assert _probe(source).unchanged_large_values == {
         "app.items": (
             UnchangedLargeValueColumn(column="embedding", declared_type="real[]"),
             UnchangedLargeValueColumn(
-                column="refs", declared_type="uuid[]", nullable=False, left_out=True
+                column="refs", declared_type="uuid[]", nullable=False, left_out=True, stored=True
             ),
             UnchangedLargeValueColumn(column="doc", declared_type="bytea", left_out=True),
         )
     }
-    # Neither a nullable column nor one the sink leaves out can stop the connector, so no row
-    # is read.
+    # Only the NOT NULL column is looked at: a nullable one is reported whatever it holds.
+    (sample,) = [s for s in source.statements if "pg_column_size" in s]
+    assert sample.count("bool_or") == 1 and 'pg_column_size("refs") AS c0' in sample
+
+
+def test_nothing_is_read_from_a_table_with_nullable_columns_alone() -> None:
+    source = _Source([_NULLABLE, _DOC])
+    assert len(_probe(source).unchanged_large_values["app.items"]) == 2
     assert not any("pg_column_size" in s for s in source.statements)
+
+
+@pytest.mark.parametrize("found", [True, False, None])
+def test_a_column_whose_update_is_refused_is_looked_at_for_such_a_value(found) -> None:
+    # A password hash beside a large JSON column: only the JSON value is outside the row.
+    source = _Source([_HASH], sampled=(found,))
+    (column,) = _probe(source).unchanged_large_values["app.items"]
+    assert column.refused and column.stored is bool(found)
+    assert column.none_found is not bool(found)
+    sample = source.statements[source.index("pg_column_size")]
+    assert 'FROM ONLY "app"."items" LIMIT 1000' in sample
+    # Its own size says it only with those of the rest of the row.
+    for name in _STORED:
+        assert f'pg_catalog.pg_column_size("{name}")' in sample
+    # The table may be busy, or not readable.
+    (column,) = _probe(_Source([_HASH], fail_sample=True)).unchanged_large_values["app.items"]
+    assert column.refused and column.stored is None and not column.none_found
+
+
+def test_the_sizes_decide_whether_a_value_is_outside_the_row() -> None:
+    sql = _pg_kept_outside_sql(
+        'ONLY "app"."items"', [('"hash"', ()), ('"body"', ('"이름"', '"메모"'))],
+        ['"id"', '"hash"', '"body"', '"이름"', '"메모"'], 1000,
+    )
+    tree = sqlglot.parse_one(sql, read="postgres")
+    assert len(tree.expressions) == 2
+    alone, both = (e.sql(dialect="postgres") for e in tree.expressions)
+    assert alone == "BOOL_OR(s.c0 >= s.edge)"
+    # The look-up fails only for a row that has such a value in both columns.
+    assert both == "BOOL_OR(s.c1 >= s.edge AND GREATEST(s.c2, s.c3) >= s.edge)"
 
 
 @pytest.mark.parametrize("found", [True, False, None])
@@ -171,7 +226,7 @@ def test_only_a_not_null_column_is_sampled_for_a_stored_large_value(found) -> No
     source = _Source([_NULLABLE, _NOT_NULL], sampled=(found,))
     columns = _probe(source).unchanged_large_values["app.items"]
     assert [(c.column, c.stored) for c in columns] == [
-        ("embedding", False), ("scores", bool(found)),
+        ("embedding", None), ("scores", bool(found)),
     ]
     sample = source.statements[source.index("pg_column_size")]
     # Bounded: the first rows only, the table's own rows only, and under a time limit that
@@ -186,7 +241,7 @@ def test_only_a_not_null_column_is_sampled_for_a_stored_large_value(found) -> No
 
 
 def test_a_partitioned_table_is_sampled_with_its_partitions() -> None:
-    source = _Source([(*_NOT_NULL[:8], "p", False)], sampled=(True,))
+    source = _Source([(*_NOT_NULL[:8], "p", _STORED)], sampled=(True,))
     assert _probe(source).unchanged_large_values["app.items"][0].stored
     assert 'FROM "app"."items" LIMIT 1000' in source.statements[source.index("pg_column_size")]
 
@@ -199,15 +254,42 @@ def test_a_sample_that_times_out_leaves_the_column_unproven() -> None:
 
 def test_a_column_kept_in_the_row_when_it_fits_is_not_taken_as_proof() -> None:
     # STORAGE MAIN keeps a value of several KB inside the row, so its size proves nothing.
-    source = _Source([(*_NOT_NULL[:7], False, "r", False)], sampled=(True,))
+    source = _Source([(*_NOT_NULL[:7], False, "r", _STORED)], sampled=(True,))
     (column,) = _probe(source).unchanged_large_values["app.items"]
     assert not column.stored
     assert not any("pg_column_size" in s for s in source.statements)
 
 
 def test_the_probe_reports_a_looked_up_type_beside_a_name_the_connector_misreads() -> None:
-    (column,) = _probe(_Source([(*_TAGS[:9], True)])).unchanged_large_values["app.items"]
-    assert column.column == "tags" and column.refused and not column.stops_connector
+    source = _Source([_TAGS, _NAME, _BODY], sampled=(True, True, True))
+    columns = {c.column: c for c in _probe(source).unchanged_large_values["app.items"]}
+    assert list(columns) == ["tags", "이름", "body"]
+    assert columns["tags"].refused and not columns["tags"].stops_connector
+    assert columns["body"].lost_on_key_change
+    sample = source.statements[source.index("pg_column_size")]
+    # The misread column needs a large value too, in the same row.
+    assert "bool_or(s.c0 >= s.edge AND greatest(s.c1) >= s.edge)" in sample
+    assert "bool_or(s.c1 >= s.edge)," in sample
+
+
+def test_a_looked_up_type_is_not_reported_when_no_row_has_two_such_values() -> None:
+    # "이름" is a short name and "body" a large text: every UPDATE carries both.
+    source = _Source([_TAGS, _NAME, _BODY, _HASH], sampled=(False, None, False, False))
+    (column,) = _probe(source).unchanged_large_values["app.items"]
+    assert column.column == "hash" and column.none_found
+    # Not known: named all the same.
+    source = _Source([_TAGS, _NAME], fail_sample=True)
+    assert [c.stored for c in _probe(source).unchanged_large_values["app.items"]] == [None, None]
+
+
+@pytest.mark.parametrize(
+    "misread", [_PRICE, (*_DOC[:1], "문서", *_DOC[2:]), (*_NULLABLE[:1], "벡터", *_NULLABLE[2:])]
+)
+def test_a_misread_name_of_a_type_that_is_not_looked_up_affects_no_other_column(misread) -> None:
+    source = _Source([_TAGS, misread, _BODY], sampled=(True, True))
+    reported = _probe(source).unchanged_large_values.get("app.items", ())
+    assert [c.column for c in reported] == ([] if misread is _PRICE else [misread[1]])
+    assert not any("pg_column_size" in s for s in source.statements)
 
 
 def test_the_catalog_read_skips_full_identity_and_tables_without_out_of_line_data() -> None:
@@ -217,6 +299,7 @@ def test_the_catalog_read_skips_full_identity_and_tables_without_out_of_line_dat
         "pg_catalog.pg_relation_size(l.reltoastrelid) > 0",  # nothing is stored out of line
         "p.isleaf",                                       # a partition's own identity counts
         "a.attgenerated = ''",                            # a generated column is not published
+        "o.attgenerated <> 'v'",                          # a virtual one is not stored
     ):
         assert condition in sql, condition
     sqlglot.parse_one(sql.replace(":names", "ARRAY['app.items']"), read="postgres")
@@ -281,7 +364,40 @@ def test_a_not_null_column_that_is_left_out_has_the_update_refused(kind) -> None
     assert _FULL in row.remediation
 
 
+_TOKEN = UnchangedLargeValueColumn(
+    column="token", declared_type="bytea", nullable=False, left_out=True, stored=False
+)
+
+
+def test_a_not_null_column_without_such_a_value_is_named_without_a_warning() -> None:
+    row = _row(_TOKEN)
+    assert row.status is PrerequisiteStatus.INFO and row.required is False
+    assert "`token` (bytea) is NOT NULL, and no such value was found there" in row.detail
+    assert "first 1,000 rows" in row.detail and "If another row holds one" in row.detail
+    assert "carries no value" not in row.detail
+    assert row.remediation.startswith("Nothing is needed if no row holds such a value in `token`.")
+    assert f"Otherwise, run {_FULL}" in row.remediation
+    # Not known is not "none": the warning stays.
+    unread = replace(_TOKEN, stored=None)
+    assert _row(unread).status is PrerequisiteStatus.WARN
+    # Beside a column that does lose values, the advice is for that one.
+    row = _row(_TOKEN, replace(_TOKEN, column="doc", stored=True))
+    assert row.status is PrerequisiteStatus.WARN
+    assert "`doc` (bytea) is NOT NULL: an UPDATE that leaves such a value there" in row.detail
+    assert "`token` (bytea) is NOT NULL, and no such value" in row.detail
+    assert row.remediation.startswith(f"Run {_FULL}")
+
+
 _DOCUMENT = UnchangedLargeValueColumn(column="doc", declared_type="bytea", left_out=True)
+
+
+def test_two_columns_that_need_nothing_say_when() -> None:
+    row = _row(_TOKEN, _DOCUMENT)
+    assert row.status is PrerequisiteStatus.INFO
+    assert row.remediation.startswith(
+        "Nothing is needed if no row holds such a value in `token` and no UPDATE changes the "
+        "primary key of a row with such a value. Otherwise, run"
+    )
 
 
 def test_a_value_that_only_an_update_of_the_key_loses_is_named_without_a_warning() -> None:
