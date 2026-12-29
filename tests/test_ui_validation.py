@@ -600,11 +600,24 @@ def test_reconcile_skipped_tables_fires_when_zero_reconciled_but_requested() -> 
 def test_the_page_names_both_kinds_of_key_that_it_reconciles() -> None:
     from dsql_migrator.ui.validation import _render_options, _render_tables
 
-    ui = _ScreenUi()
-    _render_options(ui, ValidationState(), StepStatus.DONE)
-    _render_tables(ui, _all_inapplicable_report())
-    (switch,) = [t for t in ui.tooltips() if "every primary key" in t]
-    (footnote,) = [t for t in ui.texts if "in Missing/Extra" in t]
+    texts: list[str] = []
+
+    class _Ui:
+        """Every element of the page: any call on it records its texts."""
+
+        def __getattr__(self, _name):  # noqa: ANN001, ANN204
+            return lambda *args, **_kw: texts.extend(a for a in args if isinstance(a, str)) or self
+
+        def __enter__(self):  # noqa: ANN204
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    _render_options(_Ui(), ValidationState(), StepStatus.DONE)
+    _render_tables(_Ui(), _all_inapplicable_report())
+    (switch,) = [t for t in texts if "every primary key" in t]
+    (footnote,) = [t for t in texts if "in Missing/Extra" in t]
     for text in (switch, footnote):
         assert "one integer column, or one MySQL binary column changed to uuid" in text
 
