@@ -72,6 +72,7 @@ def _start(monkeypatch, client, *, deployed=TOOL_SECRET, password=PASSWORD, veri
 
     def _logged_in(ui, state, jobs, refresh, *, inventory=None, session=None):
         session.source_config.username = "cdc_new"
+        session.source_config.host, session.source_config.port = "db.example", 3306
         session.source_verified = verified
         session.source_secret_id = secret_id
         result = real(ui, state, jobs, refresh, inventory=inventory, session=session)
@@ -86,6 +87,7 @@ def _start(monkeypatch, client, *, deployed=TOOL_SECRET, password=PASSWORD, veri
         monkeypatch, source_password=SecretValue(password) if password else None,
         describe_params={
             "DeploySink": "false", "MskBootstrapServers": "", "EngineType": "mysql",
+            "SourceDbHostname": "db.example", "SourceDbPort": "3306",
             "SourceSecretName": deployed, **(params or {}),
         },
     )

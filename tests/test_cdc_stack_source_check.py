@@ -447,7 +447,10 @@ def test_a_typed_network_is_kept_when_the_source_changes(monkeypatch) -> None:
     assert _network(state, session) == ("vpc-typed", None)
 
 
-def test_deploy_after_a_reconnect_creates_the_stack_for_the_connected_source(monkeypatch) -> None:
+def _deploy(monkeypatch, connect, *, meanwhile=None):
+    """Deploy CDC infrastructure for the source that ``connect`` connects the session to, after
+    the form was shown for another one. ``meanwhile``: what another tab does during the AWS
+    calls. Returns the stack's parameters, the logins saved for it and what the page said."""
     import nicegui.run as nrun
 
     import dsql_migrator.core.cdc_deployer as deployer
@@ -463,20 +466,32 @@ def test_deploy_after_a_reconnect_creates_the_stack_for_the_connected_source(mon
         return fn(*args, **kwargs)
 
     created: dict = {}
-    users: list = []
+    saved: list = []
+    said: list = []
+
+    def _egress(*_a, **_k):
+        if meanwhile is not None:
+            meanwhile(session)
+        return True, ""
+
     monkeypatch.setattr(nrun, "io_bound", _inline)
     monkeypatch.setattr(ec2, "build_ec2_client", lambda *a, **k: object())
-    monkeypatch.setattr(ec2, "verify_subnet_egress", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(ec2, "verify_subnet_egress", _egress)
     monkeypatch.setattr(metadata, "build_dsql_client", lambda *a, **k: None)
     monkeypatch.setattr(
         metadata, "fetch_dsql_cluster_arn",
         lambda *a, **k: "arn:aws:dsql:us-east-1:111122223333:cluster/c")
     monkeypatch.setattr(rds, "parse_rds_region", lambda _host: None)
-    monkeypatch.setattr(
-        secrets, "ensure_source_secret", lambda **k: users.append(k["username"]) or "arn:s")
+    for write in ("ensure_source_secret", "update_source_secret"):  # the job's, not the page's
+        monkeypatch.setattr(secrets, write, lambda **k: saved.append("before the job"))
     monkeypatch.setattr(deployer, "build_cdc_stack_deployer", lambda *a, **k: object())
-    monkeypatch.setattr(
-        deployer, "run_cdc_infra_deploy", lambda _h, **k: created.update(k["params"].filled))
+
+    def _job(_handle, *, params, source_login, **_k):
+        created.update(params.filled)
+        if source_login is not None:
+            saved.append((source_login[0], source_login[1].reveal()))
+
+    monkeypatch.setattr(deployer, "run_cdc_infra_deploy", _job)
     monkeypatch.setattr(_cdc_ui, "_msk_seed_admission", lambda *a, **k: MskSeedAdmission())
     monkeypatch.setattr(_cdc_ui, "_estimate_cdc_table_rows", lambda *a: None)
     monkeypatch.setattr(_cdc_ui, "_log_cdc_event", lambda *a, **k: None)
@@ -495,9 +510,51 @@ def test_deploy_after_a_reconnect_creates_the_stack_for_the_connected_source(mon
     state.set_cdc_infra_inputs({
         **state.cdc_infra_inputs(), "vpc_id": "vpc-1",
         "connector_subnet_ids": "subnet-a,subnet-b"})
-    session.set_source(_config("db.cluster-abc.example.com", username="writer"), SecretValue("pw"))
+    connect(session)
     asyncio.run(_cdc_ui._start_cdc_infra_deploy(
-        SimpleNamespace(notify=lambda *a, **k: None), state, _Jobs({}), lambda: None,
-        inventory=g131._inventory(names), session=session))
-    assert created["SourceDbHostname"] == "db.cluster-abc.example.com"
-    assert users == ["writer"]
+        SimpleNamespace(notify=lambda text, **k: said.append(text)), state, _Jobs({}),
+        lambda: None, inventory=g131._inventory(names), session=session))
+    return created, saved, said
+
+
+_WRITER = "db.cluster-abc.example.com"
+_RDS = "db.cluster-abc.us-east-1.rds.amazonaws.com"
+_ARN = "arn:aws:secretsmanager:us-east-1:111122223333:secret:team/source-AbCdEf"
+
+
+def _as_writer(session) -> None:
+    session.set_source(_config(_WRITER, username="writer", port=3310), SecretValue("pw"))
+
+
+def test_deploy_after_a_reconnect_creates_the_stack_for_the_connected_source(monkeypatch) -> None:
+    created, saved, _said = _deploy(monkeypatch, _as_writer)
+    assert (created["SourceDbHostname"], created["SourceDbPort"]) == (_WRITER, "3310")
+    assert saved == [("writer", "pw")]
+
+
+@pytest.mark.parametrize("secret_id", [None, _ARN])
+def test_a_reconnect_during_a_deploy_never_joins_one_host_and_another_login(
+    monkeypatch, secret_id
+) -> None:
+    # The password of a secret stays in the session with its RDS host, also without the
+    # reference. Before, the stack kept the first host and got the second login.
+    created, saved, said = _deploy(
+        monkeypatch, _as_writer,
+        meanwhile=lambda session: session.set_source(
+            _config(_RDS), SecretValue("of-the-secret"), secret_id=secret_id),
+    )
+    assert created == {} and saved == []
+    assert "The source connection changed" in said[-1] and "Deploy again" in said[-1]
+
+
+@pytest.mark.parametrize("host", [_RDS, _WRITER])
+def test_a_deploy_with_a_secret_passes_it_with_its_own_rds_host_only(monkeypatch, host) -> None:
+    created, saved, said = _deploy(
+        monkeypatch,
+        lambda session: session.set_source(_config(host), SecretValue("pw"), secret_id=_ARN),
+    )
+    assert saved == []
+    if host == _RDS:
+        assert (created["SourceDbHostname"], created["SourceSecretArn"]) == (_RDS, _ARN)
+    else:
+        assert created == {} and "sent only to an RDS or Aurora endpoint" in said[-1]

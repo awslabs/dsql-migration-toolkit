@@ -11,8 +11,8 @@ This release keeps the source password out of the browser, makes the Query Conve
 
 ### Security
 
-- **The Connect page no longer sends the source password back to the browser.** Since v0.1.529, a reload put it in the Password field: the one that you typed, the one read from AWS Secrets Manager, or `DB_PASSWORD`. The field now starts empty. Leave it empty to use the password that you typed, or `DB_PASSWORD`, again for the same host, port and user name.
-- **A password from AWS Secrets Manager is sent only to an RDS or Aurora endpoint, or to a tunnel on `localhost`.** Before, anyone who could use the app could send it to a server of their own. CDC follows the same rule.
+- **The Connect page no longer sends the source password back to the browser.** Before, a reload put it in the Password field: the one that you typed, the one read from AWS Secrets Manager, or `DB_PASSWORD`. The field now starts empty. Leave it empty to use the password that you typed, or `DB_PASSWORD`, again for the same host, port and user name.
+- **A password goes only to the server that it was entered for, and one from AWS Secrets Manager only to an RDS or Aurora endpoint, or to a tunnel on `localhost`.** Before, anyone who could use the app could send it to a server of their own. **Deploy CDC infrastructure** and the clean-up of CDC follow the same rule.
 
 ### Fixed
 
@@ -28,7 +28,7 @@ This release keeps the source password out of the browser, makes the Query Conve
 
 - **From v0.1.607 or earlier, update the app stack with `deploy` or the new template,** as the notes of v0.1.608 say. From v0.1.608 or later, only the image changes.
 - **If you use AWS Secrets Manager with your own DNS name or an IP address as the source host,** enter the RDS or Aurora endpoint instead, or type the user name and password.
-- **CDC: the sink plugin stays v61.**
+- **CDC: the sink plugin stays v61.** CDC infrastructure that is already deployed keeps its source host.
 - **If a view or a query that you already converted multiplies by `MOD()`, check it.** Schema Conversion shows the corrected view; apply it again.
 
 ## v0.1.609

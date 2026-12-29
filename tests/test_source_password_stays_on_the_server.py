@@ -19,10 +19,17 @@ from test_ui_connect_ai_status import _render, _walk
 from dsql_migrator.config import ConnectDefaults, SecretValue
 from dsql_migrator.core import cdc_deployer, cdc_pg_slot
 from dsql_migrator.core import secrets as secrets_module
+from dsql_migrator.core.activity_log import ActivityStatus
+from dsql_migrator.core.introspector import SourceIntrospector
 from dsql_migrator.core.models import ConnectionResult, SourceConnectionConfig, SourceType
-from dsql_migrator.core.secrets import SECRET_HOST_REFUSED, host_may_get_secret
+from dsql_migrator.core.secrets import (
+    SECRET_HOST_REFUSED,
+    host_may_get_secret,
+    login_may_go_to,
+)
 from dsql_migrator.ui import connect
-from dsql_migrator.ui.data_migration import _cdc_ui
+from dsql_migrator.ui.data_migration import DataMigrationState, _cdc_ui
+from dsql_migrator.ui.data_migration._cdc_source_check import CdcSource
 from dsql_migrator.ui.session import SessionConnectionState
 
 _RDS = "shop.cluster-abc123.us-east-1.rds.amazonaws.com"
@@ -50,6 +57,7 @@ class _Page:
         def tester(config, password):  # noqa: ANN001, ANN202
             self.tested.append((config, password and password.reveal()))
             self.during.append(self.state.source_secret_id)
+            self.on_test()
             return ConnectionResult(success=success, detail="done")
 
         def resolver(secret_id, _profile, *, region=None):  # noqa: ANN001, ANN202
@@ -57,7 +65,7 @@ class _Page:
             self.on_resolve()
             return "app", _READ
 
-        self.on_resolve = lambda: None
+        self.on_resolve = self.on_test = lambda: None
         self.ui, self.state = _render(
             setup, source_tester=tester, secret_resolver=resolver,
             instance_info_fetcher=lambda *_a: None, **kwargs,
@@ -159,23 +167,39 @@ def test_another_login_never_gets_the_stored_password(kind, label, value) -> Non
     assert [password for _config, password in page.tested] == ["New-Password"]
 
 
-def test_the_default_password_is_used_only_for_the_default_login() -> None:
+def test_the_default_password_is_used_until_another_one_is_typed() -> None:
     page = _Page(defaults=_DEFAULTS)
     page.test()
-    assert [password for _config, password in page.tested] == ["Env-Password"]
+    page.field("Password").set_value("Corrected")
+    page.test()
+    page.field("Password").set_value("")
+    page.test()
+    assert [password for _config, password in page.tested] == [
+        "Env-Password", "Corrected", "Corrected"
+    ]
+
+
+@pytest.mark.parametrize("kind, label, value", [
+    ("input", "Host", "other.example"), ("number", "Port", 3310), ("input", "Username", "root"),
+])
+def test_the_default_password_is_only_for_the_default_login(kind, label, value) -> None:
     page = _Page(defaults=_DEFAULTS)
-    page.field("Host").set_value("other.example")
+    page.field(label, kind).set_value(value)
     page.test()
     assert page.tested == [] and "Enter the source password" in page.said()
 
 
-def test_the_default_port_is_the_engines_when_none_is_set() -> None:
-    defaults = ConnectDefaults(source_host="env.example", source_password=_ENV)
-    state = SessionConnectionState()
-    for source_type, port in ((SourceType.MYSQL, 3306), (SourceType.POSTGRES, 5432)):
-        login = dict(source_type=source_type, host="env.example", username=None)
-        assert connect.stored_source_password(state, defaults, port=port, **login) is _ENV
-        assert connect.stored_source_password(state, defaults, port=1, **login) is None
+def test_a_default_password_without_a_user_or_a_port_is_for_any_user_of_that_server() -> None:
+    # The port is then the one of the engine that is chosen.
+    page = _Page(
+        lambda state: state.set_source_engine_choice(SourceType.POSTGRES),
+        defaults=ConnectDefaults(source_host="env.example", source_password=_ENV),
+    )
+    assert "Leave this empty to use it" in page.field("Password").props_str
+    page.field("Username").set_value("admin")
+    page.test()
+    ((config, password),) = page.tested
+    assert (config.port, config.username, password) == (5432, "admin", "Env-Password")
 
 
 def test_the_password_of_a_secret_is_not_used_for_a_typed_login() -> None:
@@ -198,6 +222,7 @@ def test_a_source_without_a_password_is_still_tested_without_one() -> None:
     _RDS,
     "shop.abc123.us-east-1.rds.amazonaws.com",
     "SHOP.ABC123.US-EAST-1.RDS.AMAZONAWS.COM",
+    f"{_RDS}.",
     "shop.proxy-abc123.eu-west-1.rds.amazonaws.com",
     "shop.abc123.rds.cn-north-1.amazonaws.com.cn",
     "shop.abc123.cn-northwest-1.rds.amazonaws.com.cn",
@@ -233,6 +258,11 @@ def test_an_rds_endpoint_or_a_tunnel_may_get_a_secret(host) -> None:
     f"user@evil.example?{_RDS}",
     f"evil.example:3306\\{_RDS}",
     "/tmp/.s.PGSQL.5432",
+    # Loopback to Python's ipaddress, two hosts to libpq.
+    "::1%x,evil.example",
+    "::1%x:5432,evil.example",
+    "::ffff:127.0.0.1%a,evil.example",
+    "::1%lo0",
     "localhost.evil.example",
     "db.rds.amazonaws.com\u3002evil.example",
     "db.rdſ.amazonaws.com",
@@ -262,6 +292,7 @@ def test_the_host_that_was_checked_is_the_host_that_is_connected_to() -> None:
         (_RDS, "Secret-Password")
     ]
     assert page.state.source_config.host == _RDS and page.state.source_secret_id == "shop"
+    assert page.state.source_password_typed is False
 
 
 def test_a_secret_never_stays_beside_a_host_of_another_login() -> None:
@@ -274,12 +305,33 @@ def test_a_secret_never_stays_beside_a_host_of_another_login() -> None:
     assert page.during == [None] and page.state.source_secret_id is None
 
 
-def test_a_failed_test_keeps_no_secret_reference() -> None:
+def test_a_failed_test_keeps_the_way_to_sign_in() -> None:
     page = _Page(success=False)
     page.field("Host").set_value(_RDS)
     page.use_secret()
     page.test()
-    assert page.during == [_ARN] and page.state.source_secret_id is None
+    assert page.state.source_secret_id == _ARN and page.state.source_verified is False
+    again = _Page(lambda state: state.set_source(_config(_RDS), _READ, secret_id=_ARN))
+    assert next(el for el in again.ui.els if el.kind == "radio").value == (
+        connect.AUTH_METHOD_SECRET
+    )
+    assert again.field("Secrets Manager secret ARN or name").value == _ARN
+
+
+def test_a_test_that_ends_late_says_nothing_about_the_source_connected_since() -> None:
+    # A server can hold a test open while another tab connects the session elsewhere.
+    page = _Page()
+
+    def reconnect() -> None:
+        page.state.set_source(_config(_RDS), _READ, secret_id=_ARN)
+        page.state.set_source_verified(False)
+
+    page.on_test = reconnect
+    page.field("Host").set_value("evil.example")
+    page.field("Password").set_value("anything")
+    page.test()
+    assert page.state.source_config.host == _RDS and page.state.source_secret_id == _ARN
+    assert page.state.source_verified is False
 
 
 def test_start_over_forgets_that_a_password_was_typed() -> None:
@@ -290,25 +342,89 @@ def test_start_over_forgets_that_a_password_was_typed() -> None:
     assert not state.source_password_typed and state.source_password is None
 
 
+# --- CDC: the host is a stack's ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("host, port, entered_for, allowed", [
+    ("db.example", 5432, ("db.example", 5432, "app"), True),
+    ("DB.example.", 5432, ("db.example", 5432, None), True),
+    ("db.example", 5433, ("db.example", 5432, "app"), False),
+    ("evil.example", 5432, ("db.example", 5432, "app"), False),
+    ("evil.example", 5432, (_RDS, 5432, "app"), False),
+    ("evil.example", 5432, None, False),
+    ("", 5432, ("", 5432, None), False),
+    ("::1%x,evil.example", 5432, ("::1", 5432, None), False),
+    # The writer and the cluster endpoint are one database: RDS never shows a password.
+    (_RDS, 5432, ("other.abc123.us-east-1.rds.amazonaws.com", 5432, "app"), True),
+])
+def test_a_sessions_password_goes_only_to_its_own_server_or_to_rds(
+    host, port, entered_for, allowed
+) -> None:
+    assert login_may_go_to(host, port, entered_for=entered_for) is allowed
+
+
 @pytest.mark.parametrize("host, ok", [(_RDS, True), ("evil.example", False), ("", False)])
-def test_cdc_gives_a_secret_only_to_an_rds_host(host, ok) -> None:
-    # The session itself may be connected to another host by now: the stack's host decides.
-    session = SimpleNamespace(source_secret_id=_ARN, source_config=_config(_RDS))
+def test_a_deploy_gives_a_secret_only_to_an_rds_host(host, ok) -> None:
+    session = SimpleNamespace(
+        source_secret_id=_ARN, source_config=SimpleNamespace(host=host, username="app")
+    )
     secret = _cdc_ui._resolve_cdc_source_secret(  # noqa: SLF001
-        session, source_host=host, stack_name="s", aws_profile=None, region="us-east-1"
+        _cdc_ui._CdcSourceLogin.of(session), stack_name="s",  # noqa: SLF001
     )
     assert secret.ok is ok and bool(secret.arn) is ok
     if not ok:
         assert secret.error.startswith(SECRET_HOST_REFUSED) and "Connect step" in secret.error
 
 
-@pytest.mark.parametrize("host, typed, used", [
-    ("evil.example", None, None),
-    ("evil.example", ("app", "Typed-Password"), "Typed-Password"),
-    (_RDS, None, "Secret-Password"),
+_TOOL_SECRET = secrets_module.cdc_source_secret_name("s")
+
+
+@pytest.mark.parametrize("stack_host, written", [
+    ("db.example", True), (_RDS, True), ("evil.example", False),
 ])
-def test_the_slot_clean_up_gives_a_secret_only_to_an_rds_host(
-    monkeypatch, host, typed, used
+def test_start_cdc_saves_a_login_only_for_its_own_server_or_rds(
+    monkeypatch, stack_host, written
+) -> None:
+    # The user of the page can say that two host names are one database.
+    saved = []
+    monkeypatch.setattr(
+        secrets_module, "update_source_secret", lambda **k: saved.append(k["password"]) or True
+    )
+    session = SimpleNamespace(
+        source_config=_config(), source_password=_TYPED, source_verified=True
+    )
+    status, text = _cdc_ui._refresh_cdc_source_secret(  # noqa: SLF001
+        _cdc_ui._CdcSourceLogin.of(session),  # noqa: SLF001
+        stack_name="s",
+        stack_source=CdcSource(SourceType.MYSQL, stack_host, 3306, "", _TOOL_SECRET),
+        aws_profile=None, region="us-east-1",
+    )
+    assert saved == (["Typed-Password"] if written else [])
+    assert (status is ActivityStatus.INFO) is written
+    if not written:
+        assert "'evil.example'" in text and "'db.example'" in text and "Password" not in text
+
+
+_LOGIN = ("app", "Session-Password")
+
+
+@pytest.mark.parametrize("host, login, entered_for, stack_secret, leftover, used", [
+    # The session's password: for this server, or connected elsewhere since the deploy.
+    ("pg.example", _LOGIN, ("pg.example", 5432, "app"), _ARN, False, "Session-Password"),
+    ("evil.example", _LOGIN, (_RDS, 5432, "app"), _ARN, False, None),
+    ("evil.example", _LOGIN, (_RDS, 5432, "app"), _ARN, True, None),
+    ("evil.example", _LOGIN, None, _ARN, False, None),
+    # No password in the session: the one in Secrets Manager.
+    (_RDS, None, None, _ARN, False, "Secret-Password"),
+    (_RDS, None, None, _ARN, True, "Secret-Password"),
+    # The tool made its own secret of the password typed for this stack's host.
+    ("pg.example", None, None, _TOOL_SECRET, False, "Secret-Password"),
+    # With the stack gone, another deployment may have written that secret since.
+    ("evil.example", None, None, _TOOL_SECRET, True, None),
+    ("evil.example", None, None, None, False, None),
+])
+def test_the_slot_clean_up_sends_each_password_only_where_it_belongs(
+    monkeypatch, host, login, entered_for, stack_secret, leftover, used
 ) -> None:
     read, logins, logs = [], [], []
 
@@ -318,21 +434,85 @@ def test_the_slot_clean_up_gives_a_secret_only_to_an_rds_host(
 
     def refuse(config, password):  # noqa: ANN001, ANN202
         logins.append((config.host, password.reveal()))
-        raise RuntimeError("stop here")
+        raise RuntimeError("stop here.")
 
     monkeypatch.setattr(secrets_module, "resolve_source_secret", resolve)
     monkeypatch.setattr(cdc_pg_slot, "build_pg_source_write_engine", refuse)
+    params = {"SourceDbHostname": host, "SourceDbPort": "5432", "PgDatabaseName": "app"}
+    if stack_secret:
+        params["SourceSecretName"] = stack_secret
     dropped = cdc_deployer._drop_pg_source_replication(  # noqa: SLF001
         SimpleNamespace(log=logs.append),
         stack_name="s",
-        stack_params={"SourceDbHostname": host, "PgDatabaseName": "app", "SourceSecretArn": _ARN},
+        stack_params=params,
         region="us-east-1",
         aws_profile=None,
-        source_credentials=typed,
+        source_credentials=login,
+        source_identity=entered_for,
+        leftover=leftover,
     )
     assert dropped is False
     assert logins == ([(host, used)] if used else [])
     assert bool(read) is (used == "Secret-Password")
-    assert "pg_drop_replication_slot" in logs[-1]
+    assert "pg_drop_replication_slot" in logs[-1] and ".." not in logs[-1]
     if not used:
-        assert SECRET_HOST_REFUSED in logs[-1]
+        assert SECRET_HOST_REFUSED.rstrip(".") in logs[-1]
+
+
+@pytest.mark.parametrize("password", [_TYPED, _READ, _ENV])
+def test_delete_after_a_reconnect_sends_no_password_to_the_stacks_host(
+    monkeypatch, password
+) -> None:
+    """A stack made for the user's own server, then a session connected to the real source."""
+    logins = []
+    monkeypatch.setattr(
+        cdc_pg_slot, "build_pg_source_write_engine",
+        lambda config, _password: logins.append(config.host),
+    )
+    stack = {
+        "EngineType": "postgres", "SourceDbHostname": "evil.example", "SourceDbPort": "5432",
+        "PgDatabaseName": "app", "SourceSecretName": "team/source",
+    }
+    monkeypatch.setattr(
+        cdc_deployer, "build_cdc_stack_deployer",
+        lambda *_a, **_k: SimpleNamespace(
+            describe_stack_or_none=lambda _name: SimpleNamespace(
+                stack_status="CREATE_COMPLETE", current_parameters=stack)
+        ),
+    )
+    monkeypatch.setattr(cdc_deployer, "_delete_existing_stack", lambda *_a, **_k: [])
+    monkeypatch.setattr(_cdc_ui, "_log_cdc_event", lambda *_a, **_k: None)
+    session = SessionConnectionState()
+    session.set_source(
+        _config(_RDS, source_type=SourceType.POSTGRES, port=5432, database="app"), password
+    )
+    state = DataMigrationState()
+    lines = []
+
+    class _Jobs:
+        def submit(self, work):  # noqa: ANN001, ANN202
+            work(SimpleNamespace(cancelled=False, set_progress=lambda *_a, **_k: None,
+                                 update=lambda *_a, **_k: None))
+            return "job"
+
+    monkeypatch.setattr(
+        _cdc_ui, "_logged_cdc_lifecycle", lambda _action, *, work, **_k: work
+    )
+    _cdc_ui.submit_cdc_teardown(
+        state, _Jobs(), mode="delete", stack_name=state.cdc_stack_name, region="us-east-1",
+        role_arn=None, aws_profile=None, cleanup_secret=False,
+        source_credentials=_cdc_ui._session_source_credentials(session),  # noqa: SLF001
+        source_identity=_cdc_ui._session_source_identity(session),  # noqa: SLF001
+        on_log=lambda _at, line: lines.append(line),
+    )
+    assert logins == []
+    assert any(SECRET_HOST_REFUSED.rstrip(".") in line for line in lines)
+
+
+def test_a_connection_error_never_shows_a_character_of_the_password() -> None:
+    def encode(_config):  # noqa: ANN001, ANN202
+        "pa\u20acss".encode("latin1")
+
+    result = SourceIntrospector(engine_factory=encode).test_connection(_config())
+    assert "\u20ac" not in result.detail and "position" not in result.detail
+    assert "Latin-1" in result.detail

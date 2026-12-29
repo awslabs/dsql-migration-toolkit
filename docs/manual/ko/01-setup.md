@@ -132,7 +132,7 @@ Aurora DSQL 클러스터가 필요합니다. 도구가 대신 만들어 주지�
 | Aurora DSQL | `TARGET_ENDPOINT`, `TARGET_REGION`, `TARGET_USERNAME` |
 
 Git은 이 파일을 무시합니다. 비밀번호가 평문으로 저장되므로 로컬 작업에만 쓰세요. **Password** 필드는
-비어 있습니다. 비워 두면 `DB_PASSWORD`를 씁니다.
+비어 있습니다. 비워 두면 `DB_HOST`의 호스트에 `DB_PASSWORD`를 씁니다.
 
 > [!TIP]
 > 다시 시작한 뒤에도 같은 세션으로 돌아오려면 `DSQL_MIGRATOR_STORAGE_SECRET`도 한 번 설정하세요. 배포

@@ -393,7 +393,7 @@ class SessionConnectionState:
     def set_source_secret_id(self, secret_id: Optional[str]) -> None:
         """Record the source-credentials Secrets Manager ARN/name (or None).
 
-        Set on a successful source connection test that used Secrets Manager auth;
+        Set with the source it belongs to (:meth:`set_source`), or from a saved session;
         the CDC deploy reads it to auto-fill the SourceSecretArn/Name parameters so
         the user never re-enters them. Only the non-secret reference is stored.
         """

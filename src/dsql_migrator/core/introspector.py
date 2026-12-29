@@ -525,6 +525,11 @@ SOURCE_TLS_NOT_OFFERED = (
     "the source server does not offer TLS, and Require TLS is on, so the tool did not log "
     "in. Enable TLS on the source, or turn Require TLS off to connect without encryption."
 )
+# PyMySQL sends the password as Latin-1.
+_NOT_LATIN_1 = (
+    "the password has a character that the MySQL driver cannot send. Use a password with "
+    "Latin-1 characters only."
+)
 # libpq checks the certificate under sslmode=require when it finds a root CA file.
 PG_ROOT_CERT_REFUSED = (
     "the source's TLS certificate was checked against the CA file on the machine that runs "
@@ -1459,6 +1464,9 @@ class SourceIntrospector:
                 engine_version=versions.engine_version,
                 aurora_version=versions.aurora_version,
             )
+        except UnicodeEncodeError:
+            # Its text would show that character of the password.
+            return ConnectionResult(success=False, detail=f"Connection failed: {_NOT_LATIN_1}")
         except Exception as exc:  # noqa: BLE001 - surfaced as a failure reason
             message = _sanitize_message(
                 str(exc), redact.reveal() if redact is not None else None

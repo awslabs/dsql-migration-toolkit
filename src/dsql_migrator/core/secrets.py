@@ -223,7 +223,7 @@ def _friendly_error(secret_id: str, exc: Exception) -> str:
 # "rds". Only AWS creates names in these domains.
 _RDS_ENDPOINT = re.compile(
     r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
-    r"rds\.(?:amazonaws\.com|(?:cn-[a-z]+-[0-9]\.)?amazonaws\.com\.cn)"
+    r"rds\.(?:amazonaws\.com|(?:cn-[a-z]+-[0-9]\.)?amazonaws\.com\.cn)\.?"
 )
 
 SECRET_HOST_REFUSED = (
@@ -240,7 +240,8 @@ def host_may_get_secret(host: str) -> bool:
     that user read a secret that their own identity may not read. Call this BEFORE the
     secret is read, with the very host that is then connected to."""
     name = (host or "").lower()
-    if not name.isascii():
+    # Python reads anything after a "%" as an IPv6 scope, a "," and a second host too.
+    if not name.isascii() or "%" in name:
         return False
     if name == "localhost" or _RDS_ENDPOINT.fullmatch(name):
         return True
@@ -248,6 +249,24 @@ def host_may_get_secret(host: str) -> bool:
         return ipaddress.ip_address(name).is_loopback
     except ValueError:
         return False
+
+
+def login_may_go_to(
+    host: str, port: Optional[int], *, entered_for: "Optional[tuple]"
+) -> bool:
+    """Whether the password that a session holds may be sent to ``host``.
+
+    Only to the server it was entered for (``entered_for``: its host and port, then anything),
+    or to one that may get a secret. For the CDC paths, where the host is that of a stack. The
+    names are compared, not their addresses: the owner of a name chooses its address."""
+
+    def _server(name: Optional[str], number: Optional[int]) -> tuple:
+        return (name or "").strip().rstrip(".").lower(), number
+
+    return host_may_get_secret(host) or (
+        bool(host) and entered_for is not None
+        and _server(*entered_for[:2]) == _server(host, port)
+    )
 
 
 def resolve_source_secret(
@@ -415,7 +434,9 @@ def ensure_source_secret(
     ``PutSecretValue`` (idempotent upsert). If a prior teardown left the secret
     scheduled for deletion (recovery window), it is restored first so the upsert
     succeeds instead of failing the deploy. Returns the secret ARN for the
-    cdc-stack ``SourceSecretArn`` parameter.
+    cdc-stack ``SourceSecretArn`` parameter. The deploy job calls it with an empty login and
+    writes the real one (:func:`update_source_secret`) only after it created the stack, so
+    the secret never holds a login for another host than the one its stack reads from.
 
     Encryption posture: ``kms_key_id`` (a customer-managed KMS key id/ARN/alias)
     is passed to ``CreateSecret`` for stricter key-access control and auditing of
@@ -511,8 +532,8 @@ def update_source_secret(
 ) -> bool:
     """Write the source credentials to the tool-managed secret a cdc-stack already reads.
 
-    For a Start CDC after the source user or password changed: the connector reads the
-    secret, which only Deploy wrote. Unlike :func:`ensure_source_secret` it never creates
+    For the deploy that just created the stack, and for a Start CDC after the source user or
+    password changed: the connector reads the secret. Unlike :func:`ensure_source_secret` it never creates
     one, because the connector's role may read only the ARN the stack was deployed with and
     a new secret gets another. Returns ``False`` when the secret does not exist; one that is
     scheduled for deletion is restored first. Raises a credential-free
@@ -631,6 +652,7 @@ __all__ = [
     "SecretProvisionError",
     "SECRET_HOST_REFUSED",
     "host_may_get_secret",
+    "login_may_go_to",
     "resolve_source_secret",
     "cdc_source_secret_name",
     "extract_secret_name",

@@ -810,7 +810,7 @@ def test_the_dialog_names_the_slot_and_publication_the_teardown_drops(
 ) -> None:
     dropped = _teardown_drops(monkeypatch, {
         "EngineType": "postgres",
-        "SourceDbHostname": "pg.example.internal",
+        "SourceDbHostname": "pg.abc.us-east-1.rds.amazonaws.com",
         "SourceDbPort": "5432",
         "PgDatabaseName": "app",
         "PgSlotName": deployed_slot,

@@ -35,6 +35,7 @@ from dsql_migrator.core.cdc_deployer import (
     run_cdc_stop,
 )
 from dsql_migrator.core.cdc_stack_deployer import _parse_unsupported_azs
+from dsql_migrator.core.secrets import SecretProvisionError
 from dsql_migrator.core.models import MigrationJob
 
 STACK = "mysql-dsql-cdc-stack"
@@ -470,6 +471,101 @@ def test_infra_deploy_retries_excluding_unsupported_az() -> None:
     _, retried = deployer.created[1]
     assert dict(retried)["ConnectorSubnetIds"] == "subnet-x,subnet-y"
     assert any("does not support" in m for m in logs)
+
+
+def _run_infra_with_login(monkeypatch, deployer, *, save=None, reserve=None, **kw):
+    """Deploy with a typed source login. ``deployer.calls`` gets the writes to the tool's own
+    secret in their order; the parameters ask for its ARN."""
+    from dsql_migrator.config import SecretValue
+    from dsql_migrator.core import secrets
+
+    def _ensure(**k):
+        if reserve is not None:
+            raise reserve
+        assert k["kms_key_id"] == "alias/key"
+        deployer.calls.append(("reserve", k["stack_name"], k["username"], k["password"]))
+        return "arn:own"
+
+    def _update(**k):
+        deployer.calls.append(("save", k["stack_name"], k["username"], k["password"]))
+        if isinstance(save, Exception):
+            raise save
+        return save is None
+
+    monkeypatch.setattr(secrets, "ensure_source_secret", _ensure)
+    monkeypatch.setattr(secrets, "update_source_secret", _update)
+    handle, (logs, on_log) = _FakeHandle(), _logs()
+    base = _infra_params()
+    params = base.model_copy(update={"filled": [
+        *((k, v) for k, v in base.filled if k != "SourceSecretArn"), ("SourceSecretArn", "")]})
+    try:
+        _run_infra(
+            handle, deployer, on_log, stack_name=STACK, template_body="T", params=params,
+            source_login=("app", SecretValue("pw-typed")), secret_kms_key_id="alias/key",
+            create_timeout_seconds=5.0, poll_interval_seconds=0.0, **kw,
+        )
+        error = None
+    except CdcDeployError as exc:
+        error = str(exc)
+    return error, logs
+
+
+_RESERVED, _SAVED = ("reserve", STACK, "", ""), ("save", STACK, "app", "pw-typed")
+
+
+def _writes(deployer):
+    return [c for c in deployer.calls if c == "create_stack" or isinstance(c, tuple)]
+
+
+def test_a_deploy_writes_the_login_only_after_it_created_the_stack(monkeypatch) -> None:
+    deployer = _FakeDeployer(stack_statuses=("CREATE_IN_PROGRESS", "CREATE_COMPLETE"))
+    error, logs = _run_infra_with_login(monkeypatch, deployer)
+    assert error is None and _writes(deployer) == [_RESERVED, "create_stack", _SAVED]
+    assert dict(deployer.created[0][1])["SourceSecretArn"] == "arn:own"
+    assert "pw-typed" not in str(logs)
+
+
+@pytest.mark.parametrize("existing, create_error, writes", [
+    # A stack with this name reads the secret from its own host.
+    (CdcStackDiscovery("CREATE_COMPLETE", {}, True), None, []),
+    # ...also one that another deployment created since the check.
+    (None, CdcDeployError("cdc-stack 's' already exists."), [_RESERVED, "create_stack"]),
+])
+def test_a_deploy_over_another_stack_never_writes_the_login(
+    monkeypatch, existing, create_error, writes
+) -> None:
+    deployer = _FakeDeployer(existing=existing, create_error=create_error)
+    error, _logs_ = _run_infra_with_login(monkeypatch, deployer)
+    assert "already exists" in error and _writes(deployer) == writes
+
+
+def test_a_deploy_that_creates_the_stack_again_writes_the_login_again(monkeypatch) -> None:
+    deployer = _FakeDeployer(
+        stack_statuses=("ROLLBACK_COMPLETE", None, "CREATE_COMPLETE"),
+        unsupported_azs={"us-east-1d"},
+    )
+    error, _logs_ = _run_infra_with_login(
+        monkeypatch, deployer, ec2_client=_FakeEc2ForRetry(), delete_timeout_seconds=5.0)
+    assert error is None and _writes(deployer) == [
+        _RESERVED, "create_stack", _SAVED, "create_stack", _SAVED]
+
+
+@pytest.mark.parametrize("save", [False, SecretProvisionError("access denied.")])
+def test_a_login_that_could_not_be_saved_is_said_and_the_deploy_goes_on(
+    monkeypatch, save
+) -> None:
+    deployer = _FakeDeployer(stack_statuses=("CREATE_IN_PROGRESS", "CREATE_COMPLETE"))
+    error, logs = _run_infra_with_login(monkeypatch, deployer, save=save)
+    said = next(line for line in map(str, logs) if "WARNING" in line)
+    assert error is None and "were not saved for CDC" in said and ".." not in said
+    assert "test the source connection on the Connect step" in said and "pw-typed" not in said
+
+
+def test_a_deploy_whose_secret_cannot_be_created_creates_no_stack(monkeypatch) -> None:
+    deployer = _FakeDeployer()
+    error, _logs_ = _run_infra_with_login(
+        monkeypatch, deployer, reserve=SecretProvisionError("Could not create the source secret"))
+    assert error == "Could not create the source secret" and "create_stack" not in deployer.calls
 
 
 def test_infra_deploy_gives_up_when_exclusion_leaves_one_az() -> None:

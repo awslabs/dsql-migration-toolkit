@@ -254,6 +254,7 @@ from dsql_migrator.ui.data_migration._cdc_cleanup import (
     resume_statuses,
 )
 from dsql_migrator.ui.data_migration._cdc_source_check import (
+    CdcSource,
     attach_cdc_source_block,
     cdc_source_block,
     cdc_stack_source,
@@ -329,9 +330,9 @@ def _session_source_credentials(session) -> Optional[tuple[str, str]]:
     ``secretsmanager:GetSecretValue``, which the app's own identity does not have, and that
     is why a real teardown left a WAL-pinning replication slot behind.
 
-    Returns ``None`` when there is no usable password (a Secrets-Manager-auth source, or a
-    restored session whose password was not re-entered), so the caller falls back to the
-    secrets path as before.
+    The password of a secret too. They go with :func:`_session_source_identity`, which says
+    where they may be sent. Returns ``None`` when there is no usable password (a restored
+    session whose password was not re-entered), so the caller falls back to the secrets path.
     """
     if session is None:
         return None
@@ -10803,8 +10804,7 @@ def _start_cdc_deploy(
         # The connector logs in with the secret Deploy wrote, not with this session's
         # credentials: bring the tool's own secret up to date before the connector reads it.
         _secret_note = _refresh_cdc_source_secret(
-            _start_login, stack_name=stack_name,
-            deployed_secret=(_pre_params or {}).get("SourceSecretName"),
+            _start_login, stack_name=stack_name, stack_source=_live_source,
             aws_profile=aws_profile, region=region,
         )
         if _secret_note is not None:
@@ -10961,28 +10961,24 @@ class _CdcSourceSecret:
     error_type: str = "warning"
 
 def _resolve_cdc_source_secret(
-    session, *, source_host: str, stack_name: str, aws_profile, region, kms_key_id=None
+    login: "_CdcSourceLogin", *, stack_name: str
 ) -> _CdcSourceSecret:
     """Resolve the source-credentials secret the CDC connector reads from.
 
     - Source connected with Secrets Manager auth -> reuse that secret's ARN/name, for a
-      ``source_host`` (the one the deploy passes to the stack) that may get it.
-    - Source connected with username/password -> create (or upsert) a tool-managed
-      secret from the in-memory credentials so the user never re-enters them. When
-      ``kms_key_id`` is set, the created secret is encrypted with that customer-
-      managed key instead of the default aws/secretsmanager key.
+      host that may get it.
+    - Source connected with username/password -> the tool's own secret, which the deploy
+      job creates (no ARN yet), so the user never re-enters them.
 
-    Pure of any UI: returns a :class:`_CdcSourceSecret` the caller turns into a
+    Pure of any UI and AWS: returns a :class:`_CdcSourceSecret` the caller turns into a
     notify + return on failure.
     """
-    source_secret_id = getattr(session, "source_secret_id", None)
-    if source_secret_id:
+    if login.secret_id:
         from dsql_migrator.core.s3_provision import extract_secret_name
         from dsql_migrator.core.secrets import SECRET_HOST_REFUSED, host_may_get_secret
 
-        # Connect refuses such a host too, but a session saved by an earlier version may hold
-        # one, and the session can be connected again while this deploy prepares.
-        if not host_may_get_secret(source_host):
+        # Connect refuses such a host too; a session saved by an earlier version may hold one.
+        if not host_may_get_secret(login.host):
             return _CdcSourceSecret(
                 ok=False,
                 error=(
@@ -10993,14 +10989,11 @@ def _resolve_cdc_source_secret(
             )
         return _CdcSourceSecret(
             ok=True,
-            arn=source_secret_id,
-            name=extract_secret_name(source_secret_id),
+            arn=login.secret_id,
+            name=extract_secret_name(login.secret_id),
         )
 
-    pw = getattr(session, "source_password", None)
-    src_cfg = getattr(session, "source_config", None)
-    username = (getattr(src_cfg, "username", None) or "").strip()
-    if pw is None or not username:
+    if login.password is None or not login.username:
         return _CdcSourceSecret(
             ok=False,
             error=(
@@ -11009,39 +11002,21 @@ def _resolve_cdc_source_secret(
             ),
             error_type="warning",
         )
-    try:
-        from dsql_migrator.core.secrets import (
-            cdc_source_secret_name,
-            ensure_source_secret,
-        )
+    from dsql_migrator.core.secrets import cdc_source_secret_name
 
-        arn = ensure_source_secret(
-            stack_name=stack_name,
-            username=username,
-            password=pw.reveal(),
-            aws_profile=aws_profile,
-            region=region,
-            kms_key_id=kms_key_id,
-        )
-        return _CdcSourceSecret(
-            ok=True, arn=arn, name=cdc_source_secret_name(stack_name)
-        )
-    except Exception as exc:  # noqa: BLE001
-        return _CdcSourceSecret(
-            ok=False,
-            error=f"Could not create the CDC source secret: {exc}",
-            error_type="negative",
-        )
+    return _CdcSourceSecret(ok=True, name=cdc_source_secret_name(stack_name))
 
 
 class _CdcSourceLogin(NamedTuple):
-    """How a session is logged in to its source, taken when Start CDC is clicked. In memory
-    only; the password stays masked (Property 7)."""
+    """How a session is logged in to its source, taken when Deploy or Start CDC is clicked.
+    In memory only; the password stays masked (Property 7)."""
 
     username: str
     password: Optional[SecretValue]
     verified: bool
     secret_id: str
+    host: str
+    port: Optional[int]
 
     @classmethod
     def of(cls, session) -> "_CdcSourceLogin":
@@ -11051,17 +11026,20 @@ class _CdcSourceLogin(NamedTuple):
             password=getattr(session, "source_password", None),
             verified=bool(getattr(session, "source_verified", False)),
             secret_id=getattr(session, "source_secret_id", None) or "",
+            host=getattr(config, "host", None) or "",
+            port=getattr(config, "port", None),
         )
 
 
 def _refresh_cdc_source_secret(
-    login: _CdcSourceLogin, *, stack_name: str, deployed_secret: Optional[str],
+    login: _CdcSourceLogin, *, stack_name: str, stack_source: "Optional[CdcSource]",
     aws_profile, region,
 ) -> "Optional[tuple[ActivityStatus, str]]":
     """Write the session's source user and password to the secret the connector reads, when
     that is the tool's own secret for this stack. BLOCKING; never raises.
 
-    Only for a username/password login that passed its connection test. Nothing is written to
+    Only for a username/password login that passed its connection test, and that may be used
+    on the host the stack's connector connects to (``stack_source``). Nothing is written to
     a secret the tool did not create, and a session without a password (restored after an app
     restart) leaves the stored one as it is. Returns ``(status, what happened and what to
     do)`` for the deploy log and the activity log, or ``None`` when there is nothing to say.
@@ -11070,9 +11048,11 @@ def _refresh_cdc_source_secret(
         SecretProvisionError,
         cdc_source_secret_name,
         extract_secret_name,
+        login_may_go_to,
         update_source_secret,
     )
 
+    deployed_secret = stack_source.secret if stack_source is not None else ""
     if not deployed_secret:
         return None
     if login.secret_id:
@@ -11102,6 +11082,15 @@ def _refresh_cdc_source_secret(
             f"its user and password were not saved for CDC. {keeps}test the source connection "
             "on the Connect step, then choose Stop CDC and Start CDC."
         )
+    if not login_may_go_to(
+        stack_source.host, stack_source.port, entered_for=(login.host, login.port)
+    ):
+        return ActivityStatus.WARNING, (
+            f"The CDC infrastructure connects to '{stack_source.host}' and this session to "
+            f"'{login.host}', so this session's user and password were not saved for CDC. "
+            f"{keeps}test the source connection with the host '{stack_source.host}' on the "
+            "Connect step, then choose Stop CDC and Start CDC."
+        )
     try:
         updated = update_source_secret(
             stack_name=stack_name, username=login.username, password=login.password.reveal(),
@@ -11130,8 +11119,8 @@ async def _start_cdc_infra_deploy(
     """Validate the BYO-VPC inputs and submit create_stack as a background job.
 
     The pre-submit resolution makes several blocking AWS round-trips (DSQL
-    ``GetCluster`` for the cluster ARN, EC2 ``Describe*`` for the network
-    diagnosis, and a Secrets Manager read/create for the source credentials).
+    ``GetCluster`` for the cluster ARN and EC2 ``Describe*`` for the network
+    diagnosis).
     On Fargate a single asyncio loop serves every browser session, so these run
     off the loop via ``run.io_bound`` -- otherwise clicking Deploy would freeze
     the UI for all connected users for the duration of the round-trips.
@@ -11139,6 +11128,9 @@ async def _start_cdc_infra_deploy(
     from nicegui import run
     from dsql_migrator.core.cdc_deployer import build_cdc_stack_deployer, run_cdc_infra_deploy
 
+    # The source and its login together, once: another tab can connect the session to another
+    # source during the AWS calls below, and a password must never go with another host.
+    _login, _source = _CdcSourceLogin.of(session), getattr(session, "source_config", None)
     # G16: every table of the Full Load's snapshot unticked -- an infrastructure sized for
     # no table. Refused before any AWS call (a watermark with counts and nothing captured;
     # the pre-load deploy with no watermark is unchanged). G17: the same when only tables
@@ -11232,8 +11224,7 @@ async def _start_cdc_infra_deploy(
     # Re-resolved here rather than trusting the dialog's verdict -- the dialog may have
     # been open for minutes and its EC2 describe can since have been throttled or
     # denied, and deploying with an empty value would create a cluster nothing admits.
-    # Checked FIRST, before the network diagnosis and the Secrets Manager upsert, so a
-    # refusal leaves nothing behind. Explicit DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR wins
+    # Checked FIRST, before the network diagnosis. Explicit DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR wins
     # inside msk_seed_admission (so the EC2 host is byte-identical); a Lambda-seeded
     # deploy resolves to "" -> no ingress rule, unchanged.
     _admission = (
@@ -11337,18 +11328,9 @@ async def _start_cdc_infra_deploy(
     # (b) source-credentials secret. The CDC connector can only read source
     #     credentials from Secrets Manager (never an in-memory password), so:
     #     - SM auth on Connect -> reuse that secret's ARN/name.
-    #     - username/password auth -> create (or upsert) a tool-managed secret
-    #       from the in-memory credentials, so the user never re-enters them.
-    #     This does a Secrets Manager round-trip, so it runs off the loop too.
-    secret = await run.io_bound(
-        _resolve_cdc_source_secret,
-        session,
-        source_host=fields.get("source_db_hostname", ""),
-        stack_name=migration_state.cdc_stack_name,
-        aws_profile=aws_profile,
-        region=region,
-        kms_key_id=getattr(migration_state, "cdc_secret_kms_key_id", None),
-    )
+    #     - username/password auth -> the job below keeps the in-memory credentials in
+    #       a tool-managed secret, so the user never re-enters them.
+    secret = _resolve_cdc_source_secret(_login, stack_name=migration_state.cdc_stack_name)
     if not secret.ok:
         ui.notify(  # type: ignore[attr-defined]
             secret.error, type=secret.error_type, position="top"
@@ -11454,6 +11436,14 @@ async def _start_cdc_infra_deploy(
     from dsql_migrator.config import load_config as _load_config
 
     _cfg = _load_config()
+    # Nothing below waits, so what was read from the session above is of one source.
+    if getattr(session, "source_config", None) is not _source:
+        ui.notify(  # type: ignore[attr-defined]
+            "The source connection changed while the deployment was being prepared, so "
+            "nothing was deployed. Choose Deploy again.",
+            type="warning", position="top",
+        )
+        return
     params = dispatch_cdc_infra_params(
         source_config, sink_config,
         vpc_id=fields["vpc_id"],
@@ -11467,10 +11457,8 @@ async def _start_cdc_infra_deploy(
         plugin_bucket_arn="",
         debezium_plugin_s3_key="",
         dsql_sink_plugin_s3_key="",
-        source_db_hostname=fields.get("source_db_hostname", ""),
-        source_db_port=int(getattr(
-            getattr(session, "source_config", None), "port", 3306
-        ) or 3306),
+        source_db_hostname=_login.host,
+        source_db_port=int(_login.port or 3306),
         source_secret_arn=source_secret_arn,
         source_secret_name=source_secret_name,
         dsql_cluster_arn=fields["dsql_cluster_arn"],
@@ -11491,6 +11479,8 @@ async def _start_cdc_infra_deploy(
     )
     migration_state.clear_cdc_deploy_log()
     stack_name = migration_state.cdc_stack_name
+    source_login = None if _login.secret_id else (_login.username, _login.password)
+    secret_kms_key_id = getattr(migration_state, "cdc_secret_kms_key_id", None)
 
     def work(handle) -> None:
         run_cdc_infra_deploy(
@@ -11502,6 +11492,8 @@ async def _start_cdc_infra_deploy(
             on_log=migration_state.append_cdc_deploy_log,
             region=region,
             aws_profile=aws_profile,
+            source_login=source_login,
+            secret_kms_key_id=secret_kms_key_id,
         )
 
     _action = "deploy CDC infrastructure"
@@ -11681,6 +11673,7 @@ def submit_cdc_teardown(
                 # replication slot does not depend on secretsmanager:GetSecretValue (which
                 # the app's identity is not granted for the tool-managed CDC secret).
                 source_credentials=source_credentials,
+                source_identity=source_identity,
                 source_require_tls=source_require_tls,
                 on_residue=_residue.append,
                 # Destroying the slot/publication on the customer's source is as auditable

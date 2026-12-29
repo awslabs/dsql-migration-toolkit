@@ -444,7 +444,8 @@ def stored_source_password(
     default_login = (
         defaults.source_host,
         defaults.source_port or dialect_for(source_type).default_port,
-        defaults.source_username or None,
+        # With no DB_USER, any user of that server.
+        defaults.source_username or login[2],
     )
     return defaults.source_password if login == default_login else None
 
@@ -997,8 +998,8 @@ def build_connect_page(
                     username=str(src_username or ""),
                 ):
                     source_password.props(
-                        'hint="A password is already set for this host, port and user name. '
-                        'Leave this empty to use it."'
+                        'hint="A password is already set. Leave this empty to use it, unless '
+                        'you change the host, port or user name."'
                     )
 
             secret_auth = ui.column().classes("w-full gap-2")
@@ -1184,15 +1185,6 @@ def build_connect_page(
 
                 source_status.set_text("Testing source connection...")
                 result = await run.io_bound(source_tester, config, password)
-                # Record the verdict before any UI update (state is always safe).
-                state.set_source_verified(result.success)
-                # Remember the source secret reference (ARN/name) ONLY when the
-                # connection used Secrets Manager auth and the test passed, so the
-                # CDC deploy can auto-fill SourceSecretArn/Name. Clear it otherwise
-                # so switching to username/password auth drops a stale reference.
-                state.set_source_secret_id(
-                    secret_id if (use_secret and result.success) else None
-                )
                 log_activity(
                     ActivityCategory.CONNECTION,
                     "test source connection",
@@ -1204,6 +1196,17 @@ def build_connect_page(
                     target=f"{config.host}/{config.database}",
                     detail=result.detail,
                 )
+                # The verdict is about this config: another tab of the session may have
+                # connected it to another source meanwhile.
+                if state.source_config is not config:
+                    if not source_status.is_deleted:
+                        source_status.set_text(
+                            "The source connection was changed elsewhere during this test. "
+                            "Test it again."
+                        )
+                    return
+                # Record the verdict before any UI update (state is always safe).
+                state.set_source_verified(result.success)
                 # Capture the source server version (e.g. Aurora MySQL version)
                 # for the overview diagram; None on failure.
                 state.set_source_version(
@@ -1217,9 +1220,10 @@ def build_connect_page(
                     info = await run.io_bound(
                         instance_info_fetcher, config, state.aws_profile
                     )
-                    state.set_source_instance_class(
-                        info.instance_class if info is not None else None
-                    )
+                    if state.source_config is config:
+                        state.set_source_instance_class(
+                            info.instance_class if info is not None else None
+                        )
                 # The page may have been rebuilt while awaiting; skip UI updates
                 # on a deleted element to avoid touching a stale slot (NiceGUI
                 # #3028). The rebuilt page reflects the persisted state.

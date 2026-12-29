@@ -427,7 +427,7 @@ def build_cdc_teardown_hooks(
                     "left": cleanup_left(record),
                     "can_finish": cleanup_can_finish(record),
                     "connect_first": slot_is_left(record)
-                    and not _session_holds(record.get("source")),
+                    and not _session_holds(record),
                     "error": error,
                 }
             migration_state.forget_cdc_cleanup(stack)
@@ -442,19 +442,26 @@ def build_cdc_teardown_hooks(
                 )
         return running
 
-    def _session_holds(recorded_source) -> bool:
-        """Whether this session has the password of the source a record was made for."""
+    def _session_holds(record: dict) -> bool:
+        """Whether this session has the password of the source a record was made for: the one
+        the session had then, or (a discovered stack) the one the stack read."""
+        from dsql_migrator.ui.data_migration._cdc_cleanup import cleanup_source
+        from dsql_migrator.ui.data_migration._cdc_source_check import same_host
         from dsql_migrator.ui.data_migration._cdc_ui import (
             _session_source_credentials,
             _session_source_identity,
         )
 
         session = SESSION_STORE.get_or_create(session_id)
-        return (
-            recorded_source is not None
-            and _session_source_identity(session) == tuple(recorded_source)
-            and _session_source_credentials(session) is not None
-        )
+        identity = _session_source_identity(session)
+        if identity is None or _session_source_credentials(session) is None:
+            return False
+        if record.get("source") is not None:
+            return identity == tuple(record["source"])
+        stack = cleanup_source(record)
+        return stack is not None and same_host(stack.host, identity[0]) and (
+            stack.port, stack.database
+        ) == (identity[1], identity[2] or "")
 
     def _cdc_teardown_done() -> Optional[dict]:
         """A finished-but-undismissed teardown for the completion banner, else ``None``."""
@@ -912,16 +919,15 @@ def build_cdc_teardown_hooks(
             if record is not None:
                 from dsql_migrator.ui.data_migration._cdc_ui import (
                     _session_source_credentials,
+                    _session_source_identity,
                 )
 
                 session = SESSION_STORE.get_or_create(session_id)
-                _submit_cleanup(
-                    migration_state,
-                    record,
-                    _session_source_credentials(session)
-                    if _session_holds(record.get("source"))
-                    else None,
-                )
+                credentials = None
+                if _session_holds(record):
+                    credentials = _session_source_credentials(session)
+                    record["source"] = _session_source_identity(session)
+                _submit_cleanup(migration_state, record, credentials)
                 ui.notify("Finishing the CDC cleanup…", type="info", position="top")  # type: ignore[attr-defined]
                 return
         stack_name = getattr(migration_state, "cdc_teardown_stack", None)

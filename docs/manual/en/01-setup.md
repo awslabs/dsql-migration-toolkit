@@ -137,7 +137,7 @@ root of the repository, one `KEY=value` per line. Restart the tool after you cha
 | Aurora DSQL | `TARGET_ENDPOINT`, `TARGET_REGION`, `TARGET_USERNAME` |
 
 Git ignores this file. Use it for local work only, because the password in it is plain text. The
-**Password** field stays empty: leave it empty to use `DB_PASSWORD`.
+**Password** field stays empty: leave it empty to use `DB_PASSWORD` for the host in `DB_HOST`.
 
 > [!TIP]
 > To return to the same session after a restart, also set `DSQL_MIGRATOR_STORAGE_SECRET`

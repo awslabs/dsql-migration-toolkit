@@ -165,6 +165,7 @@ def _run(deployer, **kwargs):
     handle = _Handle()
     kwargs.setdefault("on_step", lambda name, value: steps.append((name, value)))
     kwargs.setdefault("source_credentials", ("app_user", "pw"))
+    kwargs.setdefault("source_identity", ("pg.example.com", 5432, "app"))
     kwargs.setdefault("region", "us-east-1")
     run_cdc_delete(
         handle,

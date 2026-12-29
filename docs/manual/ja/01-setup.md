@@ -111,7 +111,7 @@ Aurora DSQL クラスターが必要です。ツールはクラスターを作�
 | ソース | `DB_HOST`、`DB_PORT`、`DB_USER`、`DB_PASSWORD`、`DB_REQUIRE_TLS` (`true`) |
 | Aurora DSQL | `TARGET_ENDPOINT`、`TARGET_REGION`、`TARGET_USERNAME` |
 
-このファイルは Git の管理対象外です。パスワードが平文で入るため、ローカルでの作業だけに使ってください。**Password** フィールドは空で表示されます。空のままにすると `DB_PASSWORD` を使います。
+このファイルは Git の管理対象外です。パスワードが平文で入るため、ローカルでの作業だけに使ってください。**Password** フィールドは空で表示されます。空のままにすると、`DB_HOST` のホストに `DB_PASSWORD` を使います。
 
 > [!TIP]
 > 再起動の後も同じセッションに戻れるようにするには、`DSQL_MIGRATOR_STORAGE_SECRET` も一度設定しておきます。デプロイガイドの [ローカルで実行](../../../deploy/DEPLOYMENT.ja.md#ローカルで実行) を参照してください。

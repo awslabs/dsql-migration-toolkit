@@ -10146,7 +10146,9 @@ def _secret_session(*, secret_id=None, username=None, password=None):
     """Build a minimal session-like object for the secret-resolution helper."""
     from dsql_migrator.config import SecretValue
 
-    cfg = type("Cfg", (), {"username": username})()
+    cfg = type(
+        "Cfg", (), {"username": username, "host": "db.abc.us-east-1.rds.amazonaws.com"}
+    )()
     return type(
         "Sess",
         (),
@@ -10158,63 +10160,31 @@ def _secret_session(*, secret_id=None, username=None, password=None):
     )()
 
 
-def test_resolve_cdc_secret_reuses_sm_arn_without_creating(monkeypatch) -> None:
+def test_resolve_cdc_secret_reuses_sm_arn_without_creating() -> None:
     from dsql_migrator.ui import data_migration as dm
-
-    # SM auth -> reuse the ARN; ensure_source_secret must NOT be called.
-    def _boom(*_a, **_kw):  # pragma: no cover - asserts it is never reached
-        raise AssertionError("ensure_source_secret should not run for SM auth")
-
-    monkeypatch.setattr("dsql_migrator.core.secrets.ensure_source_secret", _boom)
 
     arn = "arn:aws:secretsmanager:us-east-1:111122223333:secret:my/src-AbCdEf"
     out = dm._resolve_cdc_source_secret(
-        _secret_session(secret_id=arn),
-        source_host="db.abc.us-east-1.rds.amazonaws.com",
+        dm._cdc_ui._CdcSourceLogin.of(_secret_session(secret_id=arn)),
         stack_name="mysql-dsql-cdc-stack",
-        aws_profile=None,
-        region="us-east-1",
     )
     assert out.ok is True
     assert out.arn == arn
     assert out.name == "my/src"  # extract_secret_name strips the random suffix
 
 
-def test_resolve_cdc_secret_autocreates_for_password_auth(monkeypatch) -> None:
+def test_resolve_cdc_secret_names_the_tools_own_secret_for_password_auth() -> None:
     from dsql_migrator.ui import data_migration as dm
 
-    calls: dict = {}
-
-    def _fake_ensure(*, stack_name, username, password, aws_profile, region, kms_key_id=None):
-        calls.update(
-            stack_name=stack_name, username=username,
-            password=password, aws_profile=aws_profile, region=region,
-            kms_key_id=kms_key_id,
-        )
-        return "arn:aws:secretsmanager:us-east-1:111122223333:secret:mysql-dsql-migrator/cdc/mysql-dsql-cdc-stack/source-XyZ"
-
-    monkeypatch.setattr(
-        "dsql_migrator.core.secrets.ensure_source_secret", _fake_ensure
-    )
-
     out = dm._resolve_cdc_source_secret(
-        _secret_session(username="appuser", password="s3cr3t"),
-        source_host="db.abc.us-east-1.rds.amazonaws.com",
+        dm._cdc_ui._CdcSourceLogin.of(_secret_session(username="appuser", password="s3cr3t")),
         stack_name="mysql-dsql-cdc-stack",
-        aws_profile="prof",
-        region="us-east-1",
-        kms_key_id="alias/my-cmk",
     )
-    assert out.ok is True
-    assert out.arn.endswith("source-XyZ")
-    # The name passed to cdc-stack is the deterministic colon-free name.
+    # The deploy job creates it, so there is no ARN yet. The name is the deterministic
+    # colon-free one.
+    assert (out.ok, out.arn) == (True, "")
     assert out.name == "mysql-dsql-migrator/cdc/mysql-dsql-cdc-stack/source"
-    # The in-memory password was revealed and forwarded to ensure_source_secret.
-    assert calls["username"] == "appuser"
-    assert calls["password"] == "s3cr3t"
-    assert calls["stack_name"] == "mysql-dsql-cdc-stack"
-    # The optional CMK is forwarded through.
-    assert calls["kms_key_id"] == "alias/my-cmk"
+    assert "s3cr3t" not in repr(out)
 
 
 def test_resolve_cdc_secret_warns_when_no_credentials() -> None:
@@ -10222,40 +10192,12 @@ def test_resolve_cdc_secret_warns_when_no_credentials() -> None:
 
     # Password auth but the source was never tested (no password) -> warning, no create.
     out = dm._resolve_cdc_source_secret(
-        _secret_session(username="appuser", password=None),
-        source_host="db.abc.us-east-1.rds.amazonaws.com",
+        dm._cdc_ui._CdcSourceLogin.of(_secret_session(username="appuser", password=None)),
         stack_name="s",
-        aws_profile=None,
-        region="us-east-1",
     )
     assert out.ok is False
     assert out.error_type == "warning"
     assert "source connection" in out.error.lower()
-
-
-def test_resolve_cdc_secret_wraps_provision_error_without_leaking(monkeypatch) -> None:
-    from dsql_migrator.ui import data_migration as dm
-    from dsql_migrator.core.secrets import SecretProvisionError
-
-    def _fail(**_kw):
-        # A credential-free provision error (the helper must surface it verbatim,
-        # and must never include the password).
-        raise SecretProvisionError("Could not create the source secret 's': denied")
-
-    monkeypatch.setattr(
-        "dsql_migrator.core.secrets.ensure_source_secret", _fail
-    )
-
-    out = dm._resolve_cdc_source_secret(
-        _secret_session(username="u", password="leaky-password"),
-        source_host="db.abc.us-east-1.rds.amazonaws.com",
-        stack_name="s",
-        aws_profile=None,
-        region="us-east-1",
-    )
-    assert out.ok is False
-    assert out.error_type == "negative"
-    assert "leaky-password" not in out.error
 
 
 # --- _is_inflight_stack_status: terminal-stuck vs. busy guidance -------------

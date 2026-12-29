@@ -429,7 +429,7 @@ def test_the_teardown_drops_the_slot_with_the_sessions_setting_else_the_stacks(
     cdc_deployer._drop_pg_source_replication(
         SimpleNamespace(log=lambda _m: None), stack_name=STACK, stack_params=stack,
         region=None, aws_profile=None, source_credentials=("u", "pw"),
-        source_require_tls=session,
+        source_identity=("pg.example", 5432, "app"), source_require_tls=session,
     )
     assert seen == [expected]
 

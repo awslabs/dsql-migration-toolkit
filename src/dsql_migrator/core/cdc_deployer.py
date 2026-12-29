@@ -801,6 +801,45 @@ def _param_value(params: CdcInfraParams, key: str) -> Optional[str]:
     return None
 
 
+def _with_own_source_secret(
+    params: CdcInfraParams, *, stack_name: str, **where
+) -> CdcInfraParams:
+    """Return a copy of ``params`` with the ARN of the tool's own source secret, created
+    here or emptied.
+
+    Without the login: the secret has the name of the stack, and until ``create_stack`` is
+    accepted another deployment can create that stack, for another host."""
+    from dsql_migrator.core.secrets import SecretProvisionError, ensure_source_secret
+
+    try:
+        arn = ensure_source_secret(stack_name=stack_name, username="", password="", **where)
+    except SecretProvisionError as exc:
+        raise CdcDeployError(str(exc)) from exc
+    return params.model_copy(update={
+        "filled": [(k, arn if k == "SourceSecretArn" else v) for k, v in params.filled]
+    })
+
+
+def _save_source_login(driver: "_StageDriver", login: tuple, *, stack_name: str, **where) -> None:
+    """Write the login to the tool's own secret, for the stack that was just created with
+    its host. Best effort: Start CDC writes it again from a tested connection."""
+    from dsql_migrator.core.secrets import SecretProvisionError, update_source_secret
+
+    username, password = login
+    try:
+        if update_source_secret(
+            stack_name=stack_name, username=username, password=password.reveal(), **where
+        ):
+            return
+        reason = "the secret no longer exists"
+    except SecretProvisionError as exc:
+        reason = str(exc).rstrip(".")
+    driver.log(
+        f"WARNING: the source user and password were not saved for CDC: {reason}. Before "
+        "Start CDC, test the source connection on the Connect step: Start CDC then saves them."
+    )
+
+
 def _with_subnet_param(params: CdcInfraParams, subnet_ids: str) -> CdcInfraParams:
     """Return a copy of ``params`` with ConnectorSubnetIds replaced. Pure (no AWS)."""
     new_filled = [
@@ -885,6 +924,8 @@ def run_cdc_infra_deploy(
     on_log: Callable[[datetime, str], None],
     region: Optional[str] = None,
     aws_profile: Optional[str] = None,
+    source_login: "Optional[tuple[str, SecretValue]]" = None,
+    secret_kms_key_id: Optional[str] = None,
     s3_client: Optional[BotoSessionLike] = None,
     sts_client: Optional[BotoSessionLike] = None,
     ec2_client: Optional[BotoSessionLike] = None,
@@ -908,6 +949,10 @@ def run_cdc_infra_deploy(
     ``region``/``aws_profile`` (or injected ``s3_client``/``sts_client`` for tests)
     drive the bucket+upload stages; the resulting bucket ARN / keys / version are
     patched into ``params`` before ``create_stack``.
+
+    ``source_login`` (user, password) is for the source host in ``params``. The tool keeps it
+    in its own secret for this stack, encrypted with ``secret_kms_key_id`` when set. ``None``:
+    ``params`` name the user's secret.
     """
     from dsql_migrator.core.models import SourceType
     from dsql_migrator.core.s3_provision import (
@@ -1008,6 +1053,12 @@ def run_cdc_infra_deploy(
         if driver.cancelled:
             return
 
+        if source_login is not None:
+            params = _with_own_source_secret(
+                params, stack_name=stack_name, aws_profile=aws_profile, region=region,
+                kms_key_id=secret_kms_key_id,
+            )
+
         # 3+4. create_stack, wait for CREATE_COMPLETE, and self-heal the one
         # failure the user cannot pre-empt: MSK Serverless supports only a subset
         # of a region's AZs (no API to list them), so a NAT subnet auto-selected
@@ -1026,6 +1077,11 @@ def run_cdc_infra_deploy(
             driver.stage("create_stack", "IN_PROGRESS")
             since = _now()
             deployer.create_stack(stack_name, template_body, params.filled)
+            if source_login is not None:
+                _save_source_login(
+                    driver, source_login, stack_name=stack_name, aws_profile=aws_profile,
+                    region=region,
+                )
             # MEASURED, not guessed. "~15-20 min" was a stale estimate from when this
             # provisioned a PROVISIONED MSK cluster; with MSK Serverless the whole
             # CloudFormation run is dominated by the Lambda + cluster create and finished in
@@ -1910,6 +1966,7 @@ def _drop_pg_source_replication(
     region: Optional[str],
     aws_profile: Optional[str],
     source_credentials: Optional[tuple[str, str]] = None,
+    source_identity: Optional[tuple] = None,
     source_require_tls: Optional[bool] = None,
     on_source_write: Optional[Callable[[str], None]] = None,
     leftover: bool = False,
@@ -1938,7 +1995,10 @@ def _drop_pg_source_replication(
     come from the tool-managed secret, or -- for a Secrets-Manager-auth source where the
     tool never created one -- from the stack's own ``SourceSecretArn`` / ``SourceSecretName``.
     ``source_credentials`` are the SESSION's own source username/password, already in this
-    process's memory because the operator entered them to connect. They are tried FIRST.
+    process's memory because the operator entered them to connect. They are tried FIRST, but
+    only where :func:`~dsql_migrator.core.secrets.login_may_go_to` allows it: the stack's host
+    was chosen on the page, and the session may be connected to another source by now
+    (``source_identity``: the host and port they were entered for).
     Without them this function had only one credential path -- reading a secret -- and the
     app's identity is not granted ``secretsmanager:GetSecretValue`` on
     ``mysql-dsql-migrator/cdc/*`` (the TaskRole's policy grants Create/Put/Describe/Restore/
@@ -1989,6 +2049,7 @@ def _drop_pg_source_replication(
             SecretResolutionError,
             cdc_source_secret_name,
             host_may_get_secret,
+            login_may_go_to,
             resolve_source_secret,
         )
 
@@ -1997,11 +2058,18 @@ def _drop_pg_source_replication(
         # secretsmanager:GetSecretValue, which the app's identity is not granted for the
         # tool-managed CDC secret -- so a teardown that had only that path failed with
         # "Access denied reading the secret" and left the slot pinning WAL.
-        if source_credentials and (source_credentials[1] or "").strip():
+        tool_secret = cdc_source_secret_name(stack_name)
+        if (
+            source_credentials
+            and (source_credentials[1] or "").strip()
+            and login_may_go_to(host, port, entered_for=source_identity)
+        ):
             username, password = source_credentials
-        elif not host_may_get_secret(host):
-            # The host can be the session's (a slot left on its source), the secret another
-            # deployment's.
+        elif not host_may_get_secret(host) and (
+            leftover or stack_params.get("SourceSecretName") != tool_secret
+        ):
+            # Not for a live stack with the tool's own secret: that one was made of the
+            # password typed for this very host.
             raise SecretResolutionError(SECRET_HOST_REFUSED)
         else:
             # The tool-managed secret is only created for a username/password source. For a
@@ -2009,7 +2077,7 @@ def _drop_pg_source_replication(
             # own source secret (SourceSecretArn/Name) -- the exact creds the connector used.
             try:
                 username, password = resolve_source_secret(
-                    cdc_source_secret_name(stack_name), aws_profile, region=region
+                    tool_secret, aws_profile, region=region
                 )
             except SecretResolutionError as _exc:
                 fallback = (
@@ -2086,7 +2154,7 @@ def _drop_pg_source_replication(
     except Exception as exc:  # noqa: BLE001 - teardown is already complete; never fatal
         _failure = (
             f"WARNING: could not drop the PostgreSQL replication slot '{slot}': "
-            f"{str(exc).splitlines()[0]}. {manual}"
+            f"{str(exc).splitlines()[0].rstrip('.')}. {manual}"
         )
         driver.log(_failure)
         if on_source_write is not None:
@@ -2186,6 +2254,7 @@ def run_cdc_delete(
     aws_profile: Optional[str] = None,
     cleanup_source_secret: bool = True,
     source_credentials: Optional[tuple[str, str]] = None,
+    source_identity: Optional[tuple] = None,
     source_require_tls: Optional[bool] = None,
     delete_timeout_seconds: float = 1800.0,
     poll_interval_seconds: float = 30.0,
@@ -2343,6 +2412,7 @@ def run_cdc_delete(
                 region=region,
                 aws_profile=aws_profile,
                 source_credentials=source_credentials,
+                source_identity=source_identity,
                 source_require_tls=source_require_tls,
                 on_source_write=on_source_write,
                 leftover=existing is None,

@@ -17,6 +17,7 @@ import pytest
 import dsql_migrator.core.cdc_deployer as dep
 import dsql_migrator.core.introspector as introspector
 import dsql_migrator.ui.data_migration._cdc_log as cdc_log
+from dsql_migrator.config import SecretValue
 from dsql_migrator.core import cdc_pg_slot
 from dsql_migrator.core.cdc import CDC_DEFAULT_STACK_NAME
 from dsql_migrator.core.cdc_stack_deployer import CdcStackDiscovery
@@ -603,6 +604,29 @@ def test_finish_never_sends_the_password_to_another_source(rig) -> None:
     rig.hooks.cdc_teardown_retry()
     rig.run(list(rig.jm.works)[-1])
     assert rig.runs[-1]["source_credentials"] is None
+
+
+def test_a_discovered_stacks_slot_is_dropped_once_its_source_is_connected(rig) -> None:
+    # Its delete had no login of this session; the banner says to connect to its source.
+    rig.state.set_cdc_other_stacks([(OTHER, "UPDATE_COMPLETE")])
+    rig.hooks.cdc_teardown_on_reset("delete")
+    first, second = rig.jm.works
+    rig.run(first, ("captured", PG_PARAMS), ("slot", True), ("secret", True))
+    params = {**PG_PARAMS, "SourceDbHostname": "pg.other.example", "SourceDbPort": "5432"}
+    rig.run(second, ("captured", params), ("slot", False), ("secret", False))
+    assert rig.runs[-1]["source_credentials"] is None
+    assert "Connect to that source again" in _text(rig.hooks.cdc_teardown_banner())
+    config = rig.session.source_config
+    rig.session.set_source(
+        config.model_copy(update={
+            "host": "PG.other.example", "port": 5432, "database": params["PgDatabaseName"]}),
+        SecretValue("pw-of-the-other"), password_typed=True,
+    )
+    assert "Connect to that source again" not in _text(rig.hooks.cdc_teardown_banner())
+    rig.hooks.cdc_teardown_retry()
+    rig.run(list(rig.jm.works)[-1])
+    assert rig.runs[-1]["source_credentials"][1] == "pw-of-the-other"
+    assert rig.runs[-1]["source_identity"][:2] == ("PG.other.example", 5432)
 
 
 def test_a_running_delete_is_not_called_finished_while_it_cleans_up(rig) -> None:
