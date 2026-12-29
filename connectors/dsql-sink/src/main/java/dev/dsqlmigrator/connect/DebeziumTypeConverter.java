@@ -610,6 +610,12 @@ final class DebeziumTypeConverter {
    *     the Debezium logical-type name); {@code null} or unnamed for a plain primitive element
    */
   static PGobject pgArrayAsJsonb(Object value, Schema elementSchema) {
+    if (holdsObjectNames((Iterable<?>) value)) {
+      throw unrenderableArrayElement(
+          "a PostgreSQL array that holds only names of Java objects",
+          "the source connector sent them in place of the inner arrays of a value of more than one "
+              + "dimension, or the text only looks like such a name");
+    }
     String elementType = elementSchema == null ? null : elementSchema.name();
     StringBuilder out = new StringBuilder("[");
     boolean first = true;
@@ -623,9 +629,21 @@ final class DebeziumTypeConverter {
     return pgObject("jsonb", out.append("]").toString());
   }
 
-  // Java's text of an array object: "[Ljava.lang.String;@23355756", "[[I@1b28cdfa".
+  // Java's text of an array of objects: "[Ljava.lang.String;@23355756".
   private static final java.util.regex.Pattern JAVA_ARRAY =
-      java.util.regex.Pattern.compile("\\[+(L[\\w.$]+;|[BCDFIJSZ])@[0-9a-f]{1,8}");
+      java.util.regex.Pattern.compile("\\[+L[\\w.$]+;@[0-9a-f]{1,8}");
+
+  /** Whether every element is such a name: an inner array is never null. */
+  private static boolean holdsObjectNames(Iterable<?> elements) {
+    boolean any = false;
+    for (Object element : elements) {
+      if (!(element instanceof String text) || !JAVA_ARRAY.matcher(text).matches()) {
+        return false;
+      }
+      any = true;
+    }
+    return any;
+  }
 
   /**
    * Render ONE array element exactly as PostgreSQL's {@code to_jsonb} would, given the element's
@@ -635,11 +653,6 @@ final class DebeziumTypeConverter {
     if (element == null) {
       out.append("null");
       return;
-    }
-    if (element instanceof String text && JAVA_ARRAY.matcher(text).matches()) {
-      throw unrenderableArrayElement(
-          "an array inside a PostgreSQL array (a value of more than one dimension)",
-          "Debezium sends the name of a Java object in its place, not its elements");
     }
     if (elementType != null) {
       switch (elementType) {

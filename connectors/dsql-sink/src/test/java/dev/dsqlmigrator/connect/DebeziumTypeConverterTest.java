@@ -1097,8 +1097,7 @@ class DebeziumTypeConverterTest {
     // What Debezium 2.7.4 sends for '{{a,b},{c,d}}'::text[].
     for (String identity :
         java.util.List.of(
-            "[Ljava.lang.String;@23355756", "[[Ljava.lang.String;@1b", "[Ljava.util.UUID;@7e0ea639",
-            "[I@1b28cdfa")) {
+            "[Ljava.lang.String;@23355756", "[[Ljava.lang.String;@1b", "[Ljava.util.UUID;@7e0ea639")) {
       assertThrowsWith(
           "more than one dimension",
           Schema.OPTIONAL_STRING_SCHEMA,
@@ -1108,12 +1107,29 @@ class DebeziumTypeConverterTest {
           named(Schema.OPTIONAL_STRING_SCHEMA, DebeziumTypeConverter.JSON_TYPE),
           java.util.List.of(identity));
     }
-    // Text that only looks like one is a value.
+  }
+
+  @Test
+  void textThatLooksLikeAJavaNameIsStoredUnlessEveryElementDoes() {
+    String name = "[Ljava.lang.String;@23355756";
+    for (java.util.List<String> elements :
+        java.util.List.of(
+            java.util.List.of("[I@1b28cdfa"),
+            java.util.List.of("[a, b]", "[Ljava.lang.String;", "x" + name),
+            java.util.List.of(name, "a"),
+            java.util.Arrays.asList(name, null))) {
+      String expected =
+          elements.stream()
+              .map(text -> text == null ? "null" : "\"" + text + "\"")
+              .collect(java.util.stream.Collectors.joining(", ", "[", "]"));
+      assertEquals(
+          expected,
+          DebeziumTypeConverter.pgArrayAsJsonb(elements, Schema.OPTIONAL_STRING_SCHEMA)
+              .getValue());
+    }
     assertEquals(
-        "[\"[a, b]\", \"[I@home\", \"[Ljava.lang.String;\", \"x[I@1b28cdfa\"]",
-        DebeziumTypeConverter.pgArrayAsJsonb(
-                java.util.List.of("[a, b]", "[I@home", "[Ljava.lang.String;", "x[I@1b28cdfa"),
-                Schema.OPTIONAL_STRING_SCHEMA)
+        "[]",
+        DebeziumTypeConverter.pgArrayAsJsonb(java.util.List.of(), Schema.OPTIONAL_STRING_SCHEMA)
             .getValue());
   }
 
