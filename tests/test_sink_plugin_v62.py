@@ -28,6 +28,7 @@ from dsql_migrator.core.models import (
     PrerequisiteCheckRequest,
     PrerequisiteReport,
     PrerequisiteStatus,
+    SourceInventory,
     SourceType,
     TableDef,
 )
@@ -356,18 +357,8 @@ def test_the_checker_warns_only_in_a_cdc_migration(source_type, mode) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("phase, deployed, older_sink", [
-    ("infra", "v61", True),
-    ("infra", "v62", False),
-    ("infra", None, True),    # deployed, and its version is not known
-    ("none", None, False),    # the next deploy registers this version's plugin
-])
-def test_run_checks_says_whether_the_deployed_sink_is_older(
-    monkeypatch, phase, deployed, older_sink
-) -> None:
-    from types import SimpleNamespace
-
-    from dsql_migrator.ui import data_migration as dm
+def _screen(monkeypatch):
+    """A PostgreSQL Full load + CDC screen whose Full Load ran, with verified connections."""
     from tests.test_g12_table_set_after_load import _loaded
     from tests.test_g16_full_load_and_cdc_narrowing import _fc_screen
     from tests.test_g25_fl_r6 import NEVER_STARTED, _probe
@@ -376,8 +367,47 @@ def test_run_checks_says_whether_the_deployed_sink_is_older(
     s.session.set_source_verified(True)
     s.session.set_target_verified(True)
     _probe(monkeypatch, s.state, NEVER_STARTED)
-    s.state.set_cdc_stack_phase(phase, status="CREATE_COMPLETE" if phase == "infra" else "")
-    s.state.set_cdc_deployed_plugin_version(deployed)
+    return s
+
+
+def _set_stack(state, case: str, plugin=None) -> None:
+    """What the read-only probe found, or that it has not reported or failed."""
+    if case in ("not probed", "probe failed"):
+        state.cdc_stack_phase, state.cdc_stack_phase_checked = None, False
+        if case == "probe failed":
+            state.set_cdc_probe_error("AccessDenied")
+        return
+    phase, status = {
+        "deployed": ("infra", "CREATE_COMPLETE"),
+        "being deleted": ("unstable", "DELETE_IN_PROGRESS"),
+        "none": ("absent", None),
+        "another stack": ("absent", None),
+    }[case]
+    state.set_cdc_stack_phase(phase, status=status)
+    state.set_cdc_deployed_plugin_version(plugin)
+    if case == "another stack":
+        state.set_cdc_other_stacks([("dsql-cdc-other", "CREATE_COMPLETE")])
+
+
+@pytest.mark.parametrize("case, plugin, older_sink", [
+    ("deployed", "v61", True),
+    ("deployed", "v62", False),
+    ("deployed", None, True),       # its version is not known
+    ("not probed", None, True),
+    ("probe failed", None, True),
+    ("none", None, False),          # the next deploy registers this version's plugin
+    ("being deleted", "v61", False),
+    ("another stack", None, False),  # not this migration's before an Attach
+])
+def test_run_checks_says_whether_the_deployed_sink_is_older(
+    monkeypatch, case, plugin, older_sink
+) -> None:
+    from types import SimpleNamespace
+
+    from dsql_migrator.ui import data_migration as dm
+
+    s = _screen(monkeypatch)
+    _set_stack(s.state, case, plugin)
     applied = {"app.a": SimpleNamespace(target_ddl='CREATE TABLE "app"."a" ("id" BIGINT)')}
     monkeypatch.setattr(s.state, "applied_conversions", lambda: (applied, True))
     captured: dict = {}
@@ -400,3 +430,93 @@ def test_run_checks_says_whether_the_deployed_sink_is_older(
     asyncio.run(captured["run_checks"](MigrationMode.CDC))
     (kwargs,) = calls
     assert kwargs["older_sink"] is older_sink
+
+
+@pytest.mark.parametrize("source, target, older_sink, judged", [
+    ("hstore", "TEXT", False, False),
+    ("hstore", "TEXT", True, True),
+    ("hstore", "JSONB", False, None),
+    ("numeric", "TEXT", True, None),  # the same on every sink plugin
+])
+def test_the_report_says_which_sink_a_column_was_judged_for(
+    source, target, older_sink, judged
+) -> None:
+    from tests.test_prerequisites import _FakeMsk, _FakeSource, _FakeTarget, _pg_facts_healthy
+
+    table = _table(source, key=True)
+    report = PrerequisiteChecker(
+        source_probe=_FakeSource(cdc_facts=_pg_facts_healthy()),
+        target_probe=_FakeTarget(existing={table.name}),
+        msk_probe=_FakeMsk(),
+    ).check(
+        PrerequisiteCheckRequest(
+            mode=MigrationMode.CDC, tables=[table.name], source_type=SourceType.POSTGRES),
+        tables=[table], applied_ddls={table.name: _ddl(target)}, older_sink=older_sink,
+    )
+    assert report.older_sink is judged
+
+
+def _report(older_sink) -> PrerequisiteReport:
+    from dsql_migrator.core.models import PrerequisiteResult
+
+    report = PrerequisiteReport.build(MigrationMode.CDC, [
+        PrerequisiteResult(
+            check_id=PrerequisiteCheckId.WAL_LEVEL_LOGICAL, title="wal_level is logical",
+            status=PrerequisiteStatus.PASS, required=True)
+    ])
+    report.older_sink = older_sink
+    return report
+
+
+@pytest.mark.parametrize("judged, plugin, again", [
+    (False, "v61", True),   # passed for this version's plugin; the attached stack is older
+    (False, None, True),    # not probed yet after the Attach
+    (False, "v62", False),
+    (True, "v62", True),    # failed for an older plugin, which this stack does not have
+    (True, "v61", False),
+    (None, "v61", False),   # no column depends on it
+])
+def test_an_attach_to_a_stack_with_another_sink_asks_for_the_checks_again(
+    monkeypatch, judged, plugin, again
+) -> None:
+    from dsql_migrator.ui import data_migration as dm
+    from dsql_migrator.ui.data_migration._cdc_ui import cdc_sink_is_older
+
+    s = _screen(monkeypatch)
+    state = s.state
+    _set_stack(state, "another stack")
+    assert not cdc_sink_is_older(state, s.jobs)
+    state.set_prereq_report(MigrationMode.CDC, _report(judged))
+    assert state.adopt_cdc_stack("dsql-cdc-other")
+    if plugin is not None:
+        _set_stack(state, "deployed", plugin)
+
+    older = cdc_sink_is_older(state, s.jobs)
+    report = state.get_prereq_report(MigrationMode.CDC)
+    start = dm.cdc_prerequisite_block_reason(
+        report, cdc_checks_already_passed=True, older_sink=older)
+    load = dm.full_load_run_guard_reason(
+        state, SourceInventory(tables=[_table("hstore", key=True)]),
+        prereq_mode=MigrationMode.CDC, has_run=True, older_sink=older)
+    assert start == load
+    assert ("Run the checks again" in (start or "")) is again
+    header = dm.cdc_prerequisite_block_header(
+        report, cdc_checks_already_passed=True, older_sink=older)
+    assert (header == "Run the CDC prerequisite checks again") is again
+
+
+@pytest.mark.parametrize("plugin, again", [("v61", True), ("v62", False)])
+def test_start_cdc_asks_for_the_checks_again_after_the_attach(monkeypatch, plugin, again) -> None:
+    from dsql_migrator.ui.data_migration import _cdc_ui
+
+    s = _screen(monkeypatch)
+    s.state.set_prereq_report(MigrationMode.CDC, _report(False))
+    _set_stack(s.state, "deployed", plugin)
+    headers: list = []
+    real = _cdc_ui.render_notice
+    monkeypatch.setattr(
+        _cdc_ui, "render_notice",
+        lambda ui, *a, **k: headers.append(k.get("header")) or real(ui, *a, **k))
+    s.state.set_active_substep("cdc")
+    s.content(lambda: None)
+    assert ("Run the CDC prerequisite checks again" in headers) is again

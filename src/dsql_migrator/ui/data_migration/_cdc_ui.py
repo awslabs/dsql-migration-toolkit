@@ -284,6 +284,7 @@ from dsql_migrator.ui.data_migration._cdc_state import (
 from dsql_migrator.ui.data_migration._table_set_lock import (
     _cdc_started_for_migration,
     capture_error_with_remedy,
+    cdc_stack_being_deleted,
     cdc_uncovered_selection,
     fl_cdc_pending_additions,
     table_set_editable_after_load,
@@ -4306,6 +4307,7 @@ def _render_cdc_start_button(
         cdc_checks_already_passed=(
             getattr(migration_state, "prereq_gated_mode", None) is MigrationMode.CDC
         ),
+        older_sink=cdc_sink_is_older(migration_state, job_manager),
     )
     if prereq_block:
         render_notice(
@@ -4317,6 +4319,7 @@ def _render_cdc_start_button(
                     getattr(migration_state, "prereq_gated_mode", None)
                     is MigrationMode.CDC
                 ),
+                older_sink=cdc_sink_is_older(migration_state, job_manager),
             ),
             body=prereq_block,
         )
@@ -5013,6 +5016,7 @@ def _render_cdc_infra_deploy_action(
         cdc_checks_already_passed=(
             getattr(migration_state, "prereq_gated_mode", None) is MigrationMode.CDC
         ),
+        older_sink=cdc_sink_is_older(migration_state, job_manager),
     )
     deploy_btn = ui.button(  # type: ignore[attr-defined]
         "Deploy CDC infrastructure", on_click=_confirm, icon="cloud_upload"
@@ -5031,6 +5035,7 @@ def _render_cdc_infra_deploy_action(
                     getattr(migration_state, "prereq_gated_mode", None)
                     is MigrationMode.CDC
                 ),
+                older_sink=cdc_sink_is_older(migration_state, job_manager),
             ),
             body=_prereq_block,
         )
@@ -5315,6 +5320,25 @@ def _judged_sink_plugin(migration_state, *, deploy: bool) -> object:
 
         return PLUGIN_VERSION
     return getattr(migration_state, "cdc_deployed_plugin_version", None)
+
+
+def cdc_sink_is_older(migration_state, job_manager) -> bool:
+    """Do the prerequisite checks judge a sink plugin that does not write every value as Full
+    Load does (core.cdc ``plugin_writes_full_load_forms``)?
+
+    The one of this session's stack, as probed; a version that is not known is older. This
+    version's own while the session has no stack, or one being created or deleted: a deploy
+    comes next. Another stack found in the account (``"adopt"``) does not count before an
+    Attach, because it can belong to another migration and would hold this one's deploy; after
+    the Attach it does (``_models.prereq_judged_other_sink``). Pure."""
+    from dsql_migrator.core.cdc import plugin_writes_full_load_forms
+
+    deploys = cdc_infra_prep_state(migration_state, job_manager) in (
+        "deploy", "deploying", "adopt"
+    ) or cdc_stack_being_deleted(migration_state, job_manager)
+    return not plugin_writes_full_load_forms(
+        _judged_sink_plugin(migration_state, deploy=deploys)
+    )
 
 
 def _network_type_context(

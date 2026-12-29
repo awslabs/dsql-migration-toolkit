@@ -62,6 +62,7 @@ from dsql_migrator.ui.data_migration import (
     DataMigrationStore,
     build_data_migration_screen,
     cdc_evidence_unverified,
+    cdc_sink_is_older,
     cdc_streaming_started,
     data_migration_exclusion_block,
     full_load_run_guard_reason,
@@ -817,6 +818,7 @@ def build_page(
                 SESSION_STORE.get_or_create(session_id),
                 inventory,
             ),
+            older_sink=cdc_sink_is_older(migration_state, JOB_MANAGER),
         )
 
     # Resume support (Property 4): restore this session's persisted snapshot once

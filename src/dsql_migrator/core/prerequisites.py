@@ -1667,7 +1667,8 @@ class PrerequisiteChecker:
 
         ``older_sink`` (PostgreSQL CDC only): the CDC infrastructure is deployed, with a sink
         plugin that does not write every value as Full Load does (core.cdc
-        ``plugin_writes_full_load_forms``).
+        ``plugin_writes_full_load_forms``), or it is not known. The report says so where a
+        column's result depends on it.
 
         ``cdc_stack_started`` (G25, PostgreSQL CDC only): the CDC stack's connectors were
         started before, as the caller's stack-phase cache reads it. Its publication/slot row
@@ -1854,6 +1855,7 @@ class PrerequisiteChecker:
             )
 
         # CDC-only checks (SKIP in Full Load).
+        judged_older_sink: Optional[bool] = None
         if request.mode == MigrationMode.CDC:
             results.extend(
                 check_date_key(
@@ -1955,6 +1957,17 @@ class PrerequisiteChecker:
                             older_sink=older_sink,
                         )
                     )
+                    if any(
+                        column.needs_newer_sink
+                        and column.column not in (exclusions.get(table.name) or ())
+                        for table in tables
+                        for column in prerequisites_postgres.altered_columns_of(
+                            effective[table.name],
+                            (applied_ddls or {}).get(table.name) or "",
+                            older_sink=True,
+                        )
+                    ):
+                        judged_older_sink = older_sink
             # MySQL's binlog/GTID rows are NOT listed for a PostgreSQL source, in either
             # mode. They were kept as SKIPs to satisfy a mode-symmetry rule (a check id
             # present in the weaker mode but absent in the stronger one reads as an
@@ -2074,9 +2087,11 @@ class PrerequisiteChecker:
 
         # check_source_value_size returns None for a table with no LOB column, so a
         # schema of ordinary columns adds no row at all.
-        return PrerequisiteReport.build(
+        report = PrerequisiteReport.build(
             request.mode, [r for r in results if r is not None]
         )
+        report.older_sink = judged_older_sink
+        return report
 
 
 __all__ = [
