@@ -593,6 +593,17 @@ def _mysql_parsed_text(ident: str, kind: str) -> str:
             f"'{pattern}' THEN COALESCE({value}, {raw}) ELSE {raw} END"
         )
 
+    def read(clock: str, as_type: str) -> str:
+        # MySQL rounds a longer fraction half up, and cuts a TIME's after the 7th digit.
+        # PostgreSQL rounds the double that it reads, half to even, as ROUND of a double does.
+        whole = f"SUBSTRING_INDEX({clock}, '.', 1)"
+        fraction = f"SUBSTRING({clock}, LENGTH({whole}) + 2)"
+        return (
+            f"IF(LENGTH({fraction}) > 6, CAST({whole} AS {as_type}) + "
+            f"INTERVAL ROUND(CONCAT('0.', {fraction}) * 1e6) MICROSECOND, "
+            f"CAST({clock} AS {as_type}(6)))"
+        )
+
     if kind == "parsed_macaddr":
         return f"LOWER(REPLACE(REPLACE(REPLACE(TRIM({raw}), ':', ''), '-', ''), '.', ''))"
     if kind == "parsed_bytea":
@@ -623,7 +634,11 @@ def _mysql_parsed_text(ident: str, kind: str) -> str:
     # In upper case: the pattern also matches a 't', which MySQL does not read as the separator.
     trimmed = f"UPPER(TRIM({raw}))"
     if kind == "parsed_time":
-        clock = f"TIME_FORMAT(CAST({trimmed} AS TIME(6)), '%H:%i:%s.%f')"
+        # Without the offset: MySQL reads '10:11:12 -05' as days and hours.
+        clock = trimmed
+        for end in ("+", "-", "Z", " "):
+            clock = f"SUBSTRING_INDEX({clock}, '{end}', 1)"
+        clock = f"TIME_FORMAT({read(clock, 'TIME')}, '%H:%i:%s.%f')"
         return when(
             trimmed,
             "^([0-9]{6}|[0-9]{1,2}:[0-9]{2}(:[0-9]{2}([.][0-9]+)?)?)" + _ZONE_PATTERN + "$",
@@ -635,7 +650,7 @@ def _mysql_parsed_text(ident: str, kind: str) -> str:
         f"INSERT(INSERT({trimmed}, 7, 0, '-'), 5, 0, '-'), REPLACE({trimmed}, '/', '-'))"
     )
     clock = f"SUBSTRING_INDEX(SUBSTRING_INDEX({dashed}, '+', 1), '-', 3)"
-    value = f"CAST({clock} AS DATETIME(6))"
+    value = read(clock, "DATETIME")
     if kind == "parsed_timestamptz":
         # '+09', '+0900' and '+09:00' as '+09:00'; no offset, or Z, as '000:00'.
         offset = f"REPLACE(REPLACE({dashed}, {clock}, ''), ':', '')"

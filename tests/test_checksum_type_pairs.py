@@ -353,6 +353,28 @@ def test_a_mysql_text_with_an_offset_is_compared_as_the_instant() -> None:
     assert "HOUR_MINUTE" not in without
 
 
+def test_the_offset_of_a_mysql_time_text_is_cut_off_before_it_is_read() -> None:
+    """MySQL reads '10:11:12 -05' as days and hours: 05:00:00."""
+    source, _ = _mysql("varchar(60)", "time")
+    clock = f"UPPER(TRIM({_RAW}))"
+    for end in "+-Z ":
+        clock = f"SUBSTRING_INDEX({clock}, '{end}', 1)"
+    assert f"CAST({clock} AS TIME(6))" in source
+    assert f"CAST(UPPER(TRIM({_RAW})) AS TIME" not in source
+
+
+@pytest.mark.parametrize("applied", ["timestamp", "timestamptz", "time"])
+def test_a_longer_fraction_of_a_mysql_text_is_rounded_as_the_target_rounds_it(applied) -> None:  # noqa: ANN001
+    """PostgreSQL reads '.2735765' as .273576, a double rounded half to even. A MySQL cast gives
+    .273577, and cuts a TIME's fraction after its 7th digit."""
+    source, _ = _mysql("varchar(60)", applied)
+    as_type = "TIME" if applied == "time" else "DATETIME"
+    assert re.search(
+        rf"IF\(LENGTH\(SUBSTRING\(.*\)\) > 6, CAST\(.* AS {as_type}\) \+ "
+        r"INTERVAL ROUND\(CONCAT\('0\.', .*\) \* 1e6\) MICROSECOND, "
+        rf"CAST\(.* AS {as_type}\(6\)\)\)", source)
+
+
 def test_a_mysql_text_key_on_a_time_is_read_as_text() -> None:
     """24:00:00 is no Python time."""
     table = TableDef(name="app.t", columns=[_column("varchar(20)", "time")], primary_key=["c"])
