@@ -489,6 +489,38 @@ def _value_fit_runbook(
     )
 
 
+def _misread_column_names(group, migration_state, *, is_pg: bool) -> "list[str]":
+    """The columns that explain ``group``'s 42703 with no change on the source: their name has a
+    character outside ASCII, and the deployed sink plugin is older than core.cdc
+    ``FULL_LOAD_FORM_MIN_PLUGIN_VERSION``, so every insert and update of the table names a column
+    that Aurora DSQL does not have. Not a key column, which no plugin repairs. From the Step 1
+    inventory; never raises."""
+    from dsql_migrator.core.cdc import (
+        FULL_LOAD_FORM_MIN_PLUGIN_VERSION,
+        plugin_version_is_older,
+    )
+    from dsql_migrator.core.prerequisites_postgres import unread_name_columns
+    from dsql_migrator.ui.cdc_catalog_drift_gate import _raw_baseline
+
+    deployed = getattr(migration_state, "cdc_deployed_plugin_version", None)
+    if (
+        not is_pg
+        or getattr(group, "kind", "") != "add-column"
+        or not plugin_version_is_older(deployed, FULL_LOAD_FORM_MIN_PLUGIN_VERSION)
+    ):
+        return []
+    try:
+        return [
+            name
+            for table in _raw_baseline(migration_state).inventory.tables
+            if table.name == group.table
+            for name in unread_name_columns(table)
+            if name not in table.primary_key
+        ]
+    except Exception:  # noqa: BLE001 - no inventory: the banner then says less
+        return []
+
+
 def _newest_sink_only_known(migration_state, tables) -> "list[str]":
     """What a sink plugin older than core.cdc ``FULL_LOAD_FORM_MIN_PLUGIN_VERSION`` alone cannot
     do for the columns of ``tables`` whose type was edited, as far as the Step 1 inventory, the
@@ -715,7 +747,11 @@ def _ddl_runbook(drift, migration_type, *, is_pg: bool, migration_state=None) ->
     key-change table is re-keyed (:func:`_banner_rekeyed`).
     """
     by_kind: dict[str, set] = {}
+    misread: set = set()
     for group in drift:
+        if _misread_column_names(group, migration_state, is_pg=is_pg):
+            misread.add(str(group.table))
+            continue
         by_kind.setdefault(getattr(group, "kind", ""), set()).add(str(group.table))
     cdc_only = _fix_is_cdc_only(migration_type)
     # A target-side kind (a 23505, a dropped target table, an unbindable value) is no source
@@ -753,6 +789,14 @@ def _ddl_runbook(drift, migration_type, *, is_pg: bool, migration_state=None) ->
             "only inserts primary keys the target is missing, so a row already there "
             "keeps its old values. Run Validation (step 4) afterwards to confirm."
         ]
+    if misread:
+        parts.append(
+            f"For {_fix_names(sorted(misread))} (a column name the sink plugin cannot write): do "
+            "not add a column on Aurora DSQL. Delete CDC infrastructure and deploy it again with "
+            "this version of the tool, whose sink plugin writes these names."
+            + _fix_engine_sentence(is_pg=is_pg, cdc_only=cdc_only)
+            + " Then run Validation (step 4)."
+        )
     drop_not_null = (
         "run ALTER TABLE ... ALTER COLUMN ... DROP NOT NULL on Aurora DSQL: it keeps the "
         "stored values, and Aurora DSQL cannot make the column NOT NULL again."

@@ -3366,6 +3366,8 @@ def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
         )
     if not plugin_writes_full_load_forms(deployed):
         if postgres:
+            cases.append("a column whose name has a character outside ASCII (every insert and "
+                         "update)")
             cases.append("a bit(1) column, or an hstore or char(n) column stored as text")
             cases.append("a real, double precision, bit or boolean column changed to a number "
                          "type")

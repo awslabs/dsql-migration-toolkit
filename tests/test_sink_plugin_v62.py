@@ -29,6 +29,7 @@ from dsql_migrator.core.models import (
     PrerequisiteCheckRequest,
     PrerequisiteReport,
     PrerequisiteStatus,
+    SchemaDriftSummary,
     SourceInventory,
     SourceType,
     TableDef,
@@ -43,7 +44,10 @@ from dsql_migrator.core.prerequisites_postgres import (
     check_postgres_cdc_prerequisites,
     uncarryable_columns_of,
 )
-from dsql_migrator.ui.data_migration._models import cdc_edited_type_columns
+from dsql_migrator.ui.data_migration import DataMigrationState
+from dsql_migrator.ui.data_migration import _cdc_monitoring as cm
+from dsql_migrator.ui.data_migration._models import MigrationType, cdc_edited_type_columns
+from tests.test_cdc_dlq import _AiBannerUi
 from tests.test_sink_plugin_v60 import _advisories
 
 _NOTHING_FOUND = PostgresCdcFacts(cdc_uncarryable_columns={})
@@ -97,14 +101,15 @@ def test_a_mysql_stack_is_told_when_the_redeploy_matters(monkeypatch, deployed, 
         assert case in body, case
     # An older sink than v61 sent the text of such a column as varchar, which Aurora DSQL refused.
     assert (_BYTEA_STOP in body) is bytea
-    for other_engine in ("inet", "hstore", "char(n)", "array"):
+    for other_engine in ("inet", "hstore", "char(n)", "array", "ASCII"):
         assert other_engine not in body
 
 
 def test_a_postgresql_stack_is_told_its_own_cases(monkeypatch) -> None:
     (hit,) = _advisories(monkeypatch, "v61", SourceType.POSTGRES)
     assert hit["tone"] == "warning"
-    for case in ("a bit(1) column, or an hstore or char(n) column stored as text",
+    for case in ("a column whose name has a character outside ASCII (every insert and update)",
+                 "a bit(1) column, or an hstore or char(n) column stored as text",
                  "a real, double precision, bit or boolean column changed to a number type",
                  "an array inside an array", _BYTEA_STOP):
         assert case in hit["body"], case
@@ -156,7 +161,6 @@ def test_v61_finds_a_row_by_every_other_number_held_as_text() -> None:
 
 
 def test_the_runbook_of_a_refused_delete_names_the_single_precision_key() -> None:
-    from dsql_migrator.ui.data_migration import DataMigrationState
     from dsql_migrator.ui.data_migration._cdc_drift_fix import _edited_type_runbook
 
     inventory, applied = _float_key("real")
@@ -171,6 +175,75 @@ def test_the_runbook_of_a_refused_delete_names_the_single_precision_key() -> Non
 
     assert "older than v62 cannot delete by a FLOAT or real key changed to text, so" in text("v61")
     assert "Delete CDC infrastructure" not in text("v62")
+
+
+_ADDED = "column added or renamed at the source"
+
+
+def _missing_column_banner(*groups, plugin="v61", postgres=True, cdc_only=False) -> _AiBannerUi:
+    """The banner over 42703 groups. `app.items` has columns named outside ASCII, `app.plain`
+    has none, and the only one of `app.keyed` is its key."""
+    def table(name: str, *columns: str, key: str = "id") -> TableDef:
+        return TableDef(
+            name=name, primary_key=[key],
+            columns=[ColumnDef(name=column, mysql_type="text") for column in columns])
+
+    inventory = SourceInventory(tables=[
+        table("app.items", "id", "이름", "값"), table("app.plain", "id", "name"),
+        table("app.keyed", "키", "name", key="키"),
+    ])
+    state = DataMigrationState()
+    state.set_cdc_deployed_plugin_version(plugin)
+    state.cdc_catalog_baseline = lambda: SimpleNamespace(inventory=inventory)
+    engine = SourceType.POSTGRES if postgres else SourceType.MYSQL
+    ui = _AiBannerUi()
+    cm._render_cdc_schema_drift_banner(
+        ui,
+        SimpleNamespace(schema_drift=[
+            SchemaDriftSummary(table=name, kind="add-column", count=2, codes=["42703"])
+            for name in groups
+        ]),
+        session=SimpleNamespace(source_config=SimpleNamespace(source_type=engine)),
+        migration_type=MigrationType.CDC_ONLY if cdc_only else MigrationType.FULL_LOAD_AND_CDC,
+        migration_state=state,
+        cdc_ai_opener=lambda *_args: None,
+    )
+    return ui
+
+
+@pytest.mark.parametrize("cdc_only", [False, True])
+def test_a_missing_column_that_an_older_plugin_misnames_is_no_source_change(cdc_only) -> None:
+    ui = _missing_column_banner("app.items", cdc_only=cdc_only)
+    text = " ".join(ui.texts)
+    assert "Rows are being lost — the sink plugin cannot write a column name" in text
+    assert "app.items: a column name the sink plugin cannot write (이름, 값) — sink plugin v61" in text
+    assert "without any change on the source" in text
+    assert "do not add a column on Aurora DSQL. Delete CDC infrastructure and deploy it" in text
+    # An ALTER TABLE would add a column with the misread name.
+    for wrong in (_ADDED, "ALTER TABLE", "Source schema change", "Drop & reload"):
+        assert wrong not in text, wrong
+    assert "Fix target schema…" not in ui.clicks and "Ask AI DBA" not in ui.clicks
+
+
+@pytest.mark.parametrize("table, kwargs", [
+    ("app.items", {"plugin": "v62"}), ("app.items", {"plugin": None}),
+    ("app.items", {"postgres": False}), ("app.plain", {}), ("app.keyed", {}),
+])
+def test_any_other_missing_column_is_still_a_source_change(table, kwargs) -> None:
+    ui = _missing_column_banner(table, **kwargs)
+    text = " ".join(ui.texts)
+    assert "Source schema change detected" in text and f"{table}: {_ADDED}" in text
+    assert "ALTER TABLE" in text and "cannot write a column" not in text
+    assert "Fix target schema…" in ui.clicks
+
+
+def test_a_banner_with_both_gives_each_table_its_own_repair() -> None:
+    ui = _missing_column_banner("app.items", "app.plain")
+    text = " ".join(ui.texts)
+    assert "Source schema change detected" in text and f"app.plain: {_ADDED}" in text
+    assert "Apply the matching change to the target schema" in text
+    assert "For app.items (a column name the sink plugin cannot write): do not add" in text
+    assert "app.items: a column name the sink plugin cannot write (이름, 값)" in text
 
 
 def test_the_stack_sends_the_source_types_the_sink_reads() -> None:

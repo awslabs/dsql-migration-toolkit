@@ -152,6 +152,7 @@ from dsql_migrator.ui.data_migration._cdc_drift_fix import (  # noqa: F401
     _DROP_COLUMN_TOAST_PG,
     _CHECK_WHY_PG,
     _drift_why,
+    _misread_column_names,
     _newest_sink_only_known,
     _edited_type_runbook,
     _CORROBORATED_KINDS,
@@ -2348,10 +2349,20 @@ def _render_cdc_schema_drift_banner(
     # EIGHT: a 428C9 (a GENERATED target column was sent a value) loses every insert and
     # update for the table too, and is no source change at all.
     _generated_loss = "generated-column" in _kinds
+    # NINE: a 42703 that a name outside ASCII explains (an older sink plugin) loses every
+    # insert and update too, and is no source change either.
+    _misread = {
+        g.table: names
+        for g in drift
+        if (names := _misread_column_names(g, migration_state, is_pg=_is_pg))
+    }
+    _misread_only = _kinds == {"add-column"} and all(g.table in _misread for g in drift)
     # `error` for certain ongoing loss AND for the target-side kinds generally: a row that
     # may have vanished is not "be aware" either. `warning` is left to a source DDL change,
     # which is recoverable by applying the DDL.
-    _tone = "error" if _target_side or _key_loss or _generated_loss else "warning"
+    _tone = (
+        "error" if _target_side or _key_loss or _generated_loss or _misread else "warning"
+    )
     if _certain_loss:
         _header = (
             "Rows are being lost — the sink cannot write this table"
@@ -2362,6 +2373,8 @@ def _render_cdc_schema_drift_banner(
         _header = "Rows are being lost — the key no longer matches the Aurora DSQL primary key"
     elif _generated_loss:
         _header = "Rows are being lost — a GENERATED Aurora DSQL column was sent a value"
+    elif _misread_only:
+        _header = "Rows are being lost — the sink plugin cannot write a column name"
     elif _target_side:
         _header = "Rows may be missing from the target"
     elif _truncate_only:
@@ -2381,7 +2394,8 @@ def _render_cdc_schema_drift_banner(
     else:
         _header = "Source schema change detected"
     with notice_panel(ui, tone=_tone, header=_header, icon="schema") as (header_row, _panel):
-        if cdc_ai_opener is not None:
+        # Its question is which DDL to apply, and here that is none.
+        if cdc_ai_opener is not None and not _misread_only:
             with header_row:
                 ui.space()  # type: ignore[attr-defined]
                 # A banner that claims no schema change gets a chat that does not either (the
@@ -2410,6 +2424,16 @@ def _render_cdc_schema_drift_banner(
             # The value-free names the group's reasons give: a value-fit "<column> <type>",
             # the 23502 column, the 23514 constraint (never a value).
             _columns = list(getattr(group, "columns", None) or ())
+            _unwritten = _misread.get(group.table) if group.kind == "add-column" else None
+            if _unwritten:
+                label = "a column name the sink plugin cannot write"
+                why = (
+                    f"sink plugin {migration_state.cdc_deployed_plugin_version} cannot write a "
+                    "column whose name has a character outside ASCII, so Aurora DSQL refuses "
+                    "every insert and update of this table (SQLSTATE 42703), without any change "
+                    "on the source"
+                )
+                _columns = _unwritten[:_FIX_NAME_LIMIT]
             # 23502 is ALSO what an excluded column produces when the target still
             # requires it (NOT NULL, no DEFAULT): capture drops it from the event, so the
             # sink sends no value. When the records name the column not sent, that name
@@ -2463,7 +2487,7 @@ def _render_cdc_schema_drift_banner(
                 # do instead. A DROP/type change can rewrite or destroy target data, so
                 # those stay alert-only -- see the runbook line below. Hidden entirely
                 # when no session is wired (e.g. unit tests).
-                if group.kind == "add-column" and session is not None:
+                if group.kind == "add-column" and session is not None and not _unwritten:
                     ui.button(  # type: ignore[attr-defined]
                         "Fix target schema…",
                         on_click=lambda _e=None, table=group.table: (
