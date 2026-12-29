@@ -3005,13 +3005,13 @@ class _GroupedQuery(_QuerySources):
         alone = [item for item in (order.expressions if order is not None else ()) if _ordered_by_name(item)]
         if alone:
             self.named.update(dict.fromkeys(map(id, alone), {_output_name(item) for item in select.expressions}))
-        self._star = next((place for place, output in enumerate(select.expressions) if output.is_star), None)
+        self._selected: "Optional[tuple[list[exp.Expression], Optional[list[int]]]]" = None
         self.touched: set[int] = set()  # the sources a key reads
         self.columns: "set[tuple[int, str]]" = set()  # the keys that are a column
         self.converted: set[str] = set()  # the keys that are a join's one column, converted
         self.expressions: "set[Optional[int]]" = set()  # the others, by number
         self.rolled_up = False
-        self.unread = False  # a key is the position of a column a * lists
+        self.unread: set[int] = set()  # the sources a key reads by a position, no more told
         every: "set[tuple[int, Optional[str]]]" = self._group(group) if group is not None else set()
         # The sources a key reads, and those whose whole primary key is, in every grouping set.
         self.steady = {source for source, _column in every}
@@ -3081,11 +3081,18 @@ class _GroupedQuery(_QuerySources):
         value of the output -- either, where the column cannot be told."""
         position = _integer_literal(key)
         if position is not None and 0 < position:
-            if self._star is not None and self._star < position:
-                self.unread = True
-            if self.unread or position > len(self.select.expressions):
-                return []
-            return [_without_parens(self.select.expressions[position - 1].unalias())]
+            if self._selected is None:
+                self._selected = self._listing()
+            selected, following = self._selected
+            if position <= len(selected):
+                return [selected[position - 1]]
+            if following and position == len(selected) + 1 and not self.rolled_up:
+                self.unread.update(following)
+            elif following is not None:
+                # Not told which column: read as if each * were one.
+                for output in self.select.expressions[position - 1:position]:
+                    self.unread.update(source for read in output.find_all(exp.Column) for source in self.read(read))
+            return []
         output = self.outputs.get(key.name.lower()) if isinstance(key, exp.Column) and not key.table else None
         if output is None:
             return [key]
@@ -3099,6 +3106,40 @@ class _GroupedQuery(_QuerySources):
         )
         folded = not key.this.args.get("quoted") or key.name == key.name.lower()
         return [key] if certain and folded else [key, value]
+
+    def _listing(self) -> "tuple[list[exp.Expression], Optional[list[int]]]":
+        """``(selected, following)``: what each position of the select list is, a ``*`` by the
+        columns it lists -- up to one whose columns are not told, with the source of the first of
+        those, where that is. ``None``: every position is told."""
+        joins = self.select.args.get("joins") or []
+        # The one columns of a USING or NATURAL join come before every other.
+        in_order = len(joins) + 1 == len(self.items) and not any(
+            join.args.get("using") or (join.args.get("method") or "").upper() == "NATURAL" for join in joins
+        )
+        selected: "list[exp.Expression]" = []
+        for output in self.select.expressions:
+            if not output.is_star:
+                selected.append(_without_parens(output.unalias()))
+                continue
+            of_one = isinstance(output, exp.Column)  # t.*
+            if not of_one and not in_order:
+                return selected, []
+            for source in self.read(output) if of_one else self.items:
+                names = self._listed_names(source)
+                if names is None:
+                    return selected, [source]
+                selected += [exp.column(name, table=self.items[source].alias_or_name) for name in names]
+        return selected, None
+
+    def _listed_names(self, source: int) -> "Optional[Collection[str]]":
+        """The columns of a source as a ``*`` lists them. ``None`` when not known: also of a
+        derived table or a CTE that selects a ``*`` itself, whose joins may put them in another
+        order."""
+        item, names = self.items[source], self.names[source]
+        if names is None or self._resolver is None:
+            return None
+        body = item if isinstance(item, exp.DerivedTable) else self._resolver._cte(item)
+        return None if body is not None and any(output.is_star for output in body.selects) else names
 
     def _reason(self, source: int) -> tuple:
         if not self.grouped:
@@ -3117,14 +3158,14 @@ class _GroupedQuery(_QuerySources):
         """Whether the GROUP BY lets the query read a column -- also one of a source whose
         primary key is not known, when a key of every grouping set reads that source: it may be
         the whole key."""
-        return (source, name) in self.columns or source in self.whole or (
+        return (source, name) in self.columns or source in self.whole or source in self.unread or (
             self.keys[source] is None and source in self.steady
         )
 
     def refusal(self, column: exp.Column) -> "Optional[tuple]":
         """Why Aurora DSQL refuses ``column``, else ``None``."""
         held, name = self.read(column), column.name.lower()
-        if self.unread or not held or not column.table and name in self.converted:
+        if not held or not column.table and name in self.converted:
             return None
         if any(self._accepts(source, name) for source in held):
             return None
@@ -3136,12 +3177,10 @@ class _GroupedQuery(_QuerySources):
     def refused_stars(self, star: exp.Expression) -> "list[tuple[int, tuple]]":
         """``(source, why)`` of each source a ``*`` reads an ungrouped column of."""
         found: "list[tuple[int, tuple]]" = []
-        if self.unread:
-            return found
         for source in self.read(star) if isinstance(star, exp.Column) else self.items:
             names = self.names[source]
             if names is None:
-                refused = source not in self.touched
+                refused = source not in self.touched and source not in self.unread
             else:
                 refused = any(
                     not self._accepts(source, name) for name in names
@@ -3475,8 +3514,10 @@ def _in_a_chain(node: exp.Expression) -> bool:
 
 def _over_a_group(node: exp.Expression) -> bool:
     """Whether PostgreSQL computes ``node`` over a group's rows: an aggregate, any_value among
-    them, with its FILTER -- not a window's own function."""
-    called = node.this if isinstance(node, exp.Filter) else node
+    them, with its FILTER and its WITHIN GROUP -- not a window's own function."""
+    called = node
+    while isinstance(called, (exp.Filter, exp.WithinGroup)):
+        called = called.this
     return (isinstance(called, exp.AnyValue) or _is_aggregate(called)) and not _is_window_function(node)
 
 

@@ -817,6 +817,104 @@ def test_positions_are_read_in_linear_time() -> None:
 
 
 # ---------------------------------------------------------------------------
+# The position of a column that a * lists
+# ---------------------------------------------------------------------------
+
+_LISTED = [
+    _table("users", ["id"], id="bigint", email="varchar(50)", name="varchar(20)"),
+    _table("orders", ["id"], id="bigint", user_id="bigint", status="varchar(9)", amount="decimal(10,2)"),
+    _table("teams", ["id"], id="int", tname="varchar(9)"),
+    _table("events", [], at="datetime", user_id="bigint", kind="varchar(9)"),
+    _table("cp", ["a", "b"], a="int", b="int", c="int"),
+    _table("info", ["id"], id="bigint", bio="varchar(9)"),
+]
+_ACTIVE = [ViewDef(name="shop.active", definition="select `shop`.`users`.`id` AS `id`,`shop`.`users`.`name` AS `name` from `shop`.`users`")]
+_OF_ORDERS = "FROM orders o JOIN users u ON u.id = o.user_id GROUP BY"
+
+# Run on Aurora DSQL.
+_LISTED_ACCEPTED = f"""
+SELECT * FROM orders GROUP BY 1
+SELECT *, COUNT(*) FROM teams GROUP BY 1
+SELECT *, COUNT(*) FROM events GROUP BY 1, 2, 3
+SELECT * FROM cp GROUP BY 2, 1
+SELECT * FROM active GROUP BY 1, 2
+SELECT o.*, u.name {_OF_ORDERS} 1, 5
+SELECT o.*, UPPER(u.name) {_OF_ORDERS} 1, 5
+SELECT o.*, u.name {_OF_ORDERS} 1, u.id
+SELECT o.*, u.name, u.id {_OF_ORDERS} 1, 6
+SELECT u.name, o.* {_OF_ORDERS} 1, 2
+SELECT * {_OF_ORDERS} 1, 5
+SELECT o.*, u.*, o.id {_OF_ORDERS} 8, 5
+SELECT o.*, COUNT(u.id) {_OF_ORDERS} 1
+SELECT o.* FROM orders o GROUP BY 1 HAVING o.amount > 0
+SELECT o.* FROM orders o GROUP BY 1 ORDER BY o.amount
+SELECT d.*, users.name FROM (SELECT id, status FROM orders) d JOIN users ON users.id = d.id GROUP BY 1, 2, users.id
+SELECT users.*, info.bio FROM users JOIN info USING (id) GROUP BY 1, info.id
+""".strip().splitlines()
+
+_LISTED_REFUSED = f"""
+SELECT * FROM orders GROUP BY 2
+SELECT * FROM orders GROUP BY 5
+SELECT *, COUNT(*) FROM events GROUP BY 1
+SELECT *, COUNT(*) FROM teams GROUP BY 2
+SELECT * FROM cp GROUP BY 1
+SELECT * FROM active GROUP BY 1
+SELECT o.*, u.name {_OF_ORDERS} 1
+SELECT o.*, u.name {_OF_ORDERS} 5
+SELECT o.*, UPPER(u.name), u.name {_OF_ORDERS} 1, 5
+SELECT o.*, u.id {_OF_ORDERS} 1, 2
+SELECT u.name, o.* {_OF_ORDERS} 2
+SELECT u.name, o.* {_OF_ORDERS} 1, 3
+SELECT * {_OF_ORDERS} 1
+SELECT o.*, u.*, o.id {_OF_ORDERS} 1, 6
+SELECT o.*, COUNT(u.id) {_OF_ORDERS} 1 HAVING u.name <> ''
+SELECT o.* FROM orders o GROUP BY 2 ORDER BY o.amount
+SELECT d.*, users.name FROM (SELECT * FROM orders) d JOIN users ON users.id = d.id GROUP BY 1
+SELECT * FROM (SELECT o.*, u.name {_OF_ORDERS} 1) d
+SELECT * FROM users JOIN info USING (id) GROUP BY 1
+SELECT * FROM users RIGHT JOIN info USING (id) GROUP BY 1
+SELECT info.*, users.name FROM users JOIN info USING (id) GROUP BY 1
+""".strip().splitlines()
+
+
+@pytest.mark.parametrize(
+    ("sql", "refused"), [(sql, False) for sql in _LISTED_ACCEPTED] + [(sql, True) for sql in _LISTED_REFUSED]
+)
+def test_the_position_of_a_column_a_star_lists(sql: str, refused: bool) -> None:
+    assert bool(_grouping(sql, _converter(_LISTED, _ACTIVE))) is refused
+
+
+@pytest.mark.parametrize(
+    ("sql", "named"),
+    [
+        # The first column of the * is a column of its first table.
+        ("SELECT *, COUNT(*) FROM t GROUP BY 1", None),
+        ("SELECT o.*, COUNT(*) FROM o GROUP BY 1, 2", None),
+        ("SELECT o.*, u.name FROM o JOIN u ON u.id = o.uid GROUP BY 1", "u.name is read"),
+        ("SELECT * FROM o JOIN u ON u.id = o.uid GROUP BY 1", "u.* is read"),
+        # After it a position may be of any: judged as if the * were one column.
+        ("SELECT o.*, u.name FROM o JOIN u ON u.id = o.uid GROUP BY 1, 2", None),
+        ("SELECT * FROM o GROUP BY 2", "o.* is read"),
+    ],
+)
+def test_the_position_of_a_column_a_star_lists_of_a_table_not_known(sql: str, named: "Optional[str]") -> None:
+    notes = _grouping(sql, QueryConverter(source_type=SourceType.MYSQL))
+    assert not notes if named is None else named in " ".join(notes)
+
+
+def test_what_a_star_lists_of_a_derived_table_with_a_star_of_its_own_is_not_guessed_at() -> None:
+    # The join's id is the first column of d, whatever its place in the two tables.
+    d = "(SELECT * FROM (SELECT status, id FROM orders) o JOIN info USING (id)) d"
+    assert not _grouping(f"SELECT d.*, COUNT(*) FROM {d} GROUP BY 1, 2, 3", _converter(_LISTED, []))
+
+
+def test_the_order_of_an_ordered_set_aggregate_is_part_of_it() -> None:
+    med = "percentile_cont(0.5) WITHIN GROUP (ORDER BY total)"
+    assert not _grouping(f"SELECT {med} AS med, status FROM o GROUP BY status")
+    assert "uid is read" in " ".join(_grouping(f"SELECT {med} AS med, uid FROM o GROUP BY status"))
+
+
+# ---------------------------------------------------------------------------
 # The Query Converter page
 # ---------------------------------------------------------------------------
 
