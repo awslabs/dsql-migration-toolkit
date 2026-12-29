@@ -77,13 +77,17 @@ def test_every_read_only_source_engine_comes_from_the_one_builder(
     finally:
         for engine in engines.values():
             engine.dispose()
-    # All three came through core's create_engine, with the dialect's kwargs; the password
-    # only where one was given, and the read timeout only where it was asked for.
+    # All three came through core's create_engine, with the dialect's kwargs and no bound value
+    # in the text of an error; the password only where one was given, and the read timeout only
+    # where it was asked for.
     assert [url.password for url, _kw in built] == ["pw", "pw", None]
     assert [kw for _url, kw in built] == [
-        dialect.engine_kwargs(),
-        dialect.engine_kwargs(read_timeout_seconds=30),
-        dialect.engine_kwargs(),
+        {"hide_parameters": True, **kwargs}
+        for kwargs in (
+            dialect.engine_kwargs(),
+            dialect.engine_kwargs(read_timeout_seconds=30),
+            dialect.engine_kwargs(),
+        )
     ]
 
 
