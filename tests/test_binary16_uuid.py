@@ -18,8 +18,17 @@ from typing import Optional
 import pytest
 
 from dsql_migrator.core.batched_import import OnConflictMode, _normalize_key_value
+from dsql_migrator.core.assessor import CompatibilityAssessor
+from dsql_migrator.core.converter import SchemaConverter
+from dsql_migrator.core.ddl_text import with_uuid_defaults
 from dsql_migrator.core.exporter import ValueConverter
-from dsql_migrator.core.models import ColumnDef, TableDef
+from dsql_migrator.core.models import (
+    ColumnDef,
+    ForeignKeyDef,
+    IndexDef,
+    SourceInventory,
+    TableDef,
+)
 from dsql_migrator.core.validation_sql import (
     _checksum_omits_column,
     _mysql_checksum_expr,
@@ -29,6 +38,11 @@ from dsql_migrator.core.validation_sql import (
 )
 from dsql_migrator.core.validator import _norm_pk, _source_pk_tokens, _target_pk_tokens
 from dsql_migrator.core.value_range import columns_from_reason
+from dsql_migrator.ui.schema_conversion import (
+    SchemaConversionState,
+    effective_table_notes,
+    render_target_ddl,
+)
 from tests.test_full_load_edited_target_types import _both_paths, _table, _targets
 from tests.test_full_load_failure_reasons import _Dsql, _refused
 from tests.test_validator import (
@@ -207,3 +221,147 @@ def test_the_row_sample_names_a_key_alike_on_both_ends() -> None:
     assert tokens == _target_pk_tokens(target, table, "id", 10) == {_text(v): "7" for v in _BYTES}
     assert _norm_pk(uuid.UUID(bytes=_BYTES[0])) == _text(_BYTES[0])
     assert is_binary_uuid_key(table, "id") and not is_binary_uuid_key(table, "other")
+
+
+# --- Evaluation and Schema Conversion --------------------------------------------------
+
+_SWAPPED = "one that the application wrote with UUID_TO_BIN(x, 1) shows the parts of its time swapped"
+
+
+def _orders(**id_column) -> TableDef:
+    return TableDef(
+        name="shop.orders", primary_key=["id"],
+        columns=[
+            ColumnDef(name="id", mysql_type="binary(16)", nullable=False, **id_column),
+            ColumnDef(name="cust", mysql_type="varbinary(16)"),
+            ColumnDef(name="n", mysql_type="int"),
+        ],
+        indexes=[IndexDef(name="ux", columns=["cust", "n"], unique=True)],
+        foreign_keys=[ForeignKeyDef(
+            name="fk", columns=["cust"], referenced_table="shop.customers", referenced_columns=["id"])],
+    )
+
+
+def _bytea_notes(notes) -> list:
+    return [n for n in notes if "bytea" in n.message or "no uuid" in n.message]
+
+
+def test_the_note_and_the_finding_say_to_change_the_columns_to_uuid() -> None:
+    table = _orders()
+    (note,) = _bytea_notes(SchemaConverter().convert_table(table).warnings)
+    assert "change id to uuid in the target DDL before applying, and the columns that reference it too" in note.message
+    assert "change cust to uuid in the target DDL to have an index there" in note.message
+    assert _SWAPPED in note.message
+    (item,) = CompatibilityAssessor().assess(SourceInventory(tables=[table])).items
+    (concern,) = [c for c in item.concerns if c.rule_id == "BYTEA_KEY"]
+    assert concern.risk == note.message
+    assert "change id to uuid" in concern.recommendation and "references it" in concern.recommendation
+
+
+@pytest.mark.parametrize("declared", ["binary(20)", "varbinary(32)", "binary(1)", "tinyblob"])
+def test_another_binary_key_keeps_its_advice(declared) -> None:
+    table = TableDef(name="shop.t", primary_key=["id"], columns=[ColumnDef(name="id", mysql_type=declared)])
+    (note,) = _bytea_notes(SchemaConverter().convert_table(table).warnings)
+    assert note.message.endswith(
+        "change the key column to a keyable type (store it as text, a uuid, or a hash) before applying.")
+    (item,) = CompatibilityAssessor().assess(SourceInventory(tables=[table])).items
+    assert item.recommendation.startswith("Plan a re-key before migrating")
+
+
+def test_a_key_with_one_column_of_16_bytes_says_which() -> None:
+    table = TableDef(name="shop.t", primary_key=["h", "id"], columns=[
+        ColumnDef(name="h", mysql_type="binary(32)"), ColumnDef(name="id", mysql_type="binary(16)")])
+    (note,) = _bytea_notes(SchemaConverter().convert_table(table).warnings)
+    assert "(store it as text, a uuid, or a hash) before applying (id: a uuid)" in note.message
+
+
+def _edit(table: TableDef, change) -> "tuple[str, list]":
+    conversion = SchemaConverter().convert_table(table)
+    state = SchemaConversionState()
+    state.set_edited_target_ddl(table.name, change(render_target_ddl(conversion)))
+    stored = state.get_edited_target_ddl(table.name)
+    return stored, _bytea_notes(effective_table_notes(table, conversion.warnings, stored))
+
+
+_INDEX = 'CREATE UNIQUE INDEX ASYNC "ux" ON "shop"."orders" ("cust", "n");'
+
+
+def test_the_note_goes_with_the_edit_and_the_index_it_left_out_is_named() -> None:
+    table = _orders()
+    stored, (note,) = _edit(table, lambda ddl: ddl.replace("BYTEA", "UUID"))
+    assert "BYTEA" not in stored
+    assert note.message == (
+        "The target DDL has no index ux: it was left out while cust converted to bytea, which "
+        f"Aurora DSQL cannot index. Add it: {_INDEX} Without it, duplicate values are accepted.")
+    assert _edit(table, lambda ddl: f"{ddl.replace('BYTEA', 'UUID')}\n\n{_INDEX}")[1] == []
+    renamed = _INDEX.replace('"ux"', '"by_customer"')
+    assert _edit(table, lambda ddl: f"{ddl.replace('BYTEA', 'UUID')}\n\n{renamed}")[1] == []
+
+
+def test_what_stays_bytea_keeps_its_note() -> None:
+    _, (note,) = _edit(_orders(), lambda ddl: ddl.replace('"id" BYTEA', '"id" UUID'))
+    assert "the primary key" not in note.message and "index(es) ux are on bytea" in note.message
+    _, notes = _edit(_orders(), lambda ddl: ddl.replace('"cust" BYTEA', '"cust" UUID'))
+    assert "the primary key includes id" in notes[0].message and "has no index ux" in notes[1].message
+    # An edit of something else changes nothing.
+    _, (note,) = _edit(_orders(), lambda ddl: ddl.replace('"n" INT', '"n" BIGINT'))
+    assert "the primary key includes id" in note.message and "are on bytea" in note.message
+
+
+def test_an_edited_table_is_applied_with_its_uuid_key() -> None:
+    from dsql_migrator.core.models import SourceType
+    from dsql_migrator.ui.schema_conversion_apply import build_apply_objects, override_apply_objects
+
+    table = _orders()
+    result = SchemaConverter(source_type=SourceType.MYSQL).convert(SourceInventory(tables=[table]))
+    stored, _notes = _edit(table, lambda ddl: ddl.replace("BYTEA", "UUID"))
+    (unit,) = override_apply_objects(build_apply_objects(result), {table.name: stored})
+    assert unit.skip_reason is None
+    assert any('"id" UUID NOT NULL' in ddl for ddl in unit.ddls)
+
+
+_LITERAL = "00112233445566778899aabbccddeeff"
+
+
+@pytest.mark.parametrize("declared, default, written", [
+    ("binary(16)", f"x'{_LITERAL}'", " DEFAULT '00112233-4455-6677-8899-aabbccddeeff'"),
+    ("binary(16)", f"0x{_LITERAL}", " DEFAULT '00112233-4455-6677-8899-aabbccddeeff'"),
+    # MySQL fills a BINARY(16) with 0x00.
+    ("binary(16)", "0x61", " DEFAULT '61000000-0000-0000-0000-000000000000'"),
+    ("varbinary(16)", "x'616263'", ""),
+    ("varbinary(16)", None, ""),
+])
+def test_a_literal_default_is_a_uuid_or_is_left_out_with_a_note(declared, default, written) -> None:
+    table = TableDef(name="shop.t", primary_key=["id"], columns=[
+        ColumnDef(name="id", mysql_type="int"),
+        ColumnDef(name="uid", mysql_type=declared, nullable=False, default=default)])
+    stored, notes = _edit(table, lambda ddl: ddl.replace("BYTEA", "uuid"))
+    assert f'"uid" uuid NOT NULL{written},' in stored
+    expected = [
+        "The DEFAULT of uid is not 16 bytes, so it is no uuid: the column is created without a default."
+    ] if default and not written else []
+    assert [n.message for n in notes] == expected
+    # One that the user typed is kept, and has no such note.
+    stored, notes = _edit(table, lambda ddl: ddl.replace(
+        "BYTEA NOT NULL", "uuid NOT NULL DEFAULT gen_random_uuid()").replace(r" DEFAULT '\x616263'", ""))
+    assert "gen_random_uuid()" in stored and notes == []
+
+
+def test_only_a_uuid_column_has_its_bytea_default_rewritten() -> None:
+    for kept in (rf"BYTEA DEFAULT '\x{_LITERAL}'", rf"TEXT DEFAULT '\x{_LITERAL}'", "UUID DEFAULT gen_random_uuid()"):
+        assert with_uuid_defaults(kept) == kept
+    assert with_uuid_defaults(rf"UUID DEFAULT '\x{_LITERAL}'::bytea NOT NULL") == (
+        "UUID DEFAULT '00112233-4455-6677-8899-aabbccddeeff' NOT NULL")
+
+
+@pytest.mark.parametrize("expression", ["uuid_to_bin(uuid())", "uuid_to_bin(uuid(),1)", "uuid_to_bin(uuid(), true)"])
+def test_a_default_that_makes_a_uuid_names_the_one_to_use(expression) -> None:
+    def note(declared: str) -> str:
+        table = TableDef(name="shop.t", primary_key=["n"], columns=[
+            ColumnDef(name="n", mysql_type="int"),
+            ColumnDef(name="uid", mysql_type=declared, default=expression, default_is_expression=True)])
+        (warning,) = [w for w in SchemaConverter().convert_table(table).warnings if "expression default" in w.message]
+        return warning.message
+
+    assert "change the column to uuid and give it DEFAULT gen_random_uuid()" in note("binary(16)")
+    assert "gen_random_uuid" not in note("varbinary(40)")

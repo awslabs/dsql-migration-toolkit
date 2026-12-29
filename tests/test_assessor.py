@@ -2542,9 +2542,16 @@ def test_a_binary_primary_key_is_unsupported_at_evaluation_as_at_conversion() ->
     item = _item_for(_assess(SourceInventory(tables=[table])), "app.users")
     assert item.rule_id == "BYTEA_KEY"
     assert item.classification is Classification.UNSUPPORTED
-    assert item.effort is EffortLevel.SIGNIFICANT
+    # A uuid holds the 16 bytes: an edit in Schema Conversion. Any other length is a re-key.
+    assert item.effort is EffortLevel.MEDIUM
+    assert "change id to uuid" in item.recommendation
     # The risk IS the conversion note, so the two steps describe it identically.
     assert item.concerns[0].risk == _bytea_key_warning(table).message
+
+    table = _table_with_pk("app.users", columns=[ColumnDef(name="id", mysql_type="BINARY(20)")])
+    item = _item_for(_assess(SourceInventory(tables=[table])), "app.users")
+    assert (item.rule_id, item.effort) == ("BYTEA_KEY", EffortLevel.SIGNIFICANT)
+    assert "Plan a re-key" in item.recommendation and "uuid in" not in item.recommendation
 
 
 def test_a_unique_bytea_index_is_a_gap_that_names_the_lost_uniqueness() -> None:

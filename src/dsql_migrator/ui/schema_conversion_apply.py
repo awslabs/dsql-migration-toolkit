@@ -85,6 +85,7 @@ from dsql_migrator.core.ddl_text import (  # noqa: F401
     _KEPT_KEY_TYPE_RE,
     _KEY_DEFAULTS,
     _KEY_DEFAULT_STARTS,
+    _KEYABLE_TYPES,
     _KIND_WORDS,
     _NON_SPACE_RE,
     _OPEN_HEAD_RE,
@@ -101,6 +102,7 @@ from dsql_migrator.core.ddl_text import (  # noqa: F401
     _STATEMENT_START_RE,
     _TABLE_KIND,
     _TAKES_SET_RE,
+    _UUID_BYTEA_DEFAULT_RE,
     _VIEW_KIND,
     _WORD_RE,
     _case_keywords,
@@ -119,6 +121,7 @@ from dsql_migrator.core.ddl_text import (  # noqa: F401
     _statement_level,
     _stored_parts,
     bigint_references_from_ddl,
+    bytea_notes_from_ddl,
     composite_leading_from_ddl,
     edited_statements,
     identity_from_ddl,
@@ -128,11 +131,13 @@ from dsql_migrator.core.ddl_text import (  # noqa: F401
     object_create_kind,
     object_statement_role,
     primary_key_strategy_from_ddl,
+    rekeyed_table,
     script_column_types,
     split_glued_statements,
     split_sql_statements,
     split_target_ddl_fk_sections,
     statement_label,
+    with_uuid_defaults,
 )
 
 # ---------------------------------------------------------------------------

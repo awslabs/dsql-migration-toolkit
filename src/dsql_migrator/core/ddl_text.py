@@ -40,18 +40,30 @@ from __future__ import annotations
 import bisect
 import functools
 import re
+import uuid
 from types import MappingProxyType
 from typing import Mapping, Optional, Sequence
 
 from dsql_migrator.core.converter import (
     DDL_CACHE_SIZE,
+    ConversionWarning,
     PrimaryKeyStrategy,
+    _bytea_key_warning,
+    _column_default_sql,
+    _maps_to_bytea,
+    _pg_bytea_key_warning,
     parse_target_column_texts,
     parse_target_column_types,
     parse_target_primary_key,
     retyped_for_identity,
+    secondary_index_plan,
 )
-from dsql_migrator.core.models import TableDef
+from dsql_migrator.core.models import (
+    Classification,
+    ConversionNoteKind,
+    TableDef,
+)
+from dsql_migrator.core.pg_names import pg_stored_name
 from dsql_migrator.core.sql_text import sql_without_comments
 
 
@@ -569,6 +581,105 @@ def script_column_types(script: str) -> "Mapping[str, str]":
     """:func:`~dsql_migrator.core.converter.parse_target_column_types` of a whole target
     script's CREATE TABLE. Cached by text: a render reads the same scripts each time."""
     return MappingProxyType(parse_target_column_types(_first_create_table(script)))
+
+
+def rekeyed_table(table: TableDef, script: str, *, is_postgres: bool = False) -> TableDef:
+    """``table`` with each column that converts to bytea and that ``script`` creates as another
+    type declared as that type; ``table`` itself when there is none."""
+    binary = [c.name for c in table.columns if _maps_to_bytea(c, is_postgres=is_postgres)]
+    types = script_column_types(script) if binary else {}
+    changed = {name for name in binary if types.get(name, "bytea") != "bytea"}
+    if not changed:
+        return table
+    return table.model_copy(update={"columns": [
+        c.model_copy(update={"mysql_type": types[c.name], "base_type": None, "type_kind": None})
+        if c.name in changed
+        else c
+        for c in table.columns
+    ]})
+
+
+# The types a bytea can be changed to that Aurora DSQL takes in a key.
+_KEYABLE_TYPES = frozenset({"uuid", "text", "varchar", "char"})
+
+
+def bytea_notes_from_ddl(
+    table: TableDef,
+    script: str,
+    *,
+    is_postgres: bool = False,
+    index_names: "Optional[Mapping[str, str]]" = None,
+) -> "Optional[tuple[Optional[ConversionWarning], list[ConversionWarning]]]":
+    """``(the conversion's note on the table's bytea key, what holds for ``script``)`` once
+    ``script`` gives a bytea column another type, else ``None``: the note on the key columns
+    that are still bytea, each index that can be created now and that the script does not have,
+    and a DEFAULT that :func:`with_uuid_defaults` dropped."""
+    edited = rekeyed_table(table, script, is_postgres=is_postgres)
+    if edited is table:
+        return None
+    note_of = _pg_bytea_key_warning if is_postgres else _bytea_key_warning
+    types = {c.name: c.mysql_type for c, was in zip(edited.columns, table.columns) if c is not was}
+    notes = [note for note in (note_of(edited),) if note is not None]
+
+    def add(message: str) -> None:
+        notes.append(ConversionWarning(
+            object_name=table.name, classification=Classification.MANUAL,
+            kind=ConversionNoteKind.LOSS, message=message,
+        ))
+
+    written = [
+        (role[1], _key_definition(statement))
+        for statement in edited_statements(script)
+        if (role := object_statement_role(statement, table.name)) and role[0] == _INDEX_KIND
+    ]
+    for plan in secondary_index_plan(edited, is_postgres=is_postgres, index_names=index_names):
+        on = [name for name in plan.index.columns if name in types]
+        if (
+            plan.statement is None
+            or not on
+            or any(types[name] not in _KEYABLE_TYPES for name in on)
+            or any(
+                name == pg_stored_name(plan.emitted_name)
+                or definition == _key_definition(plan.statement)
+                for name, definition in written
+            )
+        ):
+            continue
+        add(
+            f"The target DDL has no index {plan.emitted_name}: it was left out while "
+            f"{', '.join(on)} converted to bytea, which Aurora DSQL cannot index. Add it: "
+            f"{plan.statement};"
+            + (" Without it, duplicate values are accepted." if plan.index.unique else "")
+        )
+    create = _first_create_table(script)
+    for column in table.columns:
+        if types.get(column.name) != "uuid" or " DEFAULT " in (_column_clause(create, column.name) or ""):
+            continue
+        default = _column_default_sql(column, "bytea")[0]
+        if default is not None and len(default.rpartition("x")[2].strip("'")) != 32:
+            add(
+                f"The DEFAULT of {column.name} is not 16 bytes, so it is no uuid: the column is "
+                "created without a default."
+            )
+    return note_of(table), notes
+
+
+# A bytea literal as the DEFAULT of a uuid column.
+_UUID_BYTEA_DEFAULT_RE = re.compile(
+    r"(\buuid(?:\s+NOT\s+NULL)?)\s+DEFAULT\s+'\\x((?:[0-9a-f]{2})*)'(?:\s*::\s*bytea)?",
+    re.IGNORECASE,
+)
+
+
+def with_uuid_defaults(script: str) -> str:
+    """``script`` with the DEFAULT of each column changed from bytea to uuid, a bytea literal
+    that Aurora DSQL refuses there (22P02), written as the uuid of its 16 bytes. A default of
+    another length is no uuid and is left out."""
+    def as_uuid(match: "re.Match[str]") -> str:
+        digits = match.group(2)
+        return match.group(1) + (f" DEFAULT '{uuid.UUID(digits)}'" if len(digits) == 32 else "")
+
+    return _UUID_BYTEA_DEFAULT_RE.sub(as_uuid, script)
 
 
 def _first_create_table(target_ddl: str) -> str:
