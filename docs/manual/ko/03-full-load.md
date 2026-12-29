@@ -221,9 +221,10 @@ Full Load는 작은 배치 여러 개를 동시에 씁니다. 배치 크기를 �
 테이블에 이미 행이 있을 수 있으면, 도구는 타깃에 없는 기본 키의 행만 추가합니다. 기존 행은 절대 덮어쓰지
 않습니다. 그래서 CDC가 쓴 더 새로운 값도 바뀌지 않습니다.
 
-키 컬럼의 타입을 텍스트에서 숫자로, 시각이 있는 날짜에서 `date`로, PostgreSQL `timestamptz`에서
-`timestamp`로, 또는 `2026-01-31`과 다른 형태의 텍스트에서 `date`로 바꿨다면, 어떤 행이 이미 있는지 알 수
-없으므로 일부만 적재된 테이블은 **Drop & reload**로 다시 적재해야 합니다.
+키 컬럼의 타입을 바꾸면, 새 타입이 키를 다른 형태로 저장해서 어떤 행이 이미 있는지 알 수 없는 경우가 있습니다.
+이때 Full Load는 그 테이블을 멈추며, **Drop & reload**로 다시 적재해야 합니다. 텍스트를 숫자로, `DOUBLE`을
+`text`로, `TIME`을 `interval`로, 시각이 있는 날짜를 `date`로, PostgreSQL `timestamptz`를 `timestamp`로,
+`2026-01-31`과 다른 형태의 텍스트를 `date`로 바꾼 경우가 그 예입니다.
 
 다만 CDC가 어떤 행을 삭제했다는 사실은 알 수 없으므로, 그 행을 다시 추가하게 됩니다. 그래서 CDC가 스트리밍하는
 동안에는 Full Load를 실행할 수 없고, Start CDC는 실행 중인 Full Load가 끝나기를 기다립니다.
@@ -454,7 +455,7 @@ Aurora DSQL이 어떤 행을 거부하면, 도구는 그 행을 건너뛰고 나
 | 테이블에 *N dropped* | Aurora DSQL이 그 행을 거부했습니다. | [격리된 행 해결하기](#격리된-행-해결하기)를 봅니다. |
 | 재시도 후에도 테이블이 *Failed* | Aurora DSQL의 일시적인 오류가 너무 오래 이어졌습니다. | **Retry unfinished tables**를 선택합니다. |
 | *Failed*: 컬럼 "cannot be loaded without changing its values", 또는 컬럼이 `boolean`이나 `time`에 매핑됨 | 값이 컬럼 타입에 맞지 않습니다. | [맞지 않는 컬럼 해결하기](#맞지-않는-컬럼-해결하기)를 봅니다. |
-| *Failed*: "two source rows … have the same primary key" 또는 "Aurora DSQL already has the primary key of a source row" | 키 컬럼에 고른 타입에서는 소스의 키 두 개가 같은 값이 됩니다. 또는 다른 프로그램이 테이블에 썼습니다. | 메시지에 나온 대로 고칩니다. 보통은 키 컬럼에 값이 서로 구별되는 타입을 지정하고 **Replace**로 테이블을 다시 적용한 뒤, **Retry unfinished tables**를 선택합니다. |
+| *Failed*: "two source rows … have the same primary key" 또는 "Aurora DSQL already has the primary key of a source row" | 키 컬럼에 고른 타입에서는 소스의 키 두 개가 같은 값이 됩니다. 또는 다른 프로그램이 테이블에 썼습니다. 또는 이전 적재가 이미 그 행을 썼는데, 도구가 새 타입의 키를 알아보지 못합니다. | 메시지에 나온 대로 고칩니다. 보통은 키 컬럼에 값이 서로 구별되는 타입을 지정하고 **Replace**로 테이블을 다시 적용한 뒤, **Retry unfinished tables**를 선택합니다. 이전 적재가 채운 테이블이라면 **Drop & reload**를 선택합니다. |
 | *Failed*: "quarantine cap … reached" | 거부된 행이 너무 많습니다. 보통 공통된 이유가 하나 있습니다. 메시지에 첫 번째 행의 이유가 나옵니다. | 그 이유를 해결하거나 컬럼을 제외한 뒤 **Retry unfinished tables**를 선택합니다. |
 | "a load worker process ended unexpectedly" | 대개 태스크의 메모리가 부족했습니다. | *Tables in parallel*이나 *Batches per table*을 낮추거나, [태스크 메모리를 늘립니다](07-performance-and-tuning.md#태스크-크기-정하기ecs-fargate). 그런 다음 **Retry unfinished tables**를 선택합니다. |
 | "apply this view again in Schema Conversion", "these views" 또는 "3 views again (see the activity log)" | 적재가 도중에 끝났습니다. 테이블을 읽는 뷰는 적재 전에 삭제했는데, 그 뷰가 읽는 테이블이 모두 적재되지는 않았습니다. | 메시지에 고칠 내용이 있으면 먼저 고칩니다. **Retry unfinished tables**를 선택합니다. 그런 다음 Schema Conversion에서 각 뷰의 **Apply to target**을 선택합니다. Full load + CDC 마이그레이션에서는 CDC를 시작하기 전에 하세요. CDC가 실행되는 동안에는 Schema Conversion에서 아무것도 적용할 수 없습니다. 뷰 이름은 활동 로그에 있습니다. |

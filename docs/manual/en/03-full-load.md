@@ -228,10 +228,10 @@ temporary "server unavailable" error.
 When a table may already hold rows, the load adds only the rows whose primary key is missing.
 It never overwrites an existing row, so it cannot replace a newer value that CDC wrote.
 
-If you changed the type of a key column in one of these ways, the load cannot tell which rows are
-already there, and a partly loaded table needs **Drop & reload**: text to a number, a date with a
-time to `date`, PostgreSQL `timestamptz` to `timestamp`, or text in a form other than `2026-01-31`
-to `date`.
+After some type changes of a key column, the load cannot tell which rows are already there, because
+the new type stores the key in another form. It then stops the table, and you need **Drop & reload**.
+Examples are text to a number, `DOUBLE` to `text`, `TIME` to `interval`, a date with a time to
+`date`, PostgreSQL `timestamptz` to `timestamp`, and text in a form other than `2026-01-31` to `date`.
 
 It cannot know that CDC deleted a row, and would add that row again. For this reason, no Full
 Load runs while CDC streams, and Start CDC waits for a running Full Load. This also applies to a
@@ -474,7 +474,7 @@ You have two ways to complete it:
 | *N dropped* on a table | Aurora DSQL rejected those rows. | See [Fix quarantined rows](#fix-quarantined-rows). |
 | A table is *Failed* after its retries | A temporary Aurora DSQL error lasted too long. | Choose **Retry unfinished tables**. |
 | *Failed*: the column "cannot be loaded without changing its values", or it maps to `boolean` or `time` | A value does not fit the column type. | See [Fix a column that does not fit](#fix-a-column-that-does-not-fit). |
-| *Failed*: "two source rows … have the same primary key", or "Aurora DSQL already has the primary key of a source row" | Two source keys are one value in the type that you chose for a key column. Or another program wrote to the table. | Follow the fix in the message. Usually, you give the key column a type that keeps the values apart, apply the table again with **Replace**, and choose **Retry unfinished tables**. |
+| *Failed*: "two source rows … have the same primary key", or "Aurora DSQL already has the primary key of a source row" | Two source keys are one value in the type that you chose for a key column. Or another program wrote to the table. Or an earlier load wrote the row, and the tool cannot recognize its key in the new type. | Follow the fix in the message. Usually, you give the key column a type that keeps the values apart, apply the table again with **Replace**, and choose **Retry unfinished tables**. If an earlier load filled the table, choose **Drop & reload**. |
 | *Failed*: "quarantine cap … reached" | Too many rows were rejected, usually for one common reason. The message gives the reason for the first row. | Fix that reason, or exclude the column. Then choose **Retry unfinished tables**. |
 | "a load worker process ended unexpectedly" | Usually, the task ran out of memory. | Lower *Tables in parallel* or *Batches per table*, or [give the task more memory](07-performance-and-tuning.md#size-the-task-ecs-fargate). Then choose **Retry unfinished tables**. |
 | "apply this view again in Schema Conversion", "these views", or "3 views again (see the activity log)" | The load ended early. It had dropped the views that read the tables, and not all of their tables were loaded. | If the message also says what to fix, fix it first. Choose **Retry unfinished tables**. Then choose **Apply to target** for each view in Schema Conversion. In a Full load + CDC migration, do this before you start CDC: Schema Conversion applies nothing while CDC runs. The activity log names each view. |

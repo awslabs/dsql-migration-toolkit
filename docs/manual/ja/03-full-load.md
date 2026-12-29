@@ -178,7 +178,7 @@ MySQL の一部の `ENUM` と `SET` のキー列は、安全な順序で読み�
 
 テーブルにすでに行がある可能性がある場合、ロードは主キーが存在しない行だけを追加します。既存の行は決して上書きしません。そのため、CDC が書き込んだ新しい値を、古い値で置き換えることはありません。
 
-キー列の型を、テキストから数値、時刻を含む日付から `date`、PostgreSQL の `timestamptz` から `timestamp`、または `2026-01-31` と異なる形式のテキストから `date` に変更した場合、ロードはどの行がすでにあるかを判断できないため、一部だけロードされたテーブルは **Drop & reload** でロードし直す必要があります。
+キー列の型を変更すると、新しい型がキーを異なる形で格納し、どの行がすでにあるかをロードが判断できないことがあります。この場合、ロードはそのテーブルを停止するため、**Drop & reload** でロードし直す必要があります。たとえば、テキストから数値、`DOUBLE` から `text`、`TIME` から `interval`、時刻を含む日付から `date`、PostgreSQL の `timestamptz` から `timestamp`、`2026-01-31` と異なる形式のテキストから `date` への変更です。
 
 一方で、CDC が行を削除しても、ロードにはそれがわからず、その行をもう一度追加してしまいます。そのため、CDC がストリーミングしている間は Full Load を実行できません。また、Full Load の実行中は、Start CDC がその完了を待ちます。[別のセッションが開始した](04-cdc-and-dsql-constraints.md#別のセッションが-cdc-を開始した場合)パイプラインでも同じです。
 
@@ -351,7 +351,7 @@ Aurora DSQL が行を拒否すると、ロードはその行を飛ばし、残�
 | テーブルに *N dropped* と表示される | Aurora DSQL がその行を拒否しました。 | [隔離された行を修正する](#隔離された行を修正する) を参照してください。 |
 | 再試行の後にテーブルが *Failed* になる | Aurora DSQL の一時的なエラーが長く続きました。 | **Retry unfinished tables** を選択します。 |
 | *Failed* で、列が "cannot be loaded without changing its values" と表示される。または、列が `boolean` か `time` に対応付けられていると表示される | 列の型に合わない値があります。 | [型が合わない列を修正する](#型が合わない列を修正する) を参照してください。 |
-| *Failed* で、"two source rows … have the same primary key" または "Aurora DSQL already has the primary key of a source row" と表示される | キー列に選んだ型では、ソースの 2 つのキーが同じ値になります。または、別のプログラムがテーブルに書き込みました。 | メッセージに示された方法で修正します。通常は、値を区別できる型をキー列に指定し、**Replace** でテーブルを適用し直して、**Retry unfinished tables** を選択します。 |
+| *Failed* で、"two source rows … have the same primary key" または "Aurora DSQL already has the primary key of a source row" と表示される | キー列に選んだ型では、ソースの 2 つのキーが同じ値になります。または、別のプログラムがテーブルに書き込みました。または、以前のロードがその行をすでに書き込んでいて、ツールが新しい型のキーを認識できません。 | メッセージに示された方法で修正します。通常は、値を区別できる型をキー列に指定し、**Replace** でテーブルを適用し直して、**Retry unfinished tables** を選択します。以前のロードで行が入ったテーブルでは、**Drop & reload** を選択します。 |
 | *Failed* で、"quarantine cap … reached" と表示される | 拒否された行が多すぎます。通常は共通の原因が 1 つあります。メッセージには最初の行の理由が示されます。 | その原因を修正するか、列を除外します。その後、**Retry unfinished tables** を選択します。 |
 | "a load worker process ended unexpectedly" と表示される | 通常は、タスクのメモリが不足しました。 | *Tables in parallel* または *Batches per table* を下げるか、[タスクのメモリを増やします](07-performance-and-tuning.md#タスクのサイズを決める-ecs-fargate)。その後、**Retry unfinished tables** を選択します。 |
 | "apply this view again in Schema Conversion"、"these views"、または "3 views again (see the activity log)" と表示される | ロードが途中で終了しました。テーブルを参照するビューはロードの前に削除されましたが、そのビューが参照するテーブルがすべてロードされたわけではありません。 | メッセージに修正すべき内容がある場合は、先に修正します。**Retry unfinished tables** を選択します。その後、Schema Conversion で各ビューの **Apply to target** を選択します。Full load + CDC の移行では、CDC を開始する前に行います。CDC の実行中は、Schema Conversion で何も適用できません。ビューの名前はアクティビティログで確認できます。 |
