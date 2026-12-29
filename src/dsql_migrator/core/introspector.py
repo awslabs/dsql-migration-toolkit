@@ -574,6 +574,8 @@ def build_source_engine(
 
     ``password`` is revealed only here, when the engine is built, and is never stored on
     the connection config (Property 7); without one the URL carries no password.
+    ``hide_parameters``: the text of an error, which is logged, would hold the key values that a
+    page of rows is read from.
     ``read_timeout_seconds`` (opt-in) bounds each socket read/write so a
     connected-but-stalled stream raises instead of blocking forever: the Full Load source
     stream passes it (bounded keyset pages); introspection and Validation leave it
@@ -596,7 +598,9 @@ def build_source_engine(
     dialect = dialect_for(conn.source_type)
     url = source_url(conn, password)
     engine = create_engine(
-        url, **dialect.engine_kwargs(read_timeout_seconds=read_timeout_seconds)
+        url,
+        hide_parameters=True,
+        **dialect.engine_kwargs(read_timeout_seconds=read_timeout_seconds),
     )
     install_read_only_guard(engine)
     install_session_setup(engine, dialect.session_setup_sql)

@@ -1029,3 +1029,33 @@ def test_the_manual_says_which_settings_evaluation_reads_and_how_the_tool_reads(
     assert "`ALTER ROLE`" in evaluation
     assert "`SET TIME ZONE`" in evaluation  # what the read cannot see
     assert "`ANSI_QUOTES`" in evaluation
+
+
+@pytest.mark.parametrize("read_timeout_seconds", [None, 300])
+def test_the_error_of_a_source_read_holds_no_key_value(
+    monkeypatch: pytest.MonkeyPatch, read_timeout_seconds: Optional[int]
+) -> None:
+    # A page of rows is read from a key value; a retry logs the text of the error.
+    from sqlalchemy import event, exc, text
+
+    server = _MySqlServer()
+    _through(monkeypatch, server, introspector)
+    engine = introspector.build_source_engine(
+        _config(), read_timeout_seconds=read_timeout_seconds
+    )
+
+    def lose(*_args: object) -> None:
+        raise server.dbapi.Error(2013, "Lost connection to MySQL server during query")
+
+    try:
+        with engine.connect() as connection:
+            event.listen(engine, "do_execute", lose)
+            with pytest.raises(exc.DBAPIError) as raised:
+                connection.execute(
+                    text("SELECT 1 FROM t WHERE email > :last"), {"last": "kim@example.com"}
+                )
+    finally:
+        engine.dispose()
+    message = str(raised.value)
+    assert "Lost connection" in message and "WHERE email >" in message
+    assert "kim@example.com" not in message
