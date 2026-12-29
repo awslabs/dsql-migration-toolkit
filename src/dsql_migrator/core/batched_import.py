@@ -2686,7 +2686,9 @@ class BatchedImporter:
                         )
                     if not missing:
                         return 0, total
-                    if (existing and len(missing) == total) or stored > len(present):
+                    # Not against len(present): the server also finds a key that it writes in
+                    # another way ('2001/01/02' as a date), and that key is in ``missing``.
+                    if (existing and len(missing) == total) or stored > total - len(missing):
                         self._stop_same_key(connection, work, key_columns, described=key_types)
                     insert_sql = self._inserts.statement(
                         work.table_name, work.columns, len(missing), OnConflictMode.NONE,

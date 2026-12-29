@@ -430,6 +430,19 @@ def test_an_append_over_an_earlier_load_says_how_to_load_the_table_again(key, ke
     assert len(target.rows) == 2
 
 
+def test_an_append_stops_at_once_when_only_some_keys_have_another_spelling() -> None:
+    # The SELECT finds every key, and only the ones that a date is written as equal the source's.
+    key = _Key("k", "varchar(60)", ("date", None, None, None, 0), 1082,
+               lambda v: datetime.strptime(v.replace("/", "-"), "%Y-%m-%d").date())
+    target, keys = _Target(key), [("2001-01-01",), ("2001/01/02",), ("2001-01-03",), ("2001/01/04",)]
+    assert _load(target, keys, _SKIP).failures == 0
+    target.statements.clear()
+    message = str(_load(target, keys, _SKIP).first_error)
+    assert "Choose Drop & reload for this table" in message and "concurrent" not in message
+    assert "can be from an earlier load" in _hint(message)
+    assert target.statements.count("insert") == 2 and len(target.rows) == 4
+
+
 def test_a_key_another_writer_inserts_first_is_still_only_skipped() -> None:
     target = _Target(_INT)
     target.rows[1,] = {}
