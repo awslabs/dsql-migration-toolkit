@@ -362,6 +362,13 @@ def _pg_converter(source_type: str, ddl_type: str, **facts) -> PostgresValueConv
     ("real", "numeric(20,8)", 3.1415927, Decimal("3.1415927")),
     ("double precision", "numeric(30,10)", 1234567.8901234567, Decimal("1234567.8901234567")),
     ("double precision", "numeric", 1e-07, Decimal("1e-07")),
+    # A real keeps the digits of its text, also where a double drops the decimal halfway to
+    # the next one.
+    *[(source, "numeric(60,10)", float(text), Decimal(text))
+      for source in ("real", "float4")
+      for text in ("5.3891247e+19", "7e+22", "1e+23", "-1.3143513e+20", "3.4028235e+38", "1e-45")],
+    ("double precision", "numeric(60,10)", 1e23, Decimal("9.999999999999999e+22")),
+    ("real", "numeric", float("-inf"), Decimal("-Infinity")),
     ("double precision", "numeric", float("inf"), Decimal("Infinity")),
     ("double precision", "bigint", 5.0, 5.0),
     ("numeric(10,2)", "numeric(12,4)", Decimal("1.50"), Decimal("1.50")),

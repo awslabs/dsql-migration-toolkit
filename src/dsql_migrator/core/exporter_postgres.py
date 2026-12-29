@@ -63,10 +63,16 @@ def _bits_number(_column_name: str, value: object) -> object:
     return int(value, 2) if isinstance(value, str) and value else value
 
 
-def _shortest_decimal(_column_name: str, value: object) -> object:
-    """A floating-point number for a ``numeric``: psycopg reads a ``real`` as the float whose
-    ``repr`` has the digits PostgreSQL prints for it."""
+def _double_decimal(_column_name: str, value: object) -> object:
+    """A ``double precision`` number for a ``numeric``."""
     return shortest_decimal(value) if isinstance(value, float) else value
+
+
+def _real_decimal(_column_name: str, value: object) -> object:
+    """A ``real`` for a ``numeric``: the digits PostgreSQL prints for it, which psycopg reads
+    into the float whose ``repr`` has them (nine at most). The rule for a double would change
+    some of them, because it judges a decimal by its distance to the next double."""
+    return Decimal(repr(value)) if isinstance(value, float) else value
 
 
 def _value_function(
@@ -83,7 +89,7 @@ def _value_function(
     if source in ("bit", "bit varying", "varbit") and target in _INTEGER_TARGETS:
         return _bits_number
     if source in _FLOAT_TARGETS and target in _NUMERIC_TARGETS:
-        return _shortest_decimal
+        return _real_decimal if source in ("real", "float4") else _double_decimal
     return None
 
 
