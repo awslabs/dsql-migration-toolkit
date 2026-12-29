@@ -5,6 +5,26 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.610
+
+This release makes the Query Converter judge a `GROUP BY` as Aurora DSQL does, and fixes a wrong value of `MOD()`.
+
+### Fixed
+
+- **A MySQL `GROUP BY` is judged by the primary key of each table.** Aurora DSQL refuses a column outside the `GROUP BY` and the aggregates, unless the table's whole primary key is in the `GROUP BY` (`42803`). `SELECT name, COUNT(*) FROM users GROUP BY country` was graded Automatic and is now Manual review.
+- **The note names the key and the fix:** add the column to the `GROUP BY`, or write `ANY_VALUE(column)`. Run Evaluation first, so that the Query Converter knows the keys.
+- **Evaluation and Schema Conversion flag a MySQL view with such a query.** Before, it failed when it was applied.
+- **After you change a table's primary key in Schema Conversion, the views that read it are judged by the new key.**
+- **A multiplied `MOD()` keeps its parentheses.** `100 * MOD(a, 7)` became `100 * a % 7`, which returns another value, without a note. Convert such queries and views again.
+- **A `CONCAT` inside a `CONCAT` keeps its parentheses,** so a `GROUP BY` on the inner one still matches.
+- **A starting app no longer writes the saved jobs back to Amazon S3.** With two apps in one account and Region, the start of one could mark a Full Load that the other was running as interrupted.
+
+### Upgrade notes
+
+- **From v0.1.607 or earlier, update the app stack with `deploy` or the new template,** as the notes of v0.1.608 say. From v0.1.608 or later, only the image changes.
+- **CDC: the sink plugin stays v61.**
+- **If a view or a query that you already converted multiplies by `MOD()`, check it.** Schema Conversion shows the corrected view; apply it again.
+
 ## v0.1.609
 
 This release keeps the app responsive with large schemas and a slow Amazon S3, and shows text from outside the tool only as text.
