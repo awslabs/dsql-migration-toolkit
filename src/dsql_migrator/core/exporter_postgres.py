@@ -34,6 +34,7 @@ for a number (42804), reads a bit string as a decimal number, and makes a ``nume
 
 from __future__ import annotations
 
+import struct
 from decimal import Decimal
 from typing import Callable, Mapping, Optional, Sequence
 
@@ -69,8 +70,16 @@ def _shortest_text(_column_name: str, value: object) -> object:
     return repr(value) if isinstance(value, float) else value
 
 
+def _single_precision(_column_name: str, value: object) -> object:
+    """The number a ``real`` key holds, which psycopg reads as the float of its shortest
+    decimal: the importer finds the rows that are there by it."""
+    if not isinstance(value, float):
+        return value
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
 def _value_function(
-    column: ColumnDef, target_type: Optional[str]
+    column: ColumnDef, target_type: Optional[str], *, key: bool = False
 ) -> Optional[Callable[[str, object], object]]:
     """What a value of ``column`` goes through for its applied ``target_type``, or ``None``
     for a value sent as psycopg returned it."""
@@ -84,6 +93,8 @@ def _value_function(
         return _bits_number
     if source in _FLOAT_TARGETS and target in _NUMERIC_TARGETS:
         return _shortest_text
+    if key and source in ("real", "float4"):
+        return _single_precision
     return None
 
 
@@ -109,7 +120,9 @@ class PostgresValueConverter:
         self._functions: dict[str, Callable[[str, object], object]] = {
             column.name: function
             for column in table.columns
-            if (function := _value_function(column, targets.get(column.name))) is not None
+            if (function := _value_function(
+                column, targets.get(column.name), key=column.name in table.primary_key
+            )) is not None
         }
 
     def convert_value(self, column_name: str, value: object) -> object:

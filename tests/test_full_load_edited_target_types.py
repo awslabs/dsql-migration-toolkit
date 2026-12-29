@@ -341,3 +341,17 @@ def test_a_postgresql_type_that_is_not_built_in_is_text_for_the_numeric_check() 
     assert next(stream)["c"] == "12.30"
     with pytest.raises(ValueConversionError, match="column 'c'.*is text"):
         next(stream)
+
+
+def test_a_postgresql_real_key_is_sent_as_the_number_it_holds() -> None:
+    # psycopg reads it as 0.1; as a double, that is not the key Aurora DSQL stores.
+    table = TableDef(name="app.t", columns=[ColumnDef(name="id", mysql_type="integer"),
+                                            ColumnDef(name="f", mysql_type="real"),
+                                            ColumnDef(name="g", mysql_type="real")],
+                     primary_key=["id", "f"])
+    for targets in (None, {"id": "int", "f": "real", "g": "real"}):
+        converter = PostgresValueConverter(table, target_types=targets)
+        row = converter.convert_row({"id": 1, "f": 0.1, "g": 0.1})
+        assert row == {"id": 1, "f": 0.10000000149011612, "g": 0.1}
+        assert converter.row_converter(["id", "f", "g"])([1, 0.1, 0.1]) == row
+        assert converter.convert_value("f", float("inf")) == float("inf")

@@ -110,6 +110,7 @@ import logging
 import os
 import random
 import re
+import struct
 import threading
 import time
 import uuid
@@ -1185,6 +1186,11 @@ _UUID_OID = 2950
 # (_key_text), and read back as that text.
 _CHARACTER_OIDS = (25, 1043, _BPCHAR_OID)
 
+# real keys, by the same type report. The source's key is sent as the exact number the float
+# holds, while psycopg reads a real back as the double of its shortest decimal (0.1 for
+# 0.10000000149011612). Both sides compare as the single-precision number they are.
+_FLOAT4_OID = 700
+
 # undefined_function: here, a comparison whose two types have no operator (text = smallint).
 _UNDEFINED_FUNCTION_SQLSTATE = "42883"
 
@@ -1229,7 +1235,8 @@ def _normalize_key(values: tuple, description: object) -> tuple:
     """Make a key tuple comparable across the wire's padding rules (see :data:`_BPCHAR_OID`)
     and the text and native forms of the network types (see :data:`_INET_OID`), of a time
     (see :data:`_TIME_TEXT_RE`), of a date or timestamp (see :data:`_DATE_KEY_OIDS`), of
-    a uuid (see :data:`_UUID_OID`) and of a key held as text (see :data:`_CHARACTER_OIDS`)."""
+    a uuid (see :data:`_UUID_OID`), of a real (see :data:`_FLOAT4_OID`) and of a key held as
+    text (see :data:`_CHARACTER_OIDS`)."""
     columns = tuple(description or ())
     if not columns or len(columns) != len(values):
         return values
@@ -1265,6 +1272,11 @@ def _normalize_key_value(value: object, type_code: object) -> object:
         try:
             return uuid.UUID(value)
         except ValueError:
+            return value
+    if type_code == _FLOAT4_OID and isinstance(value, float):
+        try:
+            return struct.unpack("<f", struct.pack("<f", value))[0]
+        except OverflowError:
             return value
     return value
 
