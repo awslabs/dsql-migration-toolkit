@@ -37,7 +37,7 @@ def _bullets(language: str) -> "list[list[str]]":
 @pytest.mark.parametrize("language", ("en", "ko", "ja"))
 def test_the_entry_is_on_top_and_the_languages_match(language: str) -> None:
     assert _versions(language)[:2] == ["v0.1.611", "v0.1.610"]
-    assert [len(section) for section in _bullets(language)] == [15, 3, 2, 5]
+    assert [len(section) for section in _bullets(language)] == [12, 2, 2, 4]
     # The same bullets need the new sink plugin in each language.
     needs_v62 = [["v62" in bullet for bullet in section] for section in _bullets(language)]
     assert needs_v62 == [["v62" in bullet for bullet in section] for section in _bullets("en")]
@@ -50,11 +50,11 @@ def test_the_entry_on_top_is_pyprojects_version() -> None:
 
 @pytest.mark.parametrize("language", ("en", "ko", "ja"))
 def test_the_upgrade_notes_cover_the_float_values_and_the_sink_plugin(language: str) -> None:
-    float_note, float_key, real_note, app_note, cdc_note = _bullets(language)[-1]
+    float_note, reload_note, app_note, cdc_note = _bullets(language)[-1]
     assert "CAST(CAST(f AS CHAR) AS FLOAT) <> f" in float_note and "Drop & reload" in float_note
     # An append does not find the rows of an earlier version, whose keys lost digits.
-    assert all(text in float_key for text in ("`FLOAT`", "Drop & reload", "Retry unfinished tables"))
-    assert "`double precision`" in real_note and "0.10000000149011612" in real_note
+    assert all(text in reload_note for text in ("`FLOAT`", "Drop & reload", "Retry unfinished tables"))
+    assert "`double precision`" in reload_note and "0.10000000149011612" in reload_note
     assert "v0.1.608" in app_note
     assert "Delete CDC infrastructure" in cdc_note and ("v62", None) in cdc.SINK_PLUGIN_BUMPS
 
