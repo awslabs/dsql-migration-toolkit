@@ -1110,11 +1110,12 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #     dead-lettered (v61 wrote the name of a Java object).
 #   No config key or Start CDC change; the worker configuration, Debezium ZIPs, seeder Lambda and
 #   the sink's version() string are unchanged. A v61 sink ignores the source types it does not
-#   know. The Data Migration step's column check names what a stack on an older plugin writes
-#   differently (core.prerequisites_postgres altered_columns_of). Bumped because the ZIP
-#   changed; picking up v62 needs Delete + Deploy CDC infrastructure (Start CDC does not
-#   re-register the plugin), which also restarts the stream from its start point (MySQL re-reads
-#   from the watermark; the PostgreSQL slot is recreated).
+#   know. The Data Migration step names what a stack on an older plugin writes differently
+#   (core.prerequisites_postgres altered_columns_of) and a binary column it cannot write into a
+#   uuid (core.cdc edited_type_warning). Bumped because the ZIP changed; picking up v62 needs
+#   Delete + Deploy CDC infrastructure (Start CDC does not re-register the plugin), which also
+#   restarts the stream from its start point (MySQL re-reads from the watermark; the PostgreSQL
+#   slot is recreated).
 # Every bump also adds its row to core.cdc SINK_PLUGIN_BUMPS: whether a stack deployed with the
 # version before writes every change the same (only dead-letter text changed, and in which
 # words), which decides the CDC step's older-plugin notice. A test fails until it does.
