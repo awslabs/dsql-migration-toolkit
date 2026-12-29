@@ -1092,7 +1092,7 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #     stored changed until the source connector reads the table's definition again.
 #   * MySQL: a JSON document has MySQL's spaces, and a double with a fraction its shortest digits
 #     (v61 wrote its binary digits, and no spaces). A DECIMAL is left alone. Still not MySQL's
-#     text: a BINARY or BIT value, a date or time with no fraction of a second, a whole double,
+#     text: a BINARY or BIT value, a date or time whose fraction ends in a zero, a whole double,
 #     a double from 10,000,000 up with fewer than 16 decimals, the case of an escaped control
 #     character.
 #   * a real, double precision, FLOAT or DOUBLE for a numeric column is its shortest decimal (v61
