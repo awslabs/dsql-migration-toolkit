@@ -18,9 +18,11 @@ from __future__ import annotations
 import dataclasses
 import ipaddress
 import struct
+import threading
 import uuid
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from time import monotonic
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
 
@@ -28,6 +30,7 @@ import psycopg
 import pytest
 from psycopg.adapt import AdaptersMap
 
+import dsql_migrator.ui.data_migration._full_load_engine as engine
 from dsql_migrator.core.batched_import import (
     BatchedImporter,
     BatchedImportOptions,
@@ -35,13 +38,16 @@ from dsql_migrator.core.batched_import import (
     OnConflictMode,
 )
 from dsql_migrator.core.converter import SchemaConverter, parse_target_declared_types
+from dsql_migrator.core.error_log import ErrorLogStore
 from dsql_migrator.core.exporter_mysql import ValueConverter, float4_text
 from dsql_migrator.core.exporter_postgres import PostgresValueConverter
-from dsql_migrator.core.models import ColumnDef, TableDef
+from dsql_migrator.core.models import ColumnDef, SourceType, TableDef
 from dsql_migrator.core.target_connection import target_error_hint
 from dsql_migrator.core.target_introspector import _declared_type
 from dsql_migrator.ui.data_migration._full_load_engine import BatchedTableMigrator
 
+from tests.test_full_load_overlay import _InlineExecutor
+from tests.test_g137_mysql_reader_shards import _Handle, _inputs as _split_inputs, _wm
 from tests.test_ui_data_migration import (
     _FakeExporter,
     _FakeImporter,
@@ -59,6 +65,10 @@ class _UniqueViolation(Exception):
 
 class _Conflict(Exception):
     sqlstate = "40001"
+
+
+class _Refused(Exception):
+    sqlstate = "22001"
 
 
 def _f32(value: float) -> float:
@@ -103,6 +113,7 @@ class _Target:
         self.lost_replies = 0  # INSERTs that store their rows and then lose the connection
         # The connection drops once, before it does what is named here (nothing is stored).
         self.drop_at = ""
+        self.refused_key: Any = None  # a value whose row Aurora DSQL refuses
 
     def _stored(self, row: tuple) -> tuple:
         return tuple(key.store(value) for key, value in zip(self.keys, row))
@@ -124,6 +135,10 @@ class _Target:
                 self.before_insert()
             step = width + 1
             rows = [tuple(values[i:i + step]) for i in range(0, len(values), step)]
+            if len(rows) == 1:
+                self.drop("insert of one row")
+            if self.refused_key in values:
+                raise _Refused("value too long for type character varying(9)")
             keys = [self._stored(row) for row in rows]
             if len(set(keys)) < len(keys) or self.rows.keys() & set(keys):
                 raise _UniqueViolation("duplicate key value violates unique constraint")
@@ -544,6 +559,147 @@ def test_an_append_reads_a_count_only_when_a_row_can_be_lost() -> None:
     assert _append() == []  # the converted key keeps the source's keys apart
     assert _append(("VARCHAR(9)", "TEXT")) == []  # not a key column
     assert _append(_EDIT, cdc_coexisting=True) == []  # CDC adds and deletes rows meanwhile
+
+
+# --- the run: one reader, or a table split between readers --------------------------------
+
+
+@pytest.fixture
+def run_load(monkeypatch):
+    """One run of the process path over one PostgreSQL table with the key (id, u), its workers
+    inline and real, as its importers are. Batches of two rows; ``shards`` readers. ``edited``:
+    u is a uuid on Aurora DSQL. The counts that were read are in ``counted``."""
+    table = TableDef(name="app.t", columns=[
+        ColumnDef(name="id", mysql_type="integer", nullable=False),
+        ColumnDef(name="u", mysql_type="character varying(36)", nullable=False),
+        ColumnDef(name="v", mysql_type="integer")], primary_key=["id", "u"])
+
+    def run(target, keys, *, shards, replace=False, edited=True, coexisting=False, counter=None):
+        base = _split_inputs([table], cdc=False, source=SourceType.POSTGRES,
+                             replace=["app.t"] if replace else ())
+        ddl = engine._derived_table_conversion(
+            dataclasses.replace(base, table_conversions={}), table)
+        assert "VARCHAR(36)" in ddl.target_ddl
+        inputs = dataclasses.replace(
+            base, cdc_coexisting=coexisting, table_conversions={"app.t": ddl.model_copy(update={
+                "target_ddl": ddl.target_ddl.replace("VARCHAR(36)", "UUID")}) if edited else ddl})
+        exporter = _FakeExporter(
+            {"app.t": [{"id": i, "u": u, "v": n} for n, (i, u) in enumerate(keys)]})
+        exporter.shard_ranges_by_table["app.t"] = [(None, 2), (2, None)][:shards]
+        counted: list = []
+
+        def _count(_table):
+            counted.append(len(target.rows))
+            return counter() if counter else counted[-1]
+
+        class _Migrator(BatchedTableMigrator):
+            def __init__(self, run_inputs):
+                super().__init__(
+                    run_inputs, exporter=exporter, watermark_capturer=object(),
+                    importer_factory=lambda _i: _importer(target, 2), target_counter=_count,
+                    table_recreator=lambda _t: target.rows.clear() or [],
+                    target_pk_reader=lambda t: list(t.primary_key),
+                    target_generated_reader=lambda _t: set(),
+                    target_unique_keys_reader=lambda t: [list(t.primary_key)],
+                )
+
+        monkeypatch.setattr(engine, "BatchedTableMigrator", _Migrator)
+        handle, log = _Handle(["app.t"]), ErrorLogStore()
+        run.handle = handle
+        counts = engine._migrate_tables_in_parallel(
+            handle, "j", [table], _Migrator(inputs), log,
+            watermark=_wm(binlog=False, counts={"app.t": 5000}), fresh_watermark=True)
+        [chunk] = handle.job.chunks
+        assert exporter.streamed == ["app.t"] * shards
+        return SimpleNamespace(
+            status=chunk.status, counts=counts, counted=counted, chunk=chunk,
+            errors=[record.message for record in log.records("j")])
+
+    for name, value in (("TABLE_PARALLELISM", "2"), ("READER_SHARDS", "2"),
+                        ("SHARD_MIN_ROWS", "1000")):
+        monkeypatch.setenv(f"DSQL_MIGRATOR_FULL_LOAD_{name}", value)
+    monkeypatch.setattr(engine, "ProcessPoolExecutor", _InlineExecutor)
+    monkeypatch.setattr(engine, "_PROCESS_LAUNCH_STAGGER_SECONDS", 0)
+    monkeypatch.setattr(engine, "_open_shared_snapshot", lambda _m, _d: (None, None, "snap-1"))
+    monkeypatch.setattr(engine, "_worker_progress_queue", None)
+    monkeypatch.setattr(engine, "_worker_cancel_event", None)
+    return run
+
+
+_ID = _Key("id", "integer", ("integer", None, 32, 0, None), 23, int)
+_IDS = [head * 8 + "-0000-0000-0000-000000000001" for head in "ABac"]
+_TWINS = [(1, _IDS[0]), (1, _IDS[1]), (1, _IDS[2]), (2, _IDS[3])]  # the third is the first
+
+
+@pytest.mark.parametrize("shards", [1, 2])
+def test_a_table_that_lost_a_second_source_row_fails_however_it_is_read(run_load, shards) -> None:
+    loaded = run_load(_Target(_ID, _UUID), _TWINS, shards=shards)
+    assert (loaded.status, loaded.counts, loaded.counted) == ("FAILED", (1, 0, 0), [3])
+    [message] = loaded.errors
+    assert ("two source rows of 'app.t' have the same primary key in the Aurora DSQL type of key "
+            "column 'u' (character varying(36) on the source, uuid on Aurora DSQL). Aurora DSQL "
+            "has 3 row(s) for 4 source rows") in message
+    assert "keeps the source's keys apart" in message and "AAAA" not in message
+
+
+@pytest.mark.parametrize("shards, keys", [(1, _TWINS[:3]), (2, _TWINS)])
+def test_a_replaced_table_whose_one_row_batch_was_passed_over_fails(run_load, shards, keys) -> None:
+    # The twin is alone in its batch, and the connection drops as its INSERT is sent. Whether
+    # that INSERT stored the row, the importer cannot tell; the count can.
+    target = _Target(_ID, _UUID)
+    target.drop_at = "insert of one row"
+    loaded = run_load(target, keys, shards=shards, replace=True)
+    assert not target.drop_at
+    assert loaded.status == "FAILED" and loaded.counted == [len(keys) - 1]
+    assert "two source rows of 'app.t' have the same primary key" in loaded.errors[-1]
+
+
+def test_a_split_table_that_fails_still_names_the_rows_that_were_refused(run_load) -> None:
+    target = _Target(_ID, _UUID)
+    target.refused_key = _TWINS[3][1]
+    loaded = run_load(target, _TWINS, shards=2)
+    assert (loaded.status, loaded.counts, loaded.counted) == ("FAILED", (1, 0, 0), [2])
+    refused, message = loaded.errors  # the table's own reason last: the screen shows that one
+    assert "value too long" in refused and "two source rows of 'app.t'" in message
+
+
+@pytest.mark.parametrize("shards", [1, 2])
+def test_a_table_whose_rows_were_all_there_or_all_stored_is_done(run_load, shards) -> None:
+    keys = [_TWINS[0], _TWINS[1], (1, _IDS[3]), _TWINS[3]]
+    target = _Target(_ID, _UUID)
+    first = run_load(target, keys, shards=shards)
+    assert (first.status, first.counted) == ("DONE", [])  # nothing was passed over: no count
+    again = run_load(target, keys, shards=shards)
+    assert (again.status, again.counted, again.errors) == ("DONE", [4], [])
+    assert (again.chunk.rows_loaded, again.chunk.rows_skipped) == (0, 4)
+    target.lost_replies = 1  # stored, and taken for the batch's own on the retry
+    replaced = run_load(target, keys, shards=shards, replace=True)
+    assert (replaced.status, replaced.counted) == ("DONE", [4])
+
+
+def test_a_split_table_is_counted_only_when_a_row_can_be_lost(run_load) -> None:
+    target = _Target(_ID, _Key("u", "character varying(36)",
+                               ("character varying", 36, None, None, None), 1043, str))
+    for _ in range(2):
+        assert run_load(target, _TWINS, shards=2, edited=False).counted == []
+    assert len(target.rows) == 4
+    assert run_load(_Target(_ID, _UUID), _TWINS, shards=2, coexisting=True).counted == []
+
+
+def test_a_count_that_does_not_answer_does_not_hold_a_stop(run_load, monkeypatch) -> None:
+    monkeypatch.setattr(engine, "_CANCEL_GRACE_SECONDS", 0.0)
+    answer = threading.Event()
+
+    def _count():
+        run_load.handle.cancelled = True
+        answer.wait(20)
+
+    started = monotonic()
+    try:
+        loaded = run_load(_Target(_ID, _UUID), _TWINS, shards=2, counter=_count)
+    finally:
+        answer.set()
+    assert loaded.status == "FAILED" and monotonic() - started < 10
 
 
 def test_a_declared_type_keeps_its_length_precision_and_scale() -> None:
