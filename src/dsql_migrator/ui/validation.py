@@ -86,6 +86,7 @@ from dsql_migrator.core.models import (
 from dsql_migrator.core.table_selection import TableSelectionError, TableSelector
 from dsql_migrator.core.target_introspector import TargetTrigger
 from dsql_migrator.core.validator import (
+    EndpointUnreachable,
     ValidationCancelled,
     Validator,
     proof_reason_text,
@@ -3857,25 +3858,36 @@ def build_validation_screen(
                     # reconcile_skipped_tables), taken at the same moment as its checksum.
                     # The repeat is bounded to these dead-lettered tables, and the checksum
                     # scan dominates their cost.
-                    fresh = run_validation(
-                        dataclasses.replace(
-                            live,
-                            inventory=live.inventory.model_copy(update={"tables": _need}),
-                            mode=ValidationMode.CHECKSUM,
-                            check_orphans=False,
+                    try:
+                        fresh = run_validation(
+                            dataclasses.replace(
+                                live,
+                                inventory=live.inventory.model_copy(update={"tables": _need}),
+                                mode=ValidationMode.CHECKSUM,
+                                check_orphans=False,
+                                deep_only_on_count_mismatch=False,
+                            ),
+                            validator_factory=validator_factory,
+                            should_cancel=lambda: bool(getattr(handle, "cancelled", False)),
+                            on_progress=_progress,
+                            on_page=getattr(handle, "heartbeat", None),
                             deep_only_on_count_mismatch=False,
-                        ),
-                        validator_factory=validator_factory,
-                        should_cancel=lambda: bool(getattr(handle, "cancelled", False)),
-                        on_progress=_progress,
-                        on_page=getattr(handle, "heartbeat", None),
-                        deep_only_on_count_mismatch=False,
-                    )
-                    # The report keeps the run's mode; these items carry their own
-                    # checksum evidence (report-level labels can only understate them).
-                    result = merge_revalidated(result, fresh.items)
-                    _overrides = {item.table: _pass_start for item in fresh.items}
-                    _checksum_pass = [item.table for item in fresh.items]
+                        )
+                    except EndpointUnreachable as exc:
+                        # The comparison above stands, except that a row count proves
+                        # nothing for these tables: they are not compared.
+                        result = merge_revalidated(result, [
+                            _items[t.name].model_copy(
+                                update={"matched": False, "error": exc.table_error}
+                            )
+                            for t in _need
+                        ])
+                    else:
+                        # The report keeps the run's mode; these items carry their own
+                        # checksum evidence (report-level labels can only understate them).
+                        result = merge_revalidated(result, fresh.items)
+                        _overrides = {item.table: _pass_start for item in fresh.items}
+                        _checksum_pass = [item.table for item in fresh.items]
             except ValidationCancelled:
                 return
             finally:

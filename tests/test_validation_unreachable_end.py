@@ -1,0 +1,309 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""A connection that Validation cannot open costs the table that needed it, not the run.
+
+A table's connections are opened with the retries of a reconnect. When they are used up, that
+table is "not compared" -- never a match -- and every other table keeps its result. A run that
+cannot reach an end at all still ends with one error. Doubles only.
+"""
+
+from __future__ import annotations
+
+import threading
+
+import psycopg
+import pymysql
+import pytest
+from sqlalchemy.exc import OperationalError
+
+import dsql_migrator.core.validator as validator_module
+from dsql_migrator.core.models import ForeignKeyDef, SourceType
+from dsql_migrator.core.validator import EndpointUnreachable, Validator, render_text_report
+from dsql_migrator.ui.validation import cutover_release_state, summarize_validation
+from tests.test_validator import (
+    _SOURCE_CONFIG,
+    _TARGET_CONFIG,
+    _FakeSourceConnection,
+    _FakeSourceEngine,
+    _FakeTargetConnection,
+    _table,
+)
+
+ATTEMPTS = validator_module._TARGET_RECONNECT_MAX_ATTEMPTS
+_NAMES = [f"t{n}" for n in range(6)]
+_COUNTS = {name: 3 for name in _NAMES}
+
+
+def _timeout():
+    return psycopg.errors.ConnectionTimeout("connection timeout expired")
+
+
+def _refused():
+    return OperationalError(
+        "connect", {}, pymysql.err.OperationalError(2003, "Can't connect to MySQL server")
+    )
+
+
+class _Plan:
+    """Counts the attempts to connect to one end and fails those ``fails`` names: by number,
+    or, for ``"table"``, ``ATTEMPTS`` in a row of the first worker thread that asks."""
+
+    def __init__(self, fails=(), error=_timeout) -> None:
+        self.fails, self.error, self.calls = fails, error, 0
+        self._lock, self._worker, self._left = threading.Lock(), None, ATTEMPTS
+
+    def __call__(self) -> None:
+        with self._lock:
+            self.calls += 1
+            if self.fails == "table":
+                me = threading.get_ident()
+                if self.calls == 1:
+                    return  # the connection that opens the run
+                self._worker = self._worker or me
+                fail = me == self._worker and self._left > 0
+                self._left -= fail
+            else:
+                fail = self.calls in self.fails
+        if fail:
+            raise self.error()
+
+
+class _Engine(_FakeSourceEngine):
+    def __init__(self, plan, connection=None) -> None:
+        super().__init__(connection or _FakeSourceConnection(counts=dict(_COUNTS)))
+        self._plan = plan
+
+    def connect(self):
+        self._plan()
+        return super().connect()
+
+
+def _run(monkeypatch, *, source=None, target=None, workers=3, names=_NAMES, tables=None, **options):
+    slept: list = []
+    monkeypatch.setattr(validator_module.time, "sleep", slept.append)
+    source, target = source or _Plan(), target or _Plan()
+
+    def connect_target(_config):
+        target()
+        return _FakeTargetConnection(counts=dict(_COUNTS))
+
+    report = Validator(
+        source_engine_factory=lambda _config: _Engine(source),
+        target_connection_factory=connect_target,
+    ).validate(
+        _SOURCE_CONFIG, _TARGET_CONFIG, tables or [_table(name) for name in names],
+        max_workers=workers, **options,
+    )
+    return report, slept
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+@pytest.mark.parametrize("end", ["source", "target"])
+def test_a_connection_that_fails_once_is_opened_again(monkeypatch, end, workers) -> None:
+    plan = _Plan(fails={1, 2, 5}, error=_refused if end == "source" else _timeout)
+    report, slept = _run(monkeypatch, workers=workers, **{end: plan})
+    assert report.is_match and [item.table for item in report.items] == _NAMES
+    assert slept[:2] == [0.5, 1.0]  # the backoff of a reconnect
+
+
+@pytest.mark.parametrize("end, error, name", [
+    ("target", _timeout, "Aurora DSQL"), ("source", _refused, "the source MySQL"),
+])
+def test_a_table_without_a_connection_is_not_compared_and_the_others_are(
+    monkeypatch, end, error, name
+) -> None:
+    report, _slept = _run(monkeypatch, **{end: _Plan("table", error)})
+    (lost,) = [item for item in report.items if item.error is not None]
+    assert [item.table for item in report.items] == _NAMES
+    assert all(item.matched for item in report.items if item is not lost)
+    # The cause and what to do.
+    assert f"No connection to {name} could be opened for this table" in lost.error
+    assert str(error()).splitlines()[0] in lost.error and "Choose Re-check" in lost.error
+    # Never a match: not in the report, not on the screen, not for Cut over.
+    assert not lost.matched and not report.is_match
+    assert f"- {lost.table}: ERROR" in render_text_report(report)
+    summary = summarize_validation(report)
+    assert summary.errored_table_names == (lost.table,) and summary.matched_tables == 5
+    assert not summary.ready_for_cutover and cutover_release_state(summary) == "blocked"
+    assert cutover_release_state(summary, gap_accepted=True) == "blocked"
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+@pytest.mark.parametrize("end, error, name", [
+    ("target", _timeout, "Aurora DSQL"), ("source", _refused, "the source MySQL"),
+])
+def test_a_run_that_reaches_nothing_ends_with_one_error(
+    monkeypatch, end, error, name, workers
+) -> None:
+    plan = _Plan(fails=range(1, 10_000), error=error)
+    with pytest.raises(EndpointUnreachable) as caught:
+        _run(monkeypatch, workers=workers, **{end: plan})
+    assert plan.calls == ATTEMPTS  # one connection's retries, however many tables there are
+    message = str(caught.value)
+    assert message.startswith(f"No table was compared, because {name} could not be reached.")
+    assert "Connect screen" in message and str(error()).splitlines()[0] in message
+
+
+def test_an_error_that_no_retry_can_clear_is_not_tried_again(monkeypatch) -> None:
+    plan = _Plan(fails={1}, error=lambda: RuntimeError("Unable to locate credentials"))
+    with pytest.raises(EndpointUnreachable, match="Unable to locate credentials"):
+        _run(monkeypatch, target=plan)
+    assert plan.calls == 1
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_a_target_lost_for_good_does_not_cost_a_wait_per_table(monkeypatch, workers) -> None:
+    monkeypatch.setattr(validator_module, "_OUTAGE_SECONDS", 0.0)
+    tables = [_table(f"t{n}") for n in range(60)]
+    plan = _Plan(fails=range(2, 10_000))
+
+    class _Dropped(_FakeTargetConnection):
+        def cursor(self):
+            raise _timeout()
+
+    monkeypatch.setattr(validator_module.time, "sleep", lambda _s: None)
+
+    def connect_target(_config):
+        plan()
+        return _Dropped()
+
+    report = Validator(
+        source_engine_factory=lambda _config: _Engine(_Plan()),
+        target_connection_factory=connect_target,
+    ).validate(_SOURCE_CONFIG, _TARGET_CONFIG, tables, max_workers=workers)
+    assert len(report.items) == 60 and not any(item.matched for item in report.items)
+    assert all("connection timeout expired" in item.error for item in report.items)
+    assert all("Choose Re-check" in item.error for item in report.items)
+    # Three tables' attempts, and those that the other workers had begun.
+    assert plan.calls <= 1 + validator_module._OUTAGE_ATTEMPTS + workers * ATTEMPTS
+
+
+def test_an_end_that_answers_again_is_used_again(monkeypatch) -> None:
+    plan = _Plan(fails=range(2, 2 + 2 * ATTEMPTS))  # two tables' attempts
+    monkeypatch.setattr(validator_module, "_OUTAGE_SECONDS", 0.0)
+    end = validator_module._Endpoint("Aurora DSQL")
+    monkeypatch.setattr(validator_module.time, "sleep", lambda _s: None)
+
+    def compare(_table):
+        try:
+            validator_module._open_retrying(
+                lambda: end.attempt(plan), validator_module._target_unanswered
+            )
+            return "compared"
+        except psycopg.errors.ConnectionTimeout:
+            return "not compared"
+
+    assert [compare(n) for n in range(5)] == [
+        "compared", "not compared", "not compared", "compared", "compared",
+    ]
+
+
+def test_a_foreign_key_of_a_table_without_a_connection_is_not_called_checked(monkeypatch) -> None:
+    foreign_key = ForeignKeyDef(
+        name="fk", columns=["a"], referenced_table="t9", referenced_columns=["id"]
+    )
+    tables = [
+        _table(name).model_copy(update={"foreign_keys": [foreign_key]}) for name in _NAMES
+    ]
+    report, _slept = _run(
+        monkeypatch, target=_Plan("table"), tables=tables, check_orphans=True
+    )
+    (lost,) = [item for item in report.items if item.error is not None]
+    assert lost.orphan_check_error == "no connection could be opened"
+    assert summarize_validation(report).orphan_check_failed_tables == (lost.table,)
+
+
+def test_one_worker_opens_a_new_source_snapshot_after_a_lost_connection(monkeypatch) -> None:
+    monkeypatch.setattr(validator_module.time, "sleep", lambda _s: None)
+    opened: list = []
+
+    class _Dying(_FakeSourceConnection):
+        invalidated = False
+
+        def execute(self, statement, parameters=None):
+            assert not self.invalidated, "a lost connection was used again"
+            if "`t1`" in str(statement) and len(opened) == 1:
+                self.invalidated = True
+                raise OperationalError(
+                    "SELECT", {}, pymysql.err.OperationalError(2013, "Lost connection")
+                )
+            return super().execute(statement, parameters)
+
+    def engine(_config):
+        opened.append(_Dying(counts=dict(_COUNTS)))
+        return _Engine(_Plan(), opened[-1])
+
+    report = Validator(
+        source_engine_factory=engine,
+        target_connection_factory=lambda _config: _FakeTargetConnection(counts=dict(_COUNTS)),
+    ).validate(_SOURCE_CONFIG, _TARGET_CONFIG, [_table(name) for name in _NAMES], max_workers=1)
+    assert [item.table for item in report.items if not item.matched] == ["t1"]
+    assert "The connection to the source MySQL was lost" in report.items[1].error
+    assert "Choose Re-check" in report.items[1].error
+    assert len(opened) == 2 and opened[1].executed[0].startswith("START TRANSACTION")
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_a_snapshot_that_cannot_be_closed_keeps_the_results(monkeypatch, workers) -> None:
+    class _LostAtTheEnd(_FakeSourceConnection):
+        def execute(self, statement, parameters=None):
+            if str(statement) == "COMMIT":
+                raise OperationalError(
+                    "COMMIT", {}, pymysql.err.OperationalError(2013, "Lost connection")
+                )
+            return super().execute(statement, parameters)
+
+    report = Validator(
+        source_engine_factory=lambda _config: _Engine(
+            _Plan(), _LostAtTheEnd(counts=dict(_COUNTS))
+        ),
+        target_connection_factory=lambda _config: _FakeTargetConnection(counts=dict(_COUNTS)),
+    ).validate(
+        _SOURCE_CONFIG, _TARGET_CONFIG, [_table(name) for name in _NAMES], max_workers=workers
+    )
+    assert report.is_match and len(report.items) == 6
+
+
+def test_the_error_names_the_engine_of_the_source() -> None:
+    from dsql_migrator.core.source_dialect import dialect_for
+
+    source, target = Validator._ends(dialect_for(SourceType.POSTGRES))
+    assert (source.name, target.name) == ("the source PostgreSQL", "Aurora DSQL")
+    lost_end, dialect = validator_module._lost_end, dialect_for(SourceType.POSTGRES)
+    dropped = psycopg.OperationalError("server closed the connection unexpectedly")
+    assert lost_end(OperationalError("SELECT", {}, dropped), dialect) == "the source PostgreSQL"
+    assert lost_end(dropped, dialect) == "Aurora DSQL"
+    assert lost_end(psycopg.errors.UndefinedTable("no such table"), dialect) is None
+    denied = pymysql.err.OperationalError(1142, "SELECT command denied")
+    assert lost_end(OperationalError("SELECT", {}, denied), dialect_for(SourceType.MYSQL)) is None
+
+
+def test_the_checksum_pass_of_dead_lettered_tables_cannot_cost_the_run(monkeypatch) -> None:
+    from dsql_migrator.core.models import ValidationMode
+    from tests.test_ui_validation import _g1_screen, _ModeAwareValidator
+
+    def second_run_reaches_nothing(calls: int) -> None:
+        if calls == 2:
+            raise EndpointUnreachable("Aurora DSQL", "ConnectionTimeout: timed out")
+
+    screen = _g1_screen(monkeypatch, _ModeAwareValidator(second_run_reaches_nothing))
+    screen.vstate.mode = ValidationMode.ROW_COUNT
+    screen.run()
+    items = {item.table: item for item in screen.vstate.result.items}
+    assert items["customers"].matched and items["customers"].error is None
+    # A change CDC did not write is not in a row count, so this match does not stand.
+    assert not items["orders"].matched and not screen.vstate.result.is_match
+    assert "No connection to Aurora DSQL could be opened" in items["orders"].error
+    (entry,) = [e for e in screen.logged if e["action"] == "validation completed"]
+    assert "CHECKSUM pass" not in entry["detail"] and "1 errored" in entry["detail"]
+
+
+def test_a_source_with_no_connection_left_is_asked_again(monkeypatch) -> None:
+    def full():
+        return OperationalError(
+            "connect", {}, pymysql.err.OperationalError(1040, "Too many connections")
+        )
+
+    report, _slept = _run(monkeypatch, source=_Plan(fails={2, 3}, error=full))
+    assert report.is_match

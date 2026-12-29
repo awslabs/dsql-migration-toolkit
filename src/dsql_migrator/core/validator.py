@@ -84,7 +84,7 @@ import logging
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
 from decimal import Decimal
@@ -93,6 +93,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Protoco
 from psycopg import sql
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
 
 from dsql_migrator.core.exporter import ExportError
 from dsql_migrator.core.exporter_mysql import _float_function
@@ -916,6 +917,111 @@ _TARGET_RECONNECT_BASE_DELAY_SECONDS = 0.5
 _is_dropped_connection = is_dropped_connection
 
 
+# Once no connection to an end of a run could be opened for this long, over at least this many
+# attempts (three tables' worth), the tables that are left do not each wait for their own.
+_OUTAGE_SECONDS = 120.0
+_OUTAGE_ATTEMPTS = 3 * _TARGET_RECONNECT_MAX_ATTEMPTS
+
+
+class EndpointUnreachable(RuntimeError):
+    """No connection to one end of a run, Aurora DSQL or the source, could be opened.
+
+    :meth:`Validator.validate` raises it for the first connection of a run, before a table is
+    compared. Later in a run only the table that needed the connection is not compared, with
+    ``table_error`` as its error."""
+
+    def __init__(self, end: str, cause: str) -> None:
+        super().__init__(
+            f"No table was compared, because {end} could not be reached. Test the connection "
+            f"on the Connect screen, then run Validation again. Cause: {cause}"
+        )
+        self.table_error = (
+            f"No connection to {end} could be opened for this table ({cause}). "
+            f"{_RECHECK_CONNECTION_HINT}"
+        )
+
+
+_RECHECK_CONNECTION_HINT = (
+    "Choose Re-check. If it fails again, test the connection on the Connect screen."
+)
+
+
+def _open_retrying(
+    connect: Callable[[], Any],
+    is_lost: Callable[[BaseException], bool],
+    *,
+    max_attempts: int = _TARGET_RECONNECT_MAX_ATTEMPTS,
+    base_delay: float = _TARGET_RECONNECT_BASE_DELAY_SECONDS,
+    sleep: Optional[Callable[[float], None]] = None,
+) -> Any:
+    """``connect()``, tried again after an error that ``is_lost`` calls a lost connection,
+    with the attempts and the backoff of a reconnect."""
+    attempt = 0
+    while True:
+        try:
+            return connect()
+        except Exception as exc:  # noqa: BLE001 - classified by is_lost
+            attempt += 1
+            if attempt >= max_attempts or not is_lost(exc):
+                raise
+            delay = base_delay * attempt
+            if delay:
+                (sleep or time.sleep)(delay)
+
+
+def _target_unanswered(exc: BaseException) -> bool:
+    """A target error that a new attempt can clear: a lost connection or Aurora DSQL's XX000.
+    Not an :class:`EndpointUnreachable`, although its text names the lost connection."""
+    return not isinstance(exc, EndpointUnreachable) and (
+        _is_dropped_connection(exc) or is_server_unavailable(exc)
+    )
+
+
+class _Endpoint:
+    """One end of a run, shared by its tables: the attempts to connect to it, and whether it
+    still answers any (see :data:`_OUTAGE_SECONDS`)."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self._lock = threading.Lock()
+        self._failures = 0  # since the last connection that opened
+        self._first_failure = self._last_failure = 0.0
+        self._cause = ""
+
+    def attempt(self, connect: Callable[[], Any]) -> Any:
+        """``connect()`` once; :class:`EndpointUnreachable` without a try during an outage."""
+        with self._lock:
+            if (
+                self._failures >= _OUTAGE_ATTEMPTS
+                and self._last_failure - self._first_failure >= _OUTAGE_SECONDS
+            ):
+                raise EndpointUnreachable(self.name, self._cause)
+        began = time.monotonic()
+        try:
+            opened = connect()
+        except Exception as exc:  # noqa: BLE001 - counted, then the caller's to handle
+            with self._lock:
+                if not self._failures:
+                    self._first_failure = began
+                self._failures += 1
+                self._last_failure = time.monotonic()
+                self._cause = _safe_error_message(exc)
+            raise
+        with self._lock:
+            self._failures = 0
+        return opened
+
+    @contextmanager
+    def opening(self) -> Iterator[None]:
+        """Any error of the block is this end's :class:`EndpointUnreachable`."""
+        try:
+            yield
+        except EndpointUnreachable:
+            raise
+        except Exception as exc:  # noqa: BLE001 - whatever stopped the connection
+            raise EndpointUnreachable(self.name, _safe_error_message(exc)) from exc
+
+
 _EXECUTE_SENTINEL = object()
 
 
@@ -969,8 +1075,8 @@ class _ReconnectingTargetConnection:
     triggers a reconnect; Aurora DSQL's XX000
     (server unavailable) re-runs the statement on the same connection, which Aurora DSQL
     keeps; any real query / constraint error propagates unchanged. The underlying
-    connection is opened EAGERLY so the open cost / an immediate connect failure surfaces
-    at the same point as before this wrapper existed.
+    connection is opened EAGERLY, with the same retries, so a target that cannot be reached
+    surfaces here and not in the first read.
     """
 
     def __init__(
@@ -986,7 +1092,13 @@ class _ReconnectingTargetConnection:
         self._base_delay = max(0.0, float(base_delay))
         # None -> time.sleep, looked up dynamically at call time so tests can patch it.
         self._sleep = sleep
-        self._connection: Any = factory()  # eager: preserve the pre-wrapper connect timing
+        self._connection: Any = _open_retrying(
+            factory,
+            _target_unanswered,
+            max_attempts=self._max_attempts,
+            base_delay=self._base_delay,
+            sleep=sleep,
+        )
 
     def _live(self) -> Any:
         if self._connection is None:
@@ -1052,11 +1164,8 @@ class _ReconnectingCursor:
             except Exception as exc:  # noqa: BLE001 - reconnect on a transient drop
                 _safe_close(cursor)
                 attempt += 1
-                transient = _is_dropped_connection(exc)
-                if (
-                    transient or is_server_unavailable(exc)
-                ) and attempt < self._owner._max_attempts:
-                    if transient:
+                if _target_unanswered(exc) and attempt < self._owner._max_attempts:
+                    if _is_dropped_connection(exc):
                         # Discard the dead connection so the next _live() re-mints a
                         # fresh one (new IAM token). An XX000 keeps it: Aurora DSQL keeps
                         # the session open. Either way, replay the SAME statement.
@@ -2380,6 +2489,7 @@ class Validator:
                 pass
 
         source_dialect = dialect_for(source.source_type)
+        source_end, target_end = self._ends(source_dialect)
         items: list[TableValidationResult] = []
         orphan_findings: list[OrphanFinding] = []
         orphan_unchecked: list[UncheckedForeignKey] = []
@@ -2387,7 +2497,8 @@ class Validator:
         # orphan check (G138).
         live_keys: dict[str, tuple[str, ...]] = {}
         current_gtid: Optional[str] = None
-        with self._source_snapshot(source, source_dialect) as source_connection:
+        with ExitStack() as opened:
+            source_connection = self._open_source(opened, source, source_dialect, source_end)
             # Drift coordinates are MySQL binlog/GTID concepts. On a PostgreSQL
             # source these probes are SQL syntax errors that would ABORT the
             # shared snapshot transaction (PostgreSQL fails the whole txn on any
@@ -2405,9 +2516,7 @@ class Validator:
                 current_binlog_file, current_binlog_position = (
                     _source_binlog_position(source_connection)
                 )
-            target_connection = _ReconnectingTargetConnection(
-                lambda: self._target_connection_factory(target)
-            )
+            target_connection = self._open_target(target, target_end)
             # PostgreSQL aborts the whole snapshot transaction on any failed
             # statement, so one table whose read is refused (its row-level
             # security, say) failed every table after it with 25P02. Each table
@@ -2427,6 +2536,16 @@ class Validator:
                             "tables."
                         )
                     _report_progress(table.name, index, total)
+                    if getattr(source_connection, "invalidated", False):
+                        # An earlier table lost it, and its snapshot with it. A table is
+                        # compared within one snapshot, so the next one can have a new one.
+                        try:
+                            source_connection = self._open_source(
+                                opened, source, source_dialect, source_end
+                            )
+                        except EndpointUnreachable as exc:
+                            items.append(self._not_reached(table, exc, check_orphans))
+                            continue
                     # Best effort, like the rollback: a lost connection makes
                     # the table's own reads fail with their own error, as before,
                     # instead of the SAVEPOINT aborting the whole run.
@@ -2497,15 +2616,23 @@ class Validator:
     ) -> ValidationReport:
         """Compare ``tables`` concurrently, one bounded worker per in-flight table.
 
-        Each table is an independent unit (its own source snapshot + target
-        connection), so they run across a :class:`ThreadPoolExecutor` capped at
-        ``max_workers``. Results are reassembled in the ORIGINAL table order (the
-        report must read deterministically regardless of completion order). Drift
-        is a whole-source signal, so the current GTID is read once on its own
-        short-lived snapshot here. A cooperative cancel skips not-yet-started
-        tables; a per-table failure stays isolated to that table's result.
+        Both ends are connected to once before the first table: a run that cannot reach one
+        of them ends with that one error, not with a wait and an error per table. Each table
+        is an independent unit (its own source snapshot + target connection), so they run
+        across a :class:`ThreadPoolExecutor` capped at ``max_workers``. Results are
+        reassembled in the ORIGINAL table order (the report must read deterministically
+        regardless of completion order). Drift is a whole-source signal, so the current GTID
+        is read once on its own short-lived snapshot here. A cooperative cancel skips
+        not-yet-started tables; a per-table failure, a connection that cannot be opened
+        included, stays isolated to that table's result.
         """
         from concurrent.futures import ThreadPoolExecutor
+
+        source_dialect = dialect_for(source.source_type)
+        ends = self._ends(source_dialect)
+        with ExitStack() as opened:
+            self._open_source(opened, source, source_dialect, ends[0])
+            opened.callback(_safe_close, self._open_target(target, ends[1]))
 
         total = len(tables)
         # Slot results by original index so completion order never reorders the report.
@@ -2523,7 +2650,7 @@ class Validator:
                 return
             item, orphans, unchecked = self._validate_one_table_isolated(
                 source, target, table, mode, watermark, reconcile, check_orphans,
-                cancel, deep_only_on_count_mismatch=deep_only_on_count_mismatch,
+                cancel, ends, deep_only_on_count_mismatch=deep_only_on_count_mismatch,
             )
             results[index] = item
             orphans_by_index[index] = orphans
@@ -2586,6 +2713,7 @@ class Validator:
         reconcile: bool,
         check_orphans: bool,
         cancel: CancelCheck,
+        ends: "tuple[_Endpoint, _Endpoint]",
         deep_only_on_count_mismatch: bool = False,
     ) -> "tuple[TableValidationResult, list[OrphanFinding], list[UncheckedForeignKey]]":
         """Compare ONE table on its own source snapshot + target connection.
@@ -2594,31 +2722,81 @@ class Validator:
         source engine/connection in a consistent-snapshot transaction (so each
         worker is internally consistent and read-only -- Property 1), open a fresh
         target connection, compare the one table, and -- when requested -- its
-        orphans, then close everything cleanly via ``finally``. A per-table failure
-        is already isolated inside :meth:`_validate_table` and :meth:`_check_orphans`.
+        orphans, then close everything cleanly. A connection that cannot be opened makes
+        this table alone not compared; a later failure is isolated inside
+        :meth:`_validate_table` and :meth:`_check_orphans`.
         """
         source_dialect = dialect_for(source.source_type)
+        source_end, target_end = ends
         orphans: list[OrphanFinding] = []
         unchecked: list[UncheckedForeignKey] = []
         live_keys: dict[str, tuple[str, ...]] = {}
-        with self._source_snapshot(source, source_dialect) as source_connection:
-            target_connection = _ReconnectingTargetConnection(
-                lambda: self._target_connection_factory(target)
-            )
+        with ExitStack() as opened:
             try:
-                item = self._validate_table(
-                    source_connection, target_connection, table,
-                    mode, watermark, reconcile, cancel, source_dialect,
-                    deep_only_on_count_mismatch=deep_only_on_count_mismatch,
-                    live_keys=live_keys,
+                source_connection = self._open_source(
+                    opened, source, source_dialect, source_end
                 )
-                if check_orphans:
-                    orphans, unchecked, item = self._check_orphans(
-                        target_connection, table, item, cancel, live_keys
-                    )
-            finally:
-                _safe_close(target_connection)
+                target_connection = self._open_target(target, target_end)
+            except EndpointUnreachable as exc:
+                return self._not_reached(table, exc, check_orphans), orphans, unchecked
+            opened.callback(_safe_close, target_connection)
+            item = self._validate_table(
+                source_connection, target_connection, table,
+                mode, watermark, reconcile, cancel, source_dialect,
+                deep_only_on_count_mismatch=deep_only_on_count_mismatch,
+                live_keys=live_keys,
+            )
+            if check_orphans:
+                orphans, unchecked, item = self._check_orphans(
+                    target_connection, table, item, cancel, live_keys
+                )
         return item, orphans, unchecked
+
+    @staticmethod
+    def _ends(source_dialect: SourceDialect) -> "tuple[_Endpoint, _Endpoint]":
+        """The source and the target of one run."""
+        return (
+            _Endpoint(f"the source {source_dialect.engine_display_name}"),
+            _Endpoint("Aurora DSQL"),
+        )
+
+    def _open_target(
+        self, target: TargetConnectionConfig, end: _Endpoint
+    ) -> _ReconnectingTargetConnection:
+        """A target connection, or :class:`EndpointUnreachable`."""
+        with end.opening():
+            return _ReconnectingTargetConnection(
+                lambda: end.attempt(lambda: self._target_connection_factory(target))
+            )
+
+    def _open_source(
+        self,
+        opened: ExitStack,
+        source: SourceConnectionConfig,
+        source_dialect: SourceDialect,
+        end: _Endpoint,
+    ) -> Any:
+        """The connection of a :meth:`_source_snapshot` that ``opened`` closes, opened with
+        the retries of a target connection, or :class:`EndpointUnreachable`."""
+        with end.opening():
+            return _open_retrying(
+                lambda: end.attempt(
+                    lambda: opened.enter_context(self._source_snapshot(source, source_dialect))
+                ),
+                lambda exc: not isinstance(exc, EndpointUnreachable)
+                and source_dialect.is_transient_error(exc),
+            )
+
+    def _not_reached(
+        self, table: TableDef, exc: EndpointUnreachable, check_orphans: bool
+    ) -> TableValidationResult:
+        """The result of a table that got no connection: not compared, never a match."""
+        item = TableValidationResult.not_compared(
+            table.name, exc.table_error, **self._proof_not_determined(table, "table_error")
+        )
+        if check_orphans and any(fk.created_on_target for fk in table.foreign_keys):
+            item = _with_orphan_failure(item, "no connection could be opened")
+        return item
 
     @contextmanager
     def _source_snapshot(
@@ -2642,12 +2820,19 @@ class Validator:
                 try:
                     yield source_connection
                 finally:
-                    # A lost source connection ended its snapshot with it: a COMMIT
-                    # there raises PendingRollbackError, which would discard every
-                    # table's result (or replace the error / the Stop that is
-                    # propagating) -- the per-table errors already say what happened.
+                    # The transaction only read, so a COMMIT that fails loses nothing,
+                    # while its error would discard every table's result (or replace the
+                    # error / the Stop that is propagating). A lost connection has ended its
+                    # snapshot already; one that was idle while the target was read can turn
+                    # out to be lost only here.
                     if not getattr(source_connection, "invalidated", False):
-                        source_connection.execute(text(COMMIT))
+                        try:
+                            source_connection.execute(text(COMMIT))
+                        except Exception as exc:  # noqa: BLE001 - see above
+                            _LOGGER.info(
+                                "The source snapshot could not be closed: %s",
+                                _safe_error_message(exc),
+                            )
         finally:
             source_engine.dispose()
 
@@ -2726,6 +2911,13 @@ class Validator:
             raise  # cooperative stop: abort the run, not a per-table error
         except Exception as exc:  # noqa: BLE001 - isolate per-table failure
             error = _safe_error_message(exc)
+            if isinstance(exc, EndpointUnreachable):
+                error = exc.table_error
+            elif (lost := _lost_end(exc, source_dialect)) is not None:
+                error = (
+                    f"{error} — The connection to {lost} was lost while this table was "
+                    f"compared. {_RECHECK_CONNECTION_HINT}"
+                )
             # The source refused a read its row-level security would have filtered (the
             # session runs with row_security = off): the driver text does not say what to do.
             # Looked up defensively -- this handler isolates one table, so it must not raise.
@@ -2744,14 +2936,8 @@ class Validator:
                 hint = _unreadable_text_hint(exc, table)
                 if hint is not None:
                     error = f"{error} — {hint}"
-            return TableValidationResult(
-                table=table.name,
-                source_row_count=0,
-                target_row_count=0,
-                row_count_match=False,
-                matched=False,
-                error=error,
-                **self._proof_not_determined(table, "table_error"),
+            return TableValidationResult.not_compared(
+                table.name, error, **self._proof_not_determined(table, "table_error")
             )
 
     def _proof_for(self, table: TableDef) -> Optional[_NullProofAccumulator]:
@@ -2886,13 +3072,9 @@ class Validator:
             ),
         )
         if stale_inventory_error is not None:
-            return TableValidationResult(
-                table=table.name,
-                source_row_count=0,
-                target_row_count=0,
-                row_count_match=False,
-                matched=False,
-                error=stale_inventory_error,
+            return TableValidationResult.not_compared(
+                table.name,
+                stale_inventory_error,
                 **self._proof_not_determined(table, "table_error"),
             )
         # G25: a PostgreSQL inheritance parent is compared by its OWN rows -- the rows the
@@ -3483,7 +3665,16 @@ def _build_drift(
     )
 
 
-def _safe_error_message(exc: Exception) -> str:
+def _lost_end(exc: BaseException, source_dialect: SourceDialect) -> Optional[str]:
+    """The end of the run whose connection ``exc`` lost, or ``None`` for any other error. The
+    source is read through SQLAlchemy, which wraps the driver's error; the target is not."""
+    if isinstance(exc, SQLAlchemyError):
+        lost = source_dialect.is_transient_error(exc)
+        return f"the source {source_dialect.engine_display_name}" if lost else None
+    return "Aurora DSQL" if _is_dropped_connection(exc) else None
+
+
+def _safe_error_message(exc: BaseException) -> str:
     """Render a per-table comparison failure as a short, log-safe message.
 
     Keeps only the exception type and its message text (the first line), so a

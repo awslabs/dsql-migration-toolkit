@@ -19,7 +19,7 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from enum import Enum
-from typing import Iterable, Literal, Optional
+from typing import Any, Iterable, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -2432,6 +2432,19 @@ class TableValidationResult(BaseModel):
     # Excluded columns not on the Aurora DSQL table at all (nothing was written there);
     # never named in any SQL.
     proof_absent_columns: list[str] = Field(default_factory=list)
+
+    @classmethod
+    def not_compared(cls, table: str, error: str, **fields: Any) -> "TableValidationResult":
+        """The result of a table that could not be compared, for the reason ``error``."""
+        return cls(
+            table=table,
+            source_row_count=0,
+            target_row_count=0,
+            row_count_match=False,
+            matched=False,
+            error=error,
+            **fields,
+        )
 
     @property
     def deficit(self) -> int:
