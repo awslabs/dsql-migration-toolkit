@@ -770,9 +770,7 @@ def keyset_stream(
     :class:`UnsupportedPrimaryKeyError` for a missing primary key, and
     :class:`ExportError` -- rather than re-reading or skipping rows -- for a page that
     returns the row its cursor is (a full one would be read again forever), and for a
-    walked key whose page returns another value's rows. Only a key whose cursor the source
-    cannot name exactly (:meth:`~dsql_migrator.core.source_dialect.SourceDialect.keyset_rereads_cursor`)
-    skips the rows that read back as its cursor instead, and stops on a full page of them.
+    walked key whose page returns another value's rows.
 
     ``should_cancel`` (optional) is polled before each page is fetched; when it
     returns ``True`` the stream raises :class:`ExportCancelled` instead of issuing
@@ -839,7 +837,7 @@ def keyset_pages(
     """Yield ``table``'s keyset pages in ascending primary-key order, one row iterator each.
 
     :func:`keyset_stream` page by page (P2): the same statements and parameters, the same
-    cursor checks, ENUM walk and FLOAT re-read skip, the same errors and DEBUG line, and the
+    cursor checks and ENUM walk, the same errors and DEBUG line, and the
     same end. A page's rows come lazily from its result, as the source sends them (a
     server-side cursor, never the page in memory). What follows a page -- its DEBUG line,
     whether it ended the read, the walk's next value -- is decided when the next page is
@@ -922,9 +920,6 @@ def keyset_pages(
     # within the value), the next value once a page comes back short -- a one-column key
     # holds one row per value -- and the table ends after the last value.
     walk = dialect.keyset_walk(table, members)
-    # A key whose cursor can match the rows that read back as it again (a MySQL key whose
-    # last column is a single-precision FLOAT): those rows are skipped, not a stop (G144).
-    rereads = dialect.keyset_rereads_cursor(table)
     lead_sql = dialect.text_identifier(pk_columns[0])
     lead_name = keyset_param_names(len(pk_columns))[0]
     first_where = " AND ".join(range_clauses)
@@ -951,15 +946,14 @@ def keyset_pages(
     ) -> Iterator[Mapping[str, object]]:
         """One page's rows as the source sends them, checked against the page's ``cursor``
         (and, walking, its ``member``), each yielded converted when there is a ``converter``.
-        Once the last one has been read, ``read`` gets the page's tally: (rows read, rows
-        skipped, its first key, its last key -- ``cursor`` when it yielded none)."""
+        Once the last one has been read, ``read`` gets the page's tally: (rows read, its
+        first key, its last key -- ``cursor`` when it yielded none)."""
         rows, key_of, emit = _page_reader(result, pk_columns, _key_of, converter)
         # The cursor as the source tells keys apart, once per page. Told apart, a key equal
         # to it is equal to it as it is too, so a key that is not equal (every row but a
         # re-read one) skips the told-apart comparison.
         told_cursor = None if cursor is None else tuple(map(_told_apart, cursor))
         page_count = 0
-        skipped = 0
         first_key: Optional[tuple] = None
         last = cursor
         for row in rows:
@@ -970,13 +964,6 @@ def keyset_pages(
                 and key == cursor
                 and tuple(map(_told_apart, key)) == told_cursor
             ):
-                if rereads and first_key is None:
-                    # The cursor names its value only as the source rounds it, so the page
-                    # starts at the rows that read back as it: ones already read, or ones the
-                    # target holds as the same key. Neither is loaded again. Only where the
-                    # page starts: such a row after another one is no rounding.
-                    skipped += 1
-                    continue
                 # A cursor's own row never sorts after it: the source compares the key
                 # differently from the cursor (ENUM members equal under the column's
                 # collation), so this page re-reads rows -- a full one that ends here
@@ -1015,7 +1002,7 @@ def keyset_pages(
                 rows = result = None  # noqa: F841
                 raise
             yield converted
-        read.append((page_count, skipped, first_key, last))
+        read.append((page_count, first_key, last))
 
     last_key: Optional[tuple] = None
     # Walk only: the position in ``walk`` of the value being read (from the first page's
@@ -1058,7 +1045,7 @@ def keyset_pages(
         # _PAGE_NOT_DRAINED), and what follows it is decided only now.
         if not read:
             raise RuntimeError(_PAGE_NOT_DRAINED)
-        page_count, skipped, first_key, last_key = read[0]
+        page_count, first_key, last_key = read[0]
 
         # One DEBUG line PER PAGE (never per row): PK range + count, so the read
         # order is observable at large scale without O(#rows) log volume. Guarded so
@@ -1080,16 +1067,6 @@ def keyset_pages(
             )
 
         exhausted = page_count < batch_size
-        if skipped == page_count and not exhausted:
-            # A full page of rows that read back as the cursor: the next one would be it again.
-            raise ExportError(
-                f"table '{table.name}': a page of its keyset read held only rows whose key "
-                f"reads back as the page's cursor ({page_count} of them), so the read would "
-                "not move on: the source returns more of the key's values as the same value "
-                "than a page holds (a single-precision FLOAT key column, which MySQL returns "
-                "rounded). Change the column to DOUBLE or DECIMAL on the source, then retry "
-                "this table."
-            )
         if walk is None:
             if exhausted:
                 return

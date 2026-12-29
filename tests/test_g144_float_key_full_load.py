@@ -1,22 +1,18 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""G144: the Full Load reader loads a single-precision float key again.
+"""The Full Load reader loads a single-precision float key, every row once.
 
-G130's page guard stops a read whose page returns the row it was read after. A float key
-the cursor cannot name exactly met it at every boundary below the stored float, so a table
-larger than one page stopped where 0.1.570 loaded it:
+The page guard stops a read whose page returns the row it was read after. A float key
+the cursor does not name exactly meets it at every boundary below the stored float:
 
 - a PostgreSQL ``real`` key: psycopg reads it as the float of its shortest decimal and bound
   that float as a float8, below the stored float4 for about half the values. Its cursor now
   goes back as text, which the server parses as the float4 it is. (Above the stored value, a
-  ``real`` followed by another key column passed the rest of that value's rows by, silently,
-  in 0.1.570 too.)
-- a MySQL key whose last (or only) column is a ``FLOAT``: MySQL returns the value rounded to
-  6 significant digits, and no binding names the stored one. The reader now skips the rows
-  a page starts with that read back as its cursor (ones it has read, or ones the target holds
-  as the same key) and stops only on a full page of them -- not for a key with an ENUM or SET
-  column, whose collation-equal members G130 stops for in the same way.
+  ``real`` followed by another key column passed the rest of that value's rows by, silently.)
+- a MySQL ``FLOAT``: MySQL returns the column rounded to 6 significant digits, and no binding
+  of that names the stored value. The reader selects it as a DOUBLE expression, which MySQL
+  returns exactly.
 
 The doubles below compare as the servers do; no database is reached.
 """
@@ -63,8 +59,8 @@ class _FloatSource:
     """A source whose float key column ``f`` holds float4 values, read and compared the way
     ``engine`` and its driver do:
 
-    - ``mysql``: returned rounded to 6 significant digits; a bound float is a DOUBLE, to
-      which the stored FLOAT widens exactly.
+    - ``mysql``: the column is returned rounded to 6 significant digits, ``f * 1e0`` exactly;
+      a bound float is a DOUBLE, to which the stored FLOAT widens exactly.
     - ``postgresql``: returned as the float psycopg parses from its shortest decimal; a bound
       float is a float8 (as above), a bound text is parsed into a float4.
     """
@@ -74,10 +70,11 @@ class _FloatSource:
         self.rows = sorted(rows, key=lambda r: tuple(r[c] for c in key))
         self.executed: list[tuple[str, dict]] = []
 
-    def _out(self, row: dict) -> dict:
+    def _out(self, row: dict, sql: str) -> dict:
         f = row["f"]
-        read = float(f"{f:.6g}") if self.engine == "mysql" else float(_shortest(f))
-        return {**row, "f": read}
+        if self.engine == "postgresql":
+            return {**row, "f": float(_shortest(f))}
+        return {**row, "f": f if "`f` * 1e0 AS `f`" in sql else float(f"{f:.6g}")}
 
     def _bound(self, column: str, value: object) -> object:
         if column != "f" or not isinstance(value, str):
@@ -110,7 +107,7 @@ class _FloatSource:
                     "_eq": lambda row, c, n: row[c] == self._bound(c, params[n]),
                 }
                 rows = [r for r in rows if eval(expr, env, {"row": r})]  # noqa: S307
-        return _Result([self._out(r) for r in rows[: params["batch_size"]]])
+        return _Result([self._out(r, sql) for r in rows[: params["batch_size"]]])
 
 
 def _tabledef(engine: str, key: tuple[str, ...]) -> TableDef:
@@ -118,16 +115,19 @@ def _tabledef(engine: str, key: tuple[str, ...]) -> TableDef:
     types = {"f": float_type, "n": "int" if engine == "mysql" else "integer", "v": "int"}
     return TableDef(
         name="app.prices",
-        columns=[ColumnDef(name=c, mysql_type=types[c]) for c in ("n", "f", "v") if c in key or c == "v"],
+        columns=[ColumnDef(name=c, mysql_type=types[c]) for c in (*key, "v")],
         primary_key=list(key),
     )
 
 
 def _prices(key: tuple[str, ...], n: int = 300) -> list[dict]:
     """``n`` price-like float4 keys (0.01 + 0.03 k), or for a composite key ten of them under
-    each ``n``: many hold a value whose decimal is below the stored float4."""
+    each ``n`` (ten ``n`` under each of them when they lead): many hold a value whose decimal
+    is below the stored float4."""
     if key == ("f",):
         return [{"f": _f32(0.01 + 0.03 * k), "v": k} for k in range(n)]
+    if key == ("f", "n"):
+        return [{"f": _f32(0.01 + 0.03 * (k // 10)), "n": k % 10, "v": k} for k in range(n)]
     return [{"n": k // 10, "f": _f32(0.01 + 0.03 * (k % 10)), "v": k} for k in range(n)]
 
 
@@ -143,7 +143,7 @@ _CASES = [("mysql", _MY), ("postgresql", _PG)]
 
 
 @pytest.mark.parametrize("engine, dialect", _CASES)
-@pytest.mark.parametrize("key", [("f",), ("n", "f")])
+@pytest.mark.parametrize("key", [("f",), ("n", "f"), ("f", "n")])
 @pytest.mark.parametrize("batch", [3, 7, 100])
 def test_a_float_key_reads_every_row_once(engine, dialect, key, batch) -> None:
     rows = _prices(key)
@@ -152,8 +152,10 @@ def test_a_float_key_reads_every_row_once(engine, dialect, key, batch) -> None:
 
 
 def test_the_doubles_meet_the_boundaries_the_fix_is_for(monkeypatch) -> None:
-    # Before G144 each engine's read stopped at the first boundary below the stored float.
-    monkeypatch.setattr(MySQLSourceDialect, "keyset_rereads_cursor", lambda self, table: False)
+    # With the column as the driver returns it, each engine's read stops at the first boundary
+    # below the stored float.
+    monkeypatch.setattr(MySQLSourceDialect, "select_column_sql",
+                        lambda self, column, target_type=None: f"`{column.name}`")
     for engine, dialect in _CASES:
         if engine == "postgresql":
             monkeypatch.setattr(PostgresSourceDialect, "keyset_after_sql", _native_pg_cursor)
@@ -209,53 +211,42 @@ def test_a_postgresql_real_key_cursor_goes_back_as_text() -> None:
         "last": "2026-01-01"}
 
 
-@pytest.mark.parametrize("types, expected", [
-    (("float",), True),
-    (("int", "float unsigned"), True),
-    (("int", "float(7,3)"), True),
-    (("double",), False),
-    (("float", "int"), False),  # refused by keyset_after_sql instead (G140)
-    (("int",), False),
+@pytest.mark.parametrize("column_type, selected", [
+    ("float", "`f` * 1e0 AS `f`"),
+    ("float unsigned", "`f` * 1e0 AS `f`"),
+    ("FLOAT(7,3)", "`f` * 1e0 AS `f`"),
+    ("double", "`f`"),
+    ("decimal(7,3)", "`f`"),
 ])
-def test_only_a_mysql_key_ending_in_a_float_skips_its_cursors_rows(types, expected) -> None:
-    columns = [ColumnDef(name=f"k{i}", mysql_type=t) for i, t in enumerate(types)]
-    table = TableDef(name="app.t", columns=columns, primary_key=[c.name for c in columns])
-    assert _MY.keyset_rereads_cursor(table) is expected
-    assert _PG.keyset_rereads_cursor(table) is False
+def test_only_a_single_precision_float_is_selected_as_a_double(column_type, selected) -> None:
+    assert _MY.select_column_sql(ColumnDef(name="f", mysql_type=column_type)) == selected
 
 
-def test_a_key_with_an_enum_keeps_the_stop_and_only_a_pages_first_rows_are_skipped() -> None:
-    # G130's case -- members the collation calls equal re-read the cursor's row -- with a
-    # FLOAT after them: no skip could tell the two apart, so the read still stops.
+def test_a_page_that_returns_its_cursors_row_still_stops() -> None:
+    # Members the collation calls equal re-read the cursor's row, with a FLOAT after them too.
     from tests.test_g125_keyset_review import _MySqlModel, _table
 
     table = _table("trail", [("u", "int"), ("k", "enum('a','A','b')"), ("f", "float")],
                    ["u", "k", "f"])
-    assert _MY.keyset_rereads_cursor(table) is False
     rows = [{"u": u, "k": k, "f": 1.0} for u in (1, 2, 3) for k in ("a", "A", "b")]
     with pytest.raises(ExportError, match="returned the row the page was read after"):
         list(keyset_stream(_MySqlModel(table, rows, ci=True), table, batch_size=2))
 
-    # A row that reads back as the cursor AFTER a row past it is no rounding: a stop.
-    class _OutOfOrder:
+    class _RereadsItsCursor:
         pages = iter([[{"f": 0.5, "v": 0}, {"f": 1.0, "v": 1}],
-                      [{"f": 2.0, "v": 3}, {"f": 1.0, "v": 2}]])
+                      [{"f": 1.0, "v": 2}, {"f": 2.0, "v": 3}]])
 
         def execute(self, statement: object, parameters: Optional[dict] = None) -> _Result:
             return _Result(next(self.pages))
 
     with pytest.raises(ExportError, match="returned the row the page was read after"):
-        list(keyset_stream(_OutOfOrder(), _tabledef("mysql", ("f",)), batch_size=2, dialect=_MY))
+        list(keyset_stream(_RereadsItsCursor(), _tabledef("mysql", ("f",)), batch_size=2, dialect=_MY))
 
 
-def test_values_that_read_back_alike_load_once_and_a_full_page_of_them_stops() -> None:
-    # Three FLOATs MySQL returns as 1 (1, 1.0000001, 1.0000002) between 0.5 and 2: the second
-    # page starts at the rows that read back as its cursor, 1 -- one the read has loaded and
-    # one the target holds as the same key -- and loads neither.
-    stored = [0.5, 1.0, _f32(1.0000001), _f32(1.0000002), 2.0]
+def test_neighbouring_floats_that_print_alike_all_load() -> None:
+    # MySQL prints each of these as 1; they are different keys, on Aurora DSQL too.
+    crowded = [_f32(1.0 + k * 2**-23) for k in range(8)]
+    stored = [0.5, *crowded, 2.0]
     source = _FloatSource("mysql", ("f",), [{"f": f, "v": i} for i, f in enumerate(stored)])
-    assert _read(source, ("f",), 3, _MY) == [0, 1, 2, 4]
-    # A page that holds nothing but such rows would be the next page again: a stop.
-    crowded = [{"f": _f32(1.0 + k * 2**-23), "v": k} for k in range(8)] + [{"f": 2.0, "v": 9}]
-    with pytest.raises(ExportError, match="held only rows whose key reads back as the page's cursor"):
-        _read(_FloatSource("mysql", ("f",), crowded), ("f",), 3, _MY)
+    table = _tabledef("mysql", ("f",))
+    assert [row["f"] for row in keyset_stream(source, table, batch_size=3, dialect=_MY)] == stored

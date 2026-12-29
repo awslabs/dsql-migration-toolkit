@@ -682,9 +682,9 @@ def test_an_enum_walk_and_its_stops_read_alike_by_position(batch: int) -> None:
 
 
 @pytest.mark.parametrize("engine", ["mysql", "postgresql"])
-@pytest.mark.parametrize("key", [("f",), ("n", "f")])
+@pytest.mark.parametrize("key", [("f",), ("n", "f"), ("f", "n")])
 def test_a_float_key_reads_alike_by_position(engine: str, key: tuple) -> None:
-    from tests.test_g144_float_key_full_load import _FloatSource, _f32, _prices, _tabledef
+    from tests.test_g144_float_key_full_load import _FloatSource, _prices, _tabledef
 
     dialect = MySQLSourceDialect() if engine == "mysql" else PostgresSourceDialect()
     table = _tabledef(engine, key)
@@ -692,17 +692,6 @@ def test_a_float_key_reads_alike_by_position(engine: str, key: tuple) -> None:
         by_name, by_position = _keyset_both(lambda: _FloatSource(engine, key, _prices(key, 90)), table,
                                             dialect=dialect, batch_size=batch)
         assert by_name[0] == "ok" and len(by_name[1]) == 90 and by_position == by_name
-    if engine == "mysql" and key == ("f",):
-        # Values that read back alike: skipped where a page starts; a full page of them stops.
-        stored = [0.5, 1.0, _f32(1.0000001), _f32(1.0000002), 2.0]
-        alike = [{"f": f, "v": i} for i, f in enumerate(stored)]
-        by_name, by_position = _keyset_both(lambda: _FloatSource(engine, key, alike), table,
-                                            dialect=dialect, batch_size=3)
-        assert by_name[0] == "ok" and len(by_name[1]) == 4 and by_position == by_name
-        crowded = [{"f": _f32(1.0 + k * 2**-23), "v": k} for k in range(8)] + [{"f": 2.0, "v": 9}]
-        by_name, by_position = _keyset_both(lambda: _FloatSource(engine, key, crowded), table,
-                                            dialect=dialect, batch_size=3)
-        assert by_name[0] == "raised" and by_position == by_name
 
 
 def test_a_timetz_key_told_apart_by_its_offset_reads_alike_by_position() -> None:

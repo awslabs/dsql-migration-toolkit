@@ -8,12 +8,16 @@
   column (42804), so no row loaded.
 * A text column changed to ``numeric(p,s)``: the text is sent untyped, so Aurora DSQL parses it
   and rounds the digits beyond the scale without an error. A number is refused there.
+* A floating-point column changed to ``numeric``, or a MySQL ``FLOAT`` changed to a text type:
+  Aurora DSQL makes 15 digits of a double, and the text of the double, so the number is sent as
+  its shortest text.
 
 Nothing here connects anywhere.
 """
 
 from __future__ import annotations
 
+import struct
 from decimal import Decimal
 
 import pytest
@@ -25,6 +29,7 @@ from dsql_migrator.core.exporter import (
     ValueConverter,
     value_fit_rule,
 )
+from dsql_migrator.core.exporter_mysql import float4_text
 from dsql_migrator.core.exporter_postgres import PostgresValueConverter
 from dsql_migrator.core.models import ColumnDef, SourceType, TableDef
 from dsql_migrator.core.source_dialect import dialect_for
@@ -209,3 +214,70 @@ def test_a_text_column_into_text_or_an_integer_is_not_checked() -> None:
         guard = ValueFitGuard({"amount": _spec("integer")}, dialect_for(source_type), "t")
         guard.arm(description)
         assert not guard.armed, source_type
+
+
+# --- Floating point into numeric and text -----------------------------------------------
+
+
+@pytest.mark.parametrize("bits, text", [  # as PostgreSQL 16 prints the real of these bits
+    (0x3DCCCCCD, "0.1"), (0x3F800001, "1.0000001"), (0x40490FDB, "3.1415927"),
+    (0xC0490FDB, "-3.1415927"), (0x497423F8, "999999.5"), (0x47F12065, "123456.79"),
+    (0x461C4000, "10000"), (0x3F800000, "1"), (0x00000000, "0"), (0x80000000, "-0"),
+    (0x4996B438, "1.234567e+06"), (0x4B7FFFFF, "1.6777215e+07"), (0x4B189680, "1e+07"),
+    (0x38D1B717, "0.0001"), (0x3727C5AC, "1e-05"), (0x58635FA9, "1e+15"), (0x7149F2CA, "1e+30"),
+    # Powers of two, whose lower neighbour is nearer than the upper one.
+    (0x4B800000, "1.6777216e+07"), (0x0C000000, "9.8607613e-32"), (0x5D800000, "1.1529215e+18"),
+    (0x7F000000, "1.7014118e+38"), (0x7F7FFFFF, "3.4028235e+38"),
+    (0x00800000, "1.1754944e-38"), (0x007FFFFF, "1.1754942e-38"),
+    (0x00000001, "1e-45"), (0x00000002, "3e-45"), (0x00000003, "4e-45"),
+])
+def test_a_single_precision_number_is_spelled_as_postgresql_spells_it(bits, text) -> None:
+    value = struct.unpack("<f", struct.pack("<I", bits))[0]
+    assert float4_text(value) == text
+    assert struct.pack("<f", float(text)) == struct.pack("<I", bits)
+
+
+_PI = struct.unpack("<f", struct.pack("<f", 3.1415927))[0]  # what a FLOAT holds: 3.14159274...
+
+
+@pytest.mark.parametrize("source_type", ["float", "FLOAT(9,4)", "float unsigned"])
+@pytest.mark.parametrize("ddl_type, expected", [
+    ("real", _PI), ("double precision", _PI), ("bigint", _PI),
+    ("text", "3.1415927"), ("varchar(20)", "3.1415927"), ("char(12)", "3.1415927"),
+    ("numeric(20,10)", "3.1415927"), ("numeric", "3.1415927"),
+])
+def test_a_mysql_float_is_sent_as_the_number_or_as_its_shortest_text(
+    source_type, ddl_type, expected
+) -> None:
+    table = _table(ColumnDef(name="f", mysql_type=source_type))
+    converter = ValueConverter(table, target_types=_targets(f'"f" {ddl_type}'))
+    assert _both_paths(converter, "f", _PI) == expected
+    assert _both_paths(converter, "f", None) is None
+    assert _both_paths(ValueConverter(table), "f", _PI) == _PI  # the type it converts to
+
+
+@pytest.mark.parametrize("ddl_type, expected", [
+    ("double precision", 1234567.8901234567), ("text", 1234567.8901234567),
+    ("numeric(30,10)", "1234567.8901234567"),
+])
+def test_a_mysql_double_is_sent_to_numeric_with_all_its_digits(ddl_type, expected) -> None:
+    converter = ValueConverter(
+        _table(ColumnDef(name="d", mysql_type="double")), target_types=_targets(f'"d" {ddl_type}')
+    )
+    assert _both_paths(converter, "d", 1234567.8901234567) == expected
+
+
+def test_a_float_the_numeric_column_rounds_is_loaded_and_a_fraction_for_an_integer_is_not() -> None:
+    from dsql_migrator.core.exporter import ValueFitGuard
+
+    described = [_MYSQL_ID, ("f", 5, None, 23, 23, 31, True)]  # a DOUBLE expression
+    table = _table(ColumnDef(name="f", mysql_type="float"))
+    rounded = ValueFitGuard({"f": _spec("numeric(10,2)")}, dialect_for(SourceType.MYSQL), "t")
+    rounded.arm(described)
+    assert not rounded.armed
+    whole = ValueFitGuard({"f": _spec("bigint")}, dialect_for(SourceType.MYSQL), "t")
+    whole.arm(described)
+    converter = ValueConverter(table, target_types=_targets('"f" bigint'))
+    whole.check(converter.convert_row({"id": 1, "f": 16777216.0}))
+    with pytest.raises(ValueConversionError, match="column 'f'.*floating point"):
+        whole.check(converter.convert_row({"id": 2, "f": 0.5}))

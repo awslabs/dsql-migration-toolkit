@@ -509,6 +509,10 @@ class MySQLSourceDialect(SourceDialect):
         quoted = self.text_identifier(column.name)  # type: ignore[attr-defined]
         if is_spatial_mysql_type(column.mysql_type):  # type: ignore[attr-defined]
             return f"ST_AsBinary({quoted}) AS {quoted}"
+        if is_single_precision_float(column.mysql_type):  # type: ignore[attr-defined]
+            # MySQL prints a FLOAT with 6 digits (1234567 as 1234570). As a DOUBLE expression
+            # it is printed exactly, on 5.7, 8.0 and 8.4; ``+ 0e0`` would turn -0 into 0.
+            return f"{quoted} * 1e0 AS {quoted}"
         return quoted
 
     def keyset_key_members(
@@ -602,33 +606,7 @@ class MySQLSourceDialect(SourceDialect):
         # one-column key is its strict term alone. A walked key (keyset_walk) is the
         # cursor's member AND the disjunction over the rest of the key.
         primary_key = list(table.primary_key)  # type: ignore[attr-defined]
-        # A single-precision FLOAT key column has no cursor value that names its row: the
-        # source returns it rounded to 6 significant digits (0.7 for 0.699999988), the
-        # driver binds that decimal, and the comparison runs in double precision. When the
-        # decimal lies above the stored value, ``f = :last`` matches nothing and ``f > :last``
-        # skips the cursor's value, so when ANOTHER key column follows, the rest of that
-        # value's rows were never read, silently (measured: 10 of 20 rows read for (f FLOAT,
-        # n INT), no error). Refused there, before any page after the first. As the last
-        # (or only) key column it reads as it did before G138 (G140): ``f > :last`` passes
-        # over no row but the floats that read back as the same decimal, which the target
-        # cannot hold apart anyway (unless an earlier key part differs only in what the
-        # source's collation ignores, letter case say), and a cursor below the stored value
-        # re-reads its own row (and the rows after it that read back as the same decimal),
-        # which the reader skips (G144, keyset_rereads_cursor). ``CAST(:last AS FLOAT)`` is
-        # no way out: it names only a value of 6 significant digits or fewer (MySQL 8.4:
-        # after (123.456787, 1) it matched none of the 3 rows that follow), and MySQL 5.7
-        # and 8.0 before 8.0.17 have no such CAST.
         recorded = {c.name.lower(): c.mysql_type for c in getattr(table, "columns", ())}
-        for column in primary_key[:-1]:
-            if is_single_precision_float(recorded.get(column.lower())):
-                raise _unreadable_members(
-                    column,
-                    "is a single-precision FLOAT followed by another key column, which the "
-                    "source returns rounded to 6 significant digits: that value does not "
-                    "compare equal to the stored one",
-                    "Change the column to DOUBLE or DECIMAL on the source, or give the table "
-                    "another primary key, then retry this table.",
-                )
         names = keyset_param_names(len(primary_key))
         params: dict[str, object] = {
             name: _cursor_value(recorded.get(column.lower()), value)
@@ -654,19 +632,6 @@ class MySQLSourceDialect(SourceDialect):
         if walked:
             cursor = f"{self.text_identifier(primary_key[0])} = :{names[0]} AND {cursor}"
         return cursor, params
-
-    def keyset_rereads_cursor(self, table: object) -> bool:
-        # A last (or only) single-precision FLOAT key column: its cursor is the value as
-        # MySQL returns it, rounded, so a cursor below the stored value matches the rows
-        # that read back as it again (see keyset_after_sql). Those are the rows the read
-        # already passed or ones the target holds as the same key (G144). Not with an ENUM
-        # or SET key column too: two of its members the collation calls equal re-read the
-        # cursor's row as well, and only a stop tells that apart from the FLOAT (G130).
-        primary_key = list(table.primary_key)  # type: ignore[attr-defined]
-        recorded = {c.name.lower(): c.mysql_type for c in getattr(table, "columns", ())}
-        if not primary_key or any(_ENUM_OR_SET.match(recorded.get(c.lower(), "")) for c in primary_key):
-            return False
-        return is_single_precision_float(recorded.get(primary_key[-1].lower()))
 
     @property
     def snapshot_start_sql(self) -> str:
