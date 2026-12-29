@@ -86,6 +86,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
+from decimal import Decimal
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Protocol, Sequence
 
 from psycopg import sql
@@ -1618,18 +1619,26 @@ def _iter_source_pks(
 _BOOLEAN_KEY_INTEGERS = {"false": 0, "true": 1}
 
 
-def _pk_integer(key_text: str) -> int:
+def _pk_integer(key_text: str) -> "int | Decimal":
     """A one-column key read as text (G141) as the integer reconciliation merges: an
-    integer key's digits, a boolean key's 'false' / 'true' as 0 / 1."""
+    integer key's digits, a boolean key's 'false' / 'true' as 0 / 1, and the number an edited
+    type prints with decimal places or an exponent ('7.00', '1e+15')."""
     integer = _BOOLEAN_KEY_INTEGERS.get(key_text)
-    return int(key_text) if integer is None else integer
+    if integer is not None:
+        return integer
+    try:
+        return int(key_text)
+    except ValueError:
+        number = Decimal(key_text)
+        # A fraction is no source key: it stays itself, so the merge reports it as extra.
+        return int(number) if number.is_finite() and number == int(number) else number
 
 
 def _iter_target_pks(
     connection: Any, table: TableDef, pk_column: str, page_size: int,
     on_page: Optional[Callable[[], None]] = None,
     proof: Optional[_NullProofAccumulator] = None,
-) -> "Iterator[int]":
+) -> "Iterator[int | Decimal]":
     """Yield every target PK in ascending order via bounded keyset pagination.
 
     Mirrors :func:`_iter_source_pks` on the psycopg target: one bounded page per
