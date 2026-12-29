@@ -18,7 +18,7 @@ from decimal import Decimal
 import pytest
 
 import dsql_migrator.core.validator as v
-from dsql_migrator.core.models import ColumnDef, RowDiffKind, TableDef
+from dsql_migrator.core.models import ColumnDef, RowDiffFinding, RowDiffKind, TableDef
 from dsql_migrator.core.source_dialect import MySQLSourceDialect
 from dsql_migrator.core.validation_sql import (
     build_mysql_composite_boundary_sql,
@@ -178,3 +178,10 @@ def test_a_key_with_a_fraction_keeps_it() -> None:
 
 def test_source_keys_that_read_the_same_are_not_one_row() -> None:
     assert v._tokens_by_key([(7, "a"), (Decimal("7.0"), "b"), (8, "c")]) == {"7": "a+b", "8": "c"}
+
+
+def test_the_empty_string_is_a_key() -> None:
+    table = _table_of("varchar(9)")
+    sample = v._diff_pks(_Source(["", "a"]), _Target(["a"]), table, 10, _MY)
+    assert [(f.pk, f.kind) for f in sample.findings][0] == ("", RowDiffKind.MISSING_ON_TARGET)
+    assert RowDiffFinding(pk="", kind=RowDiffKind.EXTRA_ON_TARGET).pk == ""

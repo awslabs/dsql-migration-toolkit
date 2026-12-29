@@ -2270,7 +2270,7 @@ class RowDiffFinding(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    pk: str = Field(min_length=1)
+    pk: str  # an empty string is a key too
     kind: RowDiffKind
     source_checksum: Optional[str] = None
     target_checksum: Optional[str] = None
