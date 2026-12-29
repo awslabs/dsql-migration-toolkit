@@ -10,6 +10,8 @@
 package dev.dsqlmigrator.connect;
 
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -333,7 +335,7 @@ final class DebeziumEvents {
   private static List<Object> project(Struct struct, List<String> columns, Engine engine) {
     List<Object> out = new ArrayList<>(columns.size());
     for (String column : columns) {
-      Field field = struct.schema().field(column);
+      Field field = fieldOf(struct.schema(), column);
       out.add(field == null ? null : convertField(field, rawFieldValue(struct, field), engine));
     }
     return out;
@@ -499,13 +501,57 @@ final class DebeziumEvents {
     return struct.getWithoutDefault(field.name());
   }
 
+  /**
+   * The name of {@code field}'s column. Debezium's pgoutput decoder makes one char of each UTF-8
+   * byte of a PostgreSQL column name, and sign-extends it (byte {@code 0xEC} is {@code U+FFEC}),
+   * so a name with a character outside ASCII is read from those bytes again.
+   */
+  private static String columnName(Field field, Engine engine) {
+    String name = field.name();
+    if (engine != Engine.POSTGRES) {
+      return name;
+    }
+    byte[] bytes = new byte[name.length()];
+    boolean ascii = true;
+    for (int i = 0; i < bytes.length; i++) {
+      char c = name.charAt(i);
+      bytes[i] = (byte) c;
+      if ((char) bytes[i] != c) {
+        return name;
+      }
+      ascii &= bytes[i] >= 0;
+    }
+    if (ascii) {
+      return name;
+    }
+    try {
+      return StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
+    } catch (CharacterCodingException e) {
+      return name;
+    }
+  }
+
+  /** The field of a row's {@code column}, or {@code null}: the reverse of {@link #columnName}. */
+  static Field fieldOf(Schema row, String column) {
+    Field field = row.field(column);
+    byte[] bytes = column.getBytes(StandardCharsets.UTF_8);
+    if (field != null || bytes.length == column.length()) {
+      return field;
+    }
+    StringBuilder name = new StringBuilder(bytes.length);
+    for (byte b : bytes) {
+      name.append((char) b);
+    }
+    return row.field(name.toString());
+  }
+
   private static void extractStruct(
       Object maybeStruct, List<String> names, List<Object> values, Engine engine) {
     if (!(maybeStruct instanceof Struct struct)) {
       return;
     }
     for (Field field : struct.schema().fields()) {
-      names.add(field.name());
+      names.add(columnName(field, engine));
       // Convert the Debezium-encoded value to its canonical DSQL-target form
       // (e.g. MicroTimestamp Long -> java.time.LocalDateTime) so it matches the Full
       // Load bulk loader's encoding before it is bound.
@@ -533,7 +579,7 @@ final class DebeziumEvents {
       // other exception escapes it and KILLS the task -- every table the task serves stops,
       // and a restart replays the same record.
       throw new DataException(
-          "Cannot convert the value of column '" + field.name() + "' ("
+          "Cannot convert the value of column '" + columnName(field, engine) + "' ("
               + (field.schema().name() != null ? field.schema().name() : field.schema().type())
               + "): " + e,
           e);
@@ -636,7 +682,7 @@ final class DebeziumEvents {
       return;
     }
     for (int i = 0; i < pkColumns.size(); i++) {
-      Field column = before.schema().field(pkColumns.get(i));
+      Field column = fieldOf(before.schema(), pkColumns.get(i));
       if (column != null && isInet(column.schema()) && pkValues.get(i) instanceof String text) {
         pkValues.set(i, withNetmask(text));
       }
@@ -656,14 +702,12 @@ final class DebeziumEvents {
    * never dropped -- and the {@code ON CONFLICT} target comes from the record key, not this
    * after-image, so dropping a non-key column cannot affect conflict resolution.
    *
-   * <p><b>Tradeoff:</b> if a placeholder-bearing UPDATE ever targets a PK that does not yet
-   * exist in DSQL, the {@code ON CONFLICT} inserts a row with that column left at its
-   * default (NULL) rather than the true value. Under the gapless handoff the row always
-   * exists (the slot resumes after the Full Load consistency point), and Validation would
-   * surface any residual gap -- a bounded, detectable gap is strictly better than silently
-   * writing the sentinel string into the column.
+   * <p><b>Known limitation:</b> an UPDATE of the primary key arrives as a delete and an insert,
+   * and the inserted row has no value to keep, so an omitted column is NULL there. The source
+   * connector looks a text or JSON value up again first, but not a bytea or a uuid[]; the
+   * prerequisite check names those columns.
    *
-   * <p><b>Known limitation:</b> Debezium marks an unchanged TOASTed value only in the types
+   * <p>Debezium marks an unchanged TOASTed value only in the types
    * {@link #isToastPlaceholder} reads. A {@code numeric} of thousands of digits, an array of any
    * other element type and a PostGIS value arrive as a plain {@code NULL}, which this method
    * cannot tell from an UPDATE that set NULL, so the upsert writes it over the real value. The
@@ -684,7 +728,7 @@ final class DebeziumEvents {
         complete = false;
         continue; // unchanged TOAST value: omit so the existing target value is kept
       }
-      names.add(field.name());
+      names.add(columnName(field, engine));
       values.add(convertField(field, raw, engine));
     }
     return complete;

@@ -106,12 +106,18 @@ class DsqlSinkEditedTypeBindTest {
 
   private static SinkRecord change(
       String connector, String op, Schema idSchema, Object id, Schema valueSchema, Object value) {
+    return change(connector, op, idSchema, id, valueSchema, value, "v");
+  }
+
+  private static SinkRecord change(
+      String connector, String op, Schema idSchema, Object id, Schema valueSchema, Object value,
+      String column) {
     Schema key = SchemaBuilder.struct().name("Key").field("id", idSchema).build();
     Schema row =
         SchemaBuilder.struct()
             .name("Row")
             .field("id", idSchema)
-            .field("v", valueSchema)
+            .field(column, valueSchema)
             .optional()
             .build();
     Schema envelope =
@@ -124,7 +130,7 @@ class DsqlSinkEditedTypeBindTest {
             .build();
     Struct source = new Struct(SOURCE).put("connector", connector).put("table", "items");
     source.put("mysql".equals(connector) ? "db" : "schema", "shop");
-    Struct image = new Struct(row).put("id", id).put("v", value);
+    Struct image = new Struct(row).put("id", id).put(column, value);
     Struct change = new Struct(envelope).put("op", op).put("source", source);
     change.put("d".equals(op) ? "before" : "after", image);
     return new SinkRecord(
@@ -808,6 +814,20 @@ class DsqlSinkEditedTypeBindTest {
       task().put(List.of(insert("postgresql", other, "ab   ")));
       assertEquals(Bind.plain("ab   "), onlyCommittedBinds().get(1));
     }
+  }
+
+  @Test
+  void theTypeOfAColumnNamedOutsideAsciiIsFound() throws Exception {
+    Map<String, String> cols = new LinkedHashMap<>();
+    cols.put("id", "bigint");
+    cols.put("é", "text");
+    dsql.columns.put("shop.items", cols);
+    Schema bpchar = typed(SchemaBuilder.string(), "BPCHAR");
+    // "é" as Debezium reads it from a pgoutput message.
+    SinkRecord sent =
+        change("postgresql", "c", Schema.INT64_SCHEMA, 1L, bpchar, "ab   ", "\uFFC3\uFFA9");
+    task().put(List.of(sent));
+    assertEquals(Bind.plain("ab"), onlyCommittedBinds().get(1));
   }
 
   @Test

@@ -2125,7 +2125,7 @@ public class DsqlSinkTask extends SinkTask {
         return null;
       }
       Field after = envelope.schema().field("after");
-      Field field = after == null ? null : after.schema().field(column);
+      Field field = after == null ? null : DebeziumEvents.fieldOf(after.schema(), column);
       return field == null ? null : field.schema();
     } catch (RuntimeException e) {
       return null;
