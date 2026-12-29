@@ -796,7 +796,8 @@ available, so do one of the following first:
 
 - Choose **Delete CDC infrastructure** and deploy it again.
 - Set the column back to its converted type in Schema Conversion, then reload the table with
-  **Drop & reload**.
+  **Drop & reload**. You cannot do this for a `BINARY` or `VARBINARY` primary-key column, because
+  Aurora DSQL refuses `bytea` in a key.
 
 With any plugin, CDC writes a few changed types differently from Full Load. See
 [§6.2](06-limitations.md#columns-that-cdc-writes-differently-from-full-load).

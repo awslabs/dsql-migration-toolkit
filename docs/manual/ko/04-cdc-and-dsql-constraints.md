@@ -734,7 +734,7 @@ stream network-address columns*). Full load + CDC라면 Full Load 단계가 적�
 |---|---|---|
 | Schema Conversion에서 타입을 `uuid`, `jsonb`, `date`, `numeric` 등으로 바꾼 텍스트 컬럼 | v61 이전 | 테이블의 모든 insert와 update |
 | `TIME`이나 `INT` 같은 다른 타입을 `text`로 바꾼 기본 키 컬럼 | v61 이전 | 모든 delete |
-| `text`로 바꾼 MySQL `FLOAT`이나 PostgreSQL `real` 기본 키 컬럼 | v62 이전 | 모든 delete |
+| `text`로 바꾼 MySQL `FLOAT`나 PostgreSQL `real` 기본 키 컬럼 | v62 이전 | 모든 delete |
 | `uuid`로 바꾼 MySQL `BINARY`나 `VARBINARY` 컬럼 | v62 이전 | 그 컬럼에 값이 있는 모든 변경 |
 
 CDC 단계가 이런 컬럼을 알려 줍니다(*This CDC infrastructure cannot write a column whose type was
@@ -743,6 +743,8 @@ changed*). Full load + CDC라면 Full Load 단계가 적재 전에 알려 줍니
 
 - **Delete CDC infrastructure**를 선택하고 다시 배포합니다.
 - Schema Conversion에서 컬럼을 변환된 타입으로 되돌린 뒤, **Drop & reload**로 테이블을 다시 적재합니다.
+  `BINARY`나 `VARBINARY` 기본 키 컬럼에는 이 방법을 쓸 수 없습니다. Aurora DSQL이 키에 있는 `bytea`를 거부하기
+  때문입니다.
 
 플러그인 버전과 관계없이, 바꾼 타입 중 일부는 CDC가 Full Load와 다르게 씁니다.
 [§6.2](06-limitations.md#cdc가-full-load와-다르게-쓰는-컬럼)를 참고하세요.

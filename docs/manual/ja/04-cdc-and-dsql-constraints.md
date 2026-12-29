@@ -600,7 +600,7 @@ Aurora DSQL で `inet`、`cidr`、`macaddr`、`macaddr8` のいずれかにな�
 CDC ステップに、該当する列が表示されます (*This CDC infrastructure cannot write a column whose type was changed*)。Full load + CDC では、ロードの前に Full Load ステップにも表示されます。Start CDC は選択できるままなので、先に次のいずれかを行ってください。
 
 - **Delete CDC infrastructure** を選択し、もう一度デプロイします。
-- Schema Conversion で列を変換後の型に戻し、**Drop & reload** でテーブルをロードし直します。
+- Schema Conversion で列を変換後の型に戻し、**Drop & reload** でテーブルをロードし直します。主キーの `BINARY` または `VARBINARY` の列では、この方法は使えません。Aurora DSQL がキーの `bytea` を拒否するためです。
 
 どのプラグインでも、変更した型の一部は、CDC が Full Load と異なる形で書き込みます。[§6.2](06-limitations.md#cdc-が-full-load-と異なる形で書き込む列) を参照してください。
 
