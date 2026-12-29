@@ -169,20 +169,33 @@ handling DSQL's constraints directly:
 - **Text for a `bytea` column (plugin v62)** — the task decodes the text by `bytea`'s input
   rules (`\x` and pairs of hexadecimal digits, or the escape form) and sends bytes
   (`ByteaText`). Text that is not valid there is dead-lettered, naming the column.
-- **MySQL labels and JSON (plugin v62)** — Debezium sends an `ENUM` or `SET` label as the
-  column's statement spells it, with a comma, a backslash and a line break escaped
-  (`a\,b`), and a JSON number with all the digits of its double. The task writes the label and
-  the document as MySQL prints them (`MySqlText`). An escape that MySQL itself keeps in a label
-  (`\%`, `\_`) is not changed, a number is rewritten only when its digits are exactly those of a
-  double, and strings and the order of keys never change.
+- **MySQL labels (plugin v62)** — Debezium sends an `ENUM` or `SET` label as the column's
+  statement spells it, with a comma, a backslash and a line break escaped (`a\,b`). The task
+  writes the label itself (`MySqlText`). An escape that MySQL keeps in a label (`\%`, `\_`) is not
+  changed. After an `ALTER TABLE` in a session with `NO_BACKSLASH_ESCAPES` while CDC runs, a label
+  with a backslash is stored changed (`C:\new` as `C:`, a line break and `ew`), or dead-lettered
+  when the column's CHECK constraint refuses it, until the source connector reads the table's
+  definition again. The event does not tell the two sessions apart.
+- **MySQL JSON (plugin v62)** — the task writes a document with MySQL's spaces, and a double with
+  a fraction by its shortest digits (`0.0005`, for which Debezium sends all 61 decimals of the
+  double). Everything else is written as Debezium sends it, which is not MySQL's text for a
+  `BINARY` or `BIT` value (`"AQI="`, in MySQL `"base64:type15:AQI="`), a date or time with no
+  fraction of a second (`"03:04:05"`, in MySQL `"03:04:05.000000"`), a whole double (`10000000`
+  and `100000000000000000000`, in MySQL `10000000.0` and `1e20`) and an escaped control character
+  (`\u001F`, in MySQL `\u001f`). A document can also hold a `DECIMAL`, which looks the same and
+  must not change. So a double below 0.001 is rewritten only when it has more than 30 decimals, as
+  nearly all have, and one from 10,000,000 up only when it has 16 or more: a double from about
+  137 billion (2^37) up has fewer and keeps all its digits. Of the `DECIMAL` values with 16
+  decimals, fewer than one in 10^11 has the digits of a double and is rewritten too.
 - **Other values in Full Load's form (plugin v62)** — a float for a `numeric` column is its
   shortest decimal (`123456.7`), and a boolean or a one-bit value for a `numeric`, `real` or
   `double precision` column is `1` or `0`. From PostgreSQL, a `bit(n)` for an integer column is
   the number its bits mean; and in a `text`, `varchar` or `char` column an `hstore` is its own
   text (`"a"=>"1"`, `HstoreText`), a `bit(1)` is `0` or `1`, and a `char(n)` has no padding in
   `text` and `varchar`. The last three need the source type that the CDC stack sends since v62:
-  without it, and for a domain, they are written as Debezium sends them. An array inside an
-  array of text is dead-lettered, because Debezium sends the name of a Java object for it.
+  without it, and for a domain, they are written as Debezium sends them. For an array of text
+  inside an array, Debezium sends the name of a Java object (`[Ljava.lang.String;@23355756`), so an
+  array whose elements all look like that is dead-lettered.
 - **Verified TLS (plugin v61)** — the connection to Aurora DSQL verifies the cluster's
   certificate and host name (`sslmode=verify-full`) against the Java runtime's trust store.
 - **The column a `22001` / `22003` refused (plugin v59)** — Aurora DSQL's

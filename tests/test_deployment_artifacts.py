@@ -2967,10 +2967,10 @@ def test_the_committed_sink_zip_contains_the_current_java_sources() -> None:
     # in the class that owns it.
     class_markers = {
         # v62: an unchecked exception of the driver drops the connection and dead-letters its row
-        # (it ended the task); text for a bytea column is sent as bytes; a MySQL label and JSON
-        # document are MySQL's own text; a PostgreSQL hstore, bit(1) and char(n) held as text,
-        # and a float held as numeric, are written as Full Load writes them; an array inside an
-        # array of text is refused.
+        # (it ended the task); text for a bytea column is sent as bytes; a MySQL label is the
+        # label itself and a double of a JSON document has MySQL's digits; a PostgreSQL hstore,
+        # bit(1) and char(n) held as text, and a float held as numeric, are written as Full Load
+        # writes them; an array of nothing but names of Java objects is refused.
         "driver failure survived": (
             "dev/dsqlmigrator/connect/DsqlSinkTask.class", b"The PostgreSQL driver failed on"
         ),
@@ -2988,7 +2988,7 @@ def test_the_committed_sink_zip_contains_the_current_java_sources() -> None:
         ),
         "nested array refused": (
             "dev/dsqlmigrator/connect/DebeziumTypeConverter.class",
-            b"an array inside a PostgreSQL array",
+            b"a PostgreSQL array that holds only names of Java objects",
         ),
         # v61: a string is bound by its column's type, untyped for any that is not text, varchar
         # or char (42804 before); a delete by a character key sends the key's text (42883

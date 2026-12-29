@@ -1087,8 +1087,14 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #   * text for a bytea column is decoded by the sink and sent as bytes; text that is not valid
 #     bytea input is dead-lettered with the column and the reason.
 #   * MySQL: an ENUM or SET label with a comma, a backslash or a line break is the label itself
-#     (v61 wrote Debezium's escaped spelling: an ENUM row failed its CHECK), and a JSON
-#     document is MySQL's own text (v61 wrote a double's binary digits, and no spaces).
+#     (v61 wrote Debezium's escaped spelling: an ENUM row failed its CHECK). Not a label with a
+#     backslash from an ALTER TABLE in a NO_BACKSLASH_ESCAPES session while CDC runs: it is
+#     stored changed until the source connector reads the table's definition again.
+#   * MySQL: a JSON document has MySQL's spaces, and a double with a fraction its shortest digits
+#     (v61 wrote its binary digits, and no spaces). A DECIMAL is left alone. Still not MySQL's
+#     text: a BINARY or BIT value, a date or time with no fraction of a second, a whole double,
+#     a double from 10,000,000 up with fewer than 16 decimals, the case of an escaped control
+#     character.
 #   * a real, double precision, FLOAT or DOUBLE for a numeric column is its shortest decimal (v61
 #     let Aurora DSQL cut it to 6 or 15 digits), and a boolean or BIT(1) for a numeric, real or
 #     double precision column is 1 or 0 (v61: 42804).

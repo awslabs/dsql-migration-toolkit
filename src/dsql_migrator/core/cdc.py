@@ -2248,8 +2248,8 @@ COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION = "v61"
 # The sink plugin version that writes a value the way Full Load does where Debezium's form is
 # another one: a PostgreSQL hstore, bit(1) or char(n) as text (the stack's source sends their
 # source type too), a bit(n) as an integer, a float or a boolean as numeric; and MySQL's own
-# text for an ENUM or SET label and a JSON document. An older sink stores another value, or
-# dead-letters the change (:func:`plugin_writes_full_load_forms`,
+# text for an ENUM or SET label, and nearly so for a JSON document. An older sink stores another
+# value, or dead-letters the change (:func:`plugin_writes_full_load_forms`,
 # core.prerequisites_postgres ``altered_columns_of``).
 FULL_LOAD_FORM_MIN_PLUGIN_VERSION = "v62"
 # The sink plugin bumps from the newest one that changed what the sink writes up to the

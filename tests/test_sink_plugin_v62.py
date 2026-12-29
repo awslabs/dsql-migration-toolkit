@@ -57,7 +57,9 @@ def test_the_bundled_sink_plugin_is_v62_with_its_history_note() -> None:
     note = source.split("\n# v62 (", 1)[1].split('PLUGIN_VERSION = "v62"', 1)[0]
     note = " ".join(line.lstrip("# ") for line in note.splitlines())
     for fact in ("Connection.isValid", "not valid bytea input", "an ENUM or SET label",
-                 "MySQL's own text", "shortest decimal", "hstore's own text", "has no padding",
+                 "in a NO_BACKSLASH_ESCAPES session", "a JSON document has MySQL's spaces",
+                 "A DECIMAL is left alone", "Still not MySQL's text: a BINARY or BIT value",
+                 "shortest decimal", "hstore's own text", "has no padding",
                  "datatype.propagate.source.type", "the number its bits mean",
                  "A v61 sink ignores the source types", "altered_columns_of",
                  "needs Delete + Deploy CDC infrastructure", "restarts the stream"):

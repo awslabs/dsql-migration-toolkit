@@ -54,8 +54,8 @@ import org.postgresql.util.PGobject;
  * core/exporter.py calls); the shared verdict table is tests/fixtures/value_fit_contract.tsv.
  *
  * <p>Not checked (documented residuals, the same on both write paths): a {@code double}/
- * {@code float} value for a {@code numeric} column (PostgreSQL first renders it to 15
- * significant digits, so exact detection is not reliable), and any value for a
+ * {@code float} value for a {@code numeric} column (its shortest decimal is sent, and Aurora DSQL
+ * rounds one with more decimal places than the column keeps), and any value for a
  * {@code real}/{@code double precision} column.
  *
  * <p><b>A string for a column of another type (plugin v61; network addresses since v58).</b>
