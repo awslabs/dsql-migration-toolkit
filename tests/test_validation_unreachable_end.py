@@ -50,6 +50,11 @@ def _refused():
     )
 
 
+def _words(error) -> str:
+    """The driver's own words, without SQLAlchemy's name for its class."""
+    return str(getattr(error, "orig", None) or error).splitlines()[0]
+
+
 class _Plan:
     """Counts the attempts to connect to one end and fails those ``fails`` names: by number,
     or, for ``"table"``, ``ATTEMPTS`` in a row of the first worker thread that asks."""
@@ -124,7 +129,7 @@ def test_a_table_without_a_connection_is_not_compared_and_the_others_are(
     assert all(item.matched for item in report.items if item is not lost)
     # The cause and what to do.
     assert f"No connection to {name} could be opened for this table" in lost.error
-    assert str(error()).splitlines()[0] in lost.error and "Choose Re-check" in lost.error
+    assert _words(error()) in lost.error and "Choose Re-check" in lost.error
     # Never a match: not in the report, not on the screen, not for Cut over.
     assert not lost.matched and not report.is_match
     assert f"- {lost.table}: ERROR" in render_text_report(report)
@@ -146,8 +151,46 @@ def test_a_run_that_reaches_nothing_ends_with_one_error(
         _run(monkeypatch, workers=workers, **{end: plan})
     assert plan.calls == ATTEMPTS  # one connection's retries, however many tables there are
     message = str(caught.value)
-    assert message.startswith(f"No table was compared, because {name} could not be reached.")
-    assert "Connect screen" in message and str(error()).splitlines()[0] in message
+    assert message.startswith(
+        f"No table was compared, because no connection to {name} could be opened: "
+        f"{_words(error())}. "
+    )
+    assert "Connect screen" in message
+
+
+_AT = 'connection failed: connection to server at "2600:1f16:0:1111:2222:3333:4444:5555", port 5432'
+
+
+@pytest.mark.parametrize("end, error, cause", [
+    ("source", f'{_AT} failed: FATAL:  password authentication failed for user "migration_reader"',
+     'password authentication failed for user "migration_reader"'),
+    ("source", f'{_AT} failed: FATAL:  permission denied for database "orders"\n'
+     "DETAIL:  User does not have CONNECT privilege.", 'permission denied for database "orders"'),
+    ("source", 'connection to server at "db.example.com" (10.0.0.1), port 5432 failed: FATAL:  '
+     'database "ordersdb" does not exist', 'database "ordersdb" does not exist'),
+    ("source", f"{_AT} failed: Connection refused", "Connection refused"),
+    ("target", f"{_AT} failed: FATAL:  unable to accept connection, access denied",
+     "unable to accept connection, access denied"),
+    ("target", "", "OperationalError"),
+])
+def test_the_failed_run_shows_why_no_connection_was_opened(monkeypatch, end, error, cause) -> None:
+    """A job keeps 300 characters of its error: the reason was cut off behind the advice."""
+    from dsql_migrator.core.job_manager import JobManager
+
+    def driver_error():
+        raised = psycopg.OperationalError(error)
+        return raised if end == "target" else OperationalError(None, None, raised)
+
+    plan = _Plan(fails=range(1, 10_000), error=driver_error)
+    manager = JobManager()
+    job = manager.submit(lambda _handle: _run(monkeypatch, **{end: plan}))
+    assert manager.wait(job, timeout=10)
+    name = "Aurora DSQL" if end == "target" else "the source MySQL"
+    assert manager.get_error(job) == (
+        "EndpointUnreachable: No table was compared, because no connection to "
+        f"{name} could be opened: {cause}. "
+        "Test the connection on the Connect screen, then run Validation again."
+    )
 
 
 def test_an_error_that_no_retry_can_clear_is_not_tried_again(monkeypatch) -> None:

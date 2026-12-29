@@ -81,6 +81,7 @@ means the two computed checksums were equal over the compared columns).
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 import uuid
@@ -942,14 +943,29 @@ class EndpointUnreachable(RuntimeError):
     ``table_error`` as its error."""
 
     def __init__(self, end: str, cause: str) -> None:
+        # The cause first: a job keeps the first 300 characters of its error.
         super().__init__(
-            f"No table was compared, because {end} could not be reached. Test the connection "
-            f"on the Connect screen, then run Validation again. Cause: {cause}"
+            f"No table was compared, because no connection to {end} could be opened: {cause}. "
+            "Test the connection on the Connect screen, then run Validation again."
         )
         self.table_error = (
             f"No connection to {end} could be opened for this table ({cause}). "
             f"{_RECHECK_CONNECTION_HINT}"
         )
+
+
+# libpq's address and severity before the server's own words.
+_CONNECT_PREFIX = re.compile(
+    r'^(connection failed: )?(connection to server at "[^"]*"( \([^)]*\))?, port \d+ failed: )?'
+    r"(FATAL: +)?"
+)
+
+
+def _connect_cause(exc: BaseException) -> str:
+    """Why a connection was not opened: the first line of the driver's text, without what the
+    sentence around it says (the driver's class, SQLAlchemy's name for it, the address)."""
+    lines = str(getattr(exc, "orig", None) or exc).strip().splitlines()
+    return (_CONNECT_PREFIX.sub("", lines[0]).rstrip(". ") if lines else "") or type(exc).__name__
 
 
 _RECHECK_CONNECTION_HINT = (
@@ -1024,7 +1040,7 @@ class _Endpoint:
                     self._first_failure = began
                 self._failures += 1
                 self._last_failure = time.monotonic()
-                self._cause = _safe_error_message(exc)
+                self._cause = _connect_cause(exc)
             self._stop_here()
             raise
         with self._lock:
@@ -1043,7 +1059,7 @@ class _Endpoint:
         except (EndpointUnreachable, ValidationCancelled):
             raise
         except Exception as exc:  # noqa: BLE001 - whatever stopped the connection
-            raise EndpointUnreachable(self.name, _safe_error_message(exc)) from exc
+            raise EndpointUnreachable(self.name, _connect_cause(exc)) from exc
 
 
 _EXECUTE_SENTINEL = object()
