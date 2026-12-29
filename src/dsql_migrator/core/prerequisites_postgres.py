@@ -447,6 +447,7 @@ _TEXT_TYPES = frozenset({"text", "varchar"})
 _CHARACTER_TYPES = _TEXT_TYPES | {"char", "bpchar"}
 _INTEGER_TYPES = frozenset({"smallint", "int", "bigint"})
 _DECIMAL_TYPES = frozenset({"decimal", "real", "double precision"})
+_NUMERIC_WITH_SCALE = "numeric(p,s)"
 _ALTERED_FORMS = (
     ({"hstore"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "own", "jsonb"),
     ({"bit(1)"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "own", "smallint"),
@@ -460,9 +461,9 @@ _ALTERED_FORMS = (
     ({"real"}, {"decimal"}, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "all", "real"),
     ({"double precision"}, {"decimal"}, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "all",
      "double precision"),
-    ({"numeric"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "", "numeric"),
+    ({"numeric"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "", _NUMERIC_WITH_SCALE),
     ({"array"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "", "jsonb"),
-    ({"money"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "", "numeric"),
+    ({"money"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "", "numeric(23,4)"),
     ({"timetz"}, _CHARACTER_TYPES | {"time"}, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "",
      "time with time zone"),
     ({"interval"}, {"time"}, UNCARRYABLE_ROW_DEAD_LETTERS, "", "interval"),
@@ -503,6 +504,7 @@ def altered_columns_of(
     A generated column is never sent. Pure; the DDL is read only for a table with such a
     source type."""
     from dsql_migrator.core.converter import parse_target_column_types
+    from dsql_migrator.core.validation_sql import _checksum_omits_column
 
     forms = [
         (column, form) for column in table.columns
@@ -528,6 +530,9 @@ def altered_columns_of(
                     target_type=_SPELLED_TYPES.get(target, target),
                     needs_newer_sink=by_newer_sink,
                     same_type=instead,
+                    unchecked=_checksum_omits_column(
+                        column.model_copy(update={"target_type": target}), True
+                    ),
                 )
             )
             break
@@ -566,10 +571,12 @@ class UncarryableCdcColumn:
     domain_not_null: bool = False
     # Set by altered_columns_of, for a column whose type on Aurora DSQL is what makes CDC store
     # another value than Full Load: that type, whether CDC infrastructure deployed with this
-    # version would store the same, and a type that is the same on both paths ("": none).
+    # version would store the same, a type that is the same on both paths ("": none), and
+    # whether the CHECKSUM leaves the column out.
     target_type: str = ""
     needs_newer_sink: bool = False
     same_type: str = ""
+    unchecked: bool = False
 
 
 @dataclass(frozen=True)
@@ -2097,15 +2104,19 @@ def _other_form_routes(
     newer = [c for c in columns if c.needs_newer_sink]
     if newer and (each or len(newer) == len(columns)):
         routes.append(
-            "delete the CDC infrastructure and deploy it again with this version of the tool, "
-            f"whose sink writes {_names([c.column for c in newer])} as Full Load does"
+            "delete the CDC infrastructure, re-run the checks and deploy it again with this "
+            f"version of the tool, whose sink writes {_names([c.column for c in newer])} as Full "
+            "Load does"
         )
     retyped = [c for c in columns if c.same_type]
     if retyped and (each or len(retyped) == len(columns)):
         types = ", ".join(f"`{c.column}` {c.same_type}" for c in retyped)
+        if any(c.same_type == _NUMERIC_WITH_SCALE for c in retyped):
+            types += "; give it enough decimals, because numeric alone keeps 6"
+        # The checks hold a table with such a key, so they have to run before its load.
         routes.append(
             f"choose a type in Schema Conversion that is the same on both paths ({types}), apply "
-            "it and load the table with Drop & reload"
+            "it, re-run the checks and load the table (with Drop & reload if it was loaded before)"
         )
     return routes
 
@@ -2205,10 +2216,19 @@ def uncarryable_column_texts(
             f"{'arrives' if len(wrong) == 1 else 'arrive'} with a different value than "
             "Full Load writes for the same row."
         )
-    if nulled or nulled_always or landed_default or wrong:
+    silent = [*nulled, *nulled_always, *landed_default, *wrong]
+    if silent:
+        unchecked = [c for c in silent if c.unchecked]
+        does_not_compare = f"does not compare {_names([c.column for c in unchecked])}"
         sentences.append(
             "That column-level loss is SILENT: the row lands, nothing is dead-lettered, "
-            "nothing is logged, and only a Validation CHECKSUM can see it."
+            "nothing is logged, and "
+            + (
+                f"Validation {does_not_compare}."
+                if len(unchecked) == len(silent)
+                else "only a Validation CHECKSUM can see it"
+                + (f", which {does_not_compare}." if unchecked else ".")
+            )
         )
     sentences.append(
         "Full Load itself carries all of these correctly -- it reads each value on the "
@@ -2245,7 +2265,7 @@ def uncarryable_column_texts(
         # None of the routes below is one for a key column: it cannot be excluded, its NOT
         # NULL cannot be dropped, and accepting it is not a gap a reload closes.
         return " ".join(sentences), _UNCARRIED_KEY_REMEDY + "".join(
-            f" Or {route}, then re-run the checks." for route in keyed_routes
+            f" Or {route}." for route in keyed_routes
         )
     # Nor can a column whose type is still a NOT NULL domain be excluded, refused or not
     # (the exclusion rule B5): the overlay drops its DEFAULT, and the domain refuses NULL.
@@ -2271,9 +2291,13 @@ def uncarryable_column_texts(
         + (
             # Not for a column that stops the source connector: no table streams then.
             "Accepting it is also a valid choice: every other table streams normally, "
-            "Validation will report this one as a mismatch, and the table is made correct "
-            "again by stopping writes to it and using the Full Load step's per-table "
-            "Reload before you cut over."
+            + (
+                "Validation does not show the difference, "
+                if all(c.unchecked for c in found)
+                else "Validation will report this one as a mismatch, "
+            )
+            + "and the table is made correct again by stopping writes to it and using the Full "
+            "Load step's per-table Reload before you cut over."
             if not stopped
             else "Do not accept it as it is: the first change to the table stops CDC for "
             "every captured table."

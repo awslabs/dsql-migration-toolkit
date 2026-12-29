@@ -1101,10 +1101,10 @@ def check_date_key(
             "and updates are applied."
         ),
         remediation=(
-            f"Set the key column{'' if one else 's'} back to the converted type (timestamp) in "
-            "Schema Conversion, apply it and load the table with Drop & reload. If you keep the "
-            "date, compare the table in Validation before you cut over: a row that stayed shows "
-            "as an extra row."
+            f"Set the key column{'' if one else 's'} back to the converted type in Schema "
+            "Conversion, apply it and load the table with Drop & reload. If you keep the date, "
+            "compare the row counts in Validation before you cut over: Aurora DSQL has more rows "
+            "than the source when a deleted row stayed."
         ),
     )
 

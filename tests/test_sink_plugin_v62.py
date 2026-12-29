@@ -235,7 +235,14 @@ def test_evaluation_names_only_what_this_version_changes() -> None:
     assert column.reason == REFUSED
 
 
-_REDEPLOY = "delete the CDC infrastructure and deploy it again with this version of the tool"
+_REDEPLOY = (
+    "delete the CDC infrastructure, re-run the checks and deploy it again with this version of "
+    "the tool"
+)
+# The checks hold the load of such a key until they are run again.
+_RETYPE = (
+    "apply it, re-run the checks and load the table (with Drop & reload if it was loaded before)"
+)
 
 
 def test_the_check_names_the_column_both_types_and_a_way_out() -> None:
@@ -243,7 +250,7 @@ def test_the_check_names_the_column_both_types_and_a_way_out() -> None:
     assert (result.status, result.required) == (PrerequisiteStatus.WARN, False)
     assert "`v` (money, text on Aurora DSQL)" in result.detail
     assert "arrives with a different value than Full Load" in result.detail
-    assert "that is the same on both paths (`v` numeric)" in result.remediation
+    assert f"that is the same on both paths (`v` numeric(23,4)), {_RETYPE}" in result.remediation
     assert _REDEPLOY not in result.remediation
 
     fits = check_columns_replicable(
@@ -272,6 +279,43 @@ def test_such_a_key_column_holds_the_table(source, target, older_sink, redeploy)
     assert "is part of the primary key" in result.detail
     assert (_REDEPLOY in result.remediation) is redeploy
     assert "that is the same on both paths (`v` " in result.remediation
+    assert f"{_RETYPE}." in result.remediation
+    assert "then re-run the checks" not in result.remediation.partition(" Or ")[2]
+
+
+@pytest.mark.parametrize("key", [True, False])
+def test_a_numeric_held_as_text_needs_a_precision_and_a_scale(key) -> None:
+    # Aurora DSQL rounds the value of a numeric without them to 6 decimals.
+    result = check_columns_replicable(
+        _table("numeric", key=key), _NOTHING_FOUND, applied_ddl=_ddl("TEXT"))
+    assert (
+        "(`v` numeric(p,s); give it enough decimals, because numeric alone keeps 6)"
+        in result.remediation
+    )
+
+
+def test_the_check_promises_no_mismatch_for_a_column_that_the_checksum_leaves_out() -> None:
+    def text(*columns: "tuple[str, str]") -> str:
+        table = TableDef(name="app.items", primary_key=["id"], columns=[
+            ColumnDef(name="id", mysql_type="integer", nullable=False),
+            *(ColumnDef(name=f"c{i}", mysql_type=source) for i, (source, _t) in enumerate(columns)),
+        ])
+        types = "".join(f", c{i} {target}" for i, (_s, target) in enumerate(columns))
+        result = check_columns_replicable(
+            table, _NOTHING_FOUND, older_sink=True,
+            applied_ddl=f"CREATE TABLE app.items (id INTEGER PRIMARY KEY{types})")
+        return f"{result.detail} {result.remediation}"
+
+    left_out = text(("bit varying(8)", "INTEGER"))
+    assert "and Validation does not compare `c0`." in left_out
+    assert "Validation does not show the difference" in left_out
+    assert "CHECKSUM" not in left_out and "as a mismatch" not in left_out
+    compared = text(("bit(8)", "INTEGER"))
+    assert "only a Validation CHECKSUM can see it." in compared
+    assert "Validation will report this one as a mismatch" in compared
+    both = text(("bit(8)", "INTEGER"), ("bit varying(8)", "INTEGER"))
+    assert "only a Validation CHECKSUM can see it, which does not compare `c1`." in both
+    assert "Validation will report this one as a mismatch" in both
 
 
 def test_a_char_key_is_not_held_by_this_versions_sink() -> None:
@@ -324,7 +368,8 @@ def test_a_delete_by_a_date_and_time_key_held_as_a_date(source) -> None:
     assert f"`v` ({source}) is part of the primary key and a date" in result.detail
     assert "only when the time is 00:00:00" in result.detail
     assert "nothing is dead-lettered" in result.detail
-    assert "Validation" in result.remediation
+    assert "compare the row counts in Validation" in result.remediation
+    assert "extra row" not in result.remediation
 
 
 def test_no_other_key_is_warned_about() -> None:
