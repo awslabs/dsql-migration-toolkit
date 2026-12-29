@@ -7,7 +7,8 @@ The Java tests cover what the sink writes. Here:
 
 - the bump, its history note, and what a stack on an older plugin is told;
 - the column check, which names a column that CDC still stores in another form than Full Load
-  because of its type on Aurora DSQL, or that only an older plugin does.
+  because of its type on Aurora DSQL, or that only an older plugin does;
+- the warning for a date and time key that is a date on Aurora DSQL.
 
 Doubles only: no AWS, no source, no Aurora DSQL.
 """
@@ -24,11 +25,13 @@ from dsql_migrator.core.models import (
     ColumnDef,
     MigrationMode,
     PrerequisiteCheckId,
+    PrerequisiteCheckRequest,
     PrerequisiteReport,
     PrerequisiteStatus,
     SourceType,
     TableDef,
 )
+from dsql_migrator.core.prerequisites import PrerequisiteChecker, check_date_key
 from dsql_migrator.core.prerequisites_postgres import (
     UNCARRYABLE_COLUMN_ARRIVES_WRONG as WRONG,
     UNCARRYABLE_ROW_DEAD_LETTERS as REFUSED,
@@ -300,7 +303,54 @@ def test_the_postgresql_checks_pass_the_older_sink_on() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. The Data Migration step says which sink the stack runs
+# 3. A date and time key that is a date on Aurora DSQL
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("source", [
+    "datetime", "datetime(6)", "timestamp", "timestamp without time zone",
+    "timestamp(3) with time zone",
+])
+def test_a_delete_by_a_date_and_time_key_held_as_a_date(source) -> None:
+    result = check_date_key(_table(source, key=True), _ddl("DATE"))
+    assert (result.status, result.required) == (PrerequisiteStatus.WARN, False)
+    assert result.target == "app.items"
+    assert f"`v` ({source}) is part of the primary key and a date" in result.detail
+    assert "only when the time is 00:00:00" in result.detail
+    assert "nothing is dead-lettered" in result.detail
+    assert "Validation" in result.remediation
+
+
+def test_no_other_key_is_warned_about() -> None:
+    assert check_date_key(_table("datetime", key=True), _ddl("TIMESTAMP")) is None
+    assert check_date_key(_table("datetime", key=True), "") is None
+    assert check_date_key(_table("date", key=True), _ddl("DATE")) is None
+    assert check_date_key(_table("datetime"), _ddl("DATE")) is None
+    # The key CDC applies a change by, where it is not the primary key.
+    assert check_date_key(_table("datetime"), _ddl("DATE"), ["v"]) is not None
+
+
+@pytest.mark.parametrize("source_type", [SourceType.MYSQL, SourceType.POSTGRES])
+@pytest.mark.parametrize("mode", [MigrationMode.CDC, MigrationMode.FULL_LOAD])
+def test_the_checker_warns_only_in_a_cdc_migration(source_type, mode) -> None:
+    from tests.test_prerequisites import _FakeMsk, _FakeSource, _FakeTarget, _pg_facts_healthy
+
+    table = _table("datetime" if source_type is SourceType.MYSQL else "timestamp", key=True)
+    checker = PrerequisiteChecker(
+        source_probe=_FakeSource(cdc_facts=_pg_facts_healthy()),
+        target_probe=_FakeTarget(existing={table.name}),
+        msk_probe=_FakeMsk(),
+    )
+    report = checker.check(
+        PrerequisiteCheckRequest(mode=mode, tables=[table.name], source_type=source_type),
+        tables=[table], applied_ddls={table.name: _ddl("DATE")},
+    )
+    warned = [r.title for r in report.results if r.status is PrerequisiteStatus.WARN]
+    assert ("CDC finds each deleted row by its key" in warned) is (mode is MigrationMode.CDC)
+
+
+# ---------------------------------------------------------------------------
+# 4. The Data Migration step says which sink the stack runs
 # ---------------------------------------------------------------------------
 
 

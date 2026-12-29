@@ -1066,6 +1066,49 @@ def _as_int(value: Optional[str]) -> Optional[int]:
 _MIN_BINLOG_RETENTION_HOURS = 24
 
 
+def check_date_key(
+    table: TableDef, applied_ddl: str, key_columns: "Iterable[str]" = ()
+) -> Optional[PrerequisiteResult]:
+    """WARN when a DATETIME or timestamp column of the key CDC applies a change by is a
+    ``date`` in ``applied_ddl``: the sink compares the source's date and time with the date, so
+    a DELETE finds only a row whose time is midnight. ``None`` for any other table. Pure; the
+    DDL is read only for a table with such a key."""
+    from dsql_migrator.core.converter import parse_target_column_types
+
+    keys = set(table.primary_key or ()) | set(key_columns or ())
+    timed = [
+        c for c in table.columns
+        if c.name in keys
+        and (c.base_type or c.mysql_type).lower().startswith(("datetime", "timestamp"))
+    ]
+    applied = parse_target_column_types(applied_ddl) if timed and applied_ddl else {}
+    dated = [c for c in timed if applied.get(c.name) == "date"]
+    if not dated:
+        return None
+    names = ", ".join(f"`{c.name}` ({c.mysql_type})" for c in dated)
+    one = len(dated) == 1
+    return PrerequisiteResult(
+        check_id=PrerequisiteCheckId.COLUMN_REPLICABLE,
+        title="CDC finds each deleted row by its key",
+        status=PrerequisiteStatus.WARN,
+        required=False,
+        target=table.name,
+        detail=(
+            f"{names} {'is' if one else 'are'} part of the primary key and "
+            f"{'a date' if one else 'dates'} on Aurora DSQL. CDC looks for a deleted row by the "
+            "source's date and time, so a DELETE finds the row only when the time is 00:00:00. "
+            "Any other deleted row stays on Aurora DSQL, and nothing is dead-lettered. Inserts "
+            "and updates are applied."
+        ),
+        remediation=(
+            f"Set the key column{'' if one else 's'} back to the converted type (timestamp) in "
+            "Schema Conversion, apply it and load the table with Drop & reload. If you keep the "
+            "date, compare the table in Validation before you cut over: a row that stayed shows "
+            "as an extra row."
+        ),
+    )
+
+
 def check_binlog_row_format(variables: dict[str, str]) -> PrerequisiteResult:
     """PASS when binary logging is on with ROW format and a FULL row image, and JSON
     updates are logged whole.
@@ -1618,8 +1661,9 @@ class PrerequisiteChecker:
         ``foreign_keys`` (optional) are the foreign keys the migration adds, with each
         column's type in the applied DDL (:func:`check_foreign_key_types`).
 
-        ``applied_ddls`` (optional, table name -> its applied target DDL, PostgreSQL CDC only):
-        what the column-replicable row judges each column's NULL rule and type on the target by.
+        ``applied_ddls`` (optional, table name -> its applied target DDL, CDC only): what the
+        column-replicable row judges each column's NULL rule and type on the target by, and
+        :func:`check_date_key` the key's type.
 
         ``older_sink`` (PostgreSQL CDC only): the CDC infrastructure is deployed, with a sink
         plugin that does not write every value as Full Load does (core.cdc
@@ -1810,6 +1854,15 @@ class PrerequisiteChecker:
             )
 
         # CDC-only checks (SKIP in Full Load).
+        if request.mode == MigrationMode.CDC:
+            results.extend(
+                check_date_key(
+                    effective[table.name],
+                    (applied_ddls or {}).get(table.name) or "",
+                    (request.message_key_columns or {}).get(table.name) or (),
+                )
+                for table in tables
+            )
         if request.mode == MigrationMode.CDC and request.source_type is SourceType.POSTGRES:
             # PostgreSQL CDC readiness: logical replication (pgoutput) needs
             # wal_level=logical, a slot-creating role, slot/wal-sender headroom, a writer
