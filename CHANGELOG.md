@@ -11,7 +11,7 @@ This release fixes values that were stored changed without an error, and makes F
 
 ### Fixed
 
-- **Full Load copies a MySQL `FLOAT` and a PostgreSQL `real` exactly.** A `FLOAT` kept only the six digits that MySQL prints: 1234567 became 1234570. If it was in the primary key, rows could be left out. See the upgrade notes.
+- **Full Load copies a MySQL `FLOAT` and a PostgreSQL `real` exactly.** A `FLOAT` kept only the six digits that MySQL prints: 1234567 became 1234570. In a primary key, it could leave rows out. See the upgrade notes.
 - **CDC stores MySQL `ENUM` and `SET` labels with a comma, a backslash or a line break unchanged** (v62).
 - **CDC writes a MySQL `JSON` document with MySQL's spaces, and a number such as 12345678.9 with its own digits** (v62). It wrote 12345678.90000000037252902984619140625.
 - **CDC writes a PostgreSQL `bit(1)` as `0` or `1`, as Full Load does** (v62). It wrote `false` or `true`.
@@ -22,7 +22,7 @@ This release fixes values that were stored changed without an error, and makes F
 - **Full Load and CDC (v62) store the same value in more columns whose type you changed:** floating-point, boolean and bit columns in a number type, `char(n)` in `text`, and `hstore` in `text` or `jsonb`.
 - **One invalid value for a text column that you changed to `bytea` no longer stops CDC** (v62). Only its row goes to the dead-letter queue.
 - **The checksum compares a column whose type you changed by the value that the new type stores.** The text `007` matches the number 7, and a lost decimal place shows as a difference. This was a known issue of v0.1.607. Validation names a column that it cannot compare.
-- **Validation finishes when a connection to Aurora DSQL or the source cannot be opened for one table.** It tries again, and then reports only that table as not compared. Before, the whole run ended with an error.
+- **Validation finishes when a connection to Aurora DSQL or the source cannot be opened for one table.** It tries again, then reports only that table as not compared. Before, the whole run failed.
 - **The log no longer shows key values of your rows** when Full Load loses the source connection.
 
 ### Added
@@ -38,9 +38,9 @@ This release fixes values that were stored changed without an error, and makes F
 ### Upgrade notes
 
 - **Check the MySQL tables with a `FLOAT` column that an earlier version loaded.** The checksum leaves `FLOAT` out. On MySQL 8.0.17 or later, `SELECT COUNT(*) FROM t WHERE CAST(CAST(f AS CHAR) AS FLOAT) <> f` counts the values that lost digits. **Drop & reload** corrects the table.
-- **Use Drop & reload also for these tables:** a table with `FLOAT` in its primary key, because Retry unfinished tables and Append would add the same rows again, and a table whose `real` column you changed to `double precision`, which holds 0.1 in place of 0.10000000149011612.
-- **From v0.1.608 or later, only the image changes.** From v0.1.607 or earlier, update the app stack as the notes of v0.1.608 say.
-- **CDC: to use sink plugin v62, choose Delete CDC infrastructure and deploy it again.** An older plugin keeps working, but has the problems marked v62. Reload the tables that they affect.
+- **Use Drop & reload also for these tables:** a table with `FLOAT` in its primary key, because Retry unfinished tables and Append would add the same rows, and a table whose `FLOAT` or `real` column you changed to `double precision`, which holds 0.1, not 0.10000000149011612. The statement above does not find these.
+- **From v0.1.608 or later, only the image changes.** From v0.1.607 or earlier, update the app stack as the v0.1.608 notes say.
+- **CDC: to use sink plugin v62, choose Delete CDC infrastructure and deploy it again.** An older plugin works, but has the problems marked v62. Reload the tables that they affect.
 
 ## v0.1.610
 
