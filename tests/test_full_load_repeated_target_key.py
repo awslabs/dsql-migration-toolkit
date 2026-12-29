@@ -6,7 +6,8 @@
 '7' and '007' of a varchar key are one bigint, and two times of a day one date. The second
 row's INSERT is a unique violation that no retry resolves: the load tried 20 times per batch,
 stored none of its rows and named "concurrent unique violations". It stops at once now, and
-says which key column and which types.
+says which key column and which types. In a table that was empty when the load began, a row
+whose key is there is never passed over as loaded before: it was lost with no message.
 
 The target double stores a key as its column's type does and compares the SELECT's keys as the
 server does. No database is reached.
@@ -14,8 +15,11 @@ server does. No database is reached.
 
 from __future__ import annotations
 
+import ipaddress
 import struct
-from datetime import date, datetime, timedelta
+import uuid
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
 
@@ -28,6 +32,8 @@ from dsql_migrator.core.batched_import import (
     BatchedImportOptions,
     OnConflictMode,
 )
+from dsql_migrator.core.exporter_mysql import ValueConverter, float4_text
+from dsql_migrator.core.exporter_postgres import PostgresValueConverter
 from dsql_migrator.core.models import ColumnDef, TableDef
 from dsql_migrator.core.target_connection import target_error_hint
 from dsql_migrator.core.target_introspector import _declared_type
@@ -37,6 +43,21 @@ _SKIP, _NONE = OnConflictMode.SKIP_EXISTING, OnConflictMode.NONE
 
 class _UniqueViolation(Exception):
     sqlstate = "23505"
+
+
+class _Conflict(Exception):
+    sqlstate = "40001"
+
+
+def _f32(value: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def _second(value: Any) -> Any:
+    """``value`` rounded to the second, as a (0) type does."""
+    day = value if isinstance(value, datetime) else datetime.combine(date(2024, 1, 1), value)
+    whole = (day + timedelta(microseconds=500_000)).replace(microsecond=0)
+    return whole if isinstance(value, datetime) else whole.time()
 
 
 class _Key:
@@ -53,6 +74,12 @@ _BIGINT = _Key("code", "varchar(60)", ("bigint", None, 64, 0, None), 20, int)
 _DATE = _Key("at", "datetime", ("date", None, None, None, 0), 1082,
              lambda v: v.date(), lambda v: v if v.time() != datetime.min.time() else v.date())
 _INT = _Key("n", "int", ("integer", None, 32, 0, None), 23, int)
+_UUID = _Key("u", "char(36)", ("uuid", None, None, None, None), 2950, uuid.UUID)
+# As psycopg reads a real back, and only a value that is one equals it.
+_REAL = _Key("f", "double", ("real", None, 24, None, None), 700,
+             lambda v: float(float4_text(_f32(v))),
+             lambda v: float(float4_text(v)) if v == _f32(v) else None)
+_NUMERIC = _Key("d", "double", ("numeric", None, 20, 6, None), 1700, Decimal)
 
 
 class _Target:
@@ -61,6 +88,7 @@ class _Target:
         self.rows: dict[tuple, dict] = {}
         self.statements: list[str] = []
         self.before_insert: Optional[Callable[[], None]] = None
+        self.lost_replies = 0  # INSERTs that store their rows and then lose the connection
 
     def _stored(self, row: tuple) -> tuple:
         return tuple(key.store(value) for key, value in zip(self.keys, row))
@@ -81,6 +109,9 @@ class _Target:
             if len(set(keys)) < len(keys) or self.rows.keys() & set(keys):
                 raise _UniqueViolation("duplicate key value violates unique constraint")
             self.rows.update(zip(keys, rows))
+            if self.lost_replies:
+                self.lost_replies -= 1
+                raise psycopg.OperationalError("server closed the connection unexpectedly")
             return [], len(rows)
         asked = [tuple(values[i:i + width]) for i in range(0, len(values), width)]
         if text.startswith("WITH b"):
@@ -185,12 +216,131 @@ def test_two_rows_of_two_batches_with_one_target_key_stop_the_load(mode, key, ke
     target = _Target(key)
     message = _failed(_load(target, keys, mode, batch=2), target)
     assert types in message and "007" not in message and "2024" not in message
-    if mode is _NONE:  # an emptied table: the row that is there is the source's
-        assert "two source rows of 'app.t' have the same primary key" in message
-    else:
-        assert "Aurora DSQL already has the primary key of a source row of 'app.t'" in message
-        assert "Drop & reload" in message and "keeps the source's keys apart" in _hint(message)
+    # The row that is there can be another program's as well, which only the user can tell.
+    assert "Aurora DSQL already has the primary key of a source row of 'app.t'" in message
+    assert "keeps the source's keys apart" in _hint(message)
+    emptied = "although the table was empty when the load began" in message
+    assert emptied is (mode is _NONE) and ("Drop & reload" in message) is not emptied
+    assert ("Stop other writes to the table" in _hint(message)) is emptied
     assert len(target.rows) == 2 and target.statements.count("insert") <= 3
+
+
+_AT = datetime(2024, 1, 2, 3)
+_MERGED = {
+    "timestamp(0)": (
+        _Key("k", "datetime(6)", ("timestamp without time zone", None, None, None, 0), 1114,
+             _second, lambda v: v),
+        [_AT, _AT + timedelta(milliseconds=600), _AT + timedelta(seconds=1),
+         _AT + timedelta(seconds=2)]),
+    "time(0)": (
+        _Key("k", "time(6)", ("time without time zone", None, None, None, 0), 1083,
+             _second, lambda v: v),
+        [time(1, 1, 1, 600_000), time(1, 1, 9), time(1, 1, 2), time(1, 2)]),
+    "uuid": (_UUID, [head * 8 + "-0000-0000-0000-000000000001" for head in "ABac"]),
+    "inet": (
+        _Key("k", "varchar(60)", ("inet", None, None, None, None), 869, ipaddress.ip_interface),
+        ["1.2.3.4", "1.2.3.5", "1.2.3.4/32", "1.2.3.6"]),
+    "date": (
+        _Key("k", "varchar(60)", ("date", None, None, None, 0), 1082,
+             lambda v: datetime.strptime(v.replace("-", ""), "%Y%m%d").date()),
+        ["2024-01-02", "2024-01-03", "20240102", "2024-01-04"]),
+    "char": (
+        _Key("k", "varchar(60)", ("character", 10, None, None, None), 1042,
+             lambda v: v.rstrip(" ").ljust(10)),
+        ["a", "b", "a ", "c"]),
+    "real": (_REAL, [0.5000000001, 0.7, 0.5, 0.9]),
+    "a key the source repeats": (_INT, [5, 6, 5, 7]),
+}
+
+
+@pytest.mark.parametrize("batches", ["first", "last"])
+@pytest.mark.parametrize("key, values", _MERGED.values(), ids=_MERGED)
+def test_no_row_of_an_emptied_table_is_passed_over_as_loaded_before(key, values, batches) -> None:
+    # The one key is in both batches, whichever is stored first.
+    if batches == "last":
+        values = values[2:] + values[:2]
+    target = _Target(key)
+    result = _load(target, [(value,) for value in values], _NONE, batch=2)
+    assert "although the table was empty when the load began" in _failed(result, target)
+    assert result.conflicts == 0 and len(target.rows) == 2
+
+
+def test_a_conflict_that_stored_nothing_does_not_make_the_row_the_batchs_own() -> None:
+    target = _Target(_INT)
+    target.rows[1,] = {}
+    refusals = [_Conflict("change conflicts with another transaction")]
+
+    def refuse() -> None:
+        if refusals:
+            raise refusals.pop()
+
+    target.before_insert = refuse
+    result = _load(target, [(1,)], _NONE)
+    assert result.failures == 1 and result.conflicts == 0
+    assert "although the table was empty" in str(result.first_error)
+
+
+_FOUND = [
+    (_INT, [(1,), (2,)]),
+    (_UUID, [(value,) for value in _MERGED["uuid"][1][:2]]),
+    (_REAL, [(_f32(0.1),), (_f32(7.038531e-26),)]),
+]
+
+
+@pytest.mark.parametrize("mode, key, keys", [
+    *[(mode, *case) for mode in (_SKIP, _NONE) for case in _FOUND],
+    # The SELECT does not find these as the source has them. In an emptied table they are
+    # counted in the column's type; an append cannot tell them from an earlier load's rows.
+    (_NONE, _BIGINT, _CODES[:2]), (_NONE, _DATE, _TIMES[:2]), (_NONE, _REAL, [(0.1,), (0.7,)]),
+])
+def test_a_batch_whose_reply_was_lost_is_found_stored(mode, key, keys) -> None:
+    target = _Target(key)
+    target.lost_replies = 1
+    result = _load(target, keys, mode)
+    assert (result.failures, result.rows_loaded, result.conflicts) == (0, 0, 2)
+    assert len(target.rows) == 2
+
+
+def _numbers(source: str) -> list:
+    """The keys the exporter of a ``source`` column sends for a numeric one."""
+    table = TableDef(name="app.t", columns=[ColumnDef(name="d", mysql_type=source)],
+                     primary_key=["d"])
+    made = PostgresValueConverter if source == "real" else ValueConverter
+    read = (lambda v: v) if source in ("double", "real") else _f32
+    return [(made(table, target_types={"d": "numeric"}).convert_value("d", read(value)),)
+            for value in (0.1, 1234.5, 2.0)]
+
+
+@pytest.mark.parametrize("source", ["double", "float", "float(10,2)", "real"])
+def test_a_floating_point_key_held_as_a_numeric_is_found(source) -> None:
+    keys = _numbers(source)
+    target = _Target(_NUMERIC)
+    target.lost_replies = 1
+    assert _load(target, keys[:2], _NONE).failures == 0
+    result = _load(target, keys, _SKIP)
+    assert (result.failures, result.rows_loaded, result.conflicts) == (0, 1, 2)
+
+
+@pytest.mark.parametrize("mode, key, keys, stored", [
+    (_SKIP, _BIGINT, [("7",), ("8",)], 7),
+    (_NONE, _BIGINT, [("7",), ("8",)], 7),
+    (_NONE, _NUMERIC, [(Decimal("0.1"),), (Decimal("0.7"),)], Decimal("0.1")),
+])
+def test_another_programs_row_is_not_called_a_second_source_row(mode, key, keys, stored) -> None:
+    target = _Target(key)
+    target.rows[stored,] = {}
+    message = str(_load(target, keys, mode).first_error)
+    assert "already has the primary key" in message and "two source rows" not in message
+    assert len(target.rows) == 1
+
+
+def test_two_rows_of_a_batch_with_a_key_of_an_earlier_load_are_named() -> None:
+    target = _Target(_UUID)
+    keys = [(value,) for value in _MERGED["uuid"][1]]
+    assert _load(target, keys[:2], _SKIP).failures == 0
+    message = str(_load(target, keys, _SKIP).first_error)
+    assert "two source rows of 'app.t' have the same primary key in the Aurora DSQL type" in message
+    assert "'u' (char(36) on the source, uuid on Aurora DSQL)" in message
 
 
 def test_the_load_ends_without_reading_the_rest_of_the_table() -> None:
@@ -261,20 +411,9 @@ def test_a_catalog_that_cannot_be_read_keeps_the_retries() -> None:
 
 def test_a_single_precision_key_that_is_there_is_skipped() -> None:
     # The source's key is the exact number; psycopg reads a real back as 0.1, 0.2, ...
-    def f32(value: float) -> float:
-        return struct.unpack("<f", struct.pack("<f", value))[0]
-
-    real = _Key("f", "float", ("real", None, 24, None, None), 700, lambda v: f"{f32(v):.6g}",
-                lambda v: f"{v:.6g}" if v == f32(v) else None)
-
-    class _Real(_Target):
-        def answer(self, text: str, values: list) -> tuple:
-            rows, count = super().answer(text, values)
-            select = self.statements[-1] == "select"
-            return ([tuple(map(float, row)) for row in rows] if select else rows), count
-
-    target = _Real(real)
-    keys = [(f32(i / 10),) for i in range(1, 6)]
+    # 7.038531e-26, made a real again from that decimal as a double, is its neighbour.
+    target = _Target(_REAL)
+    keys = [(_f32(value),) for value in (0.1, 0.2, 7.038531e-26, 0.4, 0.5)]
     assert _load(target, keys[:3], _SKIP).rows_loaded == 3
     result = _load(target, keys, _SKIP)
     assert (result.failures, result.rows_loaded, result.conflicts) == (0, 2, 3)

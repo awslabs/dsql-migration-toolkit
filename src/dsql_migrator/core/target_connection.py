@@ -892,7 +892,7 @@ def target_error_hint(exc: BaseException) -> Optional[str]:
             "reason above (the column's type in Schema Conversion, or the values at the "
             "source) or exclude the column, then use Retry unfinished tables"
         )
-    # Two source rows with one key on Aurora DSQL (batched_import._same_key_error).
+    # Two source rows with one key on Aurora DSQL (batched_import.same_key_error).
     keep_apart = (
         "In Schema Conversion, give the key column a type that keeps the source's keys apart (the "
         "source column's type does), or correct the rows at the source. Apply the table again "
@@ -905,6 +905,13 @@ def target_error_hint(exc: BaseException) -> Optional[str]:
         )
     if "have the same primary key in the aurora dsql type of" in low:
         return f"two different source values are one value in that type. {keep_apart}"
+    if "although the table was empty when the load began" in low:
+        return (
+            "another source row has that key on Aurora DSQL, or another program wrote the row. Stop "
+            "other writes to the table, then use Retry unfinished tables. If the table fails "
+            "again, two source rows have one key: the key repeats at the source, or two different "
+            f"values are one value in the key column's type. {keep_apart}"
+        )
     if "already has the primary key of a source row" in low:
         return (
             "the row can be from an earlier load. If the table fails again after Drop & reload, "

@@ -107,6 +107,7 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import logging
+import math
 import os
 import random
 import re
@@ -130,6 +131,7 @@ import psycopg
 from psycopg import sql
 from pydantic import BaseModel, ConfigDict, Field
 
+from dsql_migrator.core.exporter_mysql import float4_text
 from dsql_migrator.core.load_stats import LoadStats
 from dsql_migrator.core.models import (
     MigrationJob,
@@ -1187,9 +1189,10 @@ _UUID_OID = 2950
 # (_key_text), and read back as that text.
 _CHARACTER_OIDS = (25, 1043, _BPCHAR_OID)
 
-# real keys, by the same type report. The source's key is sent as the exact number the float
-# holds, while psycopg reads a real back as the double of its shortest decimal (0.1 for
-# 0.10000000149011612). Both sides compare as the single-precision number they are.
+# real keys, by the same type report. The source's key is sent as the exact number the real
+# holds (0.10000000149011612), while psycopg reads a real back as the double of its shortest
+# decimal (0.1). Both compare as the latter: made a real again, that decimal can be the
+# neighbouring one.
 _FLOAT4_OID = 700
 
 # undefined_function: here, a comparison whose two types have no operator (text = smallint).
@@ -1274,12 +1277,16 @@ def _normalize_key_value(value: object, type_code: object) -> object:
             return uuid.UUID(value)
         except ValueError:
             return value
-    if type_code == _FLOAT4_OID and isinstance(value, float):
-        try:
-            return struct.unpack("<f", struct.pack("<f", value))[0]
-        except OverflowError:
-            return value
+    if type_code == _FLOAT4_OID and isinstance(value, float) and _is_single_precision(value):
+        return float(float4_text(value))
     return value
+
+
+def _is_single_precision(value: float) -> bool:
+    try:
+        return math.isfinite(value) and struct.unpack("<f", struct.pack("<f", value))[0] == value
+    except OverflowError:
+        return False
 
 
 def _key_cast(declared: str) -> sql.Composable:
@@ -1290,35 +1297,44 @@ def _key_cast(declared: str) -> sql.Composable:
     return sql.SQL("CAST({} AS " + declared + ")").format(sql.Placeholder())
 
 
-def _same_key_error(
-    work: "_BatchWork",
+def same_key_error(
+    table_name: str,
+    key_columns: "Sequence[str]",
     types: "Mapping[str, tuple[str, str]]",
     columns: "Sequence[str]",
     *,
-    certain: bool,
+    proven: bool,
+    emptied: bool = False,
 ) -> str:
     """The error for a row whose primary key on Aurora DSQL another row has. ``types`` maps a
     key column to its source and Aurora DSQL types ("" when unknown); ``columns`` are the key
-    columns that can be the reason, none when the source itself repeats the key. ``certain``:
-    the other row is of the source too, not one that was on Aurora DSQL before. Names the
-    columns and their types, never a value; :func:`~dsql_migrator.core.target_connection.
-    target_error_hint` says what to do."""
+    columns that can be the reason, none when the source itself repeats the key. ``proven``:
+    the other row is of the source too. ``emptied``: the table had no row when the load began.
+    Names the columns and their types, never a value; :func:`~dsql_migrator.core.
+    target_connection.target_error_hint` says what to do."""
     def named(name: str) -> str:
+        source, target = types.get(name, ("", ""))
+        # An ENUM's or a SET's members say nothing here, and there can be thousands.
+        source = re.sub(r"(?is)^((?:enum|set)\b).*", r"\1", source)
         known = ", ".join(
             f"{kind} on {side}"
-            for kind, side in zip(types.get(name, ("", "")), ("the source", "Aurora DSQL"))
+            for kind, side in ((source, "the source"), (target, "Aurora DSQL"))
             if kind
         )
         return f"'{name}'" + (f" ({known})" if known else "")
 
-    shown = columns or work.key_columns
+    shown = columns or key_columns
     keys = f"key column{'s' if len(shown) > 1 else ''} {', '.join(map(named, shown))}"
-    if not certain:
+    if not proven:
         return (
-            f"Aurora DSQL already has the primary key of a source row of '{work.table_name}', in "
-            f"{keys}. Choose Drop & reload for this table"
+            f"Aurora DSQL already has the primary key of a source row of '{table_name}', in "
+            f"{keys}"
+        ) + (
+            ", although the table was empty when the load began"
+            if emptied
+            else ". Choose Drop & reload for this table (stop CDC first if it is running)"
         )
-    same = f"two source rows of '{work.table_name}' have the same primary key"
+    same = f"two source rows of '{table_name}' have the same primary key"
     if not columns:
         return f"{same}: the source repeats the values of {keys}"
     return f"{same} in the Aurora DSQL type of {keys}"
@@ -1475,7 +1491,7 @@ class BatchedImporter:
         # {table: {column: its source type}}, for naming a key column's two types.
         self._source_types: "dict[str, dict[str, str]]" = {}
 
-    # Why the table cannot load at all: two of its rows have one key (_same_key_error). Every
+    # Why the table cannot load at all: another row has a key of its rows (same_key_error). Every
     # further batch fails with it, and the read of the table ends.
     _stopped: Optional[str] = None
 
@@ -2327,6 +2343,9 @@ class BatchedImporter:
         # Count OCC attempts so the trace can report retries. The wrapper runs once
         # per attempt (each ``40001`` retry re-invokes it), so attempts-1 == retries.
         attempts = 0
+        # An attempt ended with no confirmed outcome, so it may have stored the batch: any
+        # failure but a 40001, which stored nothing.
+        unconfirmed = False
 
         def _count_failure(exc: BaseException) -> None:
             # A retryable failure aborted a transaction on the target; the wrapper retries it
@@ -2365,13 +2384,14 @@ class BatchedImporter:
                         on_conflict=work.on_conflict,
                     )
                 except Exception as exc:  # noqa: BLE001 - inspect sqlstate
-                    # A NONE-mode plain INSERT (clean load into an empty target) can only hit a
-                    # unique violation (23505) on a RETRY after the batch already committed but
-                    # the commit ack was lost to a transient connection drop or to Aurora DSQL's
-                    # XX000 at commit. Recover idempotently via SELECT-existing + insert-missing
-                    # instead of letting the 23505 reach _load_batch, which would binary-split
-                    # and FALSELY quarantine rows that are actually present (phantom data-loss
-                    # report). DO_NOTHING / DO_UPDATE carry an ON CONFLICT clause, so a 23505
+                    # A NONE-mode plain INSERT (clean load into an empty target) hits a unique
+                    # violation (23505) on a RETRY after the batch already committed but the
+                    # commit ack was lost to a transient connection drop or to Aurora DSQL's
+                    # XX000 at commit, on a secondary UNIQUE index, or on the key of another
+                    # row. _select_filter_insert tells them apart, instead of letting the 23505
+                    # reach _load_batch, which would binary-split and FALSELY quarantine rows
+                    # that are actually present (phantom data-loss report).
+                    # DO_NOTHING / DO_UPDATE carry an ON CONFLICT clause, so a 23505
                     # is not expected there and is left to surface. A failed recovery is
                     # counted like any other failed attempt (_counted).
                     if (
@@ -2380,7 +2400,9 @@ class BatchedImporter:
                         and getattr(exc, "sqlstate", None) == "23505"
                     ):
                         self.load_stats.record_unique_recovery()
-                        return self._select_filter_insert(pool_, work, fresh=attempts == 1)
+                        return self._select_filter_insert(
+                            pool_, work, emptied=True, sent_before=unconfirmed
+                        )
                     raise
 
             debug_format = (
@@ -2389,12 +2411,13 @@ class BatchedImporter:
             )
 
         def _counted(pool_):
-            nonlocal attempts
+            nonlocal attempts, unconfirmed
             attempts += 1
             try:
                 return _attempt(pool_)
             except Exception as exc:  # noqa: BLE001 - counted, then re-raised
                 _count_failure(exc)
+                unconfirmed = unconfirmed or not is_occ_conflict(exc)
                 raise
 
         retried = with_occ_retry(
@@ -2537,7 +2560,12 @@ class BatchedImporter:
         return self._select_filter_insert(pool, work)
 
     def _select_filter_insert(
-        self, pool: _ConnectionPool, work: _BatchWork, *, fresh: bool = False
+        self,
+        pool: _ConnectionPool,
+        work: _BatchWork,
+        *,
+        emptied: bool = False,
+        sent_before: bool = False,
     ) -> tuple[int, int]:
         """SELECT the batch's already-present keys, then plain-INSERT only the missing rows.
 
@@ -2558,9 +2586,13 @@ class BatchedImporter:
         type ('7' and '007' as a bigint, two times of a day as a date) never converge either:
         the SELECT compares a key as the source has it. Both are asked for in the column's type
         after the first 23505 (:meth:`_repeated_key_columns`, :meth:`_count_stored_keys`), and
-        the table stops (:func:`_same_key_error`) -- never a row skipped as present. ``fresh``:
-        the table was empty when the load began and this batch has not been sent before, so a
-        key that is there is another source row's.
+        the table stops (:func:`same_key_error`) -- never a row skipped as present.
+
+        ``emptied`` (the NONE path): the table had no row when the load began, so a key that is
+        there is this batch's own, from an attempt with no confirmed outcome (``sent_before``),
+        or another row's: another source row's, or another writer's. An INSERT stores a whole
+        batch or none of it, so it is the batch's own only when every key is there. Else the
+        table stops, because skipping the row would lose it.
         """
         unique_violation_sqlstate = "23505"
         key_columns = list(work.key_columns)
@@ -2570,6 +2602,9 @@ class BatchedImporter:
 
         def _key_of(row: Mapping[str, object]) -> tuple:
             return tuple(row[name] for name in key_columns)
+
+        def _stored_before() -> bool:
+            return sent_before and self._count_stored_keys(connection, work) == total
 
         # The SELECT runs WITH parameters on a normal cursor, whose %s scan reads the quoted
         # names too: hence _ParamSafeIdentifier (a key or table named ``pct%off`` failed it).
@@ -2595,20 +2630,38 @@ class BatchedImporter:
                 insert_cursor = None
                 try:
                     if not self._select_present_keys(cursor, work, select_sql):
-                        self._stop_same_key(connection, work, key_columns, certain=False)
+                        if _stored_before():
+                            return 0, total
+                        self._stop_same_key(connection, work, key_columns, emptied=emptied)
                     # getattr: a test double's cursor need not expose ``description``,
                     # and None simply means "no padding to normalise".
                     key_types = getattr(cursor, "description", None)
                     present = cursor.fetchall()
                     existing = {_normalize_key(tuple(row), key_types) for row in present}
                     keys = [_normalize_key(_key_of(row), key_types) for row in work.rows]
+                    if len(set(keys)) < total:
+                        self._stop_same_key(
+                            connection, work,
+                            [
+                                name
+                                for name, one, other in zip(
+                                    key_columns, zip(*keys), zip(*map(_key_of, work.rows))
+                                )
+                                if len(set(one)) < len(set(other))
+                            ],
+                            proven=True,
+                        )
                     missing = [row for row, key in zip(work.rows, keys) if key not in existing]
+                    if emptied and (existing or stored):
+                        if (sent_before and not missing) or _stored_before():
+                            return 0, total
+                        self._stop_same_key(
+                            connection, work, key_columns, emptied=True, described=key_types
+                        )
                     if not missing:
                         return 0, total
                     if (existing and len(missing) == total) or stored > len(present):
-                        self._stop_same_key(
-                            connection, work, key_columns, certain=fresh, described=key_types
-                        )
+                        self._stop_same_key(connection, work, key_columns, described=key_types)
                     insert_sql = self._inserts.statement(
                         work.table_name, work.columns, len(missing), OnConflictMode.NONE,
                         work.key_columns,
@@ -2630,7 +2683,7 @@ class BatchedImporter:
                                 asked = True
                                 repeated = self._repeated_key_columns(connection, work)
                                 if repeated is not None:
-                                    self._stop_same_key(connection, work, repeated, certain=True)
+                                    self._stop_same_key(connection, work, repeated, proven=True)
                                 stored = self._count_stored_keys(connection, work)
                             # A concurrent insert won the race for a missing key;
                             # re-derive existing and retry the remainder.
@@ -2689,10 +2742,11 @@ class BatchedImporter:
         work: _BatchWork,
         columns: "Sequence[str]",
         *,
-        certain: bool,
+        proven: bool = False,
+        emptied: bool = False,
         described: object = None,
     ) -> None:
-        """Fail the batch, and the table with it, with :func:`_same_key_error`. ``described``:
+        """Fail the batch, and the table with it, with :func:`same_key_error`. ``described``:
         the description of the SELECT of the keys, whose types name what the catalog does not."""
         declared = self._key_types(connection, work)
         for name, column in zip(work.key_columns, tuple(described or ())):
@@ -2701,12 +2755,11 @@ class BatchedImporter:
                 declared.setdefault(name, info.name)
         sources = self._source_types.get(work.table_name, {})
         types = {
-            # An ENUM's or a SET's members say nothing here, and there can be thousands.
-            name: (re.sub(r"(?is)^((?:enum|set)\b).*", r"\1", sources.get(name, "")),
-                   declared.get(name, ""))
-            for name in work.key_columns
+            name: (sources.get(name, ""), declared.get(name, "")) for name in work.key_columns
         }
-        self._stopped = _same_key_error(work, types, columns, certain=certain)
+        self._stopped = same_key_error(
+            work.table_name, work.key_columns, types, columns, proven=proven, emptied=emptied
+        )
         raise BatchedImportError(self._stopped)
 
     def _key_types(self, connection: Any, work: _BatchWork) -> "dict[str, str]":
@@ -3389,6 +3442,7 @@ __all__ = [
     "is_unconfirmed_index_failure",
     "render_insert_statement",
     "safe_error_message",
+    "same_key_error",
     "violated_constraint_name",
 ]
 

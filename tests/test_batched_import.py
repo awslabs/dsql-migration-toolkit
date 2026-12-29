@@ -1602,13 +1602,13 @@ def test_retryable_error_exhausted_fails_batch_not_quarantined() -> None:
 
 def test_none_mode_recovers_from_post_commit_retry_conflict_without_quarantine() -> None:
     # NONE (clean load into an empty target). If a batch commits but the ack is lost and the
-    # OCC retry replays the plain INSERT, the replay hits 23505 (all keys now exist). That must
+    # retry replays the plain INSERT, the replay hits 23505 (all keys now exist). That must
     # be recovered as "already applied" (SELECT-existing -> nothing missing), NOT binary-split
     # and quarantined as phantom data loss.
     store = _FakeStore()
     columns, key_columns = ["id", "name"], ["id"]
     rows = _rows(10)
-    store.seed(rows, key_columns)  # the batch already committed on a prior (un-acked) attempt
+    store.landed_failures = ["XX000"]
     importer = _importer(
         store,
         columns,
