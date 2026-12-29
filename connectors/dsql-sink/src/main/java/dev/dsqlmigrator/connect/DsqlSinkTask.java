@@ -2104,13 +2104,28 @@ public class DsqlSinkTask extends SinkTask {
 
   /** The Debezium type name of {@code column} in the after-image, or {@code null}. */
   private static String afterFieldType(SinkRecord record, String column) {
+    Schema schema = afterFieldSchema(record, column);
+    return schema == null ? null : schema.name();
+  }
+
+  /** The PostgreSQL type of {@code column} ({@link DebeziumEvents#sourceType}), or {@code ""}. */
+  private static String sourceType(SinkRecord record, String column) {
+    Schema schema = afterFieldSchema(record, column);
+    return schema == null ? "" : DebeziumEvents.sourceType(schema);
+  }
+
+  /**
+   * The schema of {@code column} in the after-image, which every event has, a delete's included,
+   * or {@code null}.
+   */
+  private static Schema afterFieldSchema(SinkRecord record, String column) {
     try {
       if (record == null || !(record.value() instanceof Struct envelope)) {
         return null;
       }
       Field after = envelope.schema().field("after");
       Field field = after == null ? null : after.schema().field(column);
-      return field == null ? null : field.schema().name();
+      return field == null ? null : field.schema();
     } catch (RuntimeException e) {
       return null;
     }
@@ -2123,10 +2138,13 @@ public class DsqlSinkTask extends SinkTask {
    * <ul>
    *   <li>Text for a bytea column is the bytes it means ({@link ByteaText}); text that means none
    *       stays text and is refused ({@link ValueFit}).
+   *   <li>A boolean or a BIT(1) for a numeric, real or double precision column is 1 or 0.
    *   <li>For a text, varchar or char column a MySQL TIMESTAMP is its date and time in UTC, with
-   *       no offset (else Aurora DSQL stores {@code ...+00}), a MySQL BIT(1) is 0 or 1 (else
-   *       {@code false} or {@code true}), and a PostGIS value is PostGIS's own text, its bytes
-   *       (EWKB) in upper-case hex (else {@code \x0101...}).
+   *       no offset (else Aurora DSQL stores {@code ...+00}), a MySQL BIT(1) or PostgreSQL bit(1)
+   *       is 0 or 1 (else {@code false} or {@code true}), and an hstore ({@link HstoreText}) and a
+   *       PostGIS value (its EWKB in upper-case hex) are PostgreSQL's own text.
+   *   <li>A PostgreSQL char(n) for a text or varchar column has no padding.
+   *   <li>A PostgreSQL bit(n) for an integer column is the number its bits mean.
    * </ul>
    *
    * Any other value is unchanged, and so is each value of a table whose column types are unknown.
@@ -2142,12 +2160,16 @@ public class DsqlSinkTask extends SinkTask {
           if (!(value instanceof String
               || value instanceof Boolean
               || value instanceof OffsetDateTime
-              || value instanceof byte[])) {
+              || value instanceof byte[]
+              || value instanceof org.postgresql.util.PGobject)) {
             return value;
           }
           ValueFit.TargetType type = types.get(ValueRange.storedName(column));
           if (type == null) {
             return value;
+          }
+          if (value instanceof Boolean bit && type.isDecimal()) {
+            return bit ? 1 : 0;
           }
           Object sent = postgres ? fromPostgres(record, column, value, type) : fromMySql(value, type);
           if (sent instanceof String text && type.isBytea()) {
@@ -2172,11 +2194,46 @@ public class DsqlSinkTask extends SinkTask {
   /** {@link #asFullLoadSends} for the types of a PostgreSQL source. */
   private static Object fromPostgres(
       SinkRecord record, String column, Object value, ValueFit.TargetType type) {
-    return type.kind() == ValueFit.Kind.CHARACTER
-            && value instanceof byte[] wkb
-            && isPostgis(record, column)
+    boolean character = type.kind() == ValueFit.Kind.CHARACTER;
+    if (value instanceof String text) {
+      if (type.kind() == ValueFit.Kind.INTEGRAL
+          && DebeziumTypeConverter.BITS_TYPE.equals(afterFieldType(record, column))) {
+        return new BigDecimal(new BigInteger(text, 2));
+      }
+      return character
+              && !"character".equals(type.sqlName())
+              && "BPCHAR".equals(sourceType(record, column))
+          ? withoutPadding(text)
+          : text;
+    }
+    if (!character) {
+      return value;
+    }
+    if (value instanceof Boolean bit && "BIT".equals(sourceType(record, column))) {
+      return bit ? 1 : 0;
+    }
+    if (value instanceof org.postgresql.util.PGobject json
+        && "HSTORE".equals(sourceType(record, column))) {
+      try {
+        return HstoreText.of(json.getValue());
+      } catch (RuntimeException e) {
+        throw new DataException( // the cause's message could hold a part of the value
+            "Cannot convert the value of column '" + column + "' (hstore): it is not the JSON"
+                + " object of strings that Debezium writes");
+      }
+    }
+    return value instanceof byte[] wkb && isPostgis(record, column)
         ? java.util.HexFormat.of().withUpperCase().formatHex(wkb)
         : value;
+  }
+
+  /** {@code text} with no spaces at its end: the padding of a PostgreSQL char(n). */
+  private static String withoutPadding(String text) {
+    int end = text.length();
+    while (end > 0 && text.charAt(end - 1) == ' ') {
+      end--;
+    }
+    return text.substring(0, end);
   }
 
   /** True when {@code column}'s value is a PostGIS geometry or geography. */
@@ -2927,8 +2984,9 @@ public class DsqlSinkTask extends SinkTask {
    * as {@code varchar} (pgjdbc's default for a string) it is rejected: 42804 on an insert or
    * update, 42883 on the key compare of a delete. A delete's value of another type for a text,
    * varchar or char key is bound as its text ({@link DebeziumTypeConverter#keyText}): an insert
-   * casts it to the column's type, a compare does not (42883). Every other value, and every value
-   * when {@code types} is empty, binds by its own type. Static: it can read no catalog.
+   * casts it to the column's type, a compare does not (42883). A float for a numeric column is
+   * bound as its shortest decimal text. Every other value, and every value when {@code types} is
+   * empty, binds by its own type. Static: it can read no catalog.
    */
   private static void bind(
       PreparedStatement ps,
@@ -2961,7 +3019,10 @@ public class DsqlSinkTask extends SinkTask {
             "22008");
       }
       ValueFit.TargetType type =
-          value instanceof String || event.isDelete()
+          value instanceof String
+                  || value instanceof Float
+                  || value instanceof Double
+                  || event.isDelete()
               ? types.get(ValueRange.storedName(bindColumn(event, i)))
               : null;
       if (type != null && value instanceof String text && type.bindsStringUntyped()) {
@@ -2971,6 +3032,17 @@ public class DsqlSinkTask extends SinkTask {
               "22P02");
         }
         ps.setObject(i + 1, text, java.sql.Types.OTHER); // untyped: Aurora DSQL parses it
+        continue;
+      }
+      if (type != null
+          && type.kind() == ValueFit.Kind.NUMERIC
+          && (value instanceof Float || value instanceof Double)
+          && Double.isFinite(((Number) value).doubleValue())) {
+        // Bound as a float, a numeric keeps 6 or 15 digits of it (123456.7 becomes 123457).
+        ps.setObject(
+            i + 1,
+            DebeziumTypeConverter.shortestDecimalText((Number) value),
+            java.sql.Types.OTHER);
         continue;
       }
       if (type != null && type.kind() == ValueFit.Kind.CHARACTER) {

@@ -138,6 +138,11 @@ final class ValueFit {
       return "bytea".equals(sqlName);
     }
 
+    /** Whether the column is numeric, real or double precision. */
+    boolean isDecimal() {
+      return kind == Kind.NUMERIC || "real".equals(sqlName) || "double precision".equals(sqlName);
+    }
+
     /**
      * Map one {@code information_schema.columns} row to its type, or {@code null} when it names
      * none. {@code precision}/{@code scale} are null for a numeric declared without them.

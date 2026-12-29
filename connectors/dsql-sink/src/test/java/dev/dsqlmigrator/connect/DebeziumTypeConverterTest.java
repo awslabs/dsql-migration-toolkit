@@ -1117,6 +1117,17 @@ class DebeziumTypeConverterTest {
             .getValue());
   }
 
+  @Test
+  void theShortestDecimalOfAFloatIsInPlainDigits() {
+    assertEquals("123456.7", DebeziumTypeConverter.shortestDecimalText(123456.7f));
+    assertEquals("16777216", DebeziumTypeConverter.shortestDecimalText(16777216f));
+    assertEquals("-0.00001", DebeziumTypeConverter.shortestDecimalText(-1e-5f));
+    assertEquals("0", DebeziumTypeConverter.shortestDecimalText(-0.0f));
+    assertEquals("0.1", DebeziumTypeConverter.shortestDecimalText(0.1d));
+    assertEquals("0.10000000149011612", DebeziumTypeConverter.shortestDecimalText((double) 0.1f));
+    assertEquals("100000000000000000000", DebeziumTypeConverter.shortestDecimalText(1e20d));
+  }
+
   private static void assertThrowsWith(
       String expectedInMessage, Schema elementSchema, java.util.List<?> value) {
     org.apache.kafka.connect.errors.DataException thrown =

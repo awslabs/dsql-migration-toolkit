@@ -111,12 +111,15 @@ def test_postgres_source_connector_uses_logical_replication() -> None:
     assert cfg["slot.drop.on.stop"] == "false"
     # Deterministic encodings the sink relies on (hardened-plan knobs).
     assert cfg["interval.handling.mode"] == "string"
-    # An inet column's source type (that type alone) reaches the sink, which writes a host
-    # address into a text column with its netmask, as Full Load does.
+    # The source type of these columns alone reaches the sink, which writes each into a text
+    # column as Full Load does: an inet host with its netmask, an hstore's own text, a bit(1)'s
+    # digit, a char(n) without its padding.
     pattern = cfg["datatype.propagate.source.type"]
-    assert pattern == r".*\.inet"
     for name, matched in (("app.pg_catalog.inet", True), ("app.inet", True),
-                          ("app.cidr", False), ("app._inet", False),
+                          ("app.hstore", True), ('app."ext"."hstore"', True),
+                          ("app.bit", True), ("app.bpchar", True),
+                          ("app.cidr", False), ("app._inet", False), ("app.varbit", False),
+                          ("app._bit", False), ("app._bpchar", False), ("app.varchar", False),
                           ('app."net"."ipdom"', False)):
         assert bool(re.fullmatch(pattern, name, re.IGNORECASE)) is matched, name
     mysql = res["DebeziumSourceConnector"]["Properties"]["ConnectorConfiguration"]

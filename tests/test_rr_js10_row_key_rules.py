@@ -74,5 +74,6 @@ def test_the_three_rules_are_still_three() -> None:
     events = (_CONNECT / "DebeziumEvents.java").read_text(encoding="utf-8")
     assert "static boolean sameKey(" in events
     assert "rowIdentity(first.sourceKeyValues())" in sink  # moveGroupEnd's rule
-    assert "byPk.put(a.event().pkValues(), a);" in sink  # dedupeRunByPk: exact List.equals
+    # dedupeRunByPk: exact List.equals, with a bytea key's bytes by content.
+    assert "byPk.put(byContent(a.event().pkValues()), a);" in sink
     assert "!java.util.Objects.equals(le.pkValues(), fe.pkValues())" in sink  # replaces

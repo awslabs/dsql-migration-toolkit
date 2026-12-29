@@ -590,14 +590,26 @@ final class DebeziumEvents {
   }
 
   /**
-   * Whether a field is a PostgreSQL {@code inet} column: the source type parameter the
-   * PostgreSQL source connector adds for that type alone (the CDC stack's {@code
-   * datatype.propagate.source.type}). Events of infrastructure deployed before plugin v60
-   * carry none, so their values are bound as they arrive.
+   * The PostgreSQL type of a row field's column in upper case, with no schema ({@code INET},
+   * {@code HSTORE}, {@code BPCHAR}), or {@code ""} when the event does not name it. The source
+   * connector names it for the types the CDC stack's {@code datatype.propagate.source.type}
+   * lists: {@code inet} on infrastructure deployed with plugin v60 or later, {@code hstore},
+   * {@code bit} and {@code char(n)} since v62. A column of a domain has the domain's name.
    */
+  static String sourceType(Schema schema) {
+    String type =
+        schema.parameters() == null ? null : schema.parameters().get(SOURCE_COLUMN_TYPE_PARAMETER);
+    if (type == null) {
+      return "";
+    }
+    // An extension's type outside the search path arrives as "EXT"."HSTORE".
+    return type.substring(type.lastIndexOf('.') + 1)
+        .replace("\"", "")
+        .toUpperCase(java.util.Locale.ROOT);
+  }
+
   private static boolean isInet(Schema schema) {
-    return schema.parameters() != null
-        && "INET".equalsIgnoreCase(schema.parameters().get(SOURCE_COLUMN_TYPE_PARAMETER));
+    return "INET".equals(sourceType(schema));
   }
 
   /**

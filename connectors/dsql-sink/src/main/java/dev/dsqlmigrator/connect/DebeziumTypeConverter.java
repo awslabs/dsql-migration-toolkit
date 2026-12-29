@@ -929,6 +929,21 @@ final class DebeziumTypeConverter {
     return exact;
   }
 
+  /**
+   * The shortest decimal that reads back as the finite {@code Float} or {@code Double}
+   * {@code value}, in plain digits ({@code 123456.7}).
+   */
+  static String shortestDecimalText(Number value) {
+    double number = value.doubleValue();
+    if (number == 0.0) {
+      return "0";
+    }
+    String digits =
+        shortestDecimal(Math.abs(number), value instanceof Float).stripTrailingZeros()
+            .toPlainString();
+    return number < 0 ? "-" + digits : digits;
+  }
+
   /** Escape a string the way PostgreSQL's JSON output does. */
   private static void appendJsonString(StringBuilder out, String text) {
     out.append('"');

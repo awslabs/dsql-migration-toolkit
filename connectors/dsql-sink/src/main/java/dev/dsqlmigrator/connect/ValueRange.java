@@ -40,9 +40,8 @@ import java.util.regex.Pattern;
  * ({@code rint}) and a NaN or infinite one is out of range, a {@code BigDecimal} rounded half
  * away from zero; a string is measured in characters (code points, not UTF-16 units), and
  * characters beyond {@code n} that are all spaces are cut silently; a string for a number column
- * is the number it spells (plugin v61 sends it untyped). Not judged, because the server's
- * rendering is not proven: a {@code float} for a numeric column (PostgreSQL renders a float4
- * with 6 digits).
+ * is the number it spells (plugin v61 sends it untyped), and a {@code float} for one is its
+ * shortest decimal (sent so since v62).
  */
 final class ValueRange {
 
@@ -184,6 +183,11 @@ final class ValueRange {
             yield false; // Infinity fits none
           }
           number = new BigDecimal(d).round(FLOAT8_DIGITS);
+        } else if (value instanceof Float f) {
+          if (!Float.isFinite(f)) {
+            yield true; // the driver's answer to one is not known
+          }
+          number = new BigDecimal(DebeziumTypeConverter.shortestDecimalText(f));
         } else {
           number = exactNumber(value);
         }
@@ -207,7 +211,7 @@ final class ValueRange {
     if (value instanceof String s) {
       return decimalText(s);
     }
-    return null; // a Float (not proven), anything else
+    return null;
   }
 
   private static final Pattern INFINITE_TEXT =
