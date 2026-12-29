@@ -131,7 +131,7 @@ import psycopg
 from psycopg import sql
 from pydantic import BaseModel, ConfigDict, Field
 
-from dsql_migrator.core.exporter_mysql import float4_text
+from dsql_migrator.core.exporter_mysql import NotAUuid, float4_text
 from dsql_migrator.core.load_stats import LoadStats
 from dsql_migrator.core.models import (
     MigrationJob,
@@ -1135,6 +1135,10 @@ MAX_QUARANTINE_RECORDS = 1000
 FIRST_REFUSED_ROWS = 20
 # PostgreSQL's code for a character it cannot store (invalid byte sequence, 0x00 included).
 NUL_CHARACTER_SQLSTATE = "22021"
+
+# PostgreSQL's own code for text that is no uuid, given to a row whose bytes are none.
+_NOT_A_UUID_SQLSTATE = "22P02"
+_NOT_A_UUID_REASON = "a uuid holds exactly 16 bytes, and the source value has another length"
 # Back-compat alias for the internal call sites and tests that already name it privately.
 _MAX_QUARANTINE_RECORDS = MAX_QUARANTINE_RECORDS
 
@@ -1378,6 +1382,11 @@ def _nul_text_columns(row: Mapping[str, object], columns: Sequence[str]) -> tupl
     return tuple(
         name for name in columns if isinstance(value := row.get(name), str) and "\x00" in value
     )
+
+
+def _not_uuid_columns(row: Mapping[str, object], columns: Sequence[str]) -> tuple[str, ...]:
+    """The columns of ``row`` whose bytes are no uuid."""
+    return tuple(name for name in columns if isinstance(row.get(name), NotAUuid))
 
 
 # A value as a data exception quotes it: up to the LAST quote, because the value can hold
@@ -2136,6 +2145,8 @@ class BatchedImporter:
         except Exception as exc:  # noqa: BLE001 - classify retryable vs poison
             if _is_retryable_load_error(exc):
                 raise  # retryable budget exhausted -> a real batch failure
+            if any(_not_uuid_columns(row, work.columns) for row in work.rows):
+                return self._load_without(_not_uuid_columns, work, exc, pool)
             # Only a genuine row-level DB error (one carrying a SQLSTATE) is a
             # candidate poison row. A structural/programming error (e.g. a missing
             # primary key -> BatchedImportError, with no sqlstate) is NOT a poison
@@ -2146,7 +2157,7 @@ class BatchedImporter:
                 if isinstance(exc, psycopg.DataError) and any(
                     _nul_text_columns(row, work.columns) for row in work.rows
                 ):
-                    return self._load_without_nul_rows(work, exc, pool)
+                    return self._load_without(_nul_text_columns, work, exc, pool)
                 raise
             if len(work.rows) <= 1:
                 self._quarantine_one(work, exc, pool)
@@ -2182,17 +2193,23 @@ class BatchedImporter:
         error.sqlstate = first[0].error_code if first else None  # type: ignore[attr-defined]
         raise error
 
-    def _load_without_nul_rows(
-        self, work: _BatchWork, exc: BaseException, pool: _ConnectionPool
+    def _load_without(
+        self,
+        unfit: "Callable[[Mapping[str, object], Sequence[str]], tuple[str, ...]]",
+        work: _BatchWork,
+        exc: BaseException,
+        pool: _ConnectionPool,
     ) -> tuple[int, int]:
-        """Quarantine the batch's rows whose text holds a NUL character and load the rest.
+        """Quarantine the batch's rows of which ``unfit`` names a column (text with a NUL
+        character, bytes that are no uuid) and load the rest.
 
-        The rows are told apart here rather than by the binary split: psycopg's refusal has
-        no SQLSTATE, so each failed statement also costs the connection.
+        The rows are told apart here rather than by the binary split: psycopg's refusal of a
+        NUL has no SQLSTATE, so each failed statement also costs the connection, and Aurora
+        DSQL's refusal of bytes in a uuid column (42804) does not say what is wrong.
         """
         kept = []
         for row in work.rows:
-            if _nul_text_columns(row, work.columns):
+            if unfit(row, work.columns):
                 self._stop_at_quarantine_cap()
                 self._quarantine_one(replace(work, rows=(row,)), exc, pool)
             else:
@@ -2210,12 +2227,14 @@ class BatchedImporter:
         reached). With ``pool``, a row refused with 22003 / 22001 also names the column that
         cannot hold its value (:meth:`_unfit_column_note`). A string with a NUL character is
         refused by psycopg, which gives no SQLSTATE: it gets PostgreSQL's own, 22021, and its
-        columns are named too.
+        columns are named too. So does a row with bytes that are no uuid, as 22P02.
         """
         row = work.rows[0]
         code = getattr(exc, "sqlstate", None)
-        nul_columns = _nul_text_columns(row, work.columns) if code is None else ()
-        if nul_columns:
+        unfit = _not_uuid_columns(row, work.columns)
+        if unfit:
+            code = _NOT_A_UUID_SQLSTATE
+        elif code is None and (unfit := _nul_text_columns(row, work.columns)):
             code = NUL_CHARACTER_SQLSTATE
         if work.key_columns:
             # Column names always, values only for a surrogate key: a natural-key PK can
@@ -2227,21 +2246,20 @@ class BatchedImporter:
         # _safe_error, not str(exc): the raw driver text carries the failing row's column
         # values in its DETAIL line (Property 7). The sqlstate is kept separately in
         # error_code for triage.
-        message = _safe_error(exc)
+        message = _NOT_A_UUID_REASON if code == _NOT_A_UUID_SQLSTATE and unfit else _safe_error(exc)
         # P4d: a row a secondary UNIQUE index rejected (23505) names that index -- an
         # identifier, never a value -- when the primary message does not already.
-        constraint = (
-            violated_constraint_name(exc) if getattr(exc, "sqlstate", None) == "23505" else None
-        )
+        constraint = violated_constraint_name(exc) if code == "23505" else None
         if constraint and f'"{constraint}"' not in message:
             message = f"{message} [unique index: {constraint}]"
         # The server's words can echo a source value (22P02 quotes it): one shaped like
         # the column note would pre-fill a rule for a column the data picked.
         message = defuse_column_notes(message)
-        if nul_columns:
+        if unfit:
             types = self._target_columns(work.table_name, pool)[1]
+            default = "uuid" if code == _NOT_A_UUID_SQLSTATE else "text"
             message += unfit_column_note(
-                [(name, types.get(pg_stored_name(name), "text")) for name in nul_columns]
+                [(name, types.get(pg_stored_name(name), default)) for name in unfit]
             )
         else:
             message += self._unfit_column_note(work, row, exc, pool)

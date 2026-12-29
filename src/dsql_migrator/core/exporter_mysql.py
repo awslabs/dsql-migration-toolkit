@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import math
 import struct
+import uuid
 from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from functools import partial
@@ -269,6 +270,20 @@ def _float_function(mysql_type: str, kind: str) -> Optional[Callable[[float], ob
     return float4_text if single and kind in _CHARACTER_TARGET_KINDS else None
 
 
+class NotAUuid(bytes):
+    """A binary value for a ``uuid`` column that is not 16 bytes. Not an error here, which would
+    fail the table: the importer refuses its row alone."""
+
+
+def uuid_value(value: object) -> object:
+    """The uuid that holds the 16 bytes of ``value`` in their order; :class:`NotAUuid` for
+    another length."""
+    if not isinstance(value, (bytes, bytearray, memoryview)):
+        return value
+    data = bytes(value)
+    return uuid.UUID(bytes=data) if len(data) == 16 else NotAUuid(data)
+
+
 class ValueConverter:
     """Converts MySQL cell values to canonical values for the DSQL target type.
 
@@ -280,6 +295,7 @@ class ValueConverter:
     - ``timestamp``: tz-aware UTC :class:`datetime` (``DATETIME`` normalized),
     - ``numeric`` from a ``FLOAT`` or ``DOUBLE``, text from a ``FLOAT``: the shortest decimal
       of the number,
+    - ``uuid`` from a binary column: :class:`uuid.UUID` (see :func:`uuid_value`),
     - everything else: the value unchanged.
     """
 
@@ -335,6 +351,11 @@ class ValueConverter:
             for column in table.columns
             if (function := _float_function(column.mysql_type, self._kinds[column.name]))
         }
+        self._binary_uuid_columns: frozenset[str] = frozenset(
+            column.name
+            for column in table.columns
+            if self._kinds[column.name] == "uuid" and _target_kind(column.mysql_type) == "bytea"
+        )
         # Source MySQL DATE / DATETIME / TIMESTAMP columns (G150): PyMySQL returns a zero
         # date ('0000-00-00', '2020-00-15'), a day the month does not have ('2020-02-31')
         # and the zero TIMESTAMP as a str, which Aurora DSQL rejects (22008). Each is
@@ -362,6 +383,7 @@ class ValueConverter:
             and name not in self._bit_columns
             and name not in self._duration_columns
             and name not in self._float_columns
+            and name not in self._binary_uuid_columns
             and name not in self._zero_dates
         )
         # Every other column's conversion, resolved once for the table: what convert_value
@@ -400,6 +422,8 @@ class ValueConverter:
             return duration
         if column_name in self._float_columns:
             return slow
+        if column_name in self._binary_uuid_columns:
+            return uuid_value
         kind = self._kinds.get(column_name)
         if kind == "boolean":
             def boolean(value: object) -> object:
@@ -471,6 +495,8 @@ class ValueConverter:
             return duration_text(value)
         if column_name in self._float_columns and isinstance(value, float):
             return self._float_columns[column_name](value)
+        if column_name in self._binary_uuid_columns:
+            return uuid_value(value)
         kind = self._kinds.get(column_name)
         if kind == "boolean":
             return boolean_value(column_name, value)
@@ -578,6 +604,7 @@ class ValueConverter:
 
 
 __all__ = [
+    "NotAUuid",
     "VALUE_FIT_FRACTION",
     "VALUE_FIT_NOT_ZERO_OR_ONE",
     "VALUE_FIT_SCALE",
@@ -586,5 +613,6 @@ __all__ = [
     "duration_text",
     "float4_text",
     "shortest_decimal",
+    "uuid_value",
     "value_fit_rule",
 ]
