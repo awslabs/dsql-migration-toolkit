@@ -3377,6 +3377,7 @@ def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
                          "10,000,000 up: it has all its binary digits)")
             cases.append("a FLOAT or DOUBLE column changed to numeric")
             cases.append("a BIT(1) column changed to numeric, real or double precision")
+            cases.append("a BINARY or VARBINARY column changed to uuid")
     if not cases:
         return ""
     text = (
@@ -5479,11 +5480,11 @@ def _live_inet_text_key_notice(
 def _edited_type_judged(migration_state) -> bool:
     """Does Start CDC warn about the columns whose edited type its sink plugin cannot write
     (:func:`_edited_type_notice`, :func:`_live_edited_type_notice`)? Only on a deployed plugin
-    older than core.cdc ``COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION``, whatever the source engine,
+    that cannot write every one (core.cdc ``edited_types_refused``), whatever the source engine,
     and for Full load + CDC once its load has run: before it, the Full Load card says it."""
-    from dsql_migrator.core.cdc import plugin_writes_by_column_type
+    from dsql_migrator.core.cdc import plugin_writes_full_load_forms
 
-    if plugin_writes_by_column_type(_judged_sink_plugin(migration_state, deploy=False)):
+    if plugin_writes_full_load_forms(_judged_sink_plugin(migration_state, deploy=False)):
         return False
     return (
         getattr(migration_state, "migration_type", None) is MigrationType.CDC_ONLY
@@ -5493,7 +5494,7 @@ def _edited_type_judged(migration_state) -> bool:
 
 def _edited_type_columns_known(
     migration_state, inventory, names: "Sequence[str]", *, uncaptured, either: bool = False
-) -> "list[tuple[str, str, str, bool]]":
+) -> "list[tuple[str, str, str, object]]":
     """:func:`cdc_edited_type_columns` of ``names`` by the target catalog Evaluation or Schema
     Conversion read and by the applied DDL. Pure apart from the state reads."""
     live_getter = getattr(migration_state, "live_target_column_types", None)
@@ -5537,13 +5538,17 @@ def _live_edited_type_notice(
     ``None``. BLOCKING I/O, one catalog query (``target_introspector.target_column_types``)
     over the columns the catalog read or the applied DDL names, none without one: the dialog
     runs it through ``run.io_bound``. Raises when the target cannot be read."""
+    from dsql_migrator.core.cdc import edited_types_refused
     from dsql_migrator.core.target_introspector import target_column_types
 
     if not _edited_type_judged(migration_state):
         return None
     asked: "dict[str, list[str]]" = {}
-    for table, column, _type, _key in _edited_type_columns_known(
-        migration_state, inventory, names, uncaptured=uncaptured, either=True
+    for table, column, _type, _kind in edited_types_refused(
+        _edited_type_columns_known(
+            migration_state, inventory, names, uncaptured=uncaptured, either=True
+        ),
+        _judged_sink_plugin(migration_state, deploy=False),
     ):
         asked.setdefault(table, []).append(column)
     connect = _cdc_fk_connection_factory(session) if asked else None

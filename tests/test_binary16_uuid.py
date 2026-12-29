@@ -365,3 +365,125 @@ def test_a_default_that_makes_a_uuid_names_the_one_to_use(expression) -> None:
 
     assert "change the column to uuid and give it DEFAULT gen_random_uuid()" in note("binary(16)")
     assert "gen_random_uuid" not in note("varbinary(40)")
+
+
+# --- A sink plugin that cannot write it ------------------------------------------------
+
+_ORDERS_UID = '"shop"."orders" (column "uid", uuid)'
+
+
+def _uid_inventory() -> SourceInventory:
+    return SourceInventory(tables=[
+        TableDef(name="shop.orders", primary_key=["id"], columns=[
+            ColumnDef(name="id", mysql_type="bigint", nullable=False),
+            ColumnDef(name="uid", mysql_type="binary(16)"),
+        ]),
+    ])
+
+
+@pytest.fixture
+def _uid_state(monkeypatch):
+    """A Data Migration state whose only table has a BINARY(16) held as ``target``."""
+    from types import SimpleNamespace
+
+    from tests import test_sink_plugin_v61 as v61
+
+    monkeypatch.setattr(v61, "_NAMES", ["shop.orders"])
+    monkeypatch.setattr(v61, "_inventory", _uid_inventory)
+
+    def _state(*, target: str = "uuid", **kwargs):
+        applied = {"shop.orders": SimpleNamespace(
+            target_ddl=f'CREATE TABLE "shop"."orders" ("id" bigint PRIMARY KEY, "uid" {target})')}
+        live = {"shop.orders": {"id": "bigint", "uid": target}}
+        state = v61._edited_state(applied=applied, live=live, **kwargs)
+        state.cdc_catalog_baseline = lambda: SimpleNamespace(inventory=_uid_inventory())
+        return state
+
+    return _state
+
+
+def test_only_a_binary_column_held_as_uuid_is_found() -> None:
+    from types import SimpleNamespace
+
+    from dsql_migrator.core.cdc import BINARY_AS_UUID
+    from dsql_migrator.ui.data_migration._models import cdc_edited_type_columns
+
+    def _found(source: str, target: str):
+        inventory = SourceInventory(tables=[TableDef(name="shop.t", primary_key=["id"], columns=[
+            ColumnDef(name="id", mysql_type=source, nullable=False)])])
+        applied = {"shop.t": SimpleNamespace(
+            target_ddl=f'CREATE TABLE "shop"."t" ("id" {target} PRIMARY KEY)')}
+        return cdc_edited_type_columns(["shop.t"], inventory=inventory, applied=applied)
+
+    for source in ("binary(16)", "varbinary(16)"):
+        assert _found(source, "uuid") == [("shop.t", "id", "uuid", BINARY_AS_UUID)]
+        assert _found(source, "bytea") == []
+    # A key changed to text is the other kind, as before.
+    assert _found("binary(16)", "text") == [("shop.t", "id", "text", True)]
+
+
+def test_the_warning_says_bytes_and_asks_for_the_plugin_that_writes_them() -> None:
+    from dsql_migrator.core import cdc
+
+    entries = [("shop.orders", "uid", "uuid", cdc.BINARY_AS_UUID), ("shop.t", "u", "uuid", False)]
+    for older in ("v60", "v61", None):
+        _header, body = cdc.edited_type_warning(entries, sink_plugin=older)
+        assert f"{_ORDERS_UID}: the source column holds bytes" in body
+        assert "older than v62 cannot write bytes into a uuid" in body
+        assert "a key stays uuid" in body
+        # v61 writes text into a uuid column already.
+        assert ("holds text" in body) is (older != "v61")
+    assert cdc.edited_type_warning(entries, sink_plugin="v62") is None
+
+
+@pytest.mark.parametrize("plugin", ["v60", "v61"])
+def test_data_migration_says_it_before_the_load_and_before_start_cdc(
+    monkeypatch, _uid_state, plugin
+) -> None:
+    from dsql_migrator.ui.data_migration import pre_load_edited_type_warning
+    from tests.test_sink_plugin_v61 import _dialog, _Jobs, _session, _start_section
+
+    _header, body = pre_load_edited_type_warning(
+        _uid_state(plugin=plugin, loaded=False), _Jobs({}), _session(), _uid_inventory())
+    assert _ORDERS_UID in body and "Before you load" in body
+    ((tone, body),), start = _start_section(monkeypatch, _uid_state(plugin=plugin))
+    assert tone == "warning" and _ORDERS_UID in body
+    assert "disable" not in start.props_seen
+    _ui, hits, reads = _dialog(
+        monkeypatch, _uid_state(plugin=plugin), {"shop.orders": {"uid": "uuid"}})
+    assert reads == [{"shop.orders": ["uid"]}] and _ORDERS_UID in hits[0][1]
+
+
+@pytest.mark.parametrize("kwargs", [{"plugin": "v62"}, {"plugin": "v61", "target": "bytea"}],
+                         ids=["v62", "bytea"])
+def test_data_migration_says_nothing_otherwise(monkeypatch, _uid_state, kwargs) -> None:
+    from dsql_migrator.ui.data_migration import pre_load_edited_type_warning
+    from tests.test_sink_plugin_v61 import _Jobs, _session, _start_section
+
+    assert pre_load_edited_type_warning(
+        _uid_state(loaded=False, **kwargs), _Jobs({}), _session(), _uid_inventory()) is None
+    hits, _start = _start_section(monkeypatch, _uid_state(**kwargs))
+    assert hits == []
+
+
+def test_the_runbook_offers_the_redeploy_only_where_it_helps(_uid_state) -> None:
+    from dsql_migrator.ui.data_migration._cdc_drift_fix import _edited_type_runbook
+
+    def _text(**kwargs):
+        return _edited_type_runbook("shop.orders", _uid_state(**kwargs), tables={"shop.orders"},
+                                    is_pg=False, cdc_only=False)
+
+    assert "older than v62 cannot write a BINARY or VARBINARY value" in _text(plugin="v61")
+    assert "Delete CDC infrastructure" in _text(plugin="v60")
+    for kwargs in ({"plugin": "v62"}, {"plugin": "v61", "target": "bytea"}):
+        assert "Delete CDC infrastructure" not in _text(**kwargs)
+
+
+def test_the_plugin_history_says_which_sink_writes_it() -> None:
+    from pathlib import Path
+
+    from dsql_migrator.core import s3_provision
+
+    source = Path(s3_provision.__file__).read_text("utf-8")
+    note = source.split("\n# v62 (", 1)[1].split('PLUGIN_VERSION = "v62"', 1)[0]
+    assert "BINARY or VARBINARY value of 16 bytes for a uuid column" in note

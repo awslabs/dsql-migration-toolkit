@@ -1098,6 +1098,9 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #   * a real, double precision, FLOAT or DOUBLE for a numeric column is its shortest decimal (v61
 #     let Aurora DSQL cut it to 6 or 15 digits), and a boolean or BIT(1) for a numeric, real or
 #     double precision column is 1 or 0 (v61: 42804).
+#   * MySQL: a BINARY or VARBINARY value of 16 bytes for a uuid column is the uuid that holds
+#     those bytes in that order, for keys, deletes and the row before an update too (v61:
+#     42804). Another length is dead-lettered with the column and the reason.
 #   * PostgreSQL: an hstore in a character column is hstore's own text, a bit(1) in one is 0 or 1,
 #     and a char(n) in a text or varchar column has no padding, for keys too. The stack's
 #     PostgreSQL source sends the source type of these columns as it does for inet
