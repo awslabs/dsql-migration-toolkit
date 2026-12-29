@@ -201,13 +201,14 @@ def test_an_unedited_postgres_column_is_rendered_as_before(source_type: str) -> 
         ("numeric", "numeric", 6),
         ("numeric(12,2)", "numeric(12,2)", 2),
         ("numeric(12,2)", "numeric(14,4)", 4),
-        ("numeric(12,2)", "numeric", 2),
+        ("numeric(12,2)", "numeric", 6),      # stored as numeric(18,6): 1.234567 is no 1.23
+        ("numeric(12,2)", "integer", 2),      # 1.00 is 1, and 1.50 is not 2
+        ("numeric(12,2)", "numeric(12,0)", 2),
+        ("money", "bigint", 6),
+        ("money", "numeric(19,2)", 6),
         ("integer", "numeric(20,0)", 6),
         ("character varying(50)", "numeric(10,2)", 6),  # its length is no scale
         ("text", "numeric(30,12)", 12),
-        ("double precision", "numeric(15,2)", 6),
-        ("double precision", "numeric(15,12)", 12),
-        ("real", "numeric(6,3)", 6),
     ],
 )
 def test_a_postgres_numeric_is_compared_at_the_applied_scale(
@@ -217,24 +218,51 @@ def test_a_postgres_numeric_is_compared_at_the_applied_scale(
     assert _edited(source_type, target_type, True) == (expected, expected)
 
 
+def test_a_domains_declared_scale_is_its_base_types() -> None:
+    expected = 'round(("c")::numeric, 8)::text'
+    assert _edited("app.rate", "numeric(20,4)", True, base_type="numeric(20,8)") == (
+        expected, expected)
+
+
+_NUMBER = (
+    "CASE (\"c\")::text WHEN 'true' THEN '1' WHEN 'false' THEN '0' WHEN 'NaN' THEN 'NaN' "
+    "WHEN 'Infinity' THEN 'Infinity' WHEN '-Infinity' THEN '-Infinity' "
+    "ELSE trim_scale(((\"c\")::text)::numeric)::text END"
+)
+
+
 @pytest.mark.parametrize(
     ("source_type", "target_type"),
     [
         ("double precision", "numeric(30,12)"),
-        ("double precision", "numeric(16,2)"),
-        ("double precision", "numeric"),  # stored as numeric(18,6)
+        ("double precision", "numeric(15,2)"),
+        ("double precision", "numeric"),
         ("real", "numeric(7,2)"),
         ("real", "numeric"),
+        ("real", "integer"),
+        ("double precision", "bigint"),
+        ("integer", "real"),
+        ("bigint", "double precision"),
+        ("numeric(12,2)", "real"),
+        ("numeric", "double precision"),
     ],
 )
-def test_a_postgres_float_on_a_wider_numeric_is_left_out_and_named(
+def test_a_postgres_float_on_either_end_is_compared_by_its_own_digits(
     source_type: str, target_type: str
 ) -> None:
-    """float8::numeric keeps 15 significant digits and float4::numeric 6, so a digit the
-    wider numeric stores past them could not be compared."""
-    assert _edited(source_type, target_type, True) == (None, None)
+    """A float cast to numeric keeps 6 or 15 significant digits, so a wider numeric was left
+    out and a narrower one was compared by fewer digits than it stores."""
+    assert _edited(source_type, target_type, True) == (_NUMBER, _NUMBER)
     domain = _edited("app.ratio", target_type, True, base_type=source_type)
-    assert domain == (None, None)
+    assert domain == (_NUMBER, _NUMBER)
+
+
+def test_a_real_on_a_double_precision_is_compared_as_the_exact_value() -> None:
+    """The target stores 0.10000000149011612 for 0.1."""
+    expected = 'to_jsonb(CAST("c" AS double precision))::text'
+    assert _edited("real", "double precision", True) == (expected, expected)
+    # The other way a digit is lost, and has to show.
+    assert _edited("double precision", "real", True) == ('to_jsonb("c")::text',) * 2
 
 
 @pytest.mark.parametrize("source_type", ["float", "float(7,2)", "double", "double unsigned"])
@@ -251,8 +279,40 @@ def test_a_mysql_float_on_a_numeric_is_left_out_and_named(source_type: str) -> N
 def test_a_mysql_text_on_a_numeric_is_compared_at_the_applied_scale(
     target_type: str, scale: int
 ) -> None:
-    assert _edited("varchar(50)", target_type, False) == (
-        f"CAST(`c` AS DECIMAL(65, {scale}))", f'round("c", {scale})::text'
+    source, target = _edited("varchar(50)", target_type, False)
+    assert target == f'round("c", {scale})::text'
+    assert f"THEN CAST(CAST({_CHAR} AS DECIMAL(65, {scale})) AS CHAR) ELSE {_CHAR} END" in source
+
+
+@pytest.mark.parametrize(
+    ("source_type", "target_type", "scale"),
+    [
+        ("int", "numeric(10,2)", 2),          # was compared at 0: 7.40 was a match for 7
+        ("int", "numeric", 6),
+        ("bigint unsigned", "numeric(20,0)", 0),
+        ("decimal(10,2)", "numeric(19,4)", 4),  # was 2: 1.0040 was a match for 1.00
+        ("decimal(10,2)", "numeric(10,1)", 2),
+        ("decimal(10,2)", "integer", 2),      # 1.00 is 1
+        ("decimal(10,2)", "bigint", 2),
+        ("decimal(65,30)", "numeric(80,40)", 30),
+        ("bit(8)", "numeric(10,2)", 2),
+        ("year", "numeric(6,1)", 1),
+    ],
+)
+def test_a_mysql_number_is_compared_at_the_larger_scale(
+    source_type: str, target_type: str, scale: int
+) -> None:
+    column = '("c")::numeric' if target_type in ("integer", "bigint") else '"c"'
+    assert _edited(source_type, target_type, False) == (
+        f"CAST(`c` AS DECIMAL(65, {scale}))", f"round({column}, {scale})::text"
+    )
+
+
+@pytest.mark.parametrize("source_type", ["float", "float unsigned", "double"])
+def test_a_mysql_float_on_an_integer_is_compared_as_a_decimal(source_type: str) -> None:
+    """+ 0e0: MySQL prints a FLOAT of 16777216 as 16777200."""
+    assert _edited(source_type, "bigint", False) == (
+        "CAST(`c` + 0e0 AS DECIMAL(65, 30))", 'round(("c")::numeric, 30)::text'
     )
 
 
@@ -268,24 +328,24 @@ def test_the_stale_scale_check_uses_the_applied_scale() -> None:
     assert stale_numeric_render_scales(table, {"c": "numeric(14,6)"}, True) == [
         ("c", "numeric(12,2)", "numeric(14,6)")
     ]
-    left_out = table.model_copy(update={"columns": [
-        ColumnDef(name="c", mysql_type="double precision", target_type="numeric(30,12)")
+    # A float is compared by its own digits: no scale of it can be out of date.
+    unrounded = table.model_copy(update={"columns": [
+        ColumnDef(name="c", mysql_type="double precision", target_type="numeric(15,6)")
     ]})
-    assert has_numeric_checksum_column(left_out, True) is False
-    assert stale_numeric_render_scales(left_out, {"c": "real"}, True) == []
+    assert has_numeric_checksum_column(unrounded, True) is False
+    assert stale_numeric_render_scales(unrounded, {"c": "numeric(20,10)"}, True) == []
 
 
-def test_the_stale_scale_check_reads_a_postgres_float_as_postgres_does() -> None:
-    # As MySQL spells it, a double is left out of the checksum: the check would skip it.
+def test_the_stale_scale_check_reads_a_domains_new_type() -> None:
     table = TableDef(
         name="app.t",
-        columns=[ColumnDef(
-            name="c", mysql_type="double precision", target_type="numeric(15,6)")],
+        columns=[ColumnDef(name="c", mysql_type="app.price", type_kind="domain",
+                           base_type="numeric(12,2)", target_type="numeric(12,2)")],
         primary_key=["c"],
     )
-    assert has_numeric_checksum_column(table, True) is True
-    assert stale_numeric_render_scales(table, {"c": "numeric(20,10)"}, True) == [
-        ("c", "double precision", "numeric(20,10)")
+    assert stale_numeric_render_scales(table, {"c": "app.price"}, True) == []
+    assert stale_numeric_render_scales(table, {"c": "numeric(12,4)"}, True) == [
+        ("c", "app.price", "numeric(12,4)")
     ]
 
 
@@ -388,10 +448,31 @@ def test_a_mysql_bit_edited_to_boolean_is_compared_as_true_and_false() -> None:
     assert _edited("bit(1)", "integer", False) == _MYSQL_BEFORE["bit(1)"]
 
 
-@pytest.mark.parametrize("source_type", ["smallint", "integer", "bigint", "numeric(1,0)", "bit(1)"])
+@pytest.mark.parametrize(
+    "source_type",
+    ["smallint", "integer", "bigint", "numeric(1,0)", "real", "double precision", "bit(1)"],
+)
 def test_a_postgres_number_edited_to_boolean_is_compared_as_a_number(source_type: str) -> None:
-    expected = '("c")::integer::text'
-    assert _edited(source_type, "boolean", True) == (expected, expected)
+    """Not by a cast to integer: NaN and 3000000000 failed the statement for the whole table."""
+    assert _edited(source_type, "boolean", True) == (_NUMBER, _NUMBER)
+
+
+@pytest.mark.parametrize(
+    "target_type", ["smallint", "bigint", "numeric(5,0)", "real", "double precision"]
+)
+def test_a_postgres_boolean_edited_to_a_number_is_compared_as_0_and_1(target_type: str) -> None:
+    assert _edited("boolean", target_type, True) == (_NUMBER, _NUMBER)
+
+
+def test_a_postgres_bit_string_on_an_integer_is_compared_as_the_number_it_means() -> None:
+    """B'10101010' is 170, not 10101010."""
+    expected = '("c")::bigint::text'
+    assert _edited("bit(8)", "integer", True) == (expected, expected)
+    assert _edited("bit(64)", "bigint", True) == (expected, expected)
+    assert _edited("bit(65)", "bigint", True) == (None, None)
+    for target_type in ("boolean", "numeric(20,0)", "double precision"):
+        assert _edited("bit(8)", target_type, True) == (None, None)
+        assert _edited("bit(1)", target_type, True) == (_NUMBER, _NUMBER)
 
 
 @pytest.mark.parametrize("target_type", ["smallint", "integer", "text", "varchar(4)"])
@@ -548,4 +629,4 @@ def test_validation_compares_by_the_edited_ddl(monkeypatch) -> None:
     assert jobs.wait(validations.get_or_create("s").job_id, timeout=5.0) is True
     columns = {column.name: column for column in compared[0].columns}
     assert _rendered(columns["amt"], True)[0] == 'round(("amt")::numeric, 18)::text'
-    assert _rendered(columns["ratio"], True) == (None, None)
+    assert _rendered(columns["ratio"], True)[0] == _NUMBER.replace('"c"', '"ratio"')

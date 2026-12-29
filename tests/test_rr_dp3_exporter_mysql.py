@@ -12,8 +12,8 @@ leaf ``core/export_errors.py``, re-exported by the exporter too: the exporter im
 source dialects, so a module the MySQL dialect imports at its top level cannot import the
 exporter. The MySQL dialect now imports ``ExportError``, ``duration_text`` and
 ``ValueConverter`` at its top level (four lazy back-imports gone; the governor's
-``_read_threads_running`` one stays, it is no value conversion), and Validation's copy of
-``_DURATION_TARGET_KINDS`` (``core/validation_sql.py``) is the exporter's one set.
+``_read_threads_running`` one stays, it is no value conversion), and Validation compares a
+TIME column as a duration on every type of ``_DURATION_TARGET_KINDS``.
 
 Pinned here:
 
@@ -243,11 +243,13 @@ def test_every_moved_name_is_re_exported_by_the_exporter() -> None:
     assert ex.ValueConverter.__module__ == "dsql_migrator.core.exporter_mysql"
     assert issubclass(ex.UnsupportedPrimaryKeyError, export_errors.ExportError)
     assert issubclass(ex.ExportCancelled, export_errors.ExportError)
-    # The MySQL dialect and Validation hold the same objects.
+    # The MySQL dialect holds the same objects.
     assert mysql_dialect_module.ValueConverter is exporter_mysql.ValueConverter
     assert mysql_dialect_module.duration_text is exporter_mysql.duration_text
     assert mysql_dialect_module.ExportError is export_errors.ExportError
-    assert vsql._DURATION_TARGET_KINDS is exporter_mysql._DURATION_TARGET_KINDS
+    for applied in exporter_mysql._DURATION_TARGET_KINDS:
+        assert vsql._checksum_kind(
+            ColumnDef(name="t", mysql_type="time", target_type=applied)) == "duration", applied
 
 
 # ---------------------------------------------------------------------------

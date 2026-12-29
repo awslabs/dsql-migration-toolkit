@@ -2899,13 +2899,18 @@ def test_pg_checksum_unconstrained_numeric_rounds_to_dsql_default_scale() -> Non
     assert 'round(("unconstrained")::numeric, 6)' in rendered   # DSQL default scale, not 0
     assert 'round(("scaled")::numeric, 2)' in rendered          # declared scale kept
     # Without the PG-source flag (the DEFAULT -- e.g. the DSQL target of a MySQL-source
-    # migration) the scale-6 rule must NOT fire: a bare numeric renders at its declared
-    # scale 0, matching the MySQL source side. This is the B1 regression guard.
-    rendered_mysql = build_pg_checksum_sql(table).as_string(None)
-    assert 'round("unconstrained", 0)' in rendered_mysql
-    assert 'round(("unconstrained")::numeric, 6)' not in rendered_mysql
+    # migration) the scale-6 rule must NOT fire for a paren-less MySQL type: `bigint unsigned`
+    # renders at scale 0, matching the MySQL source side.
+    unsigned = table.model_copy(update={"columns": [
+        ColumnDef(name="n", mysql_type="bigint unsigned", target_type="numeric(20,0)"),
+        ColumnDef(name="bare", mysql_type="decimal(12,2)", target_type="numeric"),
+    ]})
+    rendered_mysql = build_pg_checksum_sql(unsigned).as_string(None)
+    assert 'round("n", 0)' in rendered_mysql
+    # A target edited to a bare numeric stores 6 places, whatever the source declares.
+    assert 'round("bare", 6)' in rendered_mysql
     # ...and the MySQL-source render is byte-identical to before: no cast at all.
-    assert '::numeric, 0)' not in rendered_mysql
+    assert '::numeric' not in rendered_mysql
 
 
 def test_pg_point_money_and_xml_are_checksummable_for_a_postgres_source() -> None:
@@ -2981,9 +2986,10 @@ def test_a_pg_inet_column_is_compared_as_inet_whatever_wrote_a_text_target() -> 
     for spelling in ("cidr", "macaddr", "macaddr8"):
         col = ColumnDef(name="c", mysql_type=spelling, target_type=spelling)
         assert _pg_checksum_expr(col, source_is_postgres=True).as_string(None) == '"c"::text'
-    # Not for a deliberate non-text remap, nor for a MySQL source's DSQL side.
+    # Not for a deliberate non-text remap, nor for a MySQL source's DSQL side. encode() takes
+    # no inet: that column failed the whole table's statement, and is left out.
     remapped = ColumnDef(name="ip", mysql_type="inet", target_type="bytea")
-    assert _checksum_kind(remapped, True) == "binary"
+    assert _checksum_omits_column(remapped, True)
     assert _checksum_kind(ColumnDef(name="ip", mysql_type="inet"), False) != "inet"
     table = TableDef(
         name="app.hosts",
@@ -3429,7 +3435,7 @@ def test_a_pg_array_column_checksums_equal_against_its_jsonb_target() -> None:
             name="tags", mysql_type=source_type, nullable=True, target_type=target_type
         )
         expr = _pg_checksum_expr(column, True)
-        return _checksum_kind(column), (expr.as_string(None) if expr else None)
+        return _checksum_kind(column, True), (expr.as_string(None) if expr else None)
 
     for source_type in ("text[]", "integer[]", "numeric[]"):
         kind, expr = rendered(source_type, "jsonb")
@@ -3636,14 +3642,14 @@ def test_stale_numeric_scale_grades_the_table_unverified_instead_of_matching() -
     assert not any("COUNT(" in statement.upper() for statement in source.executed)
 
 
-def test_a_changed_postgres_float_on_a_numeric_is_graded_unverified(monkeypatch) -> None:
-    """As MySQL spells it, a double is left out of the checksum, so a check that did not
+def test_a_changed_postgres_number_on_an_integer_is_graded_unverified(monkeypatch) -> None:
+    """As MySQL spells it, a money is no number of the checksum's, so a check that did not
     know the source is PostgreSQL skipped the table and reported a match."""
     import dsql_migrator.core.validator as v
 
     table = _table("app.ratios", columns=("id", "ratio"))
-    table.columns[1].mysql_type = "double precision"
-    table.columns[1].target_type = "numeric(15,6)"
+    table.columns[1].mysql_type = "money"
+    table.columns[1].target_type = "bigint"
     # The source readers are stubbed because the fakes speak the MySQL shape.
     monkeypatch.setattr(v, "_source_checksum_for", lambda d, c, t, ps, **k: "42")
     monkeypatch.setattr(v, "_source_row_count_live", lambda d, c, t, ps, **k: 2)
@@ -3662,9 +3668,9 @@ def test_a_changed_postgres_float_on_a_numeric_is_graded_unverified(monkeypatch)
     item = _run("numeric(20,10)")
     assert item.matched is False and item.checksum_match is None
     assert item.error is not None and item.error.startswith("The source column type changed")
-    assert "'ratio' was double precision, is now numeric(20,10)" in item.error
+    assert "'ratio' was money, is now numeric(20,10)" in item.error
     # The control: the type Evaluation read is compared.
-    unchanged = _run("double precision")
+    unchanged = _run("money")
     assert unchanged.matched is True and unchanged.checksum_match is True
 
 

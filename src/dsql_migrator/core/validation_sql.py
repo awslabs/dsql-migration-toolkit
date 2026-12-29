@@ -43,13 +43,7 @@ from dsql_migrator.core.converter import (
     parse_target_column_types,
     parse_target_value_specs,
 )
-# The character types, and the target kinds a MySQL TIME duration lands in: the Full Load's
-# own sets (it writes the duration there as text).
-from dsql_migrator.core.exporter_mysql import (
-    _CHARACTER_TARGET_KINDS,
-    _DURATION_TARGET_KINDS,
-    BOOLEAN_TEXT,
-)
+from dsql_migrator.core.exporter_mysql import _CHARACTER_TARGET_KINDS, BOOLEAN_TEXT
 from dsql_migrator.core.models import ColumnDef, ForeignKeyDef, SourceType, TableDef
 from dsql_migrator.core.mysql_zero_dates import (
     invalid_sql,
@@ -189,34 +183,131 @@ _DSQL_DEFAULT_NUMERIC_PRECISION = 18
 # MySQL's largest DECIMAL scale: CAST(... AS DECIMAL(65, s)) fails above it.
 _MYSQL_MAX_DECIMAL_SCALE = 30
 
-_NUMERIC_TYPES = frozenset({"numeric", "decimal", "dec"})
+# The values a type holds, by its name in either source engine or on Aurora DSQL.
+_TYPE_FAMILIES: "dict[str, str]" = {
+    name: family
+    for family, names in {
+        "integer": ("tinyint", "smallint", "mediumint", "int", "integer", "bigint", "int2",
+                    "int4", "int8", "year", "smallserial", "serial", "bigserial"),
+        "numeric": ("numeric", "decimal", "dec"),
+        "money": ("money",),
+        "float": ("float", "double", "double precision", "real", "float4", "float8"),
+        "bit": ("bit",),
+        "varbit": ("bit varying", "varbit"),
+        "boolean": ("boolean", "bool"),
+        "character": ("char", "character", "bpchar", "varchar", "character varying", "text",
+                      "citext", "tinytext", "mediumtext", "longtext", "enum", "set"),
+        "date": ("date",),
+        "time": ("time", "time without time zone"),
+        "timetz": ("timetz", "time with time zone"),
+        "timestamp": ("timestamp", "timestamp without time zone", "datetime"),
+        "timestamptz": ("timestamptz", "timestamp with time zone"),
+        "bytea": ("bytea", "binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob"),
+        "uuid": ("uuid",),
+        "json": ("json",),
+        "jsonb": ("jsonb",),
+        "inet": ("inet",),
+        "cidr": ("cidr",),
+        "macaddr": ("macaddr",),
+        "macaddr8": ("macaddr8",),
+        "oid": ("oid",),
+        "hstore": ("hstore",),
+        "vector": ("vector", "halfvec"),
+    }.items()
+    for name in names
+}
 
-# The significant digits PostgreSQL's cast of a float to numeric keeps (FLT_DIG / DBL_DIG).
-_PG_FLOAT_DIGITS = {"real": 6, "float4": 6, "double precision": 15, "float8": 15}
+# Extension types, whose name PostgreSQL may qualify with the extension's schema.
+_EXTENSION_TYPES = frozenset({"citext", "hstore", "vector", "halfvec"})
 
-# Character types of either source engine: what a user may edit to jsonb, uuid or numeric.
-_TEXT_SOURCE_TYPES = frozenset({
-    "char", "character", "bpchar", "varchar", "character varying", "text", "citext",
-    "tinytext", "mediumtext", "longtext",
-})
+# How a column is rendered (_checksum_kind), by the families of its source type and of its
+# applied one. A pair that is not here has no text that is equal on both ends exactly when the
+# stored value is right, or no valid statement at all: the column is left out and named.
+_KIND_BY_APPLIED: "dict[str, str]" = {
+    "bytea": "binary",
+    **{family: family for family in (
+        "boolean", "timestamp", "timestamptz", "time", "timetz", "numeric", "float", "json")},
+}
+_MYSQL_KINDS: "dict[str, dict[str, str]]" = {
+    "integer": {"integer": "plain", "numeric": "numeric", "boolean": "boolean",
+                "character": "plain"},
+    "numeric": {"integer": "numeric", "numeric": "numeric", "boolean": "boolean",
+                "character": "plain"},
+    "bit": {"integer": "bit", "numeric": "numeric", "boolean": "boolean", "character": "bit"},
+    # MySQL's text of a float is not PostgreSQL's (the exponent, and 6 digits of a FLOAT).
+    "float": {"float": "float", "integer": "float_integer", "boolean": "boolean"},
+    "date": {"date": "plain", "timestamp": "timestamp", "timestamptz": "timestamptz",
+             "character": "plain"},
+    "timestamp": {"timestamp": "timestamp", "timestamptz": "timestamptz", "time": "time",
+                  "date": "timestamp_date", "character": "text_timestamp"},
+    # Durations outside 0..24h: a count of microseconds, whichever spelling was stored.
+    "time": {"time": "time", "interval": "duration", "character": "duration"},
+    "character": {"character": "plain", "integer": "parsed_integer", "numeric": "numeric",
+                  "boolean": "text_boolean", "uuid": "text_uuid", "date": "parsed_date",
+                  "time": "parsed_time", "timestamp": "parsed_timestamp",
+                  "timestamptz": "parsed_timestamptz", "inet": "parsed_inet",
+                  "cidr": "parsed_inet", "macaddr": "parsed_macaddr", "bytea": "parsed_bytea"},
+    "bytea": {"bytea": "binary", "character": "text_binary"},
+    "spatial": {"bytea": "binary", "character": "text_binary"},
+    # json keeps the text it was written with, and MySQL's spacing is not the CDC sink's.
+    # jsonb prints one canonical text whatever wrote the row.
+    "json": {"json": "json", "jsonb": "plain", "character": "plain"},
+}
+_PG_KINDS: "dict[str, dict[str, str]]" = {
+    "integer": {"integer": "plain", "numeric": "numeric", "float": "number",
+                "boolean": "number", "character": "plain"},
+    "numeric": {"integer": "numeric", "numeric": "numeric", "float": "number",
+                "boolean": "number", "character": "plain"},
+    "money": {"integer": "numeric", "numeric": "numeric", "character": "plain"},
+    "float": {"float": "float", "integer": "number", "numeric": "number", "boolean": "number",
+              "character": "plain"},
+    "boolean": {"boolean": "boolean", "integer": "number", "numeric": "number",
+                "float": "number", "character": "plain"},
+    # number: a bit(1) only (_checksum_kind). The digits of a longer one are no decimal number.
+    "bit": {"integer": "bit_integer", "numeric": "number", "float": "number",
+            "boolean": "number", "character": "plain"},
+    "varbit": {"character": "plain"},
+    # Read as the applied type first (text_read_as).
+    "character": {
+        **dict.fromkeys(("character", "integer", "date", "interval", "inet", "cidr", "macaddr",
+                         "macaddr8"), "plain"),
+        **_KIND_BY_APPLIED, "uuid": "text_uuid", "jsonb": "text_json",
+    },
+    "date": {"date": "plain", "timestamp": "timestamp", "timestamptz": "timestamptz",
+             "character": "plain"},
+    "timestamp": {"timestamp": "timestamp", "timestamptz": "timestamptz",
+                  "date": "timestamp_date", "time": "cast_time", "character": "plain"},
+    "timestamptz": {"timestamp": "timestamp", "timestamptz": "timestamptz",
+                    "date": "timestamptz_date", "time": "cast_time", "character": "plain"},
+    "time": {"time": "time", "timetz": "timetz", "interval": "plain", "character": "plain"},
+    "timetz": {"timetz": "timetz", "time": "cast_time", "character": "plain"},
+    "interval": {"interval": "plain", "time": "time", "character": "plain"},
+    "bytea": {"bytea": "binary", "character": "plain"},
+    "uuid": {"uuid": "plain", "character": "plain"},
+    "json": {"json": "json", "jsonb": "text_json", "character": "plain"},
+    "jsonb": {"jsonb": "plain", "character": "plain"},
+    "inet": {"inet": "inet", "cidr": "plain", "character": "inet"},
+    "cidr": {"cidr": "plain", "inet": "plain", "character": "plain"},
+    "macaddr": {"macaddr": "plain", "character": "plain"},
+    "macaddr8": {"macaddr8": "plain", "character": "plain"},
+    "oid": {"oid": "plain", "integer": "plain", "character": "plain"},
+    "array": {"jsonb": "array_json", "character": "plain"},
+    "hstore": {"hstore": "plain", "jsonb": "array_json", "character": "plain"},
+    "vector": {"vector": "plain", "jsonb": "vector_json", "character": "plain"},
+}
 
-_MYSQL_BINARY_TYPES = frozenset(
-    {"binary", "varbinary", "tinyblob", "blob", "mediumblob", "longblob"}
-)
-
-# The applied types a PostgreSQL character column is read as before it is rendered
-# (text_read_as). uuid, jsonb and numeric have a rendering of their own.
+# What a PostgreSQL character column is read as before it is rendered (text_read_as). uuid,
+# jsonb and numeric have a rendering of their own.
 _PG_TEXT_READ_AS = frozenset({
     "boolean", "bytea", "date", "time", "timetz", "timestamp", "timestamptz", "interval",
-    "smallint", "int", "integer", "bigint", "real", "double precision",
-    "inet", "cidr", "macaddr", "macaddr8",
+    "integer", "float", "inet", "cidr", "macaddr", "macaddr8",
 })
 
-# PostgreSQL types whose 0 / 1 a boolean target stores as false / true, each with a cast to
-# integer, as boolean itself has.
-_PG_FLAG_TYPES = frozenset({
-    "smallint", "integer", "bigint", "int2", "int4", "int8", "numeric", "decimal", "bit",
-})
+# The longest MySQL text matched against a pattern below. MySQL 8.0 gives up on one of
+# megabytes, which would fail the statement; no value of these types is this long.
+_MYSQL_PATTERN_LENGTH = 1000
+
+_ZONE_PATTERN = "( ?(Z|[-+][0-9]{2}(:?[0-9]{2})?))?"
 
 
 def checksum_target_types(create_ddl: str) -> dict[str, str]:
@@ -236,11 +327,51 @@ def _type_base(type_string: Optional[str]) -> str:
     return (type_string or "").split("(", 1)[0].strip().lower()
 
 
-def _source_base(column: "ColumnDef", source_is_postgres: bool) -> str:
-    """The bare name of the type ``column`` is stored as on the source (a domain's base type)."""
-    name = _TYPE_MODIFIER_RE.sub("", column.base_type or column.mysql_type).strip().lower()
-    # MySQL appends attributes ('float unsigned'); PostgreSQL's names have several words.
-    return name if source_is_postgres else name.split()[0]
+def _type_family(spelled: Optional[str]) -> Optional[str]:
+    """The family (:data:`_TYPE_FAMILIES`) of the type ``spelled``, or ``None``: a domain, or a
+    type the CHECKSUM has no rule for."""
+    name = " ".join(_TYPE_MODIFIER_RE.sub("", spelled or "").lower().split())
+    if name.endswith("[]"):
+        return "array"
+    if name.startswith("interval"):  # interval day to second
+        return "interval"
+    unqualified = name.rpartition(".")[2].strip('"')
+    return _TYPE_FAMILIES.get(unqualified if unqualified in _EXTENSION_TYPES else name)
+
+
+def _source_family(column: "ColumnDef", source_is_postgres: bool) -> Optional[str]:
+    """The family of the type ``column`` is stored as on the source (a domain's base type)."""
+    if source_is_postgres:
+        if column.type_kind == "enum":
+            return "character"
+        return _type_family(column.base_type or column.mysql_type)
+    # MySQL only: PostgreSQL has a point and a polygon of its own, which are not bytes.
+    if is_spatial_mysql_type(column.mysql_type):
+        return "spatial"
+    # MySQL appends attributes ('float unsigned') and an ENUM's members.
+    name = column.mysql_type.partition("(")[0].split()
+    return _type_family(column.mysql_type) or (_type_family(name[0]) if name else None)
+
+
+def _applied_family(column: "ColumnDef", source_is_postgres: bool) -> Optional[str]:
+    """The family of the type ``column`` has on Aurora DSQL: its applied type, or, for a table
+    whose DDL could not be read, the one Schema Conversion gives it."""
+    if column.target_type:
+        return _type_family(column.target_type)
+    if source_is_postgres:
+        from dsql_migrator.core.converter_postgres import substitute_pg_unsupported_type
+
+        stored = column.base_type or column.mysql_type
+        return _type_family(substitute_pg_unsupported_type(stored)[0] or stored)
+    try:
+        return _type_family(map_mysql_type(column.mysql_type)[0])
+    except ValueError:
+        return _type_family(column.mysql_type)
+
+
+def _source_base(column: "ColumnDef") -> str:
+    """The bare name of the type a PostgreSQL ``column`` is stored as (a domain's base type)."""
+    return _TYPE_MODIFIER_RE.sub("", column.base_type or column.mysql_type).strip().lower()
 
 
 def _applied_numeric_spec(column: "ColumnDef") -> tuple[int, int]:
@@ -287,30 +418,27 @@ def _numeric_render_scale(column: "ColumnDef", source_is_postgres: bool) -> int:
     at Schema Conversion (the bare-``numeric`` warning; see
     ``converter_postgres.unconstrained_numeric_note``), not a hidden Validation mask.
 
-    An applied type with MORE decimal places than that (a bare ``numeric`` given an explicit
-    ``numeric(38,18)``, as the conversion note advises) is compared at its own scale: at 6,
-    a difference in the 7th place was reported as a match. One with fewer is not: the
-    rounding it would do has to keep showing as a difference. The same rule covers a character
-    column edited to numeric, whose length is no scale.
+    An applied type with MORE decimal places than the source is compared at its own scale (a
+    bare one at 6): at the source's, a difference in the places it adds was reported as a
+    match. One with fewer is not: the rounding it did has to keep showing as a difference. An
+    integer adds none. A character column declares no scale, and is compared at 6 or at the
+    applied one.
 
     ``source_is_postgres`` gates the scale-6 default so it NEVER applies to a MySQL source:
     MySQL's paren-less spellings include ``bigint unsigned`` (MySQL 8.0.19+ / 8.4 / Aurora
     MySQL 3 report ``COLUMN_TYPE`` with no display width), which maps to ``numeric(20,0)``
-    -- an integer. The unchanged MySQL source side (:func:`_mysql_checksum_expr`) renders it
-    at scale 0, so the target side must too, or every ``BIGINT UNSIGNED`` row would
-    false-mismatch. (MySQL 5.7 spells it ``bigint(20) unsigned`` -- parens -> scale 0
-    already -- which is why that path was never observed to break.)
+    -- an integer.
     """
     if source_is_postgres:
-        declared = "(" in column.mysql_type and _type_base(column.mysql_type) in _NUMERIC_TYPES
-        scale = _decimal_scale(column.mysql_type) if declared else _DSQL_DEFAULT_NUMERIC_SCALE
-        # An applied type without its scale says nothing about it.
-        applied = "(" in (column.target_type or "")
-        return max(scale, _applied_numeric_spec(column)[1]) if applied else scale
-    if _source_base(column, False) in _TEXT_SOURCE_TYPES:
-        scale = max(_DSQL_DEFAULT_NUMERIC_SCALE, _applied_numeric_spec(column)[1])
-        return min(scale, _MYSQL_MAX_DECIMAL_SCALE)
-    return _decimal_scale(column.mysql_type)
+        declared = column.base_type or column.mysql_type
+        known = _type_family(declared) == "numeric" and "(" in declared
+    else:
+        declared = column.mysql_type
+        known = _source_family(column, False) != "character"
+    scale = _decimal_scale(declared) if known else _DSQL_DEFAULT_NUMERIC_SCALE
+    if _type_family(column.target_type) == "numeric":
+        scale = max(scale, _applied_numeric_spec(column)[1])
+    return scale if source_is_postgres else min(scale, _MYSQL_MAX_DECIMAL_SCALE)
 
 
 def has_numeric_checksum_column(table: TableDef, source_is_postgres: bool = False) -> bool:
@@ -371,297 +499,162 @@ def stale_numeric_render_scales(
             continue
         recorded = _numeric_render_scale(column, source_is_postgres)
         current = _numeric_render_scale(
-            column.model_copy(update={"mysql_type": fresh}), source_is_postgres
+            column.model_copy(update={"mysql_type": fresh, "base_type": None}),
+            source_is_postgres,
         )
         if recorded != current:
             stale.append((column.name, column.mysql_type, fresh))
     return stale
 
 
-def _edited_target_kind(column: "ColumnDef", source_is_postgres: bool) -> Optional[str]:
-    """The render family of a column whose target type was EDITED to one that prints the same
-    value differently from the source, or ``None`` when no such rule applies (every column
-    left at its default type).
-
-    Without these, a correctly loaded column mismatched on every row, which no reload can
-    fix, or its difference was rounded away:
-
-    * MySQL FLOAT / DOUBLE to numeric: left out, as every MySQL float is. MySQL widens a FLOAT
-      before CAST(... AS DECIMAL), so no scale is the loaded value's text.
-    * PostgreSQL real / double precision to numeric: compared while the numeric's precision
-      and scale stay within the digits the cast keeps, otherwise left out.
-    * a character (or PostgreSQL json) column to jsonb: PostgreSQL re-serializes the document
-      on both ends. MySQL has no such form, so there it is left out.
-    * a character column to uuid: without case, dashes and braces, which uuid drops.
-    * a PostgreSQL character column to most other types: see :func:`text_read_as`.
-    * a BIT or a PostgreSQL number to boolean: 0 / 1 against false / true.
-    * a MySQL binary or spatial column to a character type: its bytes in hexadecimal, as Aurora
-      DSQL's cast from bytea writes them.
-    * a MySQL character or ENUM column to boolean: the words a boolean accepts. MySQL compares
-      text with 0 as a number, so 'true' was false.
-    """
-    applied = _type_base(column.target_type)
-    source = _source_base(column, source_is_postgres)
-    if applied in _NUMERIC_TYPES:
-        if not source_is_postgres and source in ("float", "double", "real"):
-            return "float"
-        digits = _PG_FLOAT_DIGITS.get(source) if source_is_postgres else None
-        if digits is not None and max(_applied_numeric_spec(column)) > digits:
-            return "omitted"
-    if applied == "jsonb":
-        if source_is_postgres and (source == "json" or source in _TEXT_SOURCE_TYPES):
-            return "text_json"
-        if source in _TEXT_SOURCE_TYPES:
-            return "omitted"
-    if applied == "uuid" and source in _TEXT_SOURCE_TYPES:
-        return "text_uuid"
-    if applied == "boolean":
-        if source_is_postgres:
-            return "flag" if source in _PG_FLAG_TYPES else None
-        if source == "bit":
-            return "boolean"
-        if source in _TEXT_SOURCE_TYPES or source.startswith("enum("):
-            return "text_boolean"
-    if (
-        not source_is_postgres
-        and applied in _CHARACTER_TARGET_KINDS
-        and (source in _MYSQL_BINARY_TYPES or is_spatial_mysql_type(column.mysql_type))
-    ):
-        return "text_binary"
-    return None
-
-
 def text_read_as(column: "ColumnDef") -> Optional[str]:
-    """The type a PostgreSQL source's character column was edited to, when the CHECKSUM reads
-    the text as that type, or ``None``.
+    """The type a PostgreSQL source's character or enum column was edited to, when the CHECKSUM
+    reads the text as that type, or ``None``.
 
     Full Load and the CDC sink send the text untyped, so Aurora DSQL parses it. One expression
     renders both ends, and the source's is still text: ``to_char`` and ``encode`` do not take
     text (42883), and '2024/01/02' or '007' is not how the stored value prints. The cast parses
     it the same way, and is the identity on the target. A value the type refuses fails the
     statement; Aurora DSQL refused that row too."""
-    applied = _type_base(column.target_type)
-    if applied in _PG_TEXT_READ_AS and _source_base(column, True) in _TEXT_SOURCE_TYPES:
-        return applied
-    return None
+    applied = _type_family(column.target_type)
+    if applied not in _PG_TEXT_READ_AS or _source_family(column, True) != "character":
+        return None
+    if applied in ("integer", "float"):  # by its own name: bigint, and int for a serial
+        return _type_base(column.target_type).replace("serial", "int")
+    return applied
 
 
 def _checksum_kind(column: "ColumnDef", source_is_postgres: bool = False) -> str:
-    """Classify ``column`` into the render family used by the checksum builders.
+    """The render family of ``column``: how both ends print its value for the CHECKSUM.
 
-    Returns one of: ``"binary"`` (bytea/spatial WKB), ``"bit"`` (BIT(n) ->
-    integer target), ``"boolean"``, ``"timestamp"`` / ``"timestamptz"`` /
-    ``"time"`` (temporal), ``"text_timestamp"`` (a MySQL DATETIME / TIMESTAMP held as
-    text), ``"numeric"`` (DECIMAL), ``"float"`` (FLOAT/DOUBLE --
-    rendered via ``to_jsonb`` for a PostgreSQL source, where one expression serves both
-    ends, and excluded for a MySQL source whose float text is not that text),
-    ``"json"`` (always excluded -- no byte-identical cross-engine
-    text form), ``"inet"`` (a PostgreSQL inet, rendered through ``::inet::text`` so a text
-    target's two spellings of a host address agree), one of :func:`_edited_target_kind`'s
-    (``"text_json"``, ``"text_uuid"``, ``"text_boolean"``, ``"text_binary"``, ``"flag"``, or
-    ``"omitted"``: left out like ``"json"``), or ``"plain"`` (all safe types
-    rendered by the engine's native text cast). Reuses the SAME converter classification
-    the Full Load loader used to STORE the value (converter.map_mysql_type / the exporter's
-    _target_kind), so the rendered text matches the stored value on the target.
+    One lookup in :data:`_MYSQL_KINDS` / :data:`_PG_KINDS`, by what the source type and the
+    APPLIED target type hold, so a type edited in Schema Conversion is compared by the value
+    that Full Load and CDC store for it. ``"float"`` (of a MySQL source), ``"json"`` and
+    ``"omitted"`` are left out, and the column is named in the result
+    (:func:`_checksum_omits_column`). ``"plain"`` is the engine's own text of the value.
     """
-    mysql_type = column.mysql_type
-    base = mysql_type.strip().lower().split("(", 1)[0].split()[0]
-
-    # Spatial types map to bytea (WKB) and are read by the loader via ST_AsBinary.
-    #
-    # MySQL ONLY. ``is_spatial_mysql_type`` matches on the TYPE NAME, and MySQL's set
-    # includes ``point`` and ``polygon`` -- two names PostgreSQL also uses for entirely
-    # different types. Ungated, a PostgreSQL ``point`` column landed in kind ``binary`` and
-    # rendered ``encode(col, 'hex')``, which does not exist for ``point`` on the SOURCE
-    # (``function encode(point, unknown) does not exist``) NOR on the target, where the
-    # column is text. One such column poisoned the WHOLE table's checksum, so the table
-    # could never be verified at all -- reproduced end to end through the real
-    # ``run_validation`` (csum=None, ERROR=UndefinedFunction). PostgreSQL's own geometric
-    # types are remodelled to text by Schema Conversion, so they are handled by the
-    # textual-target rule below instead.
-    #
-    # After the edited targets: a spatial column changed to text holds text, not bytea.
-    edited = _edited_target_kind(column, source_is_postgres)
-    if edited is not None:
-        return edited
-    if not source_is_postgres and is_spatial_mysql_type(mysql_type):
-        return "binary"
-    # BIT(n) maps to an integer target; the loader decoded the big-endian bytes.
-    if base == "bit":
+    source = _source_family(column, source_is_postgres)
+    applied = _applied_family(column, source_is_postgres)
+    kinds = (_PG_KINDS if source_is_postgres else _MYSQL_KINDS).get(source or "")
+    if kinds is None:
+        if source_is_postgres:  # Schema Conversion keeps its text
+            return "plain" if applied in (None, "character") else "omitted"
+        return _KIND_BY_APPLIED.get(applied or "", "plain")
+    if applied is None and source_is_postgres:  # a domain: it prints as its base type
+        return "plain"
+    kind = kinds.get(applied or "", "omitted")
+    if kind == "inet" and _type_base(column.target_type) in ("char", "character", "bpchar"):
+        return "plain"  # inet does not read the padding
+    if source == "bit" and source_is_postgres:
+        longest = {"bit_integer": 64, "number": 1}.get(kind)
+        if longest is not None and _bit_length(column) > longest:
+            return "omitted"
+    elif source == "bit" and kind == "numeric" and not _numeric_render_scale(column, False):
         return "bit"
-    # Prefer the APPLIED target type (set by Validation from the converted DDL) so the
-    # render matches how the value was STORED -- honoring a Schema-Conversion target-type
-    # remap (e.g. TINYINT(1) kept as smallint -> integer '0'/'1', not boolean
-    # 'true'/'false', which would false-mismatch every row). It is in the same postgres
-    # vocabulary map_mysql_type produces, so the branches below apply unchanged; falls
-    # back to the source-derived default mapping when no applied type is known.
-    applied = column.target_type
-    # A MySQL TIME remapped to interval or text holds durations (outside 0..24h): compared
-    # as a count of microseconds on both ends, so the spelling a write path chose (Full
-    # Load's and the sink's [-]HH:MM:SS[.f], or an older '1 day 06:00:00') cannot matter,
-    # and a TIME(6)'s fixed fraction ('05:00:00.000000') is no mismatch.
-    applied_base = (applied or "").split("(", 1)[0].strip().lower()
-    if (
-        not source_is_postgres
-        and base == "time"
-        # interval(6), interval hour to second: one kind, whatever the fields/precision.
-        and (applied_base in _DURATION_TARGET_KINDS or applied_base.startswith("interval"))
-    ):
-        return "duration"
-    # A MySQL DATETIME / TIMESTAMP remapped to text: Full Load and the sink store it without
-    # trailing zeros in the fraction ('...05.12', '...05'), while MySQL prints every declared
-    # digit ('...05.120', '...05.000000').
-    if (
-        not source_is_postgres
-        and base in ("datetime", "timestamp")
-        and applied_base in _CHARACTER_TARGET_KINDS
-    ):
-        return "text_timestamp"
-    # PostgreSQL timetz must be detected on the FULL type string BEFORE the "(" split
-    # below: format_type spells a precision inline as "time(6) with time zone", which
-    # the split collapses to bare "time" (losing the zone). A timetz is rendered
-    # offset-insensitively (see _pg_checksum_expr) because the CDC sink stores it
-    # UTC-normalized (Debezium's ZonedTime is always GMT) while Full Load keeps the
-    # source offset -- the same instant, so an offset-sensitive ::text would false-
-    # mismatch. Only a PostgreSQL source produces timetz (MySQL has no such type).
-    #
-    # Checked on the APPLIED spelling when there is one and on the SOURCE spelling
-    # otherwise: the applied types are resolved from the converted DDL and can come back
-    # empty for a table (e.g. a PK strategy whose DDL clause does not parse), and there
-    # the source spelling is the only thing left. Gating this on ``applied`` stranded
-    # exactly that case in the offset-SENSITIVE fallback, which false-MISMATCHes every
-    # CDC-written row. Applied still wins, so a deliberate remap away from timetz
-    # (applied = "text") correctly does not reach this arm.
-    spelling = applied or mysql_type
-    if " ".join(_TYPE_MODIFIER_RE.sub("", spelling).lower().split()) in (
-        "time with time zone",
-        "timetz",
-    ):
-        return "timetz"
-    # A PostgreSQL ARRAY column whose target is jsonb. Schema Conversion substitutes
-    # `<t>[]` -> jsonb (DSQL has no array types; converter_postgres.py's
-    # `stripped.endswith("[]")` rule), so the two ends hold the SAME data in different
-    # spellings -- `{audio,wireless}` on the source, `["audio", "wireless"]` on the target.
-    # Rendered "plain", one `::text` produced those two strings and the column MISMATCHED on
-    # every row of a perfectly-migrated table, which buried a real lost update in systematic
-    # noise. `to_jsonb(col)::text` fixes it with ONE expression for BOTH ends, which is what
-    # this builder needs: `source_is_postgres` is true for the target render too, so nothing
-    # here can tell which end it is rendering. That works because `to_jsonb` is IDEMPOTENT on
-    # a jsonb input -- live-verified on the DSQL target and on PostgreSQL:
-    # `to_jsonb(ARRAY['a','b']::text[])::text` and `to_jsonb('["a","b"]'::jsonb)::text` both
-    # give `["a", "b"]`.
-    # Keyed on the SOURCE spelling, and accepting an EMPTY applied type: DSQL has no array
-    # type at all, so an array source column is jsonb on the target whether or not the
-    # applied DDL was resolvable for this table. Leaving the unresolved case on "plain" would
-    # put exactly the table whose types could not be read back into the false-mismatch it
-    # used to be in. A non-jsonb applied type (a deliberate remap to text) still wins.
-    _source_is_array = mysql_type.strip().rstrip(")").endswith("[]")
-    _applied_base = (applied or "").split("(", 1)[0].strip().lower()
-    if _source_is_array and _applied_base in ("jsonb", ""):
-        return "array_json"
-    # A pgvector vector / halfvec column remodelled to jsonb, one of the two targets
-    # PG_UNSUPPORTED_TYPE advises (G169, K32): the source prints '[1,2,3]', the jsonb target
-    # '[1, 2, 3]' -- the same array, which "plain" ::text false-MISMATCHED on every non-NULL
-    # row and held cut over. CAST(CAST(col AS text) AS jsonb) is the identity on the jsonb
-    # target, so ONE expression serves both ends, as array_json's to_jsonb does (live on
-    # PostgreSQL 17.11 + pgvector 0.8.7: equal for 1e-05, 3.4028235e+38, -0 and halfvec). The
-    # schema a type is qualified with is ignored; sparsevec's text ('{1:1,3:2}/5') is no JSON.
-    if source_is_postgres and _applied_base == "jsonb" and (
-        _TYPE_MODIFIER_RE.sub("", mysql_type).strip().lower().rpartition(".")[2].strip('"')
-        in ("vector", "halfvec")
-    ):
-        return "vector_json"
-    # A PostgreSQL inet column on a native inet or a text target. On a TEXT target (a table
-    # v0.1.591 or earlier created, or one retyped to text) the two write paths spell a host
-    # address differently: Full Load stores text(inet), which keeps the netmask
-    # ('1.2.3.4/32'), and CDC stores Debezium's value, inet's OUTPUT form, which drops a full
-    # one ('1.2.3.4'). One ``::text`` false-MISMATCHED every CDC-written host address.
-    # ``(col)::inet::text`` reads both spellings back as the same inet and prints text(inet)
-    # on both ends; on the source and on a native inet target it renders what ``::text``
-    # did. cidr needs nothing (its output always carries the mask), nor do macaddr and
-    # macaddr8. Any other applied type (a domain, a deliberate bytea) keeps its own arm.
-    _storage_base = (
-        _TYPE_MODIFIER_RE.sub("", getattr(column, "base_type", None) or mysql_type)
-        .strip().lower()
-    )
-    if (
-        source_is_postgres
-        and _storage_base == "inet"
-        and _applied_base in ("", "inet", "text", "varchar", "character varying")
-    ):
-        return "inet"
-    if applied:
-        kind = applied.split("(", 1)[0].strip().lower()
-    elif source_is_postgres:
-        # A PostgreSQL source with no APPLIED type (the converted DDL did not parse for
-        # this table) must not fall through to MySQL's ``map_mysql_type`` table: that map
-        # knows nothing of PostgreSQL's own types, so ``point`` stayed uncheckummable and
-        # ``money`` -- whose real target is numeric -- rendered as ``plain``, a FALSE
-        # MISMATCH on every row ('$12.34' on the source vs '12.340000' on the target).
-        # ``substitute_pg_unsupported_type`` is the SAME function Schema Conversion used to
-        # choose the target, so this reproduces what the loader actually stored.
-        from dsql_migrator.core.converter_postgres import substitute_pg_unsupported_type
+    return kind
 
-        substituted, _reason = substitute_pg_unsupported_type(mysql_type)
-        kind = (substituted or mysql_type).split("(", 1)[0].strip().lower()
-    else:
-        try:
-            target_type, _ = map_mysql_type(mysql_type)
-        except ValueError:
-            return "plain"
-        kind = target_type.split("(", 1)[0].strip().lower()
-    # NOTE: no explicit "textual target -> plain" arm is needed. A PostgreSQL type that
-    # Schema Conversion remodelled to a textual target derives ``kind == "text"`` just
-    # above, which falls through every branch below to the ``plain`` default -- and
-    # ``plain`` renders ``(col)::text``, byte-identical to what the loader stored
-    # (``CAST(col AS text)``, see source_dialect/postgres.py). An earlier draft added such
-    # an arm; it was removed after a mutation check proved it changed nothing for
-    # point/polygon/xml/tsvector/cidr (inet has its own arm above, for CDC's spelling of a
-    # host address, not for the textual target as such). The behaviour that matters is the
-    # PG-gated spatial arm above (which stops ``point`` being mistaken for MySQL's spatial
-    # ``point``) and the substitution-derived fallback (which stops ``money`` rendering as
-    # plain text when its target is numeric).
-    if kind == "bytea":
-        return "binary"
-    if kind == "boolean":
-        return "boolean"
-    if kind in ("timestamp", "timestamptz", "time"):
-        return kind
-    # map_mysql_type renders DECIMAL(p,s) as "DECIMAL(...)"; normalized kind is
-    # "decimal" (also accept "numeric" defensively for any alias).
-    if kind in ("numeric", "decimal"):
-        return "numeric"
-    if kind in ("real", "double precision", "double", "float"):
-        return "float"
-    if kind == "json":
-        # JSON has no byte-identical cross-engine text form: MySQL CAST(col AS CHAR)
-        # emits a SPACED canonical form ({"k": "v"}), while a CDC-written row holds
-        # Debezium's COMPACT serialization ({"k":"v"}) in the PG `json` column. The
-        # values are logically equal but the text differs, so -- like FLOAT/DOUBLE --
-        # JSON is excluded from the checksum (row counts + all other columns still
-        # validate; a JSON-text diff is a false positive, not data loss).
-        #
-        # ``jsonb`` is deliberately NOT matched here and must not be added: it is stored
-        # decomposed and re-serialized by ``jsonb_out`` on read, so BOTH ends of a jsonb
-        # source emit the same canonical text (keys sorted, whitespace normalized) whatever
-        # wrote the row -- Debezium's compact form included. (A text source edited to jsonb
-        # has its own kind, _edited_target_kind.) Widening this to jsonb would drop a
-        # genuinely comparable column out of the only value-level check there is.
-        return "json"
-    return "plain"
+
+def _bit_length(column: "ColumnDef") -> int:
+    """The declared length of a PostgreSQL ``bit(n)`` (1 for a bare one)."""
+    inside = (column.base_type or column.mysql_type).partition("(")[2].partition(")")[0]
+    return int(inside) if inside.strip().isdigit() else 1
+
+
+def _mysql_wall_clock(value: str) -> str:
+    """``value`` (a MySQL temporal) as PostgreSQL prints a timestamp: no zeros at the end of the
+    fraction, and no point without one. %f always prints six digits, so a whole second keeps
+    its own zeros."""
+    return (
+        "TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM "
+        f"DATE_FORMAT({value}, '%Y-%m-%d %H:%i:%s.%f')))"
+    )
+
+
+def _mysql_midnight_as_date(value: str) -> str:
+    """``value`` as a date, with its time of day when that is not midnight: a date drops it."""
+    return (
+        "TRIM(TRAILING ' 00:00:00.000000' FROM "
+        f"DATE_FORMAT({value}, '%Y-%m-%d %H:%i:%s.%f'))"
+    )
+
+
+def _mysql_parsed_text(ident: str, kind: str) -> str:
+    """The value that Aurora DSQL reads from the text in ``ident``, as it prints it.
+
+    The usual spellings are rewritten; any other text, and a value MySQL cannot read, stays
+    itself, so it shows as a difference and is never NULL or 0. Written for MySQL 5.7 too, which
+    has no REGEXP_REPLACE.
+    """
+    raw = f"CAST({ident} AS CHAR)"
+
+    def when(subject: str, pattern: str, value: str) -> str:
+        return (
+            f"CASE WHEN LENGTH({raw}) <= {_MYSQL_PATTERN_LENGTH} AND {subject} REGEXP "
+            f"'{pattern}' THEN COALESCE({value}, {raw}) ELSE {raw} END"
+        )
+
+    if kind == "parsed_macaddr":
+        return f"LOWER(REPLACE(REPLACE(REPLACE(TRIM({raw}), ':', ''), '-', ''), '.', ''))"
+    if kind == "parsed_bytea":
+        # \x and hexadecimal digits, or the bytes of the text itself. By its code (5C): a
+        # comparison of characters also finds the full-width backslash.
+        return (
+            f"CASE WHEN HEX(LEFT({raw}, 2)) = '5C78' "
+            f"THEN LOWER(REPLACE(SUBSTRING({raw}, 3), ' ', '')) "
+            f"WHEN INSTR(CAST({raw} AS BINARY), CHAR(92)) = 0 THEN LOWER(HEX({raw})) "
+            f"ELSE {raw} END"
+        )
+    if kind == "parsed_integer":
+        return when(
+            raw, "^[ \t\n\r]*[-+]?[0-9]+[ \t\n\r]*$",
+            f"CAST(CAST({raw} AS DECIMAL(65, 0)) AS CHAR)",
+        )
+    if kind == "parsed_inet":
+        address = f"SUBSTRING_INDEX({raw}, '/', 1)"
+        printed = f"INET6_NTOA(INET6_ATON({address}))"
+        # MySQL shortens a single zero group to '::' and PostgreSQL does not.
+        full = f"TRIM(BOTH ':' FROM REPLACE({printed}, '::', ':0:'))"
+        return when(
+            raw, "^[^/]+(/[0-9]{1,3})?$",
+            f"CONCAT(IF({full} REGEXP '^([0-9a-f]+:){{7}}[0-9a-f]+$', {full}, {printed}), '/', "
+            f"IF(LOCATE('/', {raw}) > 0, SUBSTRING_INDEX({raw}, '/', -1), "
+            f"LENGTH(INET6_ATON({address})) * 8))",
+        )
+    # In upper case: the pattern also matches a 't', which MySQL does not read as the separator.
+    trimmed = f"UPPER(TRIM({raw}))"
+    if kind == "parsed_time":
+        clock = f"TIME_FORMAT(CAST({trimmed} AS TIME(6)), '%H:%i:%s.%f')"
+        return when(
+            trimmed,
+            "^([0-9]{6}|[0-9]{1,2}:[0-9]{2}(:[0-9]{2}([.][0-9]+)?)?)" + _ZONE_PATTERN + "$",
+            f"TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM {clock}))",
+        )
+    # YYYYMMDD and YYYY/M/D with hyphens, then the clock and the offset after it.
+    dashed = (
+        f"IF({trimmed} REGEXP '^[0-9]{{8}}($|[ T])', "
+        f"INSERT(INSERT({trimmed}, 7, 0, '-'), 5, 0, '-'), REPLACE({trimmed}, '/', '-'))"
+    )
+    clock = f"SUBSTRING_INDEX(SUBSTRING_INDEX({dashed}, '+', 1), '-', 3)"
+    value = f"CAST({clock} AS DATETIME(6))"
+    if kind == "parsed_timestamptz":
+        # '+09', '+0900' and '+09:00' as '+09:00'; no offset, or Z, as '000:00'.
+        offset = f"REPLACE(REPLACE({dashed}, {clock}, ''), ':', '')"
+        value = f"{value} - INTERVAL INSERT(RPAD({offset}, 5, '0'), 4, 0, ':') HOUR_MINUTE"
+    return when(
+        dashed,
+        "^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}"
+        "([ T][0-9]{1,2}:[0-9]{2}(:[0-9]{2}([.][0-9]+)?)?" + _ZONE_PATTERN + ")?$",
+        _mysql_midnight_as_date(value) if kind == "parsed_date" else _mysql_wall_clock(value),
+    )
 
 
 def _mysql_checksum_expr(column: "ColumnDef", *, key: bool = False) -> Optional[str]:
     """Inner MySQL render expression for one column (``None`` = omit from checksum).
 
     Normalizes each divergent type to the SAME canonical text the PG side
-    produces (see :func:`_pg_checksum_expr`). ``float`` and ``json`` return ``None``
-    so FLOAT/DOUBLE and JSON are excluded (no byte-identical cross-engine text form
-    exists: MySQL's float text keeps an exponent and only ~6 significant digits for a
-    FLOAT, and JSON's whitespace/formatting differs between MySQL's canonical form and
-    the CDC sink's compact serialization). This renderer is used ONLY for a MySQL
-    source, so the float omission is MySQL-only -- a PostgreSQL source's floats ARE
-    value-compared (see :func:`_pg_checksum_expr`).
+    produces (see :func:`_pg_checksum_expr`), by the column's :func:`_checksum_kind`. This
+    renderer is used ONLY for a MySQL source, so leaving FLOAT/DOUBLE out is MySQL-only -- a
+    PostgreSQL source's floats ARE value-compared (see :func:`_pg_checksum_expr`).
 
     A DATE / DATETIME / TIMESTAMP column is rendered through
     :meth:`~dsql_migrator.core.mysql_zero_dates.ZeroDateMapping.sql` (G150): a zero or
@@ -708,15 +701,15 @@ def _mysql_checksum_expr(column: "ColumnDef", *, key: bool = False) -> Optional[
             f"WHEN LOWER(TRIM({ident})) IN ({words[False]}) THEN 'false' "
             f"ELSE CAST({ident} AS CHAR) END"
         )
+    if kind.startswith("parsed_"):
+        return _mysql_parsed_text(ident, kind)
+    if kind == "timestamp_date":
+        return _mysql_midnight_as_date(value)
     if kind in ("timestamp", "timestamptz"):
         # Fixed 6-digit fraction, no zone -> matches PG to_char(... 'YYYY-MM-DD HH24:MI:SS.US').
         return f"DATE_FORMAT({value}, '%Y-%m-%d %H:%i:%s.%f')"
     if kind == "text_timestamp":
-        # %f always prints a point and six digits, so a whole second keeps its own zeros.
-        trimmed = (
-            "TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM "
-            f"DATE_FORMAT({value}, '%Y-%m-%d %H:%i:%s.%f')))"
-        )
+        trimmed = _mysql_wall_clock(value)
         if not key:
             return trimmed
         # A key's zero or invalid date is loaded as MySQL prints it, with every digit.
@@ -746,7 +739,19 @@ def _mysql_checksum_expr(column: "ColumnDef", *, key: bool = False) -> Optional[
         # every in-range (value, scale) pair agrees, and the only old-vs-new divergence is the
         # |round(v,s)| >= 10^65 overflow band, which MySQL cannot reach (DECIMAL caps at 65).
         scale = _numeric_render_scale(column, source_is_postgres=False)
-        return f"CAST({ident} AS DECIMAL(65, {scale}))"
+        number = f"CAST({ident} AS DECIMAL(65, {scale}))"
+        if _source_family(column, False) != "character":
+            return number
+        # Text that is no plain number stays itself: MySQL casts 'NaN' to 0.
+        text = f"CAST({ident} AS CHAR)"
+        return (
+            f"CASE WHEN LENGTH({text}) <= {_MYSQL_PATTERN_LENGTH} AND {text} REGEXP "
+            "'^[ \t\n\r]*[-+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][-+]?[0-9]+)?[ \t\n\r]*$' "
+            f"THEN CAST(CAST({text} AS DECIMAL(65, {scale})) AS CHAR) ELSE {text} END"
+        )
+    if kind == "float_integer":
+        # + 0e0 reads a FLOAT's own value: MySQL prints 6 digits of it only.
+        return f"CAST({ident} + 0e0 AS DECIMAL(65, {_MYSQL_MAX_DECIMAL_SCALE}))"
     if kind == "text_uuid":
         return (
             f"LOWER(REPLACE(REPLACE(REPLACE(CAST({ident} AS CHAR), '-', ''), '{{', ''), "
@@ -754,7 +759,7 @@ def _mysql_checksum_expr(column: "ColumnDef", *, key: bool = False) -> Optional[
         )
     if kind in ("float", "json", "omitted"):
         return None
-    if "zerofill" in column.mysql_type.lower() or _source_base(column, False) == "year":
+    if "zerofill" in column.mysql_type.lower() or _type_base(column.mysql_type) == "year":
         # A MySQL ZEROFILL integer is stored as a plain integer on the target (the
         # converter strips the display attribute), rendering e.g. "42". But ZEROFILL is
         # a DISPLAY attribute and CAST(col AS CHAR) applies it, emitting "00042" -- a
@@ -796,35 +801,60 @@ def _pg_checksum_expr(
     ident: "sql.Composable" = sql.Identifier(column.name)
     kind = _checksum_kind(column, source_is_postgres)
     read_as = text_read_as(column) if source_is_postgres else None
+    if column.type_kind == "enum" and (read_as is not None or kind == "numeric"):
+        ident = sql.SQL("CAST({col} AS text)").format(col=ident)  # an enum has no other cast
     if read_as is not None:
         ident = sql.SQL("CAST({col} AS {kind})").format(col=ident, kind=sql.SQL(read_as))
-    if kind == "binary":
+    if kind in ("binary", "parsed_bytea"):
         return sql.SQL("encode({col}, 'hex')").format(col=ident)
+    if kind == "parsed_macaddr":
+        return sql.SQL("replace({col}::text, ':', '')").format(col=ident)
     if kind == "array_json":
-        # ONE expression for both ends: the source's array becomes canonical jsonb text,
-        # and on the jsonb target to_jsonb is the identity. See _checksum_kind.
+        # ONE expression for both ends, as every kind of a PostgreSQL source needs: the source
+        # prints an array as {audio,wireless} and the jsonb target ["audio", "wireless"].
+        # to_jsonb gives the second for both, and is the identity on jsonb (live-verified on
+        # Aurora DSQL). An hstore likewise.
         return sql.SQL("to_jsonb({col})::text").format(col=ident)
     if kind in ("vector_json", "text_json"):
-        # ONE expression for both ends too: the source's text is a JSON document (a pgvector
-        # value's is an array), and on the jsonb target the casts are the identity. See
-        # _checksum_kind.
+        # The source's text is a JSON document (a pgvector value's is an array, '[1,2,3]'
+        # against the target's '[1, 2, 3]'), and on the jsonb target the casts are the identity.
         return sql.SQL("(CAST(CAST({col} AS text) AS jsonb))::text").format(col=ident)
     if kind == "inet":
-        # One expression for both ends: text(inet) of the value, whichever form a text
-        # target holds it in. See _checksum_kind.
+        # On a text target Full Load stores text(inet), which keeps the netmask
+        # ('1.2.3.4/32'), and CDC stores inet's output, which drops a full one. Both read back
+        # as the same inet. cidr's output always carries the mask.
         return sql.SQL("({col})::inet::text").format(col=ident)
     if kind == "text_uuid":
         # Replaced, not cast to uuid: a malformed value must not fail the statement.
         return sql.SQL(
             "lower(replace(replace(replace(({col})::text, '-', ''), '{{', ''), '}}', ''))"
         ).format(col=ident)
-    if kind == "flag":
-        # One expression for both ends: the source's 0 / 1 and the target's boolean.
-        return sql.SQL("({col})::integer::text").format(col=ident)
-    if kind == "bit":
-        return sql.SQL("{col}::text").format(col=ident)
-    if kind == "boolean":
-        return sql.SQL("{col}::text").format(col=ident)  # PG boolean -> 'true'/'false'
+    if kind == "number":
+        # The value's own digits, without zeros at the end, so a digit that a float or an
+        # integer target lost shows; a boolean counts as 0 / 1. The words come first: NaN and
+        # Infinity have no integer, and no numeric before PostgreSQL 14.
+        return sql.SQL(
+            "CASE ({col})::text WHEN 'true' THEN '1' WHEN 'false' THEN '0' "
+            "WHEN 'NaN' THEN 'NaN' WHEN 'Infinity' THEN 'Infinity' "
+            "WHEN '-Infinity' THEN '-Infinity' "
+            "ELSE trim_scale((({col})::text)::numeric)::text END"
+        ).format(col=ident)
+    if kind == "bit_integer":
+        return sql.SQL("({col})::bigint::text").format(col=ident)  # the number the bits mean
+    if kind == "timestamp_date" and source_is_postgres:
+        # As a timestamp, so a time of day that the date dropped shows.
+        clock = sql.SQL("CAST({col} AS timestamp)").format(col=ident)
+        return _pg_era_timestamp(clock, clock)
+    if kind == "timestamptz_date":
+        instant = sql.SQL("CAST({col} AS timestamptz)").format(col=ident)
+        return _pg_era_timestamp(instant, sql.SQL("{} AT TIME ZONE 'UTC'").format(instant))
+    if kind == "cast_time":
+        # An infinite timestamp has no time of day: it stays itself, not NULL.
+        return sql.SQL(
+            "COALESCE(to_char(CAST({col} AS time), 'HH24:MI:SS.US'), {col}::text)"
+        ).format(col=ident)
+    if kind == "parsed_timestamptz":
+        return sql.SQL("({col} AT TIME ZONE 'UTC')::text").format(col=ident)
     if kind == "timestamptz":
         # timestamptz: AT TIME ZONE 'UTC' converts the instant to a UTC wall-clock
         # (dropping the zone) so it matches the MySQL TIMESTAMP side rendered as UTC.
@@ -859,6 +889,10 @@ def _pg_checksum_expr(
         # offset first (timetz AT TIME ZONE 'UTC' stays a timetz, re-expressed at +00), so an
         # equal instant renders identically regardless of which write path produced it.
         return sql.SQL("({col} AT TIME ZONE 'UTC')::text").format(col=ident)
+    if kind == "float_integer":
+        return sql.SQL("round(({col})::numeric, {scale})::text").format(
+            col=ident, scale=sql.Literal(_MYSQL_MAX_DECIMAL_SCALE),
+        )
     if kind == "numeric":
         # Pin the render scale on both engines. A DECLARED scale (numeric(p,s), incl.
         # numeric(p) == scale 0, and every MySQL DECIMAL(p,s)) keeps that exact scale; a
@@ -913,10 +947,10 @@ def _pg_checksum_expr(
         # right), but ``round(money, integer)`` does not exist, and that one column crashed
         # the WHOLE table's checksum. The loader stored ``CAST(col AS numeric)`` for exactly
         # this column, so the cast reproduces the stored value rather than reinterpreting
-        # it. Gated on the PG-source flag purely to keep a MySQL-source migration's
-        # rendered SQL byte-identical -- the cast would be a harmless no-op there too, but
-        # "unchanged" is a cheaper property to defend than "equivalent".
-        if source_is_postgres:
+        # it. An integer target needs it too. A MySQL source's other columns do without it
+        # purely to keep their rendered SQL byte-identical -- the cast would be a harmless
+        # no-op there too, but "unchanged" is a cheaper property to defend than "equivalent".
+        if source_is_postgres or _applied_family(column, False) == "integer":
             return sql.SQL("round(({col})::numeric, {scale})::text").format(
                 col=ident, scale=sql.Literal(scale),
             )
@@ -957,6 +991,11 @@ def _pg_checksum_expr(
         # normalizes -0.0 to 0, so a MySQL source has nothing here to detect.
         if not source_is_postgres:
             return None
+        if _source_base(column) in ("real", "float4") and (
+            _type_base(column.target_type) not in ("", "real", "float4")
+        ):
+            # A double precision target stores the exact value, 0.10000000149011612 for 0.1.
+            ident = sql.SQL("CAST({col} AS double precision)").format(col=ident)
         return sql.SQL("to_jsonb({col})::text").format(col=ident)
     if kind in ("json", "omitted"):
         return None
@@ -1151,7 +1190,7 @@ def build_pg_pk_token_sql(
         selected: sql.Composable = sql.SQL("{}::text").format(pk)
         column = next((c for c in table.columns if c.name == pk_column), None)
         if source_is_postgres and column is not None and (
-            _checksum_kind(column, True) in ("numeric", "inet")
+            _checksum_kind(column, True) in ("numeric", "number", "inet")
         ):
             selected = _pg_checksum_expr(column, True) or selected
         order: sql.Composable = _pg_qualified_order(table_sql, (pk_column,))
@@ -1168,7 +1207,7 @@ def build_pg_pk_token_sql(
 def _is_time_of_day_key(table: TableDef, pk_column: str) -> bool:
     """Whether a MySQL source's ``pk_column`` is stored as a ``time`` on the target."""
     column = next((c for c in table.columns if c.name == pk_column), None)
-    return column is not None and _checksum_kind(column) == "time"
+    return column is not None and _checksum_kind(column) in ("time", "parsed_time")
 
 
 # ---------------------------------------------------------------------------

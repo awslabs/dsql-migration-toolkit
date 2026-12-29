@@ -13,8 +13,8 @@ and produces a :class:`~dsql_migrator.core.models.ValidationReport`
   order-independent per-table checksum is computed on both sides and compared, so
   a reported match means the data itself is equal FOR EVERY COMPARED COLUMN. Note
   JSON columns -- and, for a MySQL source only, FLOAT/DOUBLE -- are NOT value-compared
-  (no byte-identical cross-engine form -- see the checksum note below), nor are a few columns
-  whose target type was edited (:func:`_edited_target_kind`); each table lists
+  (no byte-identical cross-engine form -- see the checksum note below), nor are some columns
+  whose target type was edited (:func:`_checksum_kind`); each table lists
   them in ``checksum_excluded_columns`` so a match is not read as "every column verified".
 - Optional orphan-record check (Requirement 6.3): Aurora DSQL now enforces foreign
   keys, and the tool re-creates them through the explicit "Apply foreign keys" action
@@ -2975,8 +2975,8 @@ class Validator:
             # Columns the checksum could not value-compare (no byte-identical
             # cross-engine text form): JSON always, and FLOAT/DOUBLE only for a MySQL
             # source (a PostgreSQL source renders BOTH ends with the same to_jsonb
-            # expression, so its floats ARE compared), plus a few edited target types
-            # (validation_sql._edited_target_kind). Asked of the renderers via
+            # expression, so its floats ARE compared), plus some edited target types
+            # (validation_sql._checksum_kind). Asked of the renderers via
             # _checksum_omits_column so this list cannot drift from what they omit.
             # Recorded so a MATCH is surfaced as "every column EXCEPT these was
             # value-compared" -- a non-key value diff confined to such a column is
