@@ -7376,6 +7376,23 @@ def uuid_sized_key_columns(table: TableDef) -> "tuple[list[str], list[str]]":
     return [c for c in primary if c in sized], list(dict.fromkeys(c for c in indexed if c in sized))
 
 
+def uuid_length_condition(table: TableDef, columns: "Iterable[str]") -> str:
+    """The sentence for those of ``columns`` that are VARBINARY, whose values can be shorter than
+    a uuid; ``""`` for none."""
+    wanted = set(columns)
+    varying = [
+        c.name for c in table.columns
+        if c.name in wanted and c.mysql_type.strip().lower().startswith("varbinary")
+    ]
+    if not varying:
+        return ""
+    return (
+        f" Change {', '.join(varying)} to uuid only if every value has 16 bytes: Full Load and "
+        "CDC refuse a value of another length, such as an IPv4 address from INET6_ATON(), which "
+        "has 4."
+    )
+
+
 def _bytea_key_note(
     table: TableDef, *, is_postgres: bool, key_type_phrase: str
 ) -> Optional[ConversionWarning]:
@@ -7482,6 +7499,7 @@ def _bytea_key_note(
                 if uuid_keys or uuid_indexed
                 else ""
             )
+            + uuid_length_condition(table, [*uuid_keys, *uuid_indexed])
         ),
     )
 

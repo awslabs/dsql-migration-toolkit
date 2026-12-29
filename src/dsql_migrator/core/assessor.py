@@ -1825,6 +1825,7 @@ class ByteaKeyRule(Rule):
             _bytea_key_warning,
             _pg_bytea_key_warning,
             bytea_key_parts,
+            uuid_length_condition,
             uuid_sized_key_columns,
         )
 
@@ -1846,6 +1847,7 @@ class ByteaKeyRule(Rule):
                     "DDL, and every column that references it (a foreign key needs one type on "
                     "both sides). The source does not change. The application then reads and "
                     "writes the text of the uuid instead of 16 bytes."
+                    + uuid_length_condition(table, uuid_keys)
                 )
                 effort = EffortLevel.MEDIUM
             elif pk_bytea:
@@ -1875,6 +1877,7 @@ class ByteaKeyRule(Rule):
                         f" {', '.join(uuid_indexed)} can have an index as a uuid: change the "
                         "type in Schema Conversion (with that of the key it references, if it "
                         "does), then add the index to the target DDL."
+                        + uuid_length_condition(table, uuid_indexed)
                     )
                 effort = EffortLevel.MEDIUM if unique_bytea else EffortLevel.SIMPLE
             findings.append(

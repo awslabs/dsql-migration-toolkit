@@ -258,6 +258,32 @@ def test_the_note_and_the_finding_say_to_change_the_columns_to_uuid() -> None:
     assert "change id to uuid" in concern.recommendation and "references it" in concern.recommendation
 
 
+_LENGTH = (
+    "Change {} to uuid only if every value has 16 bytes: Full Load and CDC refuse a value of "
+    "another length, such as an IPv4 address from INET6_ATON(), which has 4."
+)
+
+
+@pytest.mark.parametrize("primary_key", [True, False])
+def test_a_varbinary_becomes_a_uuid_only_if_every_value_has_16_bytes(primary_key) -> None:
+    def advice(declared: str) -> "tuple[str, str]":
+        table = TableDef(
+            name="shop.hosts",
+            primary_key=["ip"] if primary_key else ["n"],
+            columns=[ColumnDef(name="ip", mysql_type=declared), ColumnDef(name="n", mysql_type="int")],
+            indexes=[] if primary_key else [IndexDef(name="ix", columns=["ip"], unique=False)],
+        )
+        (note,) = _bytea_notes(SchemaConverter().convert_table(table).warnings)
+        (item,) = CompatibilityAssessor().assess(SourceInventory(tables=[table])).items
+        (concern,) = [c for c in item.concerns if c.rule_id == "BYTEA_KEY"]
+        assert "uuid" in note.message and "uuid" in concern.recommendation
+        return note.message, concern.recommendation
+
+    assert all(_LENGTH.format("ip") in text for text in advice("varbinary(16)"))
+    # MySQL pads a BINARY value to its length.
+    assert not any("only if every value" in text for text in advice("binary(16)"))
+
+
 @pytest.mark.parametrize("declared", ["binary(20)", "varbinary(32)", "binary(1)", "tinyblob"])
 def test_another_binary_key_keeps_its_advice(declared) -> None:
     table = TableDef(name="shop.t", primary_key=["id"], columns=[ColumnDef(name="id", mysql_type=declared)])
