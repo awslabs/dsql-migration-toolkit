@@ -69,7 +69,8 @@ def _server_text(value: object, oid: int) -> str:
         aware = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
         return _clock_text(aware.astimezone(timezone.utc).replace(tzinfo=None)) + "+00"
     if isinstance(value, date):
-        return value.isoformat()
+        midnight = {_TIMESTAMP_OID: " 00:00:00", _TIMESTAMPTZ_OID: " 00:00:00+00"}
+        return value.isoformat() + midnight.get(oid, "")
     assert isinstance(value, str), value
     return value
 
@@ -279,6 +280,21 @@ def test_a_mysql_sources_keys_still_meet_their_text_read_back(oid: int) -> None:
     assert result.failures == 0, result
     assert result.rows_loaded == 1 and result.conflicts == len(rows), result
     assert [row["v"] for row in table.inserted] == ["new"]
+
+
+@pytest.mark.parametrize("oid", [_TIMESTAMP_OID, _TIMESTAMPTZ_OID])
+def test_a_mysql_date_key_changed_to_a_timestamp_is_found_by_an_append(oid: int) -> None:
+    """A date is stored as its midnight, so each source key is still one target key."""
+    table = _Table(oid)
+    rows = _rows(_MYSQL_SOURCE_KEYS[_DATE_OID])
+    for row in rows[:-1]:
+        table.rows[_server_text(row["k"], oid)] = dict(row)
+
+    result = _append(rows, table)
+
+    assert result.failures == 0, result
+    assert result.rows_loaded == 1 and result.conflicts == len(rows) - 1, result
+    assert table.inserted == rows[-1:]
 
 
 def test_date_and_timestamp_keys_are_compared_by_value_not_spelling() -> None:

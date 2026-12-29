@@ -1346,6 +1346,8 @@ def same_key_error(
 
 def _date_key_value(value: object, type_code: object) -> object:
     """A date / timestamp / timestamptz key as one Python value (see :data:`_DATE_KEY_OIDS`)."""
+    if type_code != DATE_OID and type(value) is date:
+        value = datetime(value.year, value.month, value.day)  # a MySQL DATE: its midnight is stored
     if isinstance(value, str):
         parse = date.fromisoformat if type_code == DATE_OID else datetime.fromisoformat
         try:
