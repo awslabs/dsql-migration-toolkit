@@ -935,6 +935,9 @@ _OUTAGE_ATTEMPTS = 3 * _TARGET_RECONNECT_MAX_ATTEMPTS
 _OUTAGE_RETRY_SECONDS = 10.0
 
 
+_TARGET_END = "Aurora DSQL"
+
+
 class EndpointUnreachable(RuntimeError):
     """No connection to one end of a run, Aurora DSQL or the source, could be opened.
 
@@ -948,6 +951,7 @@ class EndpointUnreachable(RuntimeError):
             f"No table was compared, because no connection to {end} could be opened: {cause}. "
             "Test the connection on the Connect screen, then run Validation again."
         )
+        self.is_target = end == _TARGET_END
         self.table_error = (
             f"No connection to {end} could be opened for this table ({cause}). "
             f"{_RECHECK_CONNECTION_HINT}"
@@ -2812,7 +2816,7 @@ class Validator:
         """The source and the target of one run."""
         return (
             _Endpoint(f"the source {source_dialect.engine_display_name}", cancel),
-            _Endpoint("Aurora DSQL", cancel),
+            _Endpoint(_TARGET_END, cancel),
         )
 
     def _open_target(
@@ -2850,7 +2854,8 @@ class Validator:
     ) -> TableValidationResult:
         """The result of a table that got no connection: not compared, never a match."""
         item = TableValidationResult.not_compared(
-            table.name, exc.table_error, **self._proof_not_determined(table, "table_error")
+            table.name, exc.table_error, target_unreachable=exc.is_target,
+            **self._proof_not_determined(table, "table_error"),
         )
         if check_orphans and any(fk.created_on_target for fk in table.foreign_keys):
             item = _with_orphan_failure(item, "no connection could be opened")
@@ -2969,9 +2974,11 @@ class Validator:
             raise  # cooperative stop: abort the run, not a per-table error
         except Exception as exc:  # noqa: BLE001 - isolate per-table failure
             error = _safe_error_message(exc)
+            lost = _lost_end(exc, source_dialect)
+            target_unreachable = lost == _TARGET_END
             if isinstance(exc, EndpointUnreachable):
-                error = exc.table_error
-            elif (lost := _lost_end(exc, source_dialect)) is not None:
+                error, target_unreachable = exc.table_error, exc.is_target
+            elif lost is not None:
                 error = (
                     f"{error} — The connection to {lost} was lost while this table was "
                     f"compared. {_RECHECK_CONNECTION_HINT}"
@@ -2995,7 +3002,8 @@ class Validator:
                 if hint is not None:
                     error = f"{error} — {hint}"
             return TableValidationResult.not_compared(
-                table.name, error, **self._proof_not_determined(table, "table_error")
+                table.name, error, target_unreachable=target_unreachable,
+                **self._proof_not_determined(table, "table_error"),
             )
 
     def _proof_for(self, table: TableDef) -> Optional[_NullProofAccumulator]:
@@ -3738,7 +3746,7 @@ def _lost_end(exc: BaseException, source_dialect: SourceDialect) -> Optional[str
             for candidate in error_candidates(exc)
         )
         return f"the source {source_dialect.engine_display_name}" if lost else None
-    return "Aurora DSQL" if _is_dropped_connection(exc) else None
+    return _TARGET_END if _is_dropped_connection(exc) else None
 
 
 def _safe_error_message(exc: BaseException) -> str:

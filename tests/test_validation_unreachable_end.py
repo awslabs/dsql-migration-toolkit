@@ -130,6 +130,7 @@ def test_a_table_without_a_connection_is_not_compared_and_the_others_are(
     # The cause and what to do.
     assert f"No connection to {name} could be opened for this table" in lost.error
     assert _words(error()) in lost.error and "Choose Re-check" in lost.error
+    assert lost.target_unreachable is (end == "target")
     # Never a match: not in the report, not on the screen, not for Cut over.
     assert not lost.matched and not report.is_match
     assert f"- {lost.table}: ERROR" in render_text_report(report)
@@ -223,6 +224,8 @@ def test_a_target_lost_for_good_does_not_cost_a_wait_per_table(monkeypatch, work
     assert len(report.items) == 60 and not any(item.matched for item in report.items)
     assert all("connection timeout expired" in item.error for item in report.items)
     assert all("Choose Re-check" in item.error for item in report.items)
+    # Lost while the table was compared, or not given at all.
+    assert all(item.target_unreachable for item in report.items)
     # Three tables' attempts, and those that the other workers had begun.
     assert plan.calls <= 1 + validator_module._OUTAGE_ATTEMPTS + workers * ATTEMPTS
 

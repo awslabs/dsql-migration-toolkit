@@ -528,6 +528,7 @@ def resync_identity_sequences(
     sync: "Optional[Callable[..., dict]]" = None,
     extras: "Optional[Mapping[str, object]]" = None,
     heartbeat: "Optional[Callable[[], None]]" = None,
+    should_stop: "Optional[Callable[[], bool]]" = None,
 ) -> tuple[dict[str, int], dict[str, str]]:
     """Advance target identity sequences past the CURRENT ``MAX(pk)``. Best-effort.
 
@@ -553,7 +554,8 @@ def resync_identity_sequences(
     a silent post-cut-over duplicate-key outage, audit finding D2), which the separate
     ``failed`` map makes possible. ``sync`` is an
     injectable seam (tests pass a fake; production uses the introspector over a DSQL
-    connection). ``heartbeat`` (the job's liveness reporter) is called per table.
+    connection). ``heartbeat`` (the job's liveness reporter) is called per table, and
+    ``should_stop`` (its stop) asked: the tables after a stop are in ``failed``.
     """
     if not table_names:
         return {}, {}
@@ -572,6 +574,8 @@ def resync_identity_sequences(
         kwargs = dict(extras or {})
         if heartbeat is not None:
             kwargs["heartbeat"] = heartbeat
+        if should_stop is not None:
+            kwargs["should_stop"] = should_stop
         result = sync(list(table_names), connection_factory=_factory, **kwargs) or {}
     except Exception as exc:  # noqa: BLE001 - never fail a completed validation on this
         # A setup/connection failure is NOT a no-op. Collapsing it into an empty
@@ -3878,7 +3882,11 @@ def build_validation_screen(
                         # nothing for these tables: they are not compared.
                         result = merge_revalidated(result, [
                             _items[t.name].model_copy(
-                                update={"matched": False, "error": exc.table_error}
+                                update={
+                                    "matched": False,
+                                    "error": exc.table_error,
+                                    "target_unreachable": exc.is_target,
+                                }
                             )
                             for t in _need
                         ])
@@ -4043,14 +4051,19 @@ def build_validation_screen(
             # identity_sync_deferred_tables). Cut over re-runs the sync, which is the
             # real guarantee point -- so deferring loses nothing, whereas advancing on a
             # lagging target both writes a bad value and logs SUCCESS claiming the
-            # application's first insert cannot collide.
+            # application's first insert cannot collide. The same when Aurora DSQL gave no
+            # connection for a table: whether it is behind is not known, and the sync would
+            # wait for connections again.
             _behind = identity_sync_deferred_tables(result)
-            if _behind:
+            _deferred = _behind or tuple(
+                item.table for item in result.items if item.target_unreachable
+            )
+            if _deferred:
                 # None (not {}) == "did not run": {} means "ran, nothing to advance",
                 # which the readiness panel would read as a completed safeguard.
                 validation_state.set_identity_sync(None, None)
-                _behind_detail = ", ".join(_behind[:_IDENTITY_DEFER_TABLE_SAMPLE]) + (
-                    " (+more)" if len(_behind) > _IDENTITY_DEFER_TABLE_SAMPLE else ""
+                _deferred_detail = ", ".join(_deferred[:_IDENTITY_DEFER_TABLE_SAMPLE]) + (
+                    " (+more)" if len(_deferred) > _IDENTITY_DEFER_TABLE_SAMPLE else ""
                 )
                 log_activity(
                     ActivityCategory.VALIDATION,
@@ -4065,7 +4078,12 @@ def build_validation_screen(
                         f"CDC stack that has streamed it starts with Delete CDC "
                         f"infrastructure and deploy it again), re-validate, and the "
                         f"sync runs; Cut over re-runs it either way. "
-                        f"Behind: {_behind_detail}"
+                        f"Behind: {_deferred_detail}"
+                        if _behind
+                        else f"Skipped: Aurora DSQL gave no connection for {len(_deferred)} "
+                        f"table(s), so no sequence was advanced. Run Validation again when "
+                        f"Aurora DSQL answers; Cut over syncs the sequences either way. "
+                        f"Not compared: {_deferred_detail}"
                     ),
                 )
                 advanced, failed = {}, {}
@@ -4090,6 +4108,7 @@ def build_validation_screen(
                     ),
                     # The job's tail: one beat per table keeps the stall watchdog off it.
                     heartbeat=getattr(handle, "heartbeat", None),
+                    should_stop=lambda: bool(getattr(handle, "cancelled", False)),
                 )
                 validation_state.set_identity_sync(advanced, failed)
             if advanced:

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from datetime import datetime, timezone
 
 import pytest
@@ -1808,6 +1809,65 @@ def test_validation_run_defers_identity_sync_when_target_is_behind(monkeypatch) 
     assert "drain" in detail.lower() and "cut over" in detail.lower()
     # And no SUCCESS line may claim the sequences were advanced.
     assert not [e for e in captured if e["action"] == "identity sequences re-synced"]
+
+
+@pytest.mark.parametrize("dead_letter_pass", [False, True])
+def test_a_run_that_lost_aurora_dsql_leaves_the_identity_sync_to_cut_over(
+    monkeypatch, dead_letter_pass
+) -> None:
+    """The sync asked for a connection per table after the comparison had ended: with 500
+    tables the finished report was not shown for more than an hour."""
+    from dsql_migrator.core.validator import EndpointUnreachable
+
+    class _Validator(_ModeAwareValidator):
+        def validate(self, *args, **kwargs):
+            report = super().validate(*args, **kwargs)
+            if dead_letter_pass:
+                return report
+            lost = TableValidationResult.not_compared(
+                "orders", "No connection to Aurora DSQL could be opened", target_unreachable=True
+            )
+            return report.model_copy(update={"items": [lost, *report.items[1:]]})
+
+    def no_second_run(calls: int) -> None:
+        if calls == 2:
+            raise EndpointUnreachable("Aurora DSQL", "connection timeout expired")
+
+    synced: list = []
+    s = _g1_screen(
+        monkeypatch, _Validator(no_second_run),
+        ledger_tables=("orders",) if dead_letter_pass else (),
+        sync=lambda names, **_kw: synced.append(names) or {},
+    )
+    s.vstate.mode = ValidationMode.ROW_COUNT
+    s.run()
+    assert s.vstate.result is not None and synced == []
+    assert s.vstate.identity_sync is None  # "did not run", not "nothing to advance"
+    detail = _g1_detail(s.logged, "identity sequence re-sync deferred to cut-over")
+    assert "gave no connection for 1 table(s)" in detail and "orders" in detail
+    assert "BEHIND" not in detail and "Cut over syncs" in detail
+    # The report does not carry how the run went.
+    assert "target_unreachable" not in s.vstate.result.model_dump_json()
+
+
+def test_a_stop_reaches_the_identity_sync_of_the_run(monkeypatch) -> None:
+    seen: list = []
+
+    def _sync(names, *, should_stop, **_kw):
+        while s.vstate.job_id is None:  # set once the job was submitted
+            time.sleep(0.001)
+        seen.append(should_stop())
+        s.manager.request_cancel(s.vstate.job_id)
+        seen.append(should_stop())
+        return dict.fromkeys(names, "not synced: the job was stopped")
+
+    s = _g1_screen(monkeypatch, _ModeAwareValidator(), ledger_tables=(), sync=_sync)
+    s.run()
+    assert seen == [False, True]
+    assert s.manager.get_status(s.vstate.job_id).status == "CANCELLED"
+    # The comparison had ended: its report stays, and no table reads as synced.
+    assert s.vstate.result is not None
+    assert set(s.vstate.identity_sync_failed) == {"orders", "customers"}
 
 
 def test_validation_run_logs_started_and_verdict(monkeypatch) -> None:
@@ -7009,7 +7069,9 @@ class _ModeAwareValidator:
         ])
 
 
-def _g1_screen(monkeypatch, validator, *, ledger_tables=("orders",), ui=None, cdc=False):
+def _g1_screen(
+    monkeypatch, validator, *, ledger_tables=("orders",), ui=None, cdc=False, sync=None
+):
     import sys
     import types
     from types import SimpleNamespace
@@ -7056,7 +7118,7 @@ def _g1_screen(monkeypatch, validator, *, ledger_tables=("orders",), ui=None, cd
     content, runner = build_validation_screen(
         store, "g1", job_manager=manager, eval_store=eval_store, migration_store=mstore,
         validation_store=vstore, validator_factory=lambda _i: validator,
-        sync_sequences=lambda names, *, connection_factory, **_kw: {},
+        sync_sequences=sync or (lambda names, *, connection_factory, **_kw: {}),
     )
     vstate = vstore.get_or_create("g1")
 

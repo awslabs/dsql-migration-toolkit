@@ -2389,6 +2389,10 @@ class TableValidationResult(BaseModel):
     # absent on the target, or a query errored), so one bad table is isolated and
     # reported instead of aborting the whole validation run. None on success.
     error: Optional[str] = None
+    # True when ``error`` is a connection that Aurora DSQL did not give, or that was lost and not
+    # opened again. The run that made this result then writes nothing to Aurora DSQL after its
+    # comparison. A fact of that run only, so it is in no saved or exported report.
+    target_unreachable: bool = Field(default=False, exclude=True)
     # Why the orphan check of this table's foreign key(s) could not run (G140): the table is
     # not matched while it is set, but the comparison itself finished, so this is kept apart
     # from ``error`` -- the counts and the row-count / CHECKSUM verdicts above stay true and
