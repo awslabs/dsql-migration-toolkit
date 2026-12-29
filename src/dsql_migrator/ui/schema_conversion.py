@@ -1960,6 +1960,7 @@ def build_schema_conversion_screen(
                 else preserve_foreign_keys
             ),
             converter=converter,
+            edits=conv_state.edited_target_ddls,
         )
 
     def _prepare_apply() -> Optional[tuple[SchemaApplier, ApplyMode, bool]]:

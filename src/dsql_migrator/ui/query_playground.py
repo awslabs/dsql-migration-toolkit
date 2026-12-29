@@ -714,25 +714,36 @@ def query_primary_keys(
     tables: "Sequence",
     views: "Sequence" = (),
     edited_target_ddls: "Optional[Mapping[str, str]]" = None,
-) -> "tuple[tuple[str, tuple[str, ...]], ...]":
-    """The primary key each Evaluation inventory table has on Aurora DSQL, by which the Query
-    Converter judges a MySQL GROUP BY (:func:`~dsql_migrator.core.converter.primary_key_index`),
-    but for a table whose CREATE TABLE Schema Conversion's edit (``edited_target_ddls``, by table
-    name) changed: the edit's key, such as the composite one its key picker writes. A table
-    whose edit does not tell its key is left out: a GROUP BY of it is not judged by a key."""
-    from dsql_migrator.core.converter import primary_key_index
+) -> "tuple[TableKey, ...]":
+    """The primary key each Evaluation inventory table has on Aurora DSQL, by which a MySQL GROUP
+    BY is judged (:func:`~dsql_migrator.core.converter.primary_key_index`), but for a table whose
+    CREATE TABLE Schema Conversion's edit (``edited_target_ddls``, by table name) changed: the
+    edit's key, such as the composite one its key picker writes, and not told where the edit does
+    not tell it."""
+    from dsql_migrator.core.converter import TableKey, primary_key_index
 
     keys = primary_key_index(tables, views)
     for table in tables:
         edit = (edited_target_ddls or {}).get(table.name)
-        if not edit:
-            continue
-        key = _edited_primary_key(edit)
-        if key is None:
-            keys.pop(table.name, None)
-        else:
-            keys[table.name] = (table.name, key)
+        if edit:
+            keys[table.name] = TableKey(table.name, _edited_primary_key(edit), _retyped_columns(table, edit))
     return tuple(keys.values())
+
+
+def _retyped_columns(table: object, edit: str) -> "tuple[tuple[str, str], ...]":
+    """The columns to which an edited table's CREATE TABLE gives another type than the source's
+    has by default, as ``TableKey.retyped`` holds them: not told where the edit gives the type a
+    length."""
+    from dsql_migrator.core.converter import target_column_type
+
+    applied = _edited_types(edit)
+    retyped = []
+    for column in table.columns:  # type: ignore[attr-defined]
+        name, default = column.name.lower(), target_column_type((column.mysql_type or "").lower()) or ""
+        new, sized = applied.get(name, ""), "(" in default
+        if new != default.split("(", 1)[0] or sized and f'"{column.name}" {default.upper()}' not in edit:
+            retyped.append((name, "" if sized or new in ("varchar", "char", "decimal") else new))
+    return tuple(retyped)
 
 
 def _edited_primary_key(edit: str) -> "Optional[tuple[str, ...]]":

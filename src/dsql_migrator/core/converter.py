@@ -238,6 +238,7 @@ from dsql_migrator.core.mysql_view_sql import (  # noqa: F401
     _zone_clock,
     _zone_instant,
     ROLLUP_NOTE,
+    TableKey,
     bit_string_literals,
     inline_having_aliases,
     mysql_bit_string_note,
@@ -250,6 +251,7 @@ from dsql_migrator.core.mysql_view_sql import (  # noqa: F401
     rewrite_with_rollup,
     row_lock_refusal,
     table_type_index,
+    target_column_type,
     unquote_json_extracts,
     view_check_option_note,
     view_column_types,
@@ -8829,32 +8831,7 @@ class SchemaConverter:
             )
             for table in inventory.tables
         ]
-        # What the conversion changes under each PostgreSQL view, once for all of them.
-        remodellings = (
-            pg_views_remodelling(inventory.views, inventory.tables) if is_postgres else {}
-        )
-        rounds_conditions = not is_postgres and mysql_rounds_conditions(inventory.server_settings)
-        # A MySQL view over a view reads that view's column types (G188), and is read-only
-        # on Aurora DSQL where that view is.
-        table_index, read_only_views = (
-            (table_type_index(inventory.tables), frozenset())
-            if is_postgres
-            else mysql_view_index(inventory.tables, inventory.views, zone, rounds_conditions)
-        )
-        primary_keys = {} if is_postgres else primary_key_index(inventory.tables, inventory.views)
-        view_conversions = [
-            self.convert_view(
-                view,
-                tables=inventory.tables,
-                remodelling=remodellings.get(view.name),
-                table_index=table_index,
-                read_only_views=read_only_views,
-                source_zone=zone,
-                rounds_conditions=rounds_conditions,
-                primary_keys=primary_keys,
-            )
-            for view in inventory.views
-        ]
+        view_conversions = self._convert_views(inventory, inventory.views, zone)
         collisions = name_collisions(
             inventory, is_postgres=is_postgres, namespaces=namespaces
         )
@@ -8891,6 +8868,85 @@ class SchemaConverter:
             conversions, object_warnings, views=view_conversions, index_renames=renames
         )
 
+    def _convert_views(
+        self,
+        inventory: SourceInventory,
+        views: "Sequence[ViewDef]",
+        zone: "Optional[SourceZone]",
+        primary_keys: "Optional[Mapping[str, TableKey]]" = None,
+    ) -> "list[ViewConversion]":
+        """``views`` of ``inventory`` converted, with what one view cannot tell read once for
+        all of them. ``primary_keys``: default, the :func:`primary_key_index` of the inventory."""
+        is_postgres = self._source_type is SourceType.POSTGRES
+        # What the conversion changes under each PostgreSQL view.
+        remodellings = (
+            pg_views_remodelling(inventory.views, inventory.tables) if is_postgres else {}
+        )
+        rounds_conditions = not is_postgres and mysql_rounds_conditions(inventory.server_settings)
+        # A MySQL view over a view reads that view's column types (G188), and is read-only
+        # on Aurora DSQL where that view is.
+        table_index, read_only_views = (
+            (table_type_index(inventory.tables), frozenset())
+            if is_postgres
+            else mysql_view_index(inventory.tables, inventory.views, zone, rounds_conditions)
+        )
+        if primary_keys is None:
+            primary_keys = {} if is_postgres else primary_key_index(inventory.tables, inventory.views)
+        return [
+            self.convert_view(
+                view,
+                tables=inventory.tables,
+                remodelling=remodellings.get(view.name),
+                table_index=table_index,
+                read_only_views=read_only_views,
+                source_zone=zone,
+                rounds_conditions=rounds_conditions,
+                primary_keys=primary_keys,
+            )
+            for view in views
+        ]
+
+    def with_primary_keys(
+        self,
+        result: SchemaConversionResult,
+        inventory: SourceInventory,
+        primary_keys: "Mapping[str, TableKey]",
+    ) -> SchemaConversionResult:
+        """The :meth:`convert` ``result`` of a MySQL ``inventory`` with the notes each view has
+        where the tables have the ``primary_keys`` given (an edited CREATE TABLE's) and not those
+        of the source: ``result`` itself where no view with a GROUP BY reads such a table."""
+        defaults = primary_key_index(inventory.tables, inventory.views)
+        changed = {name: key for name, key in primary_keys.items() if key != defaults.get(name)}
+        judged = [
+            view
+            for view in inventory.views
+            if changed and re.search(r"\bgroup\s+by\b", view.definition or "", re.I) and view_primary_keys(
+                view.definition, changed, schema=_split_qualified(view.name)[0]
+            )
+        ]
+        if not judged:
+            return result
+        zone = (
+            self._source_zone
+            if self._source_zone is not None
+            else resolve_source_zone(inventory.server_settings, self._source_type)
+        )
+        notes = {
+            view.view: view.warnings
+            for view in self._convert_views(inventory, judged, zone, primary_keys)
+        }
+        views = [
+            view.model_copy(update={"warnings": notes[view.view]})
+            if view.auto_converted and view.view in notes else view
+            for view in result.views
+        ]
+        # The result lists its tables' notes, then its views'.
+        first = sum(len(table.warnings) for table in result.tables)
+        rest = first + sum(len(view.warnings) for view in result.views)
+        return result.model_copy(update={"views": views, "warnings": [
+            *result.warnings[:first], *(note for view in views for note in view.warnings), *result.warnings[rest:]
+        ]})
+
     def convert_view(
         self,
         view: ViewDef,
@@ -8901,7 +8957,7 @@ class SchemaConverter:
         read_only_views: "Collection[str]" = (),
         source_zone: "Optional[SourceZone]" = None,
         rounds_conditions: bool = False,
-        primary_keys: "Optional[Mapping[str, tuple]]" = None,
+        primary_keys: "Optional[Mapping[str, TableKey]]" = None,
     ) -> ViewConversion:
         """Convert a single source view to a DSQL-compatible ``CREATE VIEW``.
 

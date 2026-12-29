@@ -26,34 +26,35 @@ from tests.test_g25_docs import LANGS, MANUAL, _flat, _has
 from tests.test_v595_manual_query_converter import _section_91
 
 
-def _table(table: str, key: "list[str]", **columns: str) -> TableDef:
+def _table(table: str, key: "list[str]", auto: Optional[str] = None, **columns: str) -> TableDef:
     return TableDef(
-        name=f"shop.{table}",
+        name=table if "." in table else f"shop.{table}",
         columns=[ColumnDef(name=column, mysql_type=declared) for column, declared in columns.items()],
         primary_key=key,
+        auto_increment_column=auto,
     )
 
 
 _TABLES = [
-    _table("u", ["id"], id="bigint", email="varchar(50)", country="varchar(9)", name="varchar(20)", amt="int",
+    _table("u", ["id"], id="int", email="varchar(50)", country="varchar(9)", name="varchar(20)", amt="int",
            ts="datetime"),
-    _table("o", ["id"], id="bigint", uid="bigint", status="varchar(9)", total="int"),
+    _table("o", ["id"], id="int", uid="int", status="varchar(9)", total="int"),
     _table("cp", ["a", "b"], a="int", b="int", c="int"),
     _table("nk", [], x="int", y="int"),
-    _table("one", ["id"], id="bigint"),
-    # Wider than the id of the others, on Aurora DSQL: numeric(20,0).
-    _table("big", ["id"], id="bigint unsigned", note="varchar(9)"),
+    _table("one", ["id"], id="int"),
+    _table("big", ["id"], id="bigint", note="varchar(9)"),
 ]
 _VIEWS = [ViewDef(name="shop.v", definition="select `shop`.`u`.`id` AS `id`,`shop`.`u`.`name` AS `name` from `shop`.`u`")]
 
 
 def _converter(
-    tables: "list[TableDef]" = _TABLES, *, edits: "Optional[dict[str, str]]" = None, keys: bool = True
+    tables: "list[TableDef]" = _TABLES, views: "list[ViewDef]" = _VIEWS, *,
+    edits: "Optional[dict[str, str]]" = None, keys: bool = True,
 ) -> QueryConverter:
     return QueryConverter(
         source_type=SourceType.MYSQL,
         column_types=tuple(table_type_index(tables).values()),
-        primary_keys=query_primary_keys(tables, _VIEWS, edits) if keys else (),
+        primary_keys=query_primary_keys(tables, views, edits) if keys else (),
     )
 
 
@@ -179,6 +180,8 @@ SELECT COUNT(*), (SELECT MAX(total) FROM o WHERE o.uid=u.id) FROM u
 SELECT o.id FROM u JOIN o USING (id) GROUP BY id
 SELECT id FROM u JOIN o USING (id) GROUP BY o.id
 SELECT o.total FROM u NATURAL JOIN (SELECT id, total FROM o) o GROUP BY id
+SELECT u.name FROM u JOIN big USING (id) GROUP BY id
+SELECT u.name FROM u LEFT JOIN big USING (id) GROUP BY id
 SELECT country, (SELECT SUM(o.total*u.amt) FROM o) FROM u GROUP BY country
 SELECT * FROM (SELECT a, b FROM cp) d GROUP BY a
 SELECT * FROM u JOIN o USING (id) GROUP BY u.id
@@ -211,21 +214,23 @@ def test_what_aurora_dsql_accepts_is_not_reported(sql: str) -> None:
 def test_the_note_names_the_primary_key_and_does_not_advise_it() -> None:
     (note,) = _grouping("SELECT name, COUNT(*) FROM u WHERE name = 'secret' GROUP BY country")
     assert note.startswith(
-        "name is read outside an aggregate, and neither it nor the whole primary key of its table (id) is in "
-        "the GROUP BY. Aurora DSQL refuses it (42803)."
+        "name is read outside an aggregate, and neither it nor the whole primary key of its table on Aurora DSQL (id) "
+        "is in the GROUP BY. Aurora DSQL refuses it (42803)."
     )
     assert "UNIQUE NOT NULL key in the GROUP BY" in note and "the WHERE clause fixes" in note
     assert "without ONLY_FULL_GROUP_BY" in note
     assert "Add it to the GROUP BY where each group has one value, or write ANY_VALUE(name)" in note
     assert note.endswith("Adding the primary key makes each row of the table a group.")
     assert "secret" not in note
+    # A part of the key is in the GROUP BY: the rest of it changes no group where that part is unique.
     (note,) = _grouping("SELECT c FROM cp GROUP BY a")
-    assert "the whole primary key of its table (a, b)" in note
+    assert "the whole primary key of its table on Aurora DSQL (a, b)" in note
+    assert note.endswith("If the grouped columns already identify one row of the table, add only b.")
 
 
 def test_the_note_on_several_columns_and_on_a_star() -> None:
     (note,) = _grouping("SELECT name, email, name FROM u GROUP BY country")
-    assert note.startswith("name, email are read outside an aggregate, and neither they nor the whole primary key of their table (id) are")
+    assert note.startswith("name, email are read outside an aggregate, and neither they nor the whole primary key of their table on Aurora DSQL (id) are")
     (note,) = _grouping("SELECT u.* FROM u GROUP BY country")
     assert note.startswith("u.* is read outside an aggregate")
     assert "Add its columns to the GROUP BY" in note and "ANY_VALUE() of each column you need" in note
@@ -252,6 +257,21 @@ def test_the_note_on_a_rollup() -> None:
         (note,) = _grouping(sql)
         assert "ROLLUP also returns subtotals" in note and "Write ANY_VALUE(name)." in note
         assert "returns more subtotals" in note
+
+
+def test_the_notes_on_a_rollup_do_not_contradict_each_other() -> None:
+    result = _converter().convert("SELECT id, name FROM u GROUP BY id WITH ROLLUP")
+    refused, rollup = [warning.message for warning in result.warnings]
+    assert "Aurora DSQL refuses it (42803)" in refused
+    assert "Aurora DSQL accepts ROLLUP, but" in rollup and "runs it" not in rollup
+
+
+def test_the_note_after_a_key_change_names_what_to_add() -> None:
+    edits = {"shop.u": f"CREATE TABLE shop.u ({_COLUMNS}, PRIMARY KEY (country, id));"}
+    (note,) = _grouping("SELECT u.*, COUNT(o.id) FROM u JOIN o ON o.uid = u.id GROUP BY u.id", _converter(edits=edits))
+    assert "the whole primary key of its table on Aurora DSQL (country, id)" in note
+    assert note.endswith("If the grouped columns already identify one row of the table, add only country.")
+    assert _grouping("SELECT u.*, COUNT(o.id) FROM u JOIN o ON o.uid = u.id GROUP BY u.id, u.country", _converter(edits=edits)) == []
 
 
 def test_columns_refused_for_different_reasons_have_a_note_each() -> None:
@@ -305,6 +325,250 @@ def test_a_column_beside_another_expression_of_it_is_reported(sql: str, named: s
 
 
 # ---------------------------------------------------------------------------
+# What a query reads, told as Aurora DSQL tells it (each statement was run there)
+# ---------------------------------------------------------------------------
+
+_SHOP = [
+    _table("orders", ["id"], "id", id="int", customer_id="int", total="decimal(10,2)", status="varchar(9)",
+           created_at="datetime", d="datetime", store_id="int", qty="int"),
+    _table("customers", ["id"], "id", id="int", name="varchar(20)", first_name="varchar(20)", last_name="varchar(20)",
+           status="varchar(9)", created_at="datetime", email="varchar(50)"),
+    _table("products", ["id"], "id", id="int", name="varchar(20)", category_id="int", price="decimal(10,2)"),
+    _table("order_items", ["id"], "id", id="int", order_id="int", product_id="int", qty="int", price="decimal(10,2)"),
+    _table("users", ["id"], "id", id="int", country="varchar(9)", name="varchar(20)", age="int", active="tinyint(1)",
+           bal="decimal(10,2)", born="date", ts="datetime"),
+    _table("settings", ["id"], id="int", theme="varchar(9)", country="varchar(9)"),
+]
+_SHOP_VIEWS = [
+    ViewDef(name="shop.v_orders", definition=(
+        "select `shop`.`orders`.`id` AS `id`,`shop`.`orders`.`customer_id` AS `customer_id`,"
+        "`shop`.`orders`.`created_at` AS `created_at`,`shop`.`orders`.`total` AS `total` from `shop`.`orders`"
+    )),
+]
+_OF_ORDERS = "FROM orders o JOIN customers c ON c.id = o.customer_id"
+_OF_VIEW = "FROM v_orders v JOIN customers c ON c.id = v.customer_id"
+_OF_DERIVED = "FROM orders o JOIN (SELECT id, name FROM customers) c ON c.id = o.customer_id"
+_CUSTOMER = "SELECT c.name FROM customers c WHERE c.id = o.customer_id"
+
+
+def _shop() -> QueryConverter:
+    return _converter(_SHOP, _SHOP_VIEWS)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        # One value that MySQL spells two ways and the converter one.
+        "SELECT CAST(created_at AS DATE), COUNT(*) FROM orders GROUP BY DATE(created_at)",
+        "SELECT CONVERT(created_at, DATE), COUNT(*) FROM orders GROUP BY DATE(created_at)",
+        "SELECT DATE_ADD(ts, INTERVAL 1 DAY), COUNT(*) FROM users GROUP BY ts + INTERVAL 1 DAY",
+        "SELECT IF(age > 5, 'a', 'b'), COUNT(*) FROM users GROUP BY CASE WHEN age > 5 THEN 'a' ELSE 'b' END",
+        "SELECT name, COUNT(*) FROM users GROUP BY CONCAT(name)",
+        "SELECT CONCAT(name, ' ', country), COUNT(*) FROM users GROUP BY CONCAT(name, ' '), country",
+        "SELECT CONCAT('Mr ', CONCAT(name, ' ', country)), COUNT(*) FROM users GROUP BY CONCAT(name, ' ', country)",
+        "SELECT 100 * MOD(age, 7), COUNT(*) FROM users GROUP BY MOD(age, 7)",
+        # A cast to the type the column has there is the column.
+        "SELECT born, COUNT(*) FROM users GROUP BY DATE(born)",
+        "SELECT ts, COUNT(*) FROM users GROUP BY CAST(ts AS DATETIME)",
+        "SELECT id, name FROM users GROUP BY CAST(id AS SIGNED)",
+        # Two parentheses around a subquery.
+        f"SELECT (({_CUSTOMER})) AS customer, SUM(o.total) FROM orders o GROUP BY ({_CUSTOMER})",
+        f"SELECT ({_CUSTOMER}) AS customer, SUM(o.total) FROM orders o GROUP BY (({_CUSTOMER}))",
+        "SELECT active = 1 AND (age > 5 AND bal > 1), COUNT(*) FROM users GROUP BY age > 5 AND bal > 1, active",
+        # A name alone in ORDER BY is an output's first: created_at is what CAST(created_at AS date) is called.
+        "SELECT DATE(created_at), COUNT(*) FROM orders GROUP BY DATE(created_at) ORDER BY created_at",
+        f"SELECT v.id, COUNT(*) {_OF_VIEW} GROUP BY v.id ORDER BY id",
+        f"SELECT v.id, COUNT(*) {_OF_VIEW} GROUP BY v.id HAVING id > 3",
+        f"SELECT v.created_at, COUNT(*) {_OF_VIEW} GROUP BY v.created_at ORDER BY created_at",
+        "SELECT x.id, c.name, COUNT(*) FROM audit_log x JOIN customers c ON c.id = x.customer_id "
+        "GROUP BY x.id, c.name ORDER BY id",
+        # An alias that two of the tables have as a column.
+        f"SELECT CONCAT(c.first_name, ' ', c.last_name) AS `Name`, SUM(i.qty) AS `Qty` {_OF_ORDERS} "
+        "JOIN order_items i ON i.order_id = o.id JOIN products p ON p.id = i.product_id GROUP BY `Name`",
+        f"SELECT DATE(o.d) AS `Created_At`, COUNT(*) {_OF_ORDERS} GROUP BY `Created_At`",
+        "SELECT age AS `Name`, COUNT(*) FROM users GROUP BY `Name`",
+        f"SELECT YEAR(o.d) AS y, COUNT(*) {_OF_ORDERS} GROUP BY YEAR(d)",
+    ],
+)
+def test_what_aurora_dsql_reads_as_grouped_is_not_reported(sql: str) -> None:
+    assert _grouping(sql, _shop()) == []
+
+
+@pytest.mark.parametrize(
+    ("sql", "named"),
+    [
+        ("SELECT ts, COUNT(*) FROM users GROUP BY DATE(ts)", "ts"),
+        ("SELECT DATE(created_at), COUNT(*) FROM orders GROUP BY DATE(created_at) ORDER BY orders.created_at",
+         "orders.created_at"),
+        # The left part of a longer AND or OR is no expression of its own.
+        ("SELECT age > 5 AND bal > 1 AND active = 1, COUNT(*) FROM users GROUP BY age > 5 AND bal > 1, active", "age, bal"),
+        ("SELECT (age > 5 OR bal > 1) OR active = 1, COUNT(*) FROM users GROUP BY (age > 5 OR bal > 1), active", "age, bal"),
+        # The columns of a view, which has no primary key.
+        ("SELECT * FROM v_orders GROUP BY id", "v_orders.*"),
+        ("SELECT v.*, COUNT(*) FROM v_orders v GROUP BY v.id", "v.*"),
+        ("SELECT customer_id AS total, COUNT(*) FROM v_orders GROUP BY total", "customer_id"),
+        ("SELECT customer_id, (SELECT COUNT(*) FROM order_items WHERE order_items.order_id = total) FROM v_orders "
+         "GROUP BY customer_id", "total"),
+        # The column of the one table is not the other's, whatever other column has no qualifier.
+        (f"SELECT YEAR(o.created_at) AS oy, YEAR(c.created_at) AS cy, SUM(total) {_OF_ORDERS} GROUP BY YEAR(o.created_at)",
+         "c.created_at"),
+        # MySQL and Aurora DSQL read a GROUP BY name as a column first, but not "Name".
+        ("SELECT age AS Name, COUNT(*) FROM users GROUP BY Name", "age"),
+        ("SELECT country, (SELECT name) FROM users GROUP BY country", "name"),
+    ],
+)
+def test_what_aurora_dsql_reads_as_ungrouped_is_reported(sql: str, named: str) -> None:
+    (note,) = _grouping(sql, _shop())
+    assert note.startswith((f"{named} is read outside an aggregate", f"{named} are read outside an aggregate"))
+
+
+@pytest.mark.parametrize(
+    ("sql", "named"),
+    [
+        (f"SELECT o.id, SUM(o.total) {_OF_DERIVED} GROUP BY o.id ORDER BY id", None),
+        (f"SELECT o.id, SUM(o.total) {_OF_DERIVED} GROUP BY o.id HAVING id > 100", None),
+        (f"SELECT YEAR(o.created_at) AS oy, YEAR(c.created_at) AS cy, SUM(total) {_OF_ORDERS} GROUP BY YEAR(o.created_at)",
+         "c.created_at"),
+        # A subtotal has no primary key, whatever key the table has.
+        ("SELECT id, name FROM products GROUP BY ROLLUP(id)", "name"),
+        ("SELECT id, name FROM products GROUP BY id WITH ROLLUP", "name"),
+        ("SELECT id, SUM(price) FROM products GROUP BY ROLLUP(id)", None),
+    ],
+)
+def test_without_an_inventory(sql: str, named: "Optional[str]") -> None:
+    notes = _grouping(sql, QueryConverter(source_type=SourceType.MYSQL))
+    assert [note.split(" is read", 1)[0] for note in notes] == ([named] if named else [])
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "accepted"),
+    [
+        # Which table has the one column of JOIN, LEFT JOIN and RIGHT JOIN ... USING: a, b or neither.
+        ("int", "int", "aab"),
+        ("int", "bigint", "b-b"),
+        ("bigint", "int", "aa-"),
+        ("int identity", "int", "aa-"),
+        ("int identity", "bigint", "aab"),
+        ("bigint", "bigint unsigned", "---"),
+        ("bigint unsigned", "decimal(20,0)", "aab"),
+        ("decimal(10,2)", "double", "b-b"),
+        ("varchar(9)", "varchar(9)", "aab"),
+        ("varchar(9)", "varchar(20)", "---"),
+        ("enum('a')", "varchar(9)", "aa-"),
+        ("char(5)", "varchar(9)", "---"),
+        ("date", "datetime", "b-b"),
+        ("datetime", "timestamp", "b-b"),
+    ],
+)
+def test_the_one_column_of_a_using_join_is_the_measured_ones(left: str, right: str, accepted: str) -> None:
+    def key(name: str, declared: str, other: str) -> TableDef:
+        columns = {"id": declared.replace(" identity", ""), other: "int"}
+        return _table(name, ["id"], "id" if "identity" in declared else None, **columns)
+
+    converter = _converter([key("a", left, "x"), key("b", right, "y")])
+    for join, table in zip(("JOIN", "LEFT JOIN", "RIGHT JOIN"), accepted):
+        for name, column in (("a", "x"), ("b", "y")):
+            notes = _grouping(f"SELECT id, {name}.{column} FROM a {join} b USING (id) GROUP BY id", converter)
+            assert bool(notes) is (name != table), (join, name, notes)
+
+
+@pytest.mark.parametrize(
+    ("sql", "named"),
+    [
+        ("SELECT id, name, theme, COUNT(*) FROM users JOIN settings USING (id) GROUP BY id", "theme"),
+        ("SELECT id, u.name, s.theme, COUNT(*) FROM users u JOIN settings s USING (id) GROUP BY u.id", "s.theme"),
+        ("SELECT * FROM users JOIN settings USING (id) GROUP BY id", "settings.*"),
+        ("SELECT id, name, COUNT(*) FROM settings LEFT JOIN users USING (id) GROUP BY id", "name"),
+        ("SELECT id, name, COUNT(*) FROM settings JOIN users USING (id) GROUP BY id", None),
+    ],
+)
+def test_a_join_on_int_keys_is_judged(sql: str, named: "Optional[str]") -> None:
+    notes = _grouping(sql, _shop())
+    assert [note.split(" is read", 1)[0] for note in notes] == ([named] if named else [])
+
+
+# ---------------------------------------------------------------------------
+# What the converter writes for a call that is an operator on Aurora DSQL
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("sql", "written"),
+    [
+        ("SELECT 100 * MOD(a, 7) FROM t", "SELECT 100 * (a % 7) FROM t"),
+        ("SELECT SUM(a * MOD(a, 2)) FROM t", "SELECT SUM(a * (a % 2)) FROM t"),
+        ("SELECT -MOD(a, 7) FROM t", "SELECT -(a % 7) FROM t"),
+        ("UPDATE t SET a = 100 * MOD(a, 7)", "UPDATE t SET a = 100 * (a % 7)"),
+        # Read alike with or without them.
+        ("SELECT MOD(a, 7) * 100, 100 - MOD(a, 7), 100 * (a % 7) FROM t", "SELECT a % 7 * 100, 100 - a % 7, 100 * (a % 7) FROM t"),
+        ("SELECT CONCAT('a', CONCAT(b, 'c')) FROM t", "SELECT 'a' || (b || 'c') FROM t"),
+        ("SELECT CONCAT(CONCAT('a', b), 'c') FROM t", "SELECT 'a' || b || 'c' FROM t"),
+    ],
+)
+def test_a_nested_call_keeps_its_parentheses(sql: str, written: str) -> None:
+    tables = [_table("t", ["id"], id="bigint", a="int", b="varchar(9)")]
+    assert _converter(tables, []).convert(sql).converted_sql == written
+
+
+def test_a_nested_call_keeps_its_parentheses_in_a_view() -> None:
+    view = ViewDef(name="shop.w", definition="select (100 * mod(`u`.`amt`,7)) AS `k` from `shop`.`u`")
+    (converted,) = SchemaConverter().convert(SourceInventory(tables=_TABLES, views=[view])).views
+    assert '(100 * ("u"."amt" % 7))' in "".join(converted.target_ddl.split()).replace("*", " * ").replace("%", " % ")
+
+
+# ---------------------------------------------------------------------------
+# Tables of one name in two databases
+# ---------------------------------------------------------------------------
+
+_TWO_DATABASES = "SELECT id, name FROM {} GROUP BY id"
+
+
+@pytest.mark.parametrize(
+    ("known", "views", "edits"),
+    [
+        (_table("shop.u", ["id"], id="binary(16)", country="varchar(9)", name="varchar(20)"), [], None),
+        (_table("shop.u", ["id"], id="int", country="varchar(9)", name="varchar(20)"), [],
+         {"shop.u": "CREATE TABLE shop.u (id integer, country varchar(9), name varchar(20));\n"
+                    "ALTER TABLE shop.u ADD PRIMARY KEY (id);"}),
+        (_table("shop.u", ["id"], id="binary(16)", country="varchar(9)", name="varchar(20)"),
+         [ViewDef(name="crm.u", definition="select 1 AS `id`,2 AS `name`")], None),
+    ],
+)
+def test_a_key_not_known_is_not_the_one_of_another_database(
+    known: TableDef, views: "list[ViewDef]", edits: "Optional[dict[str, str]]"
+) -> None:
+    other = _table("crm.u", ["code"], code="int", id="int", country="varchar(9)", name="varchar(20)")
+    converter = _converter([known] if views else [known, other], views, edits=edits)
+    assert _grouping(_TWO_DATABASES.format("u"), converter) == []
+    assert _grouping(_TWO_DATABASES.format("shop.u"), converter) == []
+    assert len(_grouping(_TWO_DATABASES.format("crm.u"), converter)) == 1
+
+
+def test_a_key_not_known_is_not_the_one_of_a_name_in_another_case() -> None:
+    converter = _converter([
+        _table("Users", ["id"], id="binary(16)", name="varchar(20)"), _table("users", ["k"], k="int", id="int", name="varchar(20)"),
+    ], [])
+    assert _grouping("SELECT id, name FROM shop.`Users` GROUP BY id", converter) == []
+    assert len(_grouping("SELECT id, name FROM shop.`users` GROUP BY id", converter)) == 1
+
+
+def test_a_column_named_with_its_database_is_that_ones() -> None:
+    tables = [
+        _table(name, ["id"], id="int", status="varchar(9)", qty="int") for name in ("shop.orders", "crm.orders")
+    ]
+    body = (
+        "select `shop`.`orders`.`id` AS `id`,(select `crm`.`orders`.`status` from `crm`.`orders` where "
+        "(`crm`.`orders`.`id` = `shop`.`orders`.`id`) group by `crm`.`orders`.`status` having "
+        "(count(0) > `shop`.`orders`.`qty`) limit 1) AS `s` from `shop`.`orders`"
+    )
+    assert _grouping(body, _converter(tables, [])) == []
+    (view,) = SchemaConverter().convert(
+        SourceInventory(tables=tables, views=[ViewDef(name="shop.w", definition=body)])
+    ).views
+    assert view.warnings == []
+
+
+# ---------------------------------------------------------------------------
 # What is not known is not judged
 # ---------------------------------------------------------------------------
 
@@ -316,9 +580,8 @@ def test_a_column_beside_another_expression_of_it_is_reported(sql: str, named: s
         "SELECT x.name, COUNT(*) FROM other.u x GROUP BY x.country",
         "SELECT bio, COUNT(*) FROM u JOIN users USING (id) GROUP BY country",
         "SELECT users.bio, COUNT(*) FROM u JOIN users USING (id) GROUP BY u.country, users.plan",
-        # One column of two types: Aurora DSQL reads it from the wider one, big's, so u's key is not in it.
-        "SELECT u.name FROM u JOIN big USING (id) GROUP BY id",
-        "SELECT big.note FROM u JOIN big USING (id) GROUP BY id",
+        # An id whose type is not known: a table can have it as an identity, of another type.
+        "SELECT u.name FROM (SELECT id FROM o) x JOIN u USING (id) GROUP BY id",
     ],
 )
 def test_a_table_or_a_join_it_cannot_tell_is_not_judged(sql: str) -> None:
@@ -385,7 +648,7 @@ def test_a_key_aurora_dsql_refuses_is_not_known() -> None:
         _table("bin", ["id"], id="binary(16)", name="varchar(9)", kind="int"),
         _table("wide", wide, **dict.fromkeys(wide, "int"), name="varchar(9)"),
     ]
-    assert primary_key_index(tables) == {}
+    assert {key.name: key.columns for key in primary_key_index(tables).values()} == {"shop.bin": None, "shop.wide": None}
     converter = _converter(tables)
     assert _grouping("SELECT name FROM bin GROUP BY kind", converter) == []
     assert _grouping("SELECT name FROM wide GROUP BY k1", converter) == []
@@ -421,6 +684,103 @@ def test_a_view_is_graded_as_a_query_is(body: str, named: "Optional[str]") -> No
     else:
         assert len(notes) == 1 and named in notes[0].split(" is read")[0] and "42803" in notes[0]
         assert any("read outside an aggregate" in item.risk for item in items)
+
+
+@pytest.mark.parametrize(
+    ("body", "flagged"),
+    [
+        ("select concat(`c`.`first_name`,' ',`c`.`last_name`) AS `Name`,`p`.`name` AS `Product`,sum(`i`.`qty`) AS `Qty` "
+         "from ((`shop`.`customers` `c` join `shop`.`order_items` `i` on((`i`.`order_id` = `c`.`id`))) "
+         "join `shop`.`products` `p` on((`p`.`id` = `i`.`product_id`))) group by `Name`,`Product`", False),
+        ("select -((select max(`i`.`price`) from `shop`.`order_items` `i` where (`i`.`order_id` = `o`.`store_id`))) AS `x`,"
+         "count(0) AS `n` from `shop`.`orders` `o` group by (select max(`i`.`price`) from `shop`.`order_items` `i` "
+         "where (`i`.`order_id` = `o`.`store_id`))", False),
+        ("select if((`u`.`age` > 5),'a','b') AS `k`,count(0) AS `n` from `shop`.`users` `u` group by "
+         "(case when (`u`.`age` > 5) then 'a' else 'b' end)", False),
+        ("select `u`.`born` AS `born`,count(0) AS `n` from `shop`.`users` `u` group by cast(`u`.`born` as date)", False),
+        ("select ((`u`.`age` > 5) and (`u`.`bal` > 1) and (`u`.`active` = 1)) AS `k`,count(0) AS `n` from "
+         "`shop`.`users` `u` group by ((`u`.`age` > 5) and (`u`.`bal` > 1)),`u`.`active`", True),
+    ],
+)
+def test_a_stored_view_is_judged_by_what_the_converter_writes(body: str, flagged: bool) -> None:
+    inventory = SourceInventory(tables=_SHOP, views=[ViewDef(name="shop.w", definition=body)])
+    (converted,) = SchemaConverter().convert(inventory).views
+    assert [w for w in converted.warnings if "read outside an aggregate" in w.message] == converted.warnings
+    assert bool(converted.warnings) is flagged
+
+
+def test_a_view_is_judged_by_the_key_schema_conversion_gives_the_table() -> None:
+    from dsql_migrator.ui.conversion_memo import ConversionMemo
+
+    by_id = "select `shop`.`u`.`id` AS `id`,`shop`.`u`.`name` AS `name` from `shop`.`u` group by `shop`.`u`.`id`"
+    by_x = "select `shop`.`nk`.`x` AS `x`,`shop`.`nk`.`y` AS `y` from `shop`.`nk` group by `shop`.`nk`.`x`"
+    inventory = SourceInventory(
+        tables=_TABLES, views=[ViewDef(name="shop.by_id", definition=by_id), ViewDef(name="shop.by_x", definition=by_x)]
+    )
+    memo, edits = ConversionMemo(), {}
+
+    def flagged() -> "list[str]":
+        result = memo.conversion(inventory, SourceType.MYSQL, edits=edits)
+        assert [w for view in result.views for w in view.warnings] == [
+            w for w in result.warnings if w.object_name.startswith("shop.by_")
+        ]
+        return [view.view for view in result.views if view.warnings]
+
+    assert flagged() == ["shop.by_x"]
+    edits["shop.u"] = f"CREATE TABLE shop.u ({_COLUMNS}, PRIMARY KEY (country, id));"
+    assert flagged() == ["shop.by_id", "shop.by_x"]
+    edits["shop.nk"] = "CREATE TABLE shop.nk (x integer PRIMARY KEY, y integer);"
+    assert flagged() == ["shop.by_id"]
+    # The conversion itself is the source's: other readers share it.
+    assert [view.view for view in memo.conversion(inventory, SourceType.MYSQL).views if view.warnings] == ["shop.by_x"]
+    assert memo.conversion(inventory, SourceType.MYSQL, edits=edits) is memo.conversion(inventory, SourceType.MYSQL, edits=dict(edits))
+    del edits["shop.u"], edits["shop.nk"]
+    assert flagged() == ["shop.by_x"]
+
+
+def test_the_schema_conversion_screen_reads_the_view_by_the_edited_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    from dsql_migrator.ui import conversion_memo as cm
+    from tests.test_conversion_memo import _Session
+
+    body = "select `shop`.`u`.`id` AS `id`,`shop`.`u`.`name` AS `name` from `shop`.`u` group by `shop`.`u`.`id`"
+    session = _Session(monkeypatch, SourceInventory(tables=_TABLES, views=[ViewDef(name="shop.w", definition=body)]))
+    session.conv.generated_node_ids = ["view:shop.w"]
+    session.conv.edited_target_ddls["shop.u"] = f"CREATE TABLE shop.u ({_COLUMNS}, PRIMARY KEY (country, id));"
+    read: "list[bool]" = []
+    conversion = cm.ConversionMemo.conversion
+
+    def seen(self: object, *args: object, **kwargs: object) -> object:
+        result = conversion(self, *args, **kwargs)  # type: ignore[arg-type]
+        read.append(any("(country, id)" in warning.message for warning in result.views[0].warnings))
+        return result
+
+    monkeypatch.setattr(cm.ConversionMemo, "conversion", seen)
+    session.render("schema")
+    assert read and all(read)
+
+
+def test_the_advice_on_sql_mode_names_the_step_that_flags() -> None:
+    inventory = SourceInventory(tables=_TABLES, server_settings={"sql_mode": "STRICT_TRANS_TABLES"})
+    (item,) = [i for i in CompatibilityAssessor().assess(inventory).items if "Without ONLY_FULL_GROUP_BY" in i.risk]
+    assert "a view Evaluation flags" in item.recommendation
+    assert "Query Converter before cut over: it flags the ones Aurora DSQL refuses" in item.recommendation
+
+
+def test_positions_are_read_in_linear_time() -> None:
+    from sqlglot import exp
+
+    def reads(count: int) -> int:
+        names = [f"c{i}" for i in range(count)]
+        converter = _converter([_table("wide", ["id"], id="int", **dict.fromkeys(names, "int"))], [])
+        seen = []
+        star = exp.Expression.is_star.fget
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(exp.Expression, "is_star", property(lambda node: seen.append(1) or star(node)))
+            sql = f"SELECT {', '.join(names)} FROM wide GROUP BY {', '.join(str(i + 1) for i in range(count))}"
+            assert converter.convert(sql).classification is Classification.AUTO
+        return len(seen)
+
+    assert reads(200) < 3 * reads(100)
 
 
 # ---------------------------------------------------------------------------
@@ -478,6 +838,13 @@ def test_the_page_judges_by_the_evaluated_and_edited_keys(edits: "Optional[dict[
 def test_the_manual_says_when_a_grouped_query_is_flagged(lang: str) -> None:
     section = _section_91(lang)
     for fact in ("`SELECT name, COUNT(*) FROM users GROUP BY country`", "`ANY_VALUE(name)`"):
+        assert _has(lang, section, fact), (lang, fact)
+    for fact in {
+        "en": ("A derived table, a CTE, or a view has no primary key.",
+               "Write a column that is outside the `GROUP BY` as `ANY_VALUE(...)`."),
+        "ko": ("파생 테이블, CTE, 뷰에는 기본 키가 없습니다.", "`GROUP BY`에 없는 컬럼은 `ANY_VALUE(...)`로 쓰세요."),
+        "ja": ("派生テーブル、CTE、ビューには主キーがありません。", "`GROUP BY` に含まれない列には `ANY_VALUE(...)` を使います。"),
+    }[lang]:
         assert _has(lang, section, fact), (lang, fact)
     (row,) = [
         line for line in (MANUAL / lang / "02-evaluation-and-schema-conversion.md").read_text(encoding="utf-8").splitlines()

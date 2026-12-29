@@ -111,9 +111,8 @@ review/complete the conversion); statements with no findings are
 Security: input SQL is treated as untrusted (Requirement 9.4). It is only parsed
 and transpiled with ``sqlglot``; it is never executed or evaluated.
 
-This converter has no primary-key knowledge, and its row-lock notes need none: what
-Aurora DSQL does with a locking clause -- check the selected rows at COMMIT -- does not
-depend on the key the query filters by.
+Its row-lock notes need no primary key: what Aurora DSQL does with a locking clause --
+check the selected rows at COMMIT -- does not depend on the key the query filters by.
 """
 
 from __future__ import annotations
@@ -134,6 +133,7 @@ from dsql_migrator.core.mysql_view_sql import (
     _COMMA_JOIN,
     MYSQL_EXPRESSION_DIALECT,
     ROLLUP_NOTE,
+    TableKey,
     _IsAfterComparison,
     inline_having_aliases,
     mysql_bit_string_note,
@@ -8099,7 +8099,7 @@ class QueryConverter:
         column_names: "Sequence[tuple[str, Sequence[str]]]" = (),
         server_settings: "Optional[Mapping[str, str]]" = None,
         edited_column_types: "Sequence[tuple[str, Sequence[tuple[str, str]]]]" = (),
-        primary_keys: "Sequence[tuple[str, tuple[str, ...]]]" = (),
+        primary_keys: "Sequence[TableKey]" = (),
     ) -> None:
         self._source_type = source_type
         # The Evaluation inventory's column types (table_type_index entries), so a MySQL

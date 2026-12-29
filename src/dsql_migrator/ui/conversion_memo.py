@@ -16,6 +16,9 @@ What the result depends on, and so what each lookup compares:
   used as the target DDL are all stored there;
 - the foreign-key toggle.
 
+A stored DDL can change a table's primary key, and with it whether a MySQL view's GROUP BY
+runs: a reader that shows the views' notes passes the stored DDL (``edits``).
+
 The column exclusions are not an input: each reader applies them to the result.
 """
 
@@ -71,6 +74,8 @@ class ConversionMemo:
         self._converted: Optional[tuple] = None
         # (result, the same without its foreign keys)
         self._stripped: Optional[tuple] = None
+        # (either of those, edits, the same with its views judged by the edited keys)
+        self._judged: Optional[tuple] = None
         # (result, edits, preserve_foreign_keys, applied tables, applied view DDLs)
         self._applied: Optional[tuple] = None
 
@@ -105,8 +110,11 @@ class ConversionMemo:
         *,
         preserve_foreign_keys: bool = True,
         converter: Optional[SchemaConverter] = None,
+        edits: "Optional[Mapping[str, str]]" = None,
     ) -> SchemaConversionResult:
-        """The conversion of ``inventory``. ``converter`` is an injected one (tests).
+        """The conversion of ``inventory``. ``converter`` is an injected one (tests). With
+        ``edits`` (the stored DDL per object), each MySQL view has the notes the primary keys
+        they give the tables call for; no DDL differs.
 
         Raises what the converter raised, also on a later read of the same inputs: a screen
         that waited for this conversion then meets the error where it reads the result.
@@ -117,7 +125,7 @@ class ConversionMemo:
                 entry = self._entry(inventory, source_type, converter)
                 if entry is None:
                     # Never two schemas in memory.
-                    self._converted = self._stripped = self._applied = None
+                    self._converted = self._stripped = self._judged = self._applied = None
                     result = error = None
                     try:
                         result = (converter or SchemaConverter(source_type=source_type)).convert(
@@ -135,14 +143,26 @@ class ConversionMemo:
         if entry[4] is not None:
             raise entry[4].with_traceback(None)
         result = entry[3]
-        if preserve_foreign_keys:
+        if not preserve_foreign_keys:
+            stripped = self._stripped
+            if stripped is None or stripped[0] is not result:
+                stripped = self._stripped = (
+                    result, without_foreign_keys(result, inventory, source_type)
+                )
+            result = stripped[1]
+        if not edits or source_type is not SourceType.MYSQL or not inventory.views:
             return result
-        stripped = self._stripped
-        if stripped is None or stripped[0] is not result:
-            stripped = self._stripped = (
-                result, without_foreign_keys(result, inventory, source_type)
+        judged = self._judged
+        if judged is None or judged[0] is not result or judged[1] != edits:
+            from dsql_migrator.ui.query_playground import query_primary_keys
+
+            edits = dict(edits)  # a copy: a screen may store an edit while a job reads
+            keys = {key.name: key for key in query_primary_keys(inventory.tables, inventory.views, edits)}
+            judged = self._judged = (
+                result, edits,
+                SchemaConverter(source_type=source_type).with_primary_keys(result, inventory, keys),
             )
-        return stripped[1]
+        return judged[2]
 
     def applied(
         self,

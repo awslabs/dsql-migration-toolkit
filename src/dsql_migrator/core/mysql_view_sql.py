@@ -44,6 +44,7 @@ from typing import Any, Callable, NamedTuple, Optional
 import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.mysql import MySQL as _SqlglotMySQL
+from sqlglot.dialects.postgres import Postgres
 from sqlglot.helper import seq_get
 from sqlglot.tokens import TokenType
 
@@ -292,9 +293,9 @@ def mysql_bit_string_note(tree: exp.Expression) -> Optional[str]:
 
 ROLLUP_NOTE = (
     "GROUP BY ... WITH ROLLUP is written GROUP BY ROLLUP (...), which returns the same rows: "
-    "each group's, then a subtotal with NULL in each column it rolls up. Aurora DSQL runs it, "
-    "but its documented GROUP BY lists only ALL and DISTINCT, so check the result before you "
-    "rely on it. MySQL returns the rows in GROUP BY order, each subtotal after its group; if "
+    "each group's, then a subtotal with NULL in each column it rolls up. Aurora DSQL accepts "
+    "ROLLUP, but its documented GROUP BY lists only ALL and DISTINCT, so check the result before "
+    "you rely on it. MySQL returns the rows in GROUP BY order, each subtotal after its group; if "
     "that order matters, add ORDER BY GROUPING(col), col for each grouped column in turn."
 )
 
@@ -535,6 +536,30 @@ def parenthesize_mysql_operators(tree: exp.Expression) -> None:
             if isinstance(parent, _IS_COMPARISONS):
                 wrapped.append(node)
         elif level(node) is not level(parent):
+            wrapped.append(node)
+    for node in wrapped:
+        paren = exp.Paren()
+        node.replace(paren)
+        paren.set("this", node)
+
+
+def _parenthesize_calls(tree: exp.Expression) -> None:
+    """The MySQL calls PostgreSQL has as an operator in parentheses, in place, where they are an
+    operand it would read otherwise: ``100 * MOD(a, 7)`` is ``100 * (a % 7)``, not ``(100 * a) %
+    7``. And where the value is the same, but no longer the one a GROUP BY names: ``-(a % 7)``,
+    and ``'x' || (a || b)`` of CONCAT('x', CONCAT(a, b))."""
+    wrapped = []
+    for node in tree.find_all(exp.Mod, exp.Concat):
+        parent = node.parent
+        if isinstance(node, exp.Mod):
+            # The % operator is never one of these without its own parentheses.
+            if isinstance(parent, exp.Neg) or (
+                isinstance(parent, (exp.Mul, exp.Div, exp.Mod)) and node.arg_key == "expression"
+            ):
+                wrapped.append(node)
+        elif isinstance(parent, exp.Concat) and len(node.expressions) > 1 and node is not parent.expressions[0] and (
+            not node.args.get("coalesce") and not parent.args.get("coalesce")
+        ):
             wrapped.append(node)
     for node in wrapped:
         paren = exp.Paren()
@@ -1479,10 +1504,13 @@ def _ungrouped_note(names: "Sequence[str]") -> str:
     )
 
 
-def _partly_grouped_note(names: "Sequence[str]", why: str, primary_key: "Sequence[str]" = ()) -> str:
+def _partly_grouped_note(
+    names: "Sequence[str]", why: str, primary_key: "Sequence[str]" = (), missing: "Sequence[str]" = ()
+) -> str:
     """The note on the columns (``names``) a query reads outside an aggregate, of a table with
-    other columns in the GROUP BY: not its whole ``primary_key`` (``why`` is _NOT_THE_KEY), or it
-    has none, or a ROLLUP's subtotals have none."""
+    other columns in the GROUP BY: not its whole ``primary_key`` (``why`` is _NOT_THE_KEY;
+    ``missing``: what the GROUP BY lacks of a key it has a part of), or it has none, or a
+    ROLLUP's subtotals have none."""
     one = len(names) == 1
     its = "its" if one else "their"
     it = f"{its} columns" if all(name.endswith("*") for name in names) else "it" if one else "them"
@@ -1496,11 +1524,14 @@ def _partly_grouped_note(names: "Sequence[str]", why: str, primary_key: "Sequenc
         )
     if why == _NOT_THE_KEY:
         refused = (
-            f", and neither {'it' if one else 'they'} nor the whole primary key of {its} table "
-            f"({', '.join(primary_key)}) {'is' if one else 'are'} in the GROUP BY. "
+            f", and neither {'it' if one else 'they'} nor the whole primary key of {its} table on Aurora "
+            f"DSQL ({', '.join(primary_key)}) {'is' if one else 'are'} in the GROUP BY. "
             "Aurora DSQL refuses it (42803)."
         )
-        whole = " Adding the primary key makes each row of the table a group."
+        whole = (
+            f" If the grouped columns already identify one row of the table, add only {_listed(missing)}."
+            if missing else " Adding the primary key makes each row of the table a group."
+        )
     else:
         refused = (
             f", and {'is' if one else 'are'} not in the GROUP BY. Aurora DSQL refuses it (42803): outside "
@@ -1759,24 +1790,70 @@ def table_type_index(tables: "Iterable[TableDef]") -> "dict[str, tuple]":
     )
 
 
+class TableKey(NamedTuple):
+    """What a MySQL GROUP BY over a table or a view is judged by (:func:`primary_key_index`)."""
+
+    name: str
+    columns: "Optional[tuple[str, ...]]"  # its primary key on Aurora DSQL, () for none; None: cannot be told
+    # Its columns (lower-case) that have another type there than :func:`map_mysql_type` gives
+    # the source's: a bigint identity's INT. "" for one that cannot be told.
+    retyped: "tuple[tuple[str, str], ...]" = ()
+    view: str = ""  # a view's definition, which names its columns
+
+
 def primary_key_index(
     tables: "Iterable[TableDef]", views: "Iterable[ViewDef]" = ()
-) -> "dict[str, tuple[str, tuple[str, ...]]]":
-    """``{name: (name, primary key columns)}`` as Schema Conversion creates each table on
-    Aurora DSQL: the source's key, whatever its generated column becomes, and none for a table
-    without one or a view. A table whose CREATE TABLE Aurora DSQL refuses for its key (a bytea
-    column in it, or more than 8 columns) is left out: the key it gets is the user's to choose.
-    The other primary keys an edit gives a table are the caller's to put in."""
-    from dsql_migrator.core.converter import _DSQL_MAX_PK_COLUMNS, bytea_key_parts
+) -> "dict[str, TableKey]":
+    """``{name: TableKey}`` as Schema Conversion creates each table on Aurora DSQL: the source's
+    key, whatever its generated column becomes, and none for a table without one or a view. The
+    key of a table whose CREATE TABLE Aurora DSQL refuses for it (a bytea column in it, or more
+    than 8 columns) is the user's to choose: not told. The other primary keys an edit gives a
+    table are the caller's to put in."""
+    from dsql_migrator.core.converter import _DSQL_MAX_PK_COLUMNS, bytea_key_parts, default_bigint_columns
 
-    keys = {
-        table.name: (table.name, tuple(table.primary_key))
-        for table in tables or ()
-        if len(table.primary_key) <= _DSQL_MAX_PK_COLUMNS and not bytea_key_parts(table)[0]
-    }
+    tables = list(tables or ())
+    bigint = default_bigint_columns(tables)
+    keys = {}
+    for table in tables:
+        refused = len(table.primary_key) > _DSQL_MAX_PK_COLUMNS or bytea_key_parts(table)[0]
+        keys[table.name] = TableKey(
+            table.name,
+            None if refused else tuple(table.primary_key),
+            tuple((column.lower(), "bigint") for column in sorted(bigint.get(table.name, ()))),
+        )
     for view in views or ():
-        keys.setdefault(view.name, (view.name, ()))
+        keys.setdefault(view.name, TableKey(view.name, (), (), (view.definition or "").strip()))
     return keys
+
+
+@functools.lru_cache(maxsize=1024)
+def target_column_type(mysql_type: str) -> Optional[str]:
+    """The type Schema Conversion gives a MySQL type by default, as sqlglot writes it:
+    ``decimal(10, 2)``, ``varchar(9)``. None when it cannot be told."""
+    from dsql_migrator.core.converter import map_mysql_type
+
+    try:
+        mapped = exp.DataType.build(map_mysql_type(mysql_type)[0], dialect=_POSTGRES)
+    except (ValueError, sqlglot.errors.SqlglotError):
+        return None
+    return mapped.sql(dialect=_POSTGRES).lower()
+
+
+@functools.lru_cache(maxsize=1024)
+def _view_column_names(definition: str) -> "Optional[tuple[str, ...]]":
+    """The columns (lower-case) of a MySQL view, by its definition: MySQL stores each output with
+    its name. None when they cannot be told."""
+    try:
+        parsed = sqlglot.parse_one(definition, read=_MySqlViewDialect)
+    except (sqlglot.errors.SqlglotError, RecursionError):
+        return None
+    listed: "Sequence[str]" = ()
+    if isinstance(parsed, exp.Create):
+        if isinstance(parsed.this, exp.Schema):
+            listed = [column.name for column in parsed.this.expressions]
+        parsed = parsed.expression
+    names = listed or (parsed.named_selects if isinstance(parsed, exp.Query) else ())
+    return tuple(name.lower() for name in names) if names and "*" not in names and all(names) else None
 
 
 _MYSQL_QUALIFIED_NAME = re.compile(r"`((?:[^`]|``)+)`\s*\.\s*`((?:[^`]|``)+)`")
@@ -2051,11 +2128,11 @@ class _ColumnTypes:
         column_types: "Sequence[tuple[str, Sequence[tuple[str, str]]]]",
         *,
         bare_names: bool,
-        primary_keys: "Sequence[tuple[str, tuple[str, ...]]]" = (),
+        primary_keys: "Sequence[TableKey]" = (),
     ) -> None:
         self._types: dict[str, dict[str, str]] = {table: dict(columns) for table, columns in column_types}
         self._names = _TableNames(self._types, bare_names=bare_names)
-        self._keys: dict[str, tuple[str, ...]] = dict(primary_keys)
+        self._keys = {key.name: key for key in primary_keys}
         self._key_names = _TableNames(self._keys, bare_names=bare_names)
         # Per table reference and per derived table / CTE: a WITH above it, or a body's
         # select list, is read once however many columns ask.
@@ -2118,22 +2195,52 @@ class _ColumnTypes:
         name = self._names.find(key, bare=bare)
         return self._types[name] if name is not None else None
 
-    def primary_key(self, source: exp.Expression) -> "Optional[tuple[str, ...]]":
-        """The columns of the primary key a FROM source has on Aurora DSQL
-        (:func:`primary_key_index`): none for a derived table, a CTE, a view or a table without
-        one. ``None`` when it cannot be told (a table the inventory lacks)."""
-        if isinstance(source, (exp.Subquery, exp.Lateral)):
-            body = source.this
-            return () if isinstance(body, exp.Query) else None
-        if not isinstance(source, exp.Table):
+    def _key(self, source: exp.Expression) -> Optional[TableKey]:
+        """The :func:`primary_key_index` entry of the table or view a FROM source names."""
+        if not isinstance(source, exp.Table) or self._cte(source) is not None:
             return None
-        if self._cte(source) is not None:
-            return ()
         db = source.args.get("db")
         name = self._key_names.find(
             f"{db.name}.{source.name}" if db is not None else source.name, bare=db is None
         )
         return self._keys[name] if name is not None else None
+
+    def primary_key(self, source: exp.Expression) -> "Optional[tuple[str, ...]]":
+        """The columns of the primary key a FROM source has on Aurora DSQL: none for a derived
+        table, a CTE, a view or a table without one. ``None`` when it cannot be told (a table
+        the inventory lacks)."""
+        if isinstance(source, (exp.Subquery, exp.Lateral)):
+            return () if isinstance(source.this, exp.Query) else None
+        if not isinstance(source, exp.Table):
+            return None
+        if self._cte(source) is not None:
+            return ()
+        key = self._key(source)
+        return key.columns if key is not None else None
+
+    def column_names(self, source: exp.Expression) -> "Optional[Collection[str]]":
+        """The columns (lower-case) a FROM source brings: :meth:`table_types`' or, for a view
+        without types, those its definition names."""
+        types = self.table_types(source)
+        if types is not None:
+            return types
+        key = self._key(source)
+        return _view_column_names(key.view) if key is not None and key.view else None
+
+    def target_type(self, source: exp.Expression, column: str) -> Optional[str]:
+        """The type a FROM source's ``column`` (lower-case) has on Aurora DSQL, as
+        :func:`target_column_type` writes it. None when it cannot be told: also a number a derived
+        table or a CTE passes on, whose table may have it as a bigint identity."""
+        declared = (self.table_types(source) or {}).get(column)
+        if not isinstance(declared, str):
+            return None
+        key = self._key(source)
+        if key is not None:
+            retyped = dict(key.retyped).get(column)
+            return target_column_type(declared) if retyped is None else retyped or None
+        if _mysql_kind(declared) in ("integer", "decimal", "boolean") and declared not in ("bigint", "bigint(20)"):
+            return None
+        return target_column_type(declared)
 
     def base_columns(self, source: exp.Expression) -> "Optional[Mapping[str, str]]":
         """The inventory's columns of the base table a FROM source names (None for a CTE, a
@@ -2394,7 +2501,7 @@ def _column_type_resolver(
     column_types: "Sequence[tuple[str, Sequence[tuple[str, str]]]]",
     *,
     bare_names: bool = False,
-    primary_keys: "Sequence[tuple[str, tuple[str, ...]]]" = (),
+    primary_keys: "Sequence[TableKey]" = (),
 ) -> _ColumnTypes:
     """``node -> MySQL type`` of a column reference, read from ``column_types`` (``(table,
     ((column, type), ...))``, column names lower-cased): through its qualifier -- matched
@@ -2684,6 +2791,51 @@ def _inline_order_aliases(tree: exp.Expression, resolver: "Optional[_ColumnTypes
                     _put(column, aliases[name].copy())
 
 
+class _OneColumn(NamedTuple):
+    """What PostgreSQL reads the one column of a USING or NATURAL join from."""
+
+    sources: "tuple[int, ...]"  # the source -- each it may be, where a type is not known
+    # Whether it is that source's column converted to the type of the other's, which is then no
+    # column of the source to a GROUP BY. None: not known.
+    converted: Optional[bool]
+
+
+# Types PostgreSQL converts to one another in a join, the one it converts to last.
+_JOINED_TYPES = (
+    ("smallint", "int", "bigint", "decimal", "real", "double precision"),
+    ("date", "timestamp", "timestamptz"),
+)
+_TEXT_TYPES = ("varchar", "char", "text")
+
+
+def _joined_type(left: str, right: str) -> Optional[str]:
+    """The type PostgreSQL gives the one column of a USING join of two types (measured on Aurora
+    DSQL): of two lengths, the type without one; of two texts, the left one's; else the wider."""
+    if left == right:
+        return left
+    bases = (left.split("(", 1)[0], right.split("(", 1)[0])
+    if bases[0] == bases[1] or all(base in _TEXT_TYPES for base in bases):
+        return bases[0]
+    for types in _JOINED_TYPES:
+        if all(base in types for base in bases):
+            return max(bases, key=types.index)
+    return None
+
+
+def _source_named(item: exp.Expression, column: exp.Column) -> bool:
+    """Whether a column's qualifier names a FROM source: its alias or its table -- `db`.`t`.`col`
+    no alias, derived table or table of another database."""
+    if item.alias_or_name.lower() != column.table.lower():
+        return False
+    db = column.args.get("db")
+    if db is None:
+        return True
+    own = item.args.get("db") if isinstance(item, exp.Table) and item.args.get("alias") is None else None
+    return isinstance(item, exp.Table) and item.args.get("alias") is None and (
+        own is None or own.name.lower() == db.name.lower()
+    )
+
+
 class _QuerySources:
     """The FROM sources of one SELECT, by ``id``, and the columns of each where they are known."""
 
@@ -2691,21 +2843,25 @@ class _QuerySources:
         self.select = select
         self._resolver = resolver
         self.items = {id(item): item for item in _select_sources(select)}
-        self.types = {
-            key: resolver.table_types(item) if resolver is not None else None
+        self.places = {key: place for place, key in enumerate(self.items)}
+        self.names = {
+            key: resolver.column_names(item) if resolver is not None else None
             for key, item in self.items.items()
         }
-        self.untyped = any(types is None for types in self.types.values())
-        self.aliases = {p.alias.lower(): p.this for p in select.expressions if isinstance(p, exp.Alias)}
-        self._joined: "dict[str, Optional[int]]" = {}
+        self.untyped = any(names is None for names in self.names.values())
+        # What the select list calls each output with a name: an alias, or a column's own.
+        self.outputs: "dict[str, exp.Expression]" = {}
+        for output in select.expressions:
+            if isinstance(output, exp.Alias) or isinstance(output, exp.Column) and not output.is_star:
+                self.outputs.setdefault(output.alias_or_name.lower(), output.unalias())
+        self._one_columns: "dict[str, Optional[_OneColumn]]" = {}
 
     def has(self, column: exp.Column) -> Optional[bool]:
         """Whether a source has ``column``: ``None`` when it cannot be told."""
         if column.table:
-            table = column.table.lower()
-            return any(item.alias_or_name.lower() == table for item in self.items.values())
+            return any(_source_named(item, column) for item in self.items.values())
         name = column.name.lower()
-        if any(types is not None and name in types for types in self.types.values()):
+        if any(names is not None and name in names for names in self.names.values()):
             return True
         return None if self.untyped else False
 
@@ -2713,14 +2869,28 @@ class _QuerySources:
         """The sources a column may be one of: any, for a bare name only an untyped one can have
         (MySQL refuses a name two of them have), or that a USING or NATURAL join shares."""
         if column.table:
-            table = column.table.lower()
-            return [key for key, item in self.items.items() if item.alias_or_name.lower() == table]
+            return [key for key, item in self.items.items() if _source_named(item, column)]
         name = column.name.lower()
-        held = [key for key, types in self.types.items() if types is not None and name in types]
+        held = self._holders(name)
         if self.untyped:
             return held if held and not self._shared(name) else list(self.items)
-        joined = self.joined(name) if len(held) > 1 else None
-        return held if joined is None else [joined]
+        one = self.one_column(name) if len(held) > 1 else None
+        return held if one is None else list(one.sources)
+
+    def cast_to_own_type(self, node: exp.Expression) -> Optional[bool]:
+        """Whether a cast of a column is to the type the column has on Aurora DSQL, which
+        PostgreSQL reads as the column. ``None`` when its type is not known."""
+        column = _without_parens(node.this)
+        if not isinstance(column, exp.Column) or self._resolver is None:
+            return False
+        held = self.read(column)
+        own = {self._resolver.target_type(self.items[source], column.name.lower()) for source in held}
+        if len(own) != 1 or None in own:
+            return None
+        return own == {node.args["to"].sql(dialect=_POSTGRES).lower()}
+
+    def _holders(self, name: str) -> "list[int]":
+        return [key for key, names in self.names.items() if names is not None and name in names]
 
     def _shared(self, name: str) -> bool:
         """Whether a USING or NATURAL join makes ``name`` one column."""
@@ -2728,49 +2898,78 @@ class _QuerySources:
             self.select, list(self.items.values()), name
         )
 
-    def joined(self, name: str) -> Optional[int]:
-        """The source PostgreSQL reads the one column ``name`` of a USING or NATURAL join from:
-        the left one's, a RIGHT JOIN's the right one's. ``None`` when it cannot be told -- a
-        join in parentheses, or columns whose types on Aurora DSQL may differ (it then reads
-        the wider one's): an INT key becomes a bigint identity, the INT column beside it not."""
-        if name not in self._joined:
-            self._joined[name] = self._join_holder(name)
-        return self._joined[name]
+    def one_column(self, name: str) -> Optional[_OneColumn]:
+        """The one column ``name`` (lower-case) of a USING or NATURAL join. ``None`` when there is
+        none, or it cannot be told: a join in parentheses, a source not known."""
+        if name not in self._one_columns:
+            self._one_columns[name] = self._joined_column(name)
+        return self._one_columns[name]
 
-    def _join_holder(self, name: str) -> Optional[int]:
+    def _joined_column(self, name: str) -> Optional[_OneColumn]:
         from_ = self.select.args.get("from") or self.select.args.get("from_")
         joins = self.select.args.get("joins") or []
         entries = [(from_.this, None), *((join.this, join) for join in joins)] if from_ is not None else []
-        if len(entries) != len(self.items) or self.untyped:
+        if len(entries) != len(self.items) or self.untyped or self._resolver is None:
             return None
-        holder: Optional[int] = None
+        one: Optional[_OneColumn] = None
+        kept: Optional[str] = None  # its type
         for item, join in entries:
-            if id(item) not in self.types:
+            names = self.names.get(id(item))
+            if names is None:
                 return None
-            types = self.types[id(item)]
-            if name not in types:
+            if name not in names:
                 continue
-            if holder is None:
-                holder = id(item)
+            own = self._resolver.target_type(item, name)
+            if one is None:
+                one, kept = _OneColumn((id(item),), False), own
                 continue
             using = {part.name.lower() for part in join.args.get("using") or () if isinstance(part, exp.Expression)}
-            natural = (join.args.get("method") or "").upper() == "NATURAL"
-            kept = self.types[holder][name]
-            if not (natural or name in using) or kept != types[name] or not isinstance(kept, str):
+            if (join.args.get("method") or "").upper() != "NATURAL" and name not in using:
                 return None
-            kind = _mysql_kind(kept)
-            if kind in (None, "other") or kind == "integer" and kept.strip() not in ("bigint", "bigint(20)"):
-                return None
-            if (join.args.get("side") or "").upper() == "RIGHT":
-                holder = id(item)
-        return holder
+            joined = _joined_type(kept, own) if kept is not None and own is not None else None
+            left, right = kept == joined, own == joined  # whether each keeps its type
+            side = (join.args.get("side") or "").upper()
+            if side == "RIGHT":
+                one = _OneColumn((id(item),), None if joined is None else not right)
+            elif side == "LEFT":
+                one = one._replace(converted=None if joined is None else one.converted if left else True)
+            elif joined is None:
+                one = _OneColumn((*one.sources, id(item)), None)
+            elif not left:
+                one = _OneColumn((id(item),), False) if right else one._replace(converted=True)
+            kept = joined
+        return one
+
+
+def _output_name(node: exp.Expression) -> str:
+    """The name (lower-case) PostgreSQL gives an item of a select list, which a name alone in its
+    ORDER BY reads first: CAST(ts AS date) is ts, CAST(n + 1 AS date) date, (SELECT name FROM t)
+    name, MAX(x) max."""
+    otherwise = ""
+    while True:
+        if isinstance(node, (exp.Alias, exp.Column)):
+            return node.alias_or_name.lower()
+        if isinstance(node, exp.Case):
+            otherwise = otherwise or "case"
+            node = node.args.get("default")
+        elif isinstance(node, exp.Cast):
+            otherwise = otherwise or node.args["to"].sql(dialect=_POSTGRES).split("(", 1)[0].lower()
+            node = node.this
+        elif isinstance(node, exp.Subquery) and node.selects:
+            node = node.selects[0]
+        elif isinstance(node, (exp.Paren, exp.Collate)):
+            node = node.this
+        elif isinstance(node, exp.Func) and not isinstance(node, exp.Connector):
+            return node.sql(dialect=_POSTGRES).split("(", 1)[0].lower()
+        else:
+            return otherwise
 
 
 # Why Aurora DSQL refuses a column outside an aggregate (:meth:`_GroupedQuery.refusal`), first
 # in the tuple its note is written from.
 _ONE_ROW = "one row"  # an aggregate and no GROUP BY
 _NO_COLUMN = "no column"  # no column of its table is in the GROUP BY
-_NOT_THE_KEY = "not the key"  # not the whole primary key, which follows
+_NOT_THE_KEY = "not the key"  # not the whole primary key, which follows, with what is missing
 _NO_KEY = "no key"  # its source has no primary key
 _ROLLED_UP = "rolled up"  # a ROLLUP's subtotals have no primary key
 
@@ -2799,36 +2998,32 @@ class _GroupedQuery(_QuerySources):
             isinstance(holder, (exp.Subquery, exp.CTE)) and isinstance(holder.parent, (exp.From, exp.Join, exp.With))
         )
         order = select.args.get("order")
-        # Where a bare name is an alias: in HAVING, and alone in ORDER BY.
-        self.named = {
-            id(item) for item in (order.expressions if order is not None else ()) if _ordered_by_name(item)
-        } | {id(select.args.get("having"))}
+        having = select.args.get("having")
+        # The outputs a bare name may be, by the clause: alone in ORDER BY, and in a HAVING left
+        # as written.
+        self.named: "dict[int, Collection[str]]" = {id(having): self.outputs} if having is not None else {}
+        alone = [item for item in (order.expressions if order is not None else ()) if _ordered_by_name(item)]
+        if alone:
+            self.named.update(dict.fromkeys(map(id, alone), {_output_name(item) for item in select.expressions}))
+        self._star = next((place for place, output in enumerate(select.expressions) if output.is_star), None)
         self.touched: set[int] = set()  # the sources a key reads
         self.columns: "set[tuple[int, str]]" = set()  # the keys that are a column
+        self.converted: set[str] = set()  # the keys that are a join's one column, converted
         self.expressions: "set[Optional[int]]" = set()  # the others, by number
-        self.expressed: set[int] = set()  # the sources those read
         self.rolled_up = False
         self.unread = False  # a key is the position of a column a * lists
-        # The sources whose whole primary key is in every grouping set.
-        self.whole: set[int] = set()
-        if group is not None:
-            every = self._group(group)
-            self.whole = {
-                key for key, columns in self.keys.items()
-                if columns and all((key, column.lower()) in every for column in columns)
-            }
+        every: "set[tuple[int, Optional[str]]]" = self._group(group) if group is not None else set()
+        # The sources a key reads, and those whose whole primary key is, in every grouping set.
+        self.steady = {source for source, _column in every}
+        self.missing = {
+            key: tuple(column for column in columns or () if (key, column.lower()) not in every)
+            for key, columns in self.keys.items()
+        }
+        self.whole = {key for key, columns in self.keys.items() if columns and not self.missing[key]}
 
-    def read(self, column: exp.Column) -> "list[int]":
-        held = super().read(column)
-        if len(held) > 1 and self.untyped and not column.table and not self.correlated and self.has(column) is None:
-            # A name the typed sources lack is the view's beside them.
-            untyped = [source for source in held if self.types[source] is None]
-            if len(untyped) == 1 and self.keys[untyped[0]] is not None:
-                return untyped
-        return held
-
-    def _group(self, group: exp.Group) -> "set[tuple[int, str]]":
-        """Take the GROUP BY's keys; return the columns every grouping set has."""
+    def _group(self, group: exp.Group) -> "set[tuple[int, Optional[str]]]":
+        """Take the GROUP BY's keys; return the columns every grouping set has, and a source with
+        no column (None) where a key only reads it."""
         every = self._take(group.expressions)
         for sets in group.args.get("grouping_sets") or ():
             taken = [self._take([one]) for one in sets.expressions]
@@ -2841,8 +3036,8 @@ class _GroupedQuery(_QuerySources):
                 every = set()
         return every
 
-    def _take(self, keys: "Iterable[exp.Expression]") -> "set[tuple[int, str]]":
-        taken: "set[tuple[int, str]]" = set()
+    def _take(self, keys: "Iterable[exp.Expression]") -> "set[tuple[int, Optional[str]]]":
+        taken: "set[tuple[int, Optional[str]]]" = set()
         pending = list(keys)
         while pending:
             key = pending.pop()
@@ -2850,61 +3045,93 @@ class _GroupedQuery(_QuerySources):
                 pending += key.expressions
                 continue
             for meant in self._meant(_without_parens(key)):
-                if isinstance(meant, exp.Column):
-                    held = self.read(meant)
-                    taken.update((source, meant.name.lower()) for source in held)
-                    self.touched.update(self.items if self.untyped and not meant.table else held)
-                    continue
-                self.expressions.add(self._number(meant))
-                held = [source for column in meant.find_all(exp.Column) for source in self.read(column)]
-                self.touched.update(held)
-                self.expressed.update(held)
-        self.columns |= taken
+                column, same = self._cast_column(meant)
+                if same is not False:
+                    held = self.read(column)
+                    one = None if column.table or len(self._holders(column.name.lower())) < 2 else (
+                        self.one_column(column.name.lower())
+                    )
+                    if one is not None and one.converted:
+                        self.converted.add(column.name.lower())
+                    else:
+                        taken.update((source, column.name.lower()) for source in held)
+                    touched = self.items if self.untyped and not column.table else held
+                    taken.update((source, None) for source in touched)
+                if same is not True:
+                    self.expressions.add(self._number(meant))
+                    taken.update(
+                        (source, None) for read in meant.find_all(exp.Column) for source in self.read(read)
+                    )
+        self.touched.update(source for source, _column in taken)
+        self.columns.update((source, column) for source, column in taken if column is not None)
         return taken
+
+    def _cast_column(self, node: exp.Expression) -> "tuple[exp.Expression, Optional[bool]]":
+        """``(column, same)`` of a key: whether it is that column to PostgreSQL -- one alone, or
+        cast to the type it has (``None``: its type is not known)."""
+        value = node
+        while isinstance(value, exp.Cast):
+            value = _without_parens(value.this)
+        if not isinstance(value, exp.Column):
+            return node, False
+        return value, True if value is node else self.cast_to_own_type(node)
 
     def _meant(self, key: exp.Expression) -> "list[exp.Expression]":
         """What a key is: the select-list item of its position, a bare name's column, else the
-        value of the alias -- either, where the column cannot be told."""
+        value of the output -- either, where the column cannot be told."""
         position = _integer_literal(key)
         if position is not None and 0 < position:
-            outputs = self.select.expressions[:position]
-            self.unread = self.unread or any(output.is_star for output in outputs)
-            if self.unread or position > len(outputs):
+            if self._star is not None and self._star < position:
+                self.unread = True
+            if self.unread or position > len(self.select.expressions):
                 return []
             return [_without_parens(self.select.expressions[position - 1].unalias())]
-        if isinstance(key, exp.Column) and not key.table:
-            alias, has = self.aliases.get(key.name.lower()), self.has(key)
-            if alias is not None and has is not True:
-                value = _without_parens(alias)
-                return [value] if has is False else [key, value]
-        return [key]
+        output = self.outputs.get(key.name.lower()) if isinstance(key, exp.Column) and not key.table else None
+        if output is None:
+            return [key]
+        value, has = _without_parens(output), self.has(key)
+        if has is False:
+            return [value]
+        # A column two sources have, MySQL reads as the output; so does Aurora DSQL "Name", where
+        # the column is name.
+        certain = has and not self.untyped and len(self._holders(key.name.lower())) == 1 or (
+            self._shared(key.name.lower())
+        )
+        folded = not key.this.args.get("quoted") or key.name == key.name.lower()
+        return [key] if certain and folded else [key, value]
 
     def _reason(self, source: int) -> tuple:
         if not self.grouped:
             return (_ONE_ROW,)
         columns = self.keys[source]
-        if self.rolled_up and columns is not None:
+        if self.rolled_up and (columns is not None or source in self.touched):
             return (_ROLLED_UP,)
         if source not in self.touched:
             return (_NO_COLUMN,)
-        return (_NOT_THE_KEY, *columns) if columns else (_NO_KEY,)
+        if not columns:
+            return (_NO_KEY,)
+        missing = self.missing[source]
+        return (_NOT_THE_KEY, columns, missing if len(missing) < len(columns) else ())
 
     def _accepts(self, source: int, name: str) -> bool:
         """Whether the GROUP BY lets the query read a column -- also one of a source whose
-        primary key is not known, when a key reads that source: it may be the whole key."""
+        primary key is not known, when a key of every grouping set reads that source: it may be
+        the whole key."""
         return (source, name) in self.columns or source in self.whole or (
-            self.keys[source] is None and source in self.touched
+            self.keys[source] is None and source in self.steady
         )
 
     def refusal(self, column: exp.Column) -> "Optional[tuple]":
         """Why Aurora DSQL refuses ``column``, else ``None``."""
-        held = self.read(column)
-        if self.unread or not held or any(self._accepts(source, column.name.lower()) for source in held):
+        held, name = self.read(column), column.name.lower()
+        if self.unread or not held or not column.table and name in self.converted:
             return None
-        reasons = {self._reason(source) for source in held}
-        if len(reasons) > 1 or self.correlated and self.has(column) is None and self.touched.intersection(held):
+        if any(self._accepts(source, name) for source in held):
             return None
-        return reasons.pop()
+        if self.correlated and self.has(column) is None and self.touched.intersection(held):
+            return None
+        # Each source it may be one of refuses it: named by one the GROUP BY reads, if any.
+        return self._reason(next((source for source in held if source in self.touched), held[0]))
 
     def refused_stars(self, star: exp.Expression) -> "list[tuple[int, tuple]]":
         """``(source, why)`` of each source a ``*`` reads an ungrouped column of."""
@@ -2912,35 +3139,80 @@ class _GroupedQuery(_QuerySources):
         if self.unread:
             return found
         for source in self.read(star) if isinstance(star, exp.Column) else self.items:
-            types = self.types[source]
-            if types is None:
+            names = self.names[source]
+            if names is None:
                 refused = source not in self.touched
             else:
-                names = [name for name in types if isinstance(star, exp.Column) or self._shown_from(source, name)]
-                refused = any(not self._accepts(source, name) for name in names)
+                refused = any(
+                    not self._accepts(source, name) for name in names
+                    if isinstance(star, exp.Column) or self._listed_from(source, name)
+                )
             if refused:
                 found.append((source, self._reason(source)))
         return found
 
-    def _shown_from(self, source: int, name: str) -> bool:
-        """Whether a bare ``*`` lists the source's column: a USING or NATURAL join's one column
-        is listed once."""
-        held = [key for key, types in self.types.items() if types is not None and name in types]
-        return len(held) < 2 or not self._shared(name) or self.joined(name) == source
+    def _listed_from(self, source: int, name: str) -> bool:
+        """Whether a bare ``*`` reads the source's column: the one column of a USING or NATURAL
+        join is listed once, from its own source."""
+        if len(self._holders(name)) < 2 or not self._shared(name):
+            return True
+        one = self.one_column(name)
+        return one is not None and one.sources == (source,) and name not in self.converted
 
 
 def _without_parens(node: exp.Expression) -> exp.Expression:
-    while isinstance(node, exp.Paren):
+    """A node without its parentheses, a subquery's second pair included."""
+    while isinstance(node, exp.Paren) or isinstance(node, exp.Subquery) and isinstance(node.this, exp.Subquery) and (
+        node.args.get("alias") is None
+    ):
         node = node.this
     return node
 
 
-def _expression_numbers(tree: exp.Expression) -> "dict[int, int]":
-    """``{id(node): number}``: two expressions of ``tree`` have one number when PostgreSQL reads
-    them as the same (a GROUP BY's and the one the query selects) -- without their parentheses,
-    a name in any case, a column by its name alone in a statement that leaves a qualifier out."""
-    nodes = list(tree.walk())
-    qualified = all(node.table for node in nodes if isinstance(node, exp.Column))
+class _Bound(NamedTuple):
+    """The query a column is read in, for :func:`_expression_numbers`."""
+
+    query: exp.Select
+    outer: "Optional[_Bound]"
+
+
+def _expression_numbers(
+    tree: exp.Expression, sources: "Callable[[exp.Select], _QuerySources]"
+) -> "dict[int, int]":
+    """``{id(node): number}``: two expressions of one query of ``tree`` have one number when
+    PostgreSQL reads them as the same (a GROUP BY's and the one the query selects) -- without
+    their parentheses and a cast to the type a column has, a name in any case, a column by the
+    query and the FROM source it reads. A bare name no source can be told for makes its query's
+    columns of that name one."""
+    nodes: "list[exp.Expression]" = []
+    # Each column's query by how many levels up it is, and its source by its place there.
+    bound: "dict[int, tuple]" = {}
+    unknown: "set[tuple[int, str]]" = set()
+    pending: "list[tuple[exp.Expression, Optional[_Bound]]]" = [(tree, None)]
+    while pending:
+        node, scope = pending.pop()
+        nodes.append(node)
+        if isinstance(node, exp.Column):
+            level, name = 0, node.name.lower()
+            while scope is not None:
+                query = sources(scope.query)
+                has = query.has(node)
+                if has is not False:
+                    held = query.read(node)
+                    one = query.one_column(name) if not node.table and len(held) == 1 else None
+                    told = len(held) == 1 and not (one is not None and one.converted is not False) and (
+                        has or scope.outer is None
+                    )
+                    if not told and not isinstance(node.parent, exp.Ordered):
+                        unknown.add((id(scope.query), name))
+                    bound[id(node)] = (id(scope.query), name, level, query.places[held[0]] if told else None)
+                    break
+                level, scope = level + 1, scope.outer
+            continue
+        if isinstance(node, exp.Select):
+            scope = _Bound(node, scope)
+        pending += [(child, scope) for child in node.iter_expressions()]
+
     numbers: dict[int, int] = {}
     known: dict[tuple, int] = {}
 
@@ -2953,19 +3225,46 @@ def _expression_numbers(tree: exp.Expression) -> "dict[int, int]":
             return value.lower() if isinstance(node, (exp.Identifier, exp.Anonymous, exp.Var)) else value
         return repr(value)
 
+    def number(node_type: type, **values: object) -> int:
+        return known.setdefault((node_type, *sorted(values.items())), len(known))
+
     for node in reversed(nodes):
-        if isinstance(node, exp.Paren):
-            numbers[id(node)] = numbers.get(id(node.this), -1)
+        inner = _without_parens(node)
+        if inner is not node:
+            numbers[id(node)] = numbers.get(id(inner), -1)
             continue
         if isinstance(node, exp.Column):
-            token: tuple = (exp.Column, node.name.lower(), node.table.lower() if qualified else "")
-        else:
-            token = (type(node), *(
-                (key, written(node, value)) for key, value in sorted(node.args.items())
-                if value is not None and value is not False and value != [] and key != "quoted"
-            ))
-        numbers[id(node)] = known.setdefault(token, len(known))
+            query, name, level, place = bound.get(id(node), (None, node.name.lower(), -1, node.table.lower()))
+            numbers[id(node)] = known.setdefault(
+                (exp.Column, name, level, None if (query, name) in unknown else place), len(known)
+            )
+            continue
+        if isinstance(node, exp.Cast) and _own_cast(node, sources):
+            numbers[id(node)] = numbers.get(id(_without_parens(node.this)), -1)
+            continue
+        values = {
+            key: written(node, value) for key, value in node.args.items()
+            if value is not None and value is not False and value != [] and key != "quoted"
+        }
+        if isinstance(node, exp.Between) and set(values) == {"this", "low", "high"}:
+            # PostgreSQL reads x BETWEEN a AND b as x >= a AND x <= b.
+            low = number(exp.GTE, this=values["this"], expression=values["low"])
+            high = number(exp.LTE, this=values["this"], expression=values["high"])
+            numbers[id(node)] = number(exp.And, this=("node", low), expression=("node", high))
+            continue
+        numbers[id(node)] = number(type(node), **values)
     return numbers
+
+
+def _own_cast(node: exp.Cast, sources: "Callable[[exp.Select], _QuerySources]") -> bool:
+    """Whether a cast of a column of its own query is to the type the column has."""
+    if not isinstance(_without_parens(node.this), exp.Column):
+        return False
+    select = node.find_ancestor(exp.Select)
+    query = sources(select) if select is not None else None
+    return query is not None and query.has(_without_parens(node.this)) is True and (
+        query.cast_to_own_type(node) is True
+    )
 
 
 class _Place(NamedTuple):
@@ -2981,29 +3280,84 @@ class _Place(NamedTuple):
 class _Ungrouped(NamedTuple):
     """A column Aurora DSQL refuses outside an aggregate."""
 
-    query: int
-    name: str
     shown: str
     reason: tuple
-    expressed: bool  # an expression in the GROUP BY reads its table
+
+
+class _WrittenDialect(Postgres):
+    """PostgreSQL, to read back what the conversion wrote: ``%`` binds as ``*`` does (sqlglot reads
+    it as ``+``), and an IS test after a comparison tests it."""
+
+    class Parser(_IsAfterComparison, Postgres.Parser):
+        TERM = {token: node for token, node in Postgres.Parser.TERM.items() if token != TokenType.MOD}
+        FACTOR = {**Postgres.Parser.FACTOR, TokenType.MOD: exp.Mod}
+
+
+def _read_back(query: exp.Expression) -> exp.Expression:
+    """A query of the converted statement, read back from the PostgreSQL it is written as: what
+    PostgreSQL compares a GROUP BY by -- a CAST and a DATE() of one value may be written alike, or
+    CONCAT('a', CONCAT(b, c)) in another order. In the place of the query, which is kept; the query
+    itself when its text does not read back."""
+    copied = query.copy()
+    parenthesize_mysql_operators(copied)
+    rewrite_with_rollup(copied)
+    for parameter in list(copied.find_all(exp.Placeholder, exp.Parameter)):
+        name = parameter.name if isinstance(parameter.args.get("this"), (str, exp.Expression)) else ""
+        parameter.replace(exp.Placeholder(this=re.sub(r"\W", "_", name) or "p"))
+    quoted = {node.name for node in query.find_all(exp.Identifier) if node.args.get("quoted")}
+    try:
+        # Every name PostgreSQL reads as its lower case is quoted: `user` is a column, not a call.
+        read = sqlglot.parse_one(copied.sql(dialect=_POSTGRES, identify="safe"), read=_WrittenDialect)
+    except (sqlglot.errors.SqlglotError, RecursionError):
+        return query
+    for name in read.find_all(exp.Identifier):
+        if name.args.get("quoted") and name.name not in quoted:
+            name.set("quoted", False)  # as a note shows it
+    read.parent, read.arg_key, read.index = query.parent, query.arg_key, query.index
+    return read
+
+
+def _outer_queries(tree: exp.Expression) -> "list[exp.Expression]":
+    """The queries of a statement that no other query holds."""
+    return [
+        node for node in tree.walk(prune=lambda node: isinstance(node, (exp.Select, exp.SetOperation)))
+        if isinstance(node, (exp.Select, exp.SetOperation))
+    ]
 
 
 def _ungrouped_columns(tree: exp.Expression, resolver: "Optional[_ColumnTypes]") -> "list[_Ungrouped]":
-    """The columns PostgreSQL refuses (42803) in the queries of ``tree`` with a GROUP BY, and in
-    those an aggregate makes one row without one: read outside an aggregate where a query
-    selects, sorts by or tests them in HAVING -- also by a subquery there -- and neither
+    """The columns PostgreSQL refuses (42803) in the queries of a converted statement with a GROUP
+    BY, and in those an aggregate makes one row without one: read outside an aggregate where a
+    query selects, sorts by or tests them in HAVING -- also by a subquery there -- and neither
     grouped, part of an expression that is, nor of a table whose whole primary key is. A
     source with a grouped column whose primary key is not known is not judged."""
+    found: "list[_Ungrouped]" = []
+    for query in _outer_queries(tree):
+        if any(
+            isinstance(node, exp.Group) or _is_aggregate(node) for node in query.find_all(exp.Group, exp.Func)
+        ):
+            found += _ungrouped_in(_read_back(query), resolver)
+    return found
+
+
+def _ungrouped_in(tree: exp.Expression, resolver: "Optional[_ColumnTypes]") -> "list[_Ungrouped]":
+    """:func:`_ungrouped_columns` of one query as Aurora DSQL reads it."""
     holds = _resolved_holds(resolver)
     one_row = {
         id(_aggregated_in(node, holds)) for node in tree.find_all(exp.AggFunc, exp.Anonymous)
         if _is_aggregate(node) and not _is_window_function(node)
     }
     numbered: "list[dict[int, int]]" = []
+    queries: "dict[int, _QuerySources]" = {}
+
+    def sources(select: exp.Select) -> _QuerySources:
+        if id(select) not in queries:
+            queries[id(select)] = _QuerySources(select, resolver)
+        return queries[id(select)]
 
     def number(node: exp.Expression) -> Optional[int]:
         if not numbered:
-            numbered.append(_expression_numbers(tree))
+            numbered.append(_expression_numbers(tree, sources))
         return numbered[0].get(id(node))
 
     judged = {
@@ -3012,12 +3366,7 @@ def _ungrouped_columns(tree: exp.Expression, resolver: "Optional[_ColumnTypes]")
     }
     if not judged:
         return []
-    queries: "dict[int, _QuerySources]" = dict(judged)
-
-    def sources(select: exp.Select) -> _QuerySources:
-        if id(select) not in queries:
-            queries[id(select)] = _QuerySources(select, resolver)
-        return queries[id(select)]
+    queries.update(judged)
 
     # One walk, down: each column with where it stands.
     reads: "list[tuple[exp.Expression, _Place]]" = []
@@ -3026,7 +3375,9 @@ def _ungrouped_columns(tree: exp.Expression, resolver: "Optional[_ColumnTypes]")
         node, place = pending.pop()
         if place is not None and not place.settled:
             query = judged.get(id(place.query))
-            if query is not None and query.expressions and number(node) in query.expressions:
+            if query is not None and query.expressions and not _in_a_chain(node) and (
+                number(node) in query.expressions
+            ):
                 place = place._replace(settled=True)
         if place is not None and _over_a_group(node):
             place = place._replace(settled=True, aggregates=(*place.aggregates, node))
@@ -3064,9 +3415,10 @@ def _ungrouped_columns(tree: exp.Expression, resolver: "Optional[_ColumnTypes]")
             if query is not None and place.clause is not None and not place.settled and not isinstance(
                 column.parent, exp.Count
             ):
-                for source, reason in query.refused_stars(column):
-                    shown = f"{query.items[source].alias_or_name}.*"
-                    found.append(_Ungrouped(id(place.query), shown, shown, reason, source in query.expressed))
+                found += [
+                    _Ungrouped(f"{query.items[source].alias_or_name}.*", reason)
+                    for source, reason in query.refused_stars(column)
+                ]
             continue
         if _utc_clock_kind(column) is not None:
             continue  # UTC_DATE, a bare word
@@ -3079,8 +3431,9 @@ def _ungrouped_columns(tree: exp.Expression, resolver: "Optional[_ColumnTypes]")
                 has = sources(at.query).has(column)
                 if has is not False:
                     break
-                if not column.table and name in sources(at.query).aliases:
-                    at = None  # the name of an output, where MySQL reads one
+                selected = at.clause is not None and at.clause.parent is at.query and at.clause.arg_key == "expressions"
+                if not column.table and name in sources(at.query).outputs and not selected:
+                    at = None  # the name of an output, where MySQL may read one
                     break
             at = at.outer
         query = judged.get(id(at.query)) if at is not None else None
@@ -3088,7 +3441,7 @@ def _ungrouped_columns(tree: exp.Expression, resolver: "Optional[_ColumnTypes]")
             continue
         if at is place:
             if not column.table and (
-                id(at.clause) in query.named and name in query.aliases
+                name in query.named.get(id(at.clause), ())
                 or not query.grouped and query.correlated and has is None
             ):
                 continue
@@ -3103,11 +3456,21 @@ def _ungrouped_columns(tree: exp.Expression, resolver: "Optional[_ColumnTypes]")
                 continue
         reason = query.refusal(column)
         if reason is not None:
-            found.append(_Ungrouped(
-                id(at.query), name, _shown_value(column), reason,
-                not query.expressed.isdisjoint(query.read(column)),
-            ))
+            found.append(_Ungrouped(_shown_value(column), reason))
     return found
+
+
+def _in_a_chain(node: exp.Expression) -> bool:
+    """Whether ``node`` is no expression of its own to PostgreSQL: parentheses, or the left part of
+    a longer AND or OR, which it reads as one (``(a AND b) AND c``)."""
+    if isinstance(node, exp.Paren):
+        return True
+    if not isinstance(node, (exp.And, exp.Or)):
+        return False
+    child, parent = node, node.parent
+    while isinstance(parent, exp.Paren):
+        child, parent = parent, parent.parent
+    return type(parent) is type(node) and child.arg_key == "this"
 
 
 def _over_a_group(node: exp.Expression) -> bool:
@@ -3123,14 +3486,14 @@ def _grouping_notes(columns: "Sequence[_Ungrouped]") -> "list[str]":
     for column in columns:
         named.setdefault(column.reason, {})[column.shown] = None
     notes = []
-    for (why, *primary_key), found in sorted(named.items(), key=lambda entry: entry[0][0] == _ONE_ROW):
+    for (why, *keys), found in sorted(named.items(), key=lambda entry: entry[0][0] == _ONE_ROW):
         names = list(found)
         if why == _ONE_ROW:
             notes.append(_one_row_note(names))
         elif why == _NO_COLUMN:
             notes.append(_ungrouped_note(names))
         else:
-            notes.append(_partly_grouped_note(names, why, primary_key))
+            notes.append(_partly_grouped_note(names, why, *keys))
     return notes
 
 
@@ -4871,11 +5234,7 @@ def _rewrite_mysql_calls(
     if on_typed is not None:
         on_typed()
     unquote_json_extracts(select)
-    # Noted here, once the statement is written (below).
-    ungrouped: "list[_Ungrouped]" = []
-    ungrouped_at = len(issues)
-    if exp.Group in present or any(map(_is_aggregate, walked)):
-        ungrouped = _ungrouped_columns(select, resolver)
+    ungrouped_at = len(issues)  # what a GROUP BY refuses is read once the statement is written
     # The statement's own casts to a number, not those the rewrite writes; one of a JSON
     # value is the JSON pass's below.
     number_casts = {
@@ -7752,14 +8111,11 @@ def _rewrite_mysql_calls(
         node.replace(exp.Introducer(
             this=pg_call("MATCH", *node.expressions), expression=pg_call("AGAINST", against)
         ))
-    # A GROUP BY expression is written its own way at times (GROUP BY BINARY s is GROUP BY s): a
-    # column of a table one reads is reported where the statement as written is refused too.
-    if any(column.expressed for column in ungrouped):
+    _parenthesize_calls(select)
+    if exp.Group in present or any(map(_is_aggregate, walked)):
         if resolver is not None:
             resolver.forget()
-        written = {(column.query, column.name) for column in _ungrouped_columns(select, resolver)}
-        ungrouped = [c for c in ungrouped if not c.expressed or (c.query, c.name) in written]
-    issues[ungrouped_at:ungrouped_at] = _grouping_notes(ungrouped)
+        issues[ungrouped_at:ungrouped_at] = _grouping_notes(_ungrouped_columns(select, resolver))
     if too_deep[0]:
         issue(
             f"An expression is nested more than {_MAX_TYPED_DEPTH} levels deep, past what the "
@@ -7963,7 +8319,7 @@ def rewrite_mysql_expressions(
     *,
     inline_having: "Optional[Callable[[], None]]" = None,
     rounds_conditions: bool = False,
-    primary_keys: "Sequence[tuple[str, tuple[str, ...]]]" = (),
+    primary_keys: "Sequence[TableKey]" = (),
 ) -> "tuple[list[str], list[str], list[str]]":
     """:func:`_rewrite_mysql_calls` over a statement the Query Converter read (with
     :data:`MYSQL_EXPRESSION_DIALECT`): the same MySQL semantics a view gets, with
@@ -8780,8 +9136,8 @@ def view_column_types(
 
 
 def view_primary_keys(
-    definition: str, primary_keys: "Mapping[str, tuple]", *, schema: Optional[str] = None
-) -> "tuple":
+    definition: str, primary_keys: "Mapping[str, TableKey]", *, schema: Optional[str] = None
+) -> "tuple[TableKey, ...]":
     """The :func:`primary_key_index` entries of the tables and views a MySQL view body names,
     as :func:`view_column_types` finds them."""
     return _view_entries(definition, primary_keys, schema)

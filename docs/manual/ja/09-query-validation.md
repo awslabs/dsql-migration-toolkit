@@ -52,9 +52,9 @@ Query Converter は、文をソースの方言 (Connect で選択した **MySQL*
 | `SUBSTRING(s, -4)` | MySQL と同じく、末尾の 4 文字になります。 | 対処は不要です。`LOCATE('@', s)` のように、0 または負の数になる可能性がある計算された位置は要確認になります。位置を先に調べる条件を加えます。 |
 | 文字列の前の文字セット (`_utf8mb4'x'`、`N'x'`) | 取り除かれます。Aurora DSQL は UTF-8 で格納します。 | 対処は不要です。取り除くと値が変わる場合は要確認になります。 |
 | `COLLATE utf8mb4_bin`、`COLLATE utf8mb4_unicode_ci` | 取り除かれます。大文字と小文字を区別しない照合順序は要確認になります。 | 大文字と小文字を区別せずに比較または並べ替えるには、両辺に `LOWER()` を使います。 |
-| `GROUP BY a, b WITH ROLLUP` | `GROUP BY ROLLUP (a, b)`。要確認。 | 結果を確認します。行の順序が重要な場合は、`ORDER BY` を加えます。 |
+| `GROUP BY a, b WITH ROLLUP` | `GROUP BY ROLLUP (a, b)`。要確認。 | 結果を確認します。行の順序が重要な場合は、`ORDER BY` を加えます。`GROUP BY` に含まれない列には `ANY_VALUE(...)` を使います。 |
 | `GROUP BY` に含まれない、結合したテーブルの列。たとえば、`SELECT o.id, u.name ... GROUP BY o.id` の `u.name` | 要確認。Aurora DSQL が拒否します (`42803`)。 | その列を `GROUP BY` に加えるか、`ANY_VALUE(...)` を使います。 |
-| Evaluation の後: 同じテーブルの別の列は `GROUP BY` に含まれ、それ自体は含まれない列。たとえば、`SELECT name, COUNT(*) FROM users GROUP BY country` の `name` | 要確認。テーブルの主キー全体が `GROUP BY` に含まれない限り、Aurora DSQL が拒否します (`42803`)。 | グループごとに列の値が 1 つだけの場合は、その列を `GROUP BY` に加えます。それ以外の場合は、`ANY_VALUE(name)` を使います。 |
+| Evaluation の後: 同じテーブルの別の列は `GROUP BY` に含まれ、それ自体は含まれない列。たとえば、`SELECT name, COUNT(*) FROM users GROUP BY country` の `name` | 要確認。テーブルの主キー全体が `GROUP BY` に含まれない限り、Aurora DSQL が拒否します (`42803`)。派生テーブル、CTE、ビューには主キーがありません。 | グループごとに列の値が 1 つだけの場合は、その列を `GROUP BY` に加えます。それ以外の場合は、`ANY_VALUE(name)` を使います。 |
 | `GROUP BY` のないクエリで、集計と並べて使う列。たとえば、`SELECT id, COUNT(*) FROM orders WHERE id = 5` の `id` | 要確認。Aurora DSQL が拒否します (`42803`)。 | `ANY_VALUE(id)` を使います。その列が `ORDER BY` にある場合は、`ORDER BY` を外します。このクエリが返すのは 1 行です。 |
 | 選択していない列で `ORDER BY` を行う `SELECT DISTINCT` | 要確認。Aurora DSQL が拒否します (`42P10`)。 | 選択した列で並べ替えるか、外側のクエリで並べ替えます。 |
 | Evaluation の後: 文字列の列に対する `CAST(s AS SIGNED)`、`CAST(s AS DECIMAL(10,2))` | MySQL と同じく、文字列の先頭にある数値を読む式になります。`'12abc'` は 12、`'abc'` は 0 です。 | 対処は不要です。`ENUM` または `SET` の列に対するキャストは要確認になります。 |

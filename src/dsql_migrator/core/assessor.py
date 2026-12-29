@@ -2715,14 +2715,14 @@ class MySqlViewConversionRule(Rule):
         )
         from dsql_migrator.core.source_time_zone import resolve_source_zone
 
-        # A note on what the conversion already did gets its own advice: the view applies
-        # as converted.
+        # A note on what the conversion already did gets its own advice: its DDL needs no change
+        # for it.
         advice = {
             view_check_option_note(kind, over_view=over_view): _VIEW_CHECK_OPTION_ADVICE
             for kind in ("CASCADED", "LOCAL")
             for over_view in (False, True)
         }
-        advice[ROLLUP_NOTE] = "The view applies as converted: compare its rows with the source's."
+        advice[ROLLUP_NOTE] = "After the load, compare its rows with the source's."
 
         # In the source's time zone, as Schema Conversion converts each view (G149): under
         # one that is not UTC its SYSDATE() is written, not left untranslated.
@@ -3862,9 +3862,10 @@ def check_mysql_sql_mode(
             "application query when it runs after cut over."
         )
         advice.append(
-            "Group or aggregate every selected column of a view the apply rejects (MIN() or "
-            "MAX() keeps one value where MySQL picked one), and test the application's GROUP "
-            "BY queries on Aurora DSQL before cut over -- the Query Converter can probe them."
+            "Group or aggregate every selected column of a view Evaluation flags (ANY_VALUE() "
+            "keeps one value where MySQL picked one), and convert the application's GROUP BY "
+            "queries with the Query Converter before cut over: it flags the ones Aurora DSQL "
+            "refuses."
         )
     special = [flag for flag in ("ANSI_QUOTES", "PIPES_AS_CONCAT") if flag in flags]
     if special:
@@ -3899,9 +3900,9 @@ def check_mysql_sql_mode(
         )
         advice.append(
             "Run SELECT @@SESSION.sql_mode as the application's user. Without "
-            "ONLY_FULL_GROUP_BY there, group or aggregate every selected column of a view the "
-            "apply rejects and test the application's GROUP BY queries on Aurora DSQL before "
-            "cut over (the Query Converter can probe them); with ANSI_QUOTES or "
+            "ONLY_FULL_GROUP_BY there, group or aggregate every selected column of a view "
+            "Evaluation flags and convert the application's GROUP BY queries with the Query "
+            "Converter before cut over (it flags the ones Aurora DSQL refuses); with ANSI_QUOTES or "
             "PIPES_AS_CONCAT, rewrite application SQL for MySQL's default mode before pasting "
             "it into the Query Converter."
         )
