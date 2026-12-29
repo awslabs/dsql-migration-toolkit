@@ -144,6 +144,10 @@ number `7`. The following cases show as a difference:
   loses the time of day.
 - **A MySQL text column holds a date, time or address in an unusual form**, such as `Jan 2, 2024`. The
   stored value can still be right.
+- **A MySQL `JSON` column that you changed to `jsonb` or `text` holds a number or a date in another
+  form.** Examples are a number of 1e15 or more in `jsonb`, and the values that CDC writes in another
+  form ([§6.2](06-limitations.md#columns-that-cdc-writes-differently-from-full-load)). The stored value
+  can still be right.
 
 ### Tables that are not reconciled
 
