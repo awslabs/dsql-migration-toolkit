@@ -73,6 +73,7 @@ from dsql_migrator.core.batched_import import (
     first_refused_rows,
     is_unconfirmed_index_failure,
     safe_error_message,
+    same_key_error,
 )
 from dsql_migrator.core.target_connection import (
     DsqlConnector,
@@ -94,6 +95,7 @@ from dsql_migrator.core.converter import (
     key_references,
     relation_clash_names,
     parse_target_column_types,
+    parse_target_declared_types,
     parse_target_value_specs,
     parse_target_generated_columns,
     pg_preserved_generated_columns,
@@ -10181,12 +10183,29 @@ class BatchedTableMigrator:
         # loaded. A shortfall means rows were silently lost on the target (the
         # importer/loader reported success but the rows did not persist) -- raise
         # so the table is marked FAILED and retried, never falsely reported DONE.
-        if is_replace:
+        # An append whose key Schema Conversion's edit changed is counted too, once it found
+        # rows there: a source row whose key there is another source row's was passed over as
+        # one loaded before, so the target has fewer rows than were loaded and found.
+        edited_keys = (
+            self._edited_key_types(original_table, applied, target_key_columns)
+            if result.conflicts and not is_replace and not self._inputs.cdc_coexisting
+            else None
+        )
+        if is_replace or edited_keys is not None:
             _count_started = _time.perf_counter()
             try:
                 target_count = self._target_counter(table)
             finally:
                 stats.add_phase("count", _time.perf_counter() - _count_started)
+            found = result.rows_loaded + result.conflicts
+            if edited_keys is not None and target_count is not None and target_count < found:
+                raise RuntimeError(
+                    same_key_error(
+                        table.name, target_key_columns or table.primary_key, edited_keys,
+                        tuple(edited_keys), proven=True,
+                    )
+                    + f". Aurora DSQL has {target_count} row(s) for {found} source rows"
+                )
             if target_count is not None and target_count < result.rows_loaded:
                 raise RuntimeError(
                     f"Full Load incomplete for '{table.name}': target has "
@@ -10210,6 +10229,29 @@ class BatchedTableMigrator:
             # was stopped or whose replace COUNT(*) fell short raised above, so it owes none.
             deferred_index_ddls=tuple(index_ddls or ()) if defer_indexes else (),
         )
+
+    def _edited_key_types(
+        self,
+        table: TableDef,
+        applied: "Optional[TableConversion]",
+        target_key: "Optional[Sequence[str]]",
+    ) -> "Optional[dict[str, tuple[str, str]]]":
+        """``{key column: (source type, applied type)}`` of the key columns whose type an edit
+        changed, empty when only the key's columns differ from the source's, or ``None``
+        when neither does: no two source rows can then have one key on the target."""
+        if applied is None:
+            return None
+        key = list(target_key or table.primary_key)
+        types = parse_target_declared_types(applied.target_ddl)
+        converted = parse_target_declared_types(
+            _derived_table_conversion(self._inputs, table).target_ddl
+        )
+        edited = {
+            column.name: (column.mysql_type, types.get(column.name, ""))
+            for column in table.columns
+            if column.name in key and types.get(column.name) != converted.get(column.name)
+        }
+        return edited if edited or key != list(table.primary_key) else None
 
     def _default_count_target_rows(self, table: TableDef) -> Optional[int]:
         """Return the target row count for ``table`` (None if it cannot be read).

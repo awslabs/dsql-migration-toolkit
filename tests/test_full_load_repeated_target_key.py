@@ -15,6 +15,7 @@ server does. No database is reached.
 
 from __future__ import annotations
 
+import dataclasses
 import ipaddress
 import struct
 import uuid
@@ -30,13 +31,24 @@ from psycopg.adapt import AdaptersMap
 from dsql_migrator.core.batched_import import (
     BatchedImporter,
     BatchedImportOptions,
+    BatchedImportResult,
     OnConflictMode,
 )
+from dsql_migrator.core.converter import SchemaConverter, parse_target_declared_types
 from dsql_migrator.core.exporter_mysql import ValueConverter, float4_text
 from dsql_migrator.core.exporter_postgres import PostgresValueConverter
 from dsql_migrator.core.models import ColumnDef, TableDef
 from dsql_migrator.core.target_connection import target_error_hint
 from dsql_migrator.core.target_introspector import _declared_type
+from dsql_migrator.ui.data_migration._full_load_engine import BatchedTableMigrator
+
+from tests.test_ui_data_migration import (
+    _FakeExporter,
+    _FakeImporter,
+    _FakeWatermarkCapturer,
+    _inputs,
+    _watermark,
+)
 
 _SKIP, _NONE = OnConflictMode.SKIP_EXISTING, OnConflictMode.NONE
 
@@ -441,3 +453,71 @@ def test_a_date_kept_apart_loads() -> None:
     keys = [(datetime(2024, 1, 1) + timedelta(days=i, hours=i),) for i in range(5)]
     assert _load(target, keys, _NONE, batch=2).rows_loaded == 5
     assert set(target.rows) == {(date(2024, 1, 1) + timedelta(days=i),) for i in range(5)}
+
+
+# --- an append counts the rows of a table whose key an edit changed ----------------------
+
+
+def _append(edit: tuple = ("", ""), *, primary_key=("u",), found: int = 2, stored: int = 3,
+            **inputs: Any) -> list:
+    """One table's append: 2 rows loaded, ``found`` passed over, ``stored`` on Aurora DSQL.
+    ``edit``: the text of the converted DDL to replace, and with what. Returns the counts
+    that were read."""
+    table = TableDef(name="app.t", columns=[
+        ColumnDef(name="u", mysql_type="char(36)", nullable=False),
+        ColumnDef(name="v", mysql_type="varchar(9)", nullable=False)], primary_key=["u"])
+    conversion = SchemaConverter().convert_table(table)
+    assert edit[0] in conversion.target_ddl
+    conversion = conversion.model_copy(
+        update={"target_ddl": conversion.target_ddl.replace(*edit, 1)})
+
+    class _Importer(_FakeImporter):
+        def import_rows(self, *args: Any, **kwargs: Any) -> BatchedImportResult:
+            super().import_rows(*args, **kwargs)
+            return BatchedImportResult(rows_loaded=2, conflicts=found)
+
+    counts = []
+    BatchedTableMigrator(
+        dataclasses.replace(_inputs(), table_conversions={"app.t": conversion}, **inputs),
+        exporter=_FakeExporter({"app.t": [{"u": "a", "v": "b"}]}),
+        watermark_capturer=_FakeWatermarkCapturer(_watermark()),
+        importer_factory=lambda _inputs: _Importer(),
+        target_counter=lambda t: counts.append(t.name) or stored,
+        target_pk_reader=lambda _t: list(primary_key), target_generated_reader=lambda _t: set(),
+        target_unique_keys_reader=lambda _t: [list(primary_key)],
+    ).migrate_table(table)
+    return counts
+
+
+_EDIT = ("CHAR(36)", "UUID")
+
+
+def test_an_append_that_passed_over_a_second_source_row_fails() -> None:
+    with pytest.raises(RuntimeError) as raised:
+        _append(_EDIT)
+    message = str(raised.value)
+    assert ("two source rows of 'app.t' have the same primary key in the Aurora DSQL type of key "
+            "column 'u' (char(36) on the source, uuid on Aurora DSQL)") in message
+    assert "Aurora DSQL has 3 row(s) for 4 source rows" in message
+    assert "keeps the source's keys apart" in _hint(message)
+
+
+def test_an_append_onto_another_key_fails_when_that_key_repeats() -> None:
+    with pytest.raises(RuntimeError, match="the source repeats the values of key column 'v'"):
+        _append(('PRIMARY KEY ("u")', 'PRIMARY KEY ("v")'), primary_key=("v",))
+
+
+def test_an_append_reads_a_count_only_when_a_row_can_be_lost() -> None:
+    assert _append(_EDIT, stored=4) == ["app.t"]
+    assert _append(_EDIT, found=0) == []
+    assert _append() == []  # the converted key keeps the source's keys apart
+    assert _append(("VARCHAR(9)", "TEXT")) == []  # not a key column
+    assert _append(_EDIT, cdc_coexisting=True) == []  # CDC adds and deletes rows meanwhile
+
+
+def test_a_declared_type_keeps_its_length_precision_and_scale() -> None:
+    assert parse_target_declared_types(
+        'CREATE TABLE "app"."t" ("a" timestamp(0), "b" numeric(20,2) NOT NULL, "c" varchar(5), '
+        '"d" uuid, PRIMARY KEY ("d"))'
+    ) == {"a": "timestamp(0)", "b": "decimal(20, 2)", "c": "varchar(5)", "d": "uuid"}
+    assert parse_target_declared_types("") == {}

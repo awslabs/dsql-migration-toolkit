@@ -1479,8 +1479,24 @@ def parse_target_column_types(create_ddl: str) -> dict[str, str]:
 DDL_CACHE_SIZE = 32768
 
 
+def parse_target_declared_types(create_ddl: str) -> dict[str, str]:
+    """:func:`parse_target_column_types` with each type's length, precision and scale:
+    ``timestamp(0)``, ``decimal(20, 0)``."""
+    return dict(_declared_types(create_ddl or ""))
+
+
 @lru_cache(maxsize=DDL_CACHE_SIZE)
 def _column_types(create_ddl: str) -> "tuple[tuple[str, str], ...]":
+    types: dict[str, str] = {}
+    for name, declared in _declared_types(create_ddl):
+        spelled = declared.split("(", 1)[0].strip()
+        # interval(6) reads 'interval 6': one kind, whatever its precision or fields.
+        types[name] = "interval" if spelled.startswith("interval") else spelled
+    return tuple(types.items())
+
+
+@lru_cache(maxsize=DDL_CACHE_SIZE)
+def _declared_types(create_ddl: str) -> "tuple[tuple[str, str], ...]":
     # Strip the identity clause FIRST -- see _IDENTITY_CLAUSE_RE. sqlglot's postgres
     # reader raises on the CACHE option, so before this EVERY table with an identity
     # column returned {} and the Full Load value conversion silently fell back to the
@@ -1502,9 +1518,7 @@ def _column_types(create_ddl: str) -> "tuple[tuple[str, str], ...]":
         kind = column_def.args.get("kind")
         if not name or kind is None:
             continue
-        spelled = kind.sql(dialect="postgres").split("(", 1)[0].strip().lower()
-        # interval(6) reads 'interval 6': one kind, whatever its precision or fields.
-        types[name] = "interval" if spelled.startswith("interval") else spelled
+        types[name] = kind.sql(dialect="postgres").strip().lower()
     return tuple(types.items())
 
 
@@ -9553,6 +9567,7 @@ __all__ = [
     "collation_changes_behaviour",
     "collation_name_changes_behaviour",
     "parse_target_column_types",
+    "parse_target_declared_types",
     "parse_target_identity_columns",
     "parse_target_primary_key",
     "parse_target_unique_keys",
