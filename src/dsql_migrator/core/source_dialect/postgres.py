@@ -188,15 +188,17 @@ def _pg_read_expression(
     """The SELECT expression for a column whose TARGET type differs from its source.
 
     ``None`` when no target-driven cast is needed (the caller falls back to the
-    source-driven rule). Each case below exists because the operator was TOLD to remodel
-    this way by ``converter_postgres._PG_UNSUPPORTED_REMODEL`` and the loader then had to
-    be able to produce it:
+    source-driven rule). What is left to the value itself is
+    :class:`~dsql_migrator.core.exporter_postgres.PostgresValueConverter`'s.
 
     * -> a textual target: read the canonical source text.
-    * ``money`` -> ``numeric``: psycopg returns money as a LOCALE-FORMATTED string
-      (``'$12.34'``), which numeric rejects (22P02), so cast on the source instead.
-    * an ARRAY -> ``jsonb``: the array's own text (``{a,b}``) is not JSON, so read
-      ``to_jsonb(col)`` as text.
+    * ``money`` -> a number: psycopg returns money as a LOCALE-FORMATTED string
+      (``'$12.34'``), which a number rejects (22P02), so cast on the source instead.
+    * ``real`` -> ``double precision`` or an integer: psycopg returns the double of its
+      shortest decimal (0.1), not the number it holds (0.10000000149011612), which
+      PostgreSQL's cast gives.
+    * an ARRAY or ``hstore`` -> ``jsonb`` / ``json``: neither's text (``{a,b}``, ``"a"=>"1"``)
+      is JSON, so read ``to_jsonb(col)`` as text.
     """
     if not target_type:
         return None
@@ -206,11 +208,26 @@ def _pg_read_expression(
         return None
     if tgt in _PG_TEXTUAL_TARGETS:
         return f"CAST({quoted} AS text) AS {quoted}"
-    if src == "money" and tgt in ("numeric", "decimal"):
+    whole = tgt in _PG_INTEGER_PK_TYPES
+    if src == "money" and (whole or tgt in _PG_NUMERIC_TYPES or tgt in _PG_FLOAT_TYPES):
         return f"CAST({quoted} AS numeric) AS {quoted}"
-    if source_type.strip().endswith("[]") and tgt in ("jsonb", "json"):
+    if src in _PG_REAL_TYPES and (whole or tgt in _PG_FLOAT_TYPES - _PG_REAL_TYPES):
+        return f"CAST({quoted} AS double precision) AS {quoted}"
+    if tgt in ("jsonb", "json") and (source_type.strip().endswith("[]") or _is_hstore(src)):
         return f"CAST(to_jsonb({quoted}) AS text) AS {quoted}"
     return None
+
+
+def _is_hstore(base: str) -> bool:
+    """hstore's type name, which PostgreSQL qualifies (``ext.hstore``) when its schema is not
+    on the search path."""
+    return base.rsplit(".", 1)[-1] == "hstore"
+
+
+_PG_NUMERIC_TYPES = frozenset({"numeric", "decimal"})
+_PG_REAL_TYPES = frozenset({"real", "float4"})
+# ``float`` is ``float(n)``: a real or a double precision.
+_PG_FLOAT_TYPES = _PG_REAL_TYPES | {"double precision", "float8", "float"}
 
 # PostgreSQL integer base types (lower-cased, precision stripped). Same sharding
 # rationale as MySQL: only a collation-free integer leading PK column is range-shardable.
@@ -2191,7 +2208,7 @@ class PostgresSourceDialect(SourceDialect):
         reals = {
             c.name
             for c in getattr(table, "columns", ())
-            if _base_type_name(getattr(c, "base_type", None) or c.mysql_type) in ("real", "float4")
+            if _base_type_name(getattr(c, "base_type", None) or c.mysql_type) in _PG_REAL_TYPES
         }
         params: dict[str, object] = {
             name: repr(value) if column in reals and isinstance(value, float) else value
@@ -2232,10 +2249,10 @@ class PostgresSourceDialect(SourceDialect):
         return f"SET TRANSACTION SNAPSHOT '{snapshot_id}'"
 
     def value_converter(self, table: object, *, target_types: object = None) -> object:
-        # PG->DSQL is psycopg-native on both ends, so Full Load value conversion is pure
-        # pass-through (json/jsonb/interval fidelity is handled by select_column_sql's text
-        # cast on read, not per value). Kept in its own module (exporter_postgres) per the
-        # per-engine separation rule.
+        # PG->DSQL is psycopg-native on both ends, so a value passes through unless its
+        # column's type was changed (json/jsonb/interval fidelity is handled by
+        # select_column_sql's text cast on read, not per value). Kept in its own module
+        # (exporter_postgres) per the per-engine separation rule.
         from dsql_migrator.core.exporter_postgres import PostgresValueConverter
 
         return PostgresValueConverter(table, target_types=target_types)
@@ -2244,7 +2261,8 @@ class PostgresSourceDialect(SourceDialect):
         # psycopg's Column is a DB-API sequence (name, type_code, ..., scale at 5, null_ok).
         # numeric (oid 1700) reports its declared scale, or None when unconstrained (as is a
         # money column read through CAST(... AS numeric)); float4/float8 (700/701) are
-        # floating point; text (25), char (1042) and varchar (1043) are text.
+        # floating point; text (25), char (1042) and varchar (1043) are text, and so is what
+        # psycopg returns for a type that is not built in (from oid 16384: citext, an enum).
         try:
             type_code = entry[1]  # type: ignore[index]
             if type_code == 1700:
@@ -2252,7 +2270,7 @@ class PostgresSourceDialect(SourceDialect):
                 return ("decimal", int(scale) if scale is not None else None)
             if type_code in (700, 701):
                 return ("float", None)
-            if type_code in (25, 1042, 1043):
+            if type_code in (25, 1042, 1043) or type_code >= 16384:
                 return ("text", None)
         except (IndexError, TypeError, ValueError):
             return None

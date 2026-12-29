@@ -5,8 +5,8 @@
 
 Kept in its own module -- the twin of ``exporter_mysql.py``'s MySQL ``ValueConverter`` --
 per the per-engine separation principle. A PostgreSQL source migrates to Aurora DSQL
-(PostgreSQL-16 wire) via psycopg on BOTH ends, so value conversion is **pure
-pass-through**: psycopg returns native Python types (``int``/``Decimal``/``float``/``str``/
+(PostgreSQL-16 wire) via psycopg on BOTH ends, so a value **passes through** unless its
+column's type was changed: psycopg returns native Python types (``int``/``Decimal``/``float``/``str``/
 ``bool``/``bytes``/``uuid.UUID``/``date``/``time``/``datetime``/``timedelta``, and Python
 ``list`` for arrays) that bind straight back to the same PostgreSQL type on the DSQL
 target with psycopg's default dumpers -- no conversion needed (unlike MySQL, which must
@@ -24,11 +24,12 @@ handled UPSTREAM on the READ, not here:
 stream as their exact source text (a ``str``), which binds to the identical target column
 as an unknown-typed literal (oid 0, the same path MySQL's JSON text uses) and the server
 re-parses it. So by the time a value reaches this converter it is already a bind-ready
-Python value, and the converter passes rows through unchanged.
+Python value.
 
-The one exception is a number column whose target type was changed to ``boolean`` in Schema
-Conversion: psycopg binds a 0/1 as ``smallint``, which Aurora DSQL refuses for a boolean
-column (42804), so those columns' values become ``bool`` here.
+A column whose target type was changed in Schema Conversion can need another Python value
+(:func:`_value_function`): Aurora DSQL refuses a smallint for a boolean column and a boolean
+for a number (42804), reads a bit string as a decimal number, and makes a ``numeric`` of 6
+(``real``) or 15 digits of a floating-point number.
 """
 
 from __future__ import annotations
@@ -37,18 +38,64 @@ from decimal import Decimal
 from typing import Callable, Mapping, Optional, Sequence
 
 from dsql_migrator.core.exporter_mysql import boolean_value
-from dsql_migrator.core.models import TableDef
+from dsql_migrator.core.models import ColumnDef, TableDef
+
+_INTEGER_TARGETS = frozenset(
+    {"smallint", "int", "integer", "bigint", "int2", "int4", "int8",
+     "smallserial", "serial", "bigserial"}
+)
+_NUMERIC_TARGETS = frozenset({"numeric", "decimal"})
+_FLOAT_TARGETS = frozenset({"real", "double precision", "float", "float4", "float8"})
+
+
+def _boolean(column_name: str, value: object) -> object:
+    # Text goes as it is: Aurora DSQL parses it.
+    return boolean_value(column_name, value) if isinstance(value, (int, float, Decimal)) else value
+
+
+def _zero_or_one(_column_name: str, value: object) -> object:
+    return int(value) if isinstance(value, bool) else value
+
+
+def _bits_number(_column_name: str, value: object) -> object:
+    """The number the bits mean (``'101'`` is 5). An empty ``bit varying`` means none, and goes
+    as it is for Aurora DSQL to refuse."""
+    return int(value, 2) if isinstance(value, str) and value else value
+
+
+def _shortest_text(_column_name: str, value: object) -> object:
+    """The shortest decimal of a floating-point number: psycopg reads a ``real`` as the float
+    whose ``repr`` has the digits PostgreSQL prints for it."""
+    return repr(value) if isinstance(value, float) else value
+
+
+def _value_function(
+    column: ColumnDef, target_type: Optional[str]
+) -> Optional[Callable[[str, object], object]]:
+    """What a value of ``column`` goes through for its applied ``target_type``, or ``None``
+    for a value sent as psycopg returned it."""
+    source = (column.base_type or column.mysql_type).split("(", 1)[0].strip().lower()
+    target = str(target_type or "").split("(", 1)[0].strip().lower()
+    if target == "boolean":
+        return _boolean if source != "boolean" else None
+    if source == "boolean" and target in _INTEGER_TARGETS | _NUMERIC_TARGETS | _FLOAT_TARGETS:
+        return _zero_or_one
+    if source in ("bit", "bit varying", "varbit") and target in _INTEGER_TARGETS:
+        return _bits_number
+    if source in _FLOAT_TARGETS and target in _NUMERIC_TARGETS:
+        return _shortest_text
+    return None
 
 
 class PostgresValueConverter:
-    """Pass-through value converter for a PostgreSQL source.
+    """Value converter for a PostgreSQL source: a value passes through, except in a column
+    whose target type was changed to one its psycopg value does not suit.
 
     Mirrors :class:`~dsql_migrator.core.exporter_mysql.ValueConverter`'s interface
     (``convert_row``/``row_converter``/``convert_value``) so the exporter uses either
-    interchangeably via ``dialect.value_converter``. PostgreSQL->DSQL is psycopg-native on
-    both ends, so no per-value translation is needed; json/jsonb is handled at the source
-    connection (see the module docstring). ``target_types`` (column -> applied target type)
-    names the number columns changed to ``boolean``, the only ones converted.
+    interchangeably via ``dialect.value_converter``; json/jsonb is handled at the source
+    connection (see the module docstring). ``target_types`` maps a column to its applied
+    target type.
     """
 
     def __init__(
@@ -59,23 +106,20 @@ class PostgresValueConverter:
     ) -> None:
         self._table = table
         targets = target_types or {}
-        self._boolean_columns = frozenset(
-            column.name
+        self._functions: dict[str, Callable[[str, object], object]] = {
+            column.name: function
             for column in table.columns
-            if str(targets.get(column.name, "")).strip().lower() == "boolean"
-            and (column.base_type or column.mysql_type).strip().lower() != "boolean"
-        )
+            if (function := _value_function(column, targets.get(column.name))) is not None
+        }
 
     def convert_value(self, column_name: str, value: object) -> object:
-        """``value`` as it is (psycopg values bind natively to the DSQL target), except a
-        number for a column changed to boolean. Text goes as it is: Aurora DSQL parses it."""
-        if column_name in self._boolean_columns and isinstance(value, (int, float, Decimal)):
-            return boolean_value(column_name, value)
-        return value
+        """``value`` as Aurora DSQL takes it for the column's applied type; ``None`` stays."""
+        function = self._functions.get(column_name)
+        return value if function is None or value is None else function(column_name, value)
 
     def convert_row(self, row: Mapping[str, object]) -> dict[str, object]:
         """A dict copy of ``row`` with the values :meth:`convert_value` gives."""
-        if not self._boolean_columns:
+        if not self._functions:
             return dict(row)
         return {name: self.convert_value(name, value) for name, value in row.items()}
 
@@ -86,7 +130,7 @@ class PostgresValueConverter:
         order (an SQLAlchemy ``Row``): the dict of ``names`` to its values (the keyset read's
         positional path, :func:`~dsql_migrator.core.exporter._page_reader`)."""
         names = tuple(names)
-        if not self._boolean_columns.intersection(names):
+        if self._functions.keys().isdisjoint(names):
             return lambda values: dict(zip(names, values))
         return lambda values: self.convert_row(dict(zip(names, values)))
 

@@ -281,3 +281,63 @@ def test_a_float_the_numeric_column_rounds_is_loaded_and_a_fraction_for_an_integ
     whole.check(converter.convert_row({"id": 1, "f": 16777216.0}))
     with pytest.raises(ValueConversionError, match="column 'f'.*floating point"):
         whole.check(converter.convert_row({"id": 2, "f": 0.5}))
+
+
+# --- PostgreSQL columns whose value does not suit the applied type -----------------------
+
+
+def _pg_converter(source_type: str, ddl_type: str, **facts) -> PostgresValueConverter:
+    return PostgresValueConverter(
+        _table(ColumnDef(name="c", mysql_type=source_type, **facts)),
+        target_types=_targets(f'"c" {ddl_type}'),
+    )
+
+
+@pytest.mark.parametrize("source_type, ddl_type, value, expected", [
+    # Aurora DSQL refuses a boolean for a number.
+    *[("boolean", ddl_type, value, number)
+      for ddl_type in ("smallint", "integer", "bigint", "numeric(5,2)", "real", "double precision")
+      for value, number in ((True, 1), (False, 0))],
+    ("boolean", "text", True, True),
+    # The digits of a bit string are not a decimal number.
+    ("bit(8)", "integer", "10101010", 170), ("bit(8)", "bigint", "00000001", 1),
+    ("bit(1)", "smallint", "1", 1), ("bit varying(9)", "integer", "101", 5),
+    ("bit(64)", "bigint", "1" * 64, 2**64 - 1),  # beyond a bigint: Aurora DSQL refuses it
+    ("bit varying(9)", "integer", "", ""),
+    ("bit(8)", "text", "10101010", "10101010"),
+    # A numeric made from a real or double precision has 6 or 15 digits; from text, all.
+    ("real", "numeric(20,8)", 3.1415927, "3.1415927"),
+    ("double precision", "numeric(30,10)", 1234567.8901234567, "1234567.8901234567"),
+    ("double precision", "numeric", 1e-07, "1e-07"),
+    ("double precision", "bigint", 5.0, 5.0),
+    ("numeric(10,2)", "numeric(12,4)", Decimal("1.50"), Decimal("1.50")),
+])
+def test_a_postgresql_value_is_sent_as_the_applied_type_takes_it(
+    source_type, ddl_type, value, expected
+) -> None:
+    for converter in (
+        _pg_converter(source_type, ddl_type),
+        _pg_converter("app.a_domain", ddl_type, base_type=source_type, type_kind="domain"),
+    ):
+        sent = _both_paths(converter, "c", value)
+        assert sent == expected and type(sent) is type(expected)
+        assert _both_paths(converter, "c", None) is None
+
+
+def test_a_postgresql_type_that_is_not_built_in_is_text_for_the_numeric_check() -> None:
+    # citext: psycopg describes it by its own oid, which each database assigns.
+    dialect = dialect_for(SourceType.POSTGRES)
+    assert dialect.live_number_shape(("c", 47380, None, None, None, None, None)) == ("text", None)
+    assert dialect.live_number_shape(("c", 16, None, 1, None, None, None)) is None
+    connection = _DescribedConnection(
+        [{"id": 1, "c": "12.30"}, {"id": 2, "c": "12.345"}],
+        [_PG_ID, ("c", 47380, None, None, None, None, True)],
+    )
+    stream = TableExporter(engine_factory=lambda _cfg: _FakeEngine(connection)).stream_converted_rows(
+        _pg_source_config(),
+        _table(ColumnDef(name="c", mysql_type="citext")).model_copy(update={"name": "t"}),
+        target_specs={"c": _spec("numeric(10,2)")},
+    )
+    assert next(stream)["c"] == "12.30"
+    with pytest.raises(ValueConversionError, match="column 'c'.*is text"):
+        next(stream)

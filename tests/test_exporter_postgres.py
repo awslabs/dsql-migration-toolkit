@@ -133,9 +133,28 @@ def test_the_read_follows_the_applied_target_type_for_a_remodelled_column() -> N
     assert read("money", "numeric") == 'CAST("v" AS numeric) AS "v"'
     assert read("money", "numeric(12,2)") == 'CAST("v" AS numeric) AS "v"'
 
+    for target in ("integer", "bigint", "real", "double precision"):
+        assert read("money", target) == 'CAST("v" AS numeric) AS "v"', target
+
     # An array -> jsonb needs real JSON, not the array's own '{a,b}' text.
     assert read("text[]", "jsonb") == 'CAST(to_jsonb("v") AS text) AS "v"'
     assert read("integer[]", "jsonb") == 'CAST(to_jsonb("v") AS text) AS "v"'
+
+    # So does hstore, which psycopg reads as a dict or as '"a"=>"1"'.
+    for source in ("hstore", "ext.hstore", '"My ext".hstore'):
+        for target in ("jsonb", "json"):
+            assert read(source, target) == 'CAST(to_jsonb("v") AS text) AS "v"', (source, target)
+        assert read(source, "text") == 'CAST("v" AS text) AS "v"'
+    domain = ColumnDef(name="v", mysql_type="attributes", base_type="ext.hstore", type_kind="domain")
+    assert dialect.select_column_sql(domain, target_type="jsonb") == (
+        'CAST(to_jsonb("v") AS text) AS "v"')
+
+    # A real -> double precision or an integer takes the number it holds, as the cast gives it.
+    for target in ("double precision", "float8", "float(30)", "integer", "bigint"):
+        assert read("real", target) == 'CAST("v" AS double precision) AS "v"', target
+    for target in ("real", "float4", "numeric(20,8)", "boolean"):
+        assert read("real", target) == '"v"', target
+    assert read("double precision", "real") == '"v"'
 
     # Unchanged when the target matches the source, or when no target is known.
     assert read("text", "text") == '"v"'
