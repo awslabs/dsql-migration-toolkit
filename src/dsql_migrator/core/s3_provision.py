@@ -1098,6 +1098,7 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #   * a real, double precision, FLOAT or DOUBLE for a numeric column is its shortest decimal (v61
 #     let Aurora DSQL cut it to 6 or 15 digits), and a boolean or BIT(1) for a numeric, real or
 #     double precision column is 1 or 0 (v61: 42804).
+#   * a delete finds the row of a real or FLOAT key held as text (v61 dead-lettered it: 42883).
 #   * PostgreSQL: an hstore in a character column is hstore's own text, a bit(1) in one is 0 or 1,
 #     and a char(n) in a text or varchar column has no padding, for keys too. The stack's
 #     PostgreSQL source sends the source type of these columns as it does for inet

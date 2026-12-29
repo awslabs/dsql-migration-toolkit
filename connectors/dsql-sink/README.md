@@ -139,8 +139,8 @@ handling DSQL's constraints directly:
   The other way round, a key of another type held in a `text`, `varchar` or `char` column
   (a `TIME` or an integer key) takes inserts, whose value Aurora DSQL casts, but not a
   delete's compare: the delete sends the key's text (`DebeziumTypeConverter.keyText`), the
-  one Full Load stores. A `time with time zone`, a `real` or an interval in words keeps its
-  own type, because its text is not certain.
+  one Full Load stores. A `time with time zone` or an interval in words keeps its own type,
+  because its text is not certain.
   A table whose column types cannot be read binds each value by its own type. A `42804` or
   `42883` drops the table's cached types, as a missing column, table or schema does, so a
   column whose type changed after the read (an `ADD COLUMN` applied while CDC runs, or a

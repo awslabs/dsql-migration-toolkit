@@ -282,8 +282,8 @@ final class DebeziumTypeConverter {
    * cast (42883), so it sends this text. Full Load's rows hold the same text, because DsqlSinkTask
    * first gives the value the form Full Load sends ({@code asFullLoadSends}); the MySQL types are
    * checked against it by text_key_contract.tsv. {@code null} for a value whose text is not
-   * certain (a time with time zone, a float4, an interval in words), which keeps its own type and
-   * Aurora DSQL's answer: a wrong guess would match no row.
+   * certain (a time with time zone, an interval in words), which keeps its own type and Aurora
+   * DSQL's answer: a wrong guess would match no row.
    */
   static String keyText(Object value) {
     if (value instanceof BigDecimal d) {
@@ -292,7 +292,10 @@ final class DebeziumTypeConverter {
     if (value instanceof Double d) {
       return pgFloat8Text(d);
     }
-    if (value instanceof Number && !(value instanceof Float)
+    if (value instanceof Float f) {
+      return pgFloatText(f, true);
+    }
+    if (value instanceof Number
         || value instanceof Boolean || value instanceof java.util.UUID) {
       return value.toString();
     }
@@ -362,6 +365,12 @@ final class DebeziumTypeConverter {
    * {@code Infinity}, and {@code -0}.
    */
   static String pgFloat8Text(double value) {
+    return pgFloatText(value, false);
+  }
+
+  /** {@link #pgFloat8Text}, or for a single-precision value {@code float4out}'s text of it: its
+   *  own shortest digits, exponential from 1e6. */
+  private static String pgFloatText(double value, boolean singlePrecision) {
     if (Double.isNaN(value)) {
       return "NaN";
     }
@@ -371,10 +380,10 @@ final class DebeziumTypeConverter {
     if (value == 0.0) {
       return 1.0 / value < 0 ? "-0" : "0";
     }
-    BigDecimal shortest = shortestDecimal(Math.abs(value), false).stripTrailingZeros();
+    BigDecimal shortest = shortestDecimal(Math.abs(value), singlePrecision).stripTrailingZeros();
     int exponent = shortest.precision() - shortest.scale() - 1;
     String sign = value < 0 ? "-" : "";
-    if (exponent >= -4 && exponent < 15) {
+    if (exponent >= -4 && exponent < (singlePrecision ? 6 : 15)) {
       return sign + shortest.toPlainString();
     }
     String digits = shortest.unscaledValue().toString();
@@ -753,7 +762,7 @@ final class DebeziumTypeConverter {
     return new DataException(
         "Cannot bind "
             + what
-            + " to its jsonb column: "
+            + " to its column: "
             + why
             + ". Exclude the column from capture (column.exclude.list), or migrate the table "
             + "with Full Load only.");

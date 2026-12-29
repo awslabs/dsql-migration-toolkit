@@ -241,6 +241,7 @@ _DRIVER = {
     "int": int,
     "str": str,
     "decimal": Decimal,
+    "float": float,
     "bytes": bytes.fromhex,
     "date": date.fromisoformat,
     "datetime": datetime.fromisoformat,

@@ -281,6 +281,10 @@ class DsqlSinkEditedTypeBindTest {
         schema = Schema.INT64_SCHEMA;
         value = Long.valueOf(sent);
       }
+      case "float32" -> {
+        schema = Schema.FLOAT32_SCHEMA;
+        value = Float.valueOf(sent);
+      }
       case "boolean" -> {
         schema = Schema.BOOLEAN_SCHEMA;
         value = Boolean.valueOf(sent);
@@ -412,6 +416,16 @@ class DsqlSinkEditedTypeBindTest {
     cases.put(new BigDecimal("1.50"), "1.50");
     cases.put(true, "true");
     cases.put(1.5e20d, "1.5e+20");
+    cases.put(0.1f, "0.1");
+    cases.put(-0f, "-0");
+    cases.put(1.0e-5f, "1e-05");
+    cases.put(0.0001f, "0.0001");
+    cases.put(123456f, "123456");
+    cases.put(-1234567f, "-1.234567e+06");
+    cases.put(16777216f, "1.6777216e+07");
+    cases.put(Float.MIN_VALUE, "1e-45");
+    cases.put(Float.MAX_VALUE, "3.4028235e+38");
+    cases.put(Float.NaN, "NaN");
     cases.put(UUID.fromString("0189f7ea-ae2c-7809-8aeb-b819cf5e9e7f"),
         "0189f7ea-ae2c-7809-8aeb-b819cf5e9e7f");
     cases.put(LocalDate.of(2024, 1, 2), "2024-01-02");
@@ -425,7 +439,6 @@ class DsqlSinkEditedTypeBindTest {
     cases.forEach((v, text) -> assertEquals(text, DebeziumTypeConverter.keyText(v), text));
     // Nothing is guessed: these keep their own type, and Aurora DSQL's answer.
     assertNull(DebeziumTypeConverter.keyText(OffsetTime.parse("12:15:00Z")));
-    assertNull(DebeziumTypeConverter.keyText(1.5f));
     assertNull(DebeziumTypeConverter.keyText(
         DebeziumTypeConverter.convert(DebeziumTypeConverter.INTERVAL_TYPE, "P1M")));
     assertEquals("infinity", DebeziumTypeConverter.keyText(
