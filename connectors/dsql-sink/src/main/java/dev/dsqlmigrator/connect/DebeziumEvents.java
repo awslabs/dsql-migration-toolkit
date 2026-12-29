@@ -348,9 +348,8 @@ final class DebeziumEvents {
    * safe side. This one decides whether an update moved its composite key, and says "same" only
    * for keys Aurora DSQL sees as one row (anything else is a move: the old key's delete, then
    * the upsert). {@code DsqlSinkTask.rowIdentity} decides whether two moves can share a
-   * group, and the exact {@link ChangeEvent#pkValues()} equality of
-   * {@link DsqlSinkTask#dedupeRunByPk} and {@code DsqlSinkTask.replaces} folds or skips a
-   * change.
+   * group, and {@link DsqlSinkTask#dedupeRunByPk} and {@link DsqlSinkTask#replaces} fold or skip
+   * a change only for a key of equal values (bytes by content, {@code 5.0} not {@code 5.00}).
    */
   static boolean sameKey(List<Object> a, List<Object> b) {
     if (a.size() != b.size()) {

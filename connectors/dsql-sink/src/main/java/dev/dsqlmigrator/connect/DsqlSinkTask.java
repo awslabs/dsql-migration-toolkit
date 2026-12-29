@@ -1385,12 +1385,12 @@ public class DsqlSinkTask extends SinkTask {
    * partial image never replaces a full one). The rule of {@link #supersededInPut} and
    * {@link #endLookaheads}.
    *
-   * <p>The row is matched by exact {@link ChangeEvent#pkValues()} equality, the rule of
-   * {@link #dedupeRunByPk}, not by the looser {@link #rowIdentity}: a false match would skip a
-   * change that still has to be written, a missed one leaves it to the hold or the dead-letter
-   * path. The sink's third row-key rule is {@link DebeziumEvents#sameKey}.
+   * <p>The row is matched by the equality of {@link #byContent}, as in {@link #dedupeRunByPk},
+   * not by the looser {@link #rowIdentity}: a false match would skip a change that still has to
+   * be written, a missed one leaves it to the hold or the dead-letter path. The sink's third
+   * row-key rule is {@link DebeziumEvents#sameKey}. Package-private for unit tests.
    */
-  private static boolean replaces(Applicable failing, SinkRecord lr, ChangeEvent le) {
+  static boolean replaces(Applicable failing, SinkRecord lr, ChangeEvent le) {
     SinkRecord fr = failing.record();
     ChangeEvent fe = failing.event();
     if (lr.kafkaOffset() <= fr.kafkaOffset()
@@ -1401,7 +1401,7 @@ public class DsqlSinkTask extends SinkTask {
     if (le.hasSourceKey()
         || le.isMove()
         || !le.table().equals(fe.table())
-        || !java.util.Objects.equals(le.pkValues(), fe.pkValues())) {
+        || !byContent(le.pkValues()).equals(byContent(fe.pkValues()))) {
       return false;
     }
     if (le.isDelete()) {
@@ -2389,8 +2389,8 @@ public class DsqlSinkTask extends SinkTask {
    * <p>The loosest of the sink's three row-key equality rules, on purpose: two moves share a
    * group ({@link #moveGroupEnd}) only when they cannot be one row, because a group runs all its
    * deletes before its upserts; a doubt only costs batching. The others are
-   * {@link DebeziumEvents#sameKey} (did one update move its key) and the exact
-   * {@link ChangeEvent#pkValues()} equality of {@link #dedupeRunByPk} and {@link #replaces}.
+   * {@link DebeziumEvents#sameKey} (did one update move its key) and the equality of
+   * {@link #byContent} in {@link #dedupeRunByPk} and {@link #replaces}.
    */
   private static List<Object> rowIdentity(List<Object> key) {
     if (key == null || key.isEmpty()) {
@@ -2448,11 +2448,10 @@ public class DsqlSinkTask extends SinkTask {
    * rewritten multi-row {@code ON CONFLICT} rejects a duplicate conflict key
    * ("cannot affect row a second time").
    *
-   * <p>Primary keys are equal by exact {@link ChangeEvent#pkValues()} equality
-   * ({@code List.equals}), one of the sink's three row-key equality rules, which
-   * {@link #replaces} shares: only equal values are folded, so two keys Aurora DSQL compares
-   * equal but Java does not ({@code 5.0} and {@code 5.00}) keep both images, in order. The
-   * others are {@link DebeziumEvents#sameKey} and {@link #rowIdentity}.
+   * <p>Primary keys are equal by {@link #byContent}, one of the sink's three row-key equality
+   * rules, which {@link #replaces} shares: only equal values are folded, so two keys Aurora DSQL
+   * compares equal but Java does not ({@code 5.0} and {@code 5.00}) keep both images, in order.
+   * The others are {@link DebeziumEvents#sameKey} and {@link #rowIdentity}.
    */
   static List<Applicable> dedupeRunByPk(List<Applicable> chunk, int start, int end) {
     // LinkedHashMap keyed by PK: a re-put keeps the key's FIRST-seen position but
@@ -2467,7 +2466,10 @@ public class DsqlSinkTask extends SinkTask {
     return new ArrayList<>(byPk.values());
   }
 
-  /** {@code key} with each {@code byte[]} compared by its bytes, which a list does not do. */
+  /**
+   * {@code key} as a list to compare with {@code equals}: each value by its own {@code equals},
+   * and a {@code byte[]} by its bytes.
+   */
   private static List<Object> byContent(List<Object> key) {
     List<Object> out = key;
     for (int i = 0; i < key.size(); i++) {

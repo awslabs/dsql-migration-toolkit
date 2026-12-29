@@ -7,7 +7,7 @@
   by content); "same" only for keys Aurora DSQL sees as one row.
 - ``DsqlSinkTask.rowIdentity``: can two moves share a group (also any number type, text
   without trailing spaces); the loosest, since a doubt only costs batching.
-- exact ``pkValues()`` equality: ``DsqlSinkTask.dedupeRunByPk`` folds a run and
+- ``pkValues()`` equality, bytes by content: ``DsqlSinkTask.dedupeRunByPk`` folds a run and
   ``DsqlSinkTask.replaces`` skips a superseded change only for equal values.
 
 Each errs to its own safe side, so they are not merged; the javadoc of each names the others,
@@ -43,7 +43,7 @@ def _javadoc(file: str, signature: str) -> str:
         (
             "DebeziumEvents.java",
             "static boolean sameKey(",
-            ("DsqlSinkTask.rowIdentity", "DsqlSinkTask#dedupeRunByPk", "DsqlSinkTask.replaces"),
+            ("DsqlSinkTask.rowIdentity", "DsqlSinkTask#dedupeRunByPk", "DsqlSinkTask#replaces"),
         ),
         (
             "DsqlSinkTask.java",
@@ -57,7 +57,7 @@ def _javadoc(file: str, signature: str) -> str:
         ),
         (
             "DsqlSinkTask.java",
-            "private static boolean replaces(",
+            "static boolean replaces(",
             ("DebeziumEvents#sameKey", "#rowIdentity", "#dedupeRunByPk"),
         ),
     ],
@@ -74,6 +74,6 @@ def test_the_three_rules_are_still_three() -> None:
     events = (_CONNECT / "DebeziumEvents.java").read_text(encoding="utf-8")
     assert "static boolean sameKey(" in events
     assert "rowIdentity(first.sourceKeyValues())" in sink  # moveGroupEnd's rule
-    # dedupeRunByPk: exact List.equals, with a bytea key's bytes by content.
+    # dedupeRunByPk and replaces: List.equals, with a bytea key's bytes by content.
     assert "byPk.put(byContent(a.event().pkValues()), a);" in sink
-    assert "!java.util.Objects.equals(le.pkValues(), fe.pkValues())" in sink  # replaces
+    assert "!byContent(le.pkValues()).equals(byContent(fe.pkValues()))" in sink
