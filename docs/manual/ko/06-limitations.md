@@ -718,22 +718,25 @@ letter가 되지 않습니다.
 | 배열 | `text`, `varchar`, `char` | `jsonb` |
 | `time with time zone` | `text`, `varchar`, `char`, `time` | `time with time zone` |
 | `bit varying(n)` | 기본값인 `text` | 없습니다. [비트 문자열](02-evaluation-and-schema-conversion.md#네트워크-주소-비트-문자열-전문-검색)을 참고하세요. |
-| `hstore`, `bit(1)`, `char(n)`의 도메인 | `text`, `varchar`, `char` | `hstore`는 `jsonb`, `bit(1)`은 `smallint`, `char(n)`은 `char(n)` |
+| `hstore`나 `bit(1)`의 도메인 | `text`, `varchar`, `char` | `hstore`는 `jsonb`, `bit(1)`은 `smallint` |
+| `char(n)`의 도메인 | `text`, `varchar` | `char(n)` |
 | `interval` | `time` | `interval`. CDC는 이 행을 dead letter로 보냅니다. |
 
 **PostgreSQL `time with time zone` 값.** CDC는 이 값을 UTC로 씁니다. `12:00:00+09`는 `03:00:00+00`이 됩니다.
 Validation은 두 값을 같다고 봅니다.
 
 **MySQL `JSON` 값.** CDC는 다음 값을 MySQL의 출력과 다른 형태로 씁니다. 체크섬은 `json` 컬럼을 비교하지
-않습니다.
+않습니다. 컬럼을 `jsonb`나 `text`로 바꿨다면 체크섬이 이런 값을 차이로 표시합니다.
 
 - **`BINARY`와 `BIT` 값:** `"base64:type15:AQI="`가 아니라 `"AQI="`로 씁니다.
 - **날짜와 시각:** 초의 끝에 있는 0을 뺍니다. 예를 들어 `"03:04:05.000000"`은 `"03:04:05"`가 됩니다.
-- **정수 값을 가진 `DOUBLE`:** `10000000.0`이 아니라 `10000000`으로 씁니다.
+- **정수 값을 가진 `DOUBLE`:** `10000000.0`이 아니라 `10000000`으로 씁니다. 아주 큰 수는 이진 값의 모든 자릿수를
+  씁니다. `1e30`은 `1000000000000000019884624838656`이 됩니다.
 - **소수가 있는 일부 큰 수:** `99999999999.9`가 아니라 `99999999999.899993896484375`로 씁니다.
 
 **백슬래시가 있는 MySQL `ENUM`과 `SET` 멤버.** CDC가 실행되는 동안에는 `NO_BACKSLASH_ESCAPES`를 쓰는 세션에서
-이런 컬럼을 변경하지 마세요. CDC가 멤버를 바뀐 값으로 저장하거나 그 행을 dead letter로 보내게 됩니다.
+`ALTER TABLE`로 이런 컬럼의 정의를 바꾸지 마세요. CDC가 멤버를 바뀐 값으로 저장하거나 그 행을 dead letter로
+보내게 됩니다.
 
 **`date`로 바꾼 날짜·시각 키.** CDC는 시각이 `00:00:00`인 행만 찾아서 삭제합니다. 삭제된 다른 행은 Aurora
 DSQL에 남으며, dead letter도 생기지 않습니다. 변환된 타입을 유지하거나, cut over 전에 Validation에서 행 수를
@@ -831,8 +834,9 @@ PostgreSQL CDC는 일부 컬럼 이름을 읽지 못합니다. ASCII가 아닌 �
 | 이름에 ASCII가 아닌 문자가 있는 기본 키 컬럼 | CDC가 키의 그 부분을 보지 못합니다. `DELETE`가 다른 행까지 지울 수 있고, 다른 변경은 dead letter가 됩니다. | 소스에서 이름을 바꾸거나, 테이블을 Full load only로 마이그레이션합니다. |
 | 이름에 ASCII가 아닌 문자가 있는 그 밖의 컬럼 | 싱크 플러그인 v62 이상인 CDC 인프라에서는 영향이 없습니다. 이전 플러그인은 테이블의 모든 insert와 update를 dead letter로 보냅니다. | **Delete CDC infrastructure**를 실행하고 다시 배포합니다. |
 
-사전 점검 *CDC can read every column name*이 이런 컬럼을 알려 주고, 처음 두 경우에는 그 테이블을 막습니다. 컬럼을
-제외해도 CDC가 그 컬럼을 계속 받으므로 해결되지 않습니다.
+사전 점검 *CDC can read every column name*은 처음 두 경우의 컬럼을 알려 주고 그 테이블을 막습니다. 세 번째 경우의
+컬럼은 배포된 싱크 플러그인이 v62보다 오래되었거나 그 컬럼을 제외했을 때만 알려 줍니다. 컬럼을 제외해도 CDC가 그
+컬럼을 계속 받으므로 해결되지 않습니다.
 
 #### `UPDATE`가 바꾸지 않은 큰 값
 

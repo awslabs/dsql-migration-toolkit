@@ -762,23 +762,27 @@ carried by CDC* names these columns. If one is part of the primary key, the chec
 | An array | `text`, `varchar` or `char` | `jsonb` |
 | `time with time zone` | `text`, `varchar`, `char` or `time` | `time with time zone` |
 | `bit varying(n)` | `text`, the default | None. See [bit strings](02-evaluation-and-schema-conversion.md#network-addresses-bit-strings-and-text-search). |
-| A domain over `hstore`, `bit(1)` or `char(n)` | `text`, `varchar` or `char` | `jsonb` for `hstore`, `smallint` for `bit(1)`, `char(n)` for `char(n)` |
+| A domain over `hstore` or `bit(1)` | `text`, `varchar` or `char` | `jsonb` for `hstore`, `smallint` for `bit(1)` |
+| A domain over `char(n)` | `text` or `varchar` | `char(n)` |
 | `interval` | `time` | `interval`. CDC dead-letters the row. |
 
 **PostgreSQL `time with time zone` values.** CDC writes them in UTC: `12:00:00+09` becomes `03:00:00+00`.
 Validation reads the two as equal.
 
 **MySQL `JSON` values.** CDC writes these values in another form than MySQL prints. The checksum does
-not compare `json` columns.
+not compare `json` columns. If you changed the column to `jsonb` or `text`, the checksum reports these
+values as different.
 
 - **`BINARY` and `BIT` values:** `"AQI="`, not `"base64:type15:AQI="`.
 - **Dates and times:** without the zeros at the end of the seconds, such as `"03:04:05"` for
   `"03:04:05.000000"`.
-- **Whole `DOUBLE` numbers:** `10000000`, not `10000000.0`.
+- **Whole `DOUBLE` numbers:** `10000000`, not `10000000.0`. A very large number has all the digits of
+  its binary value: `1000000000000000019884624838656`, not `1e30`.
 - **Some large numbers with a fraction:** `99999999999.899993896484375`, not `99999999999.9`.
 
-**MySQL `ENUM` and `SET` labels with a backslash.** While CDC runs, do not alter such a column in a
-session that uses `NO_BACKSLASH_ESCAPES`. CDC would store its labels changed, or dead-letter the rows.
+**MySQL `ENUM` and `SET` labels with a backslash.** While CDC runs, do not change such a
+column with `ALTER TABLE` in a session that uses `NO_BACKSLASH_ESCAPES`. CDC would store its labels
+changed, or dead-letter the rows.
 
 **A date and time key that you changed to `date`.** CDC finds a deleted row only when its time is
 `00:00:00`. Any other deleted row stays on Aurora DSQL, and nothing is dead-lettered. Keep the
@@ -885,8 +889,10 @@ Korean or Japanese letter.
 | A primary-key column whose name has a character outside ASCII | CDC does not see that part of the key. A `DELETE` can remove other rows, and other changes are dead-lettered. | Rename it on the source, or migrate the table with Full load only. |
 | Any other column whose name has a character outside ASCII | None on CDC infrastructure with sink plugin v62 or later. An older one dead-letters every insert and update of the table. | **Delete CDC infrastructure** and deploy it again. |
 
-The prerequisite check *CDC can read every column name* names these columns. In the first two rows it
-holds the table. Excluding such a column does not help, because CDC still receives it.
+The prerequisite check *CDC can read every column name* names the columns of the first two rows and
+holds the table. It names a column of the third row only when the deployed sink plugin is older than
+v62, or when you excluded the column. Excluding such a column does not help, because CDC still
+receives it.
 
 #### Large values an `UPDATE` leaves unchanged
 

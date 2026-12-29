@@ -574,19 +574,20 @@ PostgreSQL ソースには影響しません。
 | 配列 | `text`、`varchar`、`char` | `jsonb` |
 | `time with time zone` | `text`、`varchar`、`char`、`time` | `time with time zone` |
 | `bit varying(n)` | 既定の `text` | なし。[ビット列](02-evaluation-and-schema-conversion.md#ネットワークアドレスビット列全文検索) を参照してください。 |
-| `hstore`、`bit(1)`、`char(n)` に基づくドメイン | `text`、`varchar`、`char` | `hstore` は `jsonb`、`bit(1)` は `smallint`、`char(n)` は `char(n)` |
+| `hstore` または `bit(1)` に基づくドメイン | `text`、`varchar`、`char` | `hstore` は `jsonb`、`bit(1)` は `smallint` |
+| `char(n)` に基づくドメイン | `text`、`varchar` | `char(n)` |
 | `interval` | `time` | `interval`。CDC はその行を dead letter にします。 |
 
 **PostgreSQL の `time with time zone` の値。** CDC は、この値を UTC で書き込みます。`12:00:00+09` は `03:00:00+00` になります。Validation は 2 つの値を等しいとみなします。
 
-**MySQL の `JSON` の値。** CDC は、次の値を MySQL の出力と異なる形で書き込みます。チェックサムは `json` 列を比較しません。
+**MySQL の `JSON` の値。** CDC は、次の値を MySQL の出力と異なる形で書き込みます。チェックサムは `json` 列を比較しません。列を `jsonb` または `text` に変更した場合、チェックサムはこれらの値を違いとして報告します。
 
 - **`BINARY` と `BIT` の値:** `"base64:type15:AQI="` ではなく `"AQI="` になります。
 - **日付と時刻:** 秒の末尾のゼロがなくなります。たとえば、`"03:04:05.000000"` は `"03:04:05"` になります。
-- **整数の値を持つ `DOUBLE`:** `10000000.0` ではなく `10000000` になります。
+- **整数の値を持つ `DOUBLE`:** `10000000.0` ではなく `10000000` になります。非常に大きな数では、2 進数の値のすべての桁を書き込みます。`1e30` は `1000000000000000019884624838656` になります。
 - **小数部を持つ一部の大きな数:** `99999999999.9` ではなく `99999999999.899993896484375` になります。
 
-**バックスラッシュを含む MySQL の `ENUM` と `SET` のメンバー。** CDC の実行中は、`NO_BACKSLASH_ESCAPES` を使うセッションで、このような列を変更しないでください。CDC がメンバーを変わった値で格納するか、その行を dead letter にします。
+**バックスラッシュを含む MySQL の `ENUM` と `SET` のメンバー。** CDC の実行中は、`NO_BACKSLASH_ESCAPES` を使うセッションで、`ALTER TABLE` によってこのような列の定義を変更しないでください。CDC がメンバーを変わった値で格納するか、その行を dead letter にします。
 
 **`date` に変更した日付と時刻のキー。** CDC が見つけて削除できるのは、時刻が `00:00:00` の行だけです。ほかの削除された行は Aurora DSQL に残り、dead letter も発生しません。変換後の型のままにするか、切り替えの前に Validation で行数を比較してください。削除された行が残っていると、Aurora DSQL の行数がソースより多くなります。
 
@@ -667,7 +668,7 @@ PostgreSQL の CDC は、一部の列名を読み取れません。ASCII 以外�
 | 名前に ASCII 以外の文字を含む主キーの列 | CDC は、キーのその部分を認識できません。`DELETE` がほかの行も削除することがあり、ほかの変更は dead letter になります。 | ソースで名前を変更するか、テーブルを Full load only で移行します。 |
 | 名前に ASCII 以外の文字を含む、そのほかの列 | sink プラグイン v62 以降の CDC インフラでは、影響はありません。それより古いプラグインは、テーブルのすべての挿入と更新を dead letter にします。 | **Delete CDC infrastructure** を実行し、もう一度デプロイします。 |
 
-該当する列は、前提条件チェックの *CDC can read every column name* に表示されます。最初の 2 つの場合、チェックはそのテーブルの移行を止めます。列を除外しても、CDC がその列を受け取り続けるため、解決しません。
+前提条件チェックの *CDC can read every column name* は、最初の 2 つの場合の列を表示し、そのテーブルの移行を止めます。3 つ目の場合の列は、デプロイ済みの sink プラグインが v62 より古いとき、またはその列を除外したときにだけ表示します。列を除外しても、CDC がその列を受け取り続けるため、解決しません。
 
 #### `UPDATE` が変更しない大きな値
 
