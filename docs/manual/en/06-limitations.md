@@ -890,9 +890,9 @@ holds the table. Excluding such a column does not help, because CDC still receiv
 
 #### Large values an `UPDATE` leaves unchanged
 
-PostgreSQL stores a large value (about 2 KB or more) outside its row. An `UPDATE` that does
-not change the value does not send it to CDC. For most types, CDC then reads the value from
-the source again. For the following columns it cannot:
+PostgreSQL stores the largest values of a row outside it when the row is over about 2 KB. An
+`UPDATE` that does not change such a value does not send it to CDC. For most types, CDC then
+reads the value from the source again. For the following columns it cannot:
 
 | Column | Effect of such an `UPDATE` |
 |---|---|
@@ -902,15 +902,17 @@ the source again. For the following columns it cannot:
 | A column of the first row that is `NOT NULL` | The source connector stops, and **CDC stops for every table**. |
 
 `text`, `varchar`, `json`, `jsonb`, `integer[]`, `bigint[]`, `text[]`, `varchar[]`, `date[]`, `json[]`
-and `jsonb[]` columns are not affected. But if a column that can hold a large value has a [name
-outside ASCII](#column-names-cdc-cannot-read), these columns of the same table behave like `bytea`.
+and `jsonb[]` columns are not affected. But if one of them has a [name outside
+ASCII](#column-names-cdc-cannot-read), it behaves like `bytea`. So do the others when the same
+`UPDATE` leaves a large value in that column unchanged too.
 
 Full Load carries every value. Nothing is dead-lettered when a value becomes NULL; CHECKSUM finds the
 difference.
 
 The prerequisite check *Every column's type can be carried by CDC* names these columns when
 the table already stores large values. It holds the migration only if it finds such a value
-in a `NOT NULL` column of the first row.
+in a `NOT NULL` column of the first row. A `NOT NULL` `bytea` or `uuid[]` column whose first
+1,000 rows have no such value, such as a password hash, is listed for information only.
 
 **To keep these values,** run this statement on the source before the Full Load (for CDC
 only, before **Start CDC**). The tool does not run it for you. A `bytea` or `uuid[]` column that

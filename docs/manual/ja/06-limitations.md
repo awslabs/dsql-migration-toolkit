@@ -671,7 +671,7 @@ PostgreSQL の CDC は、一部の列名を読み取れません。ASCII 以外�
 
 #### `UPDATE` が変更しない大きな値
 
-PostgreSQL は、大きな値 (約 2 KB 以上) を行の外に格納します。その値を変更しない `UPDATE` は、値を CDC に送りません。ほとんどの型では、CDC がソースから値を読み直しますが、次の列では読み直せません。
+PostgreSQL は、行が約 2 KB を超えると、その行の大きな値から順に行の外へ格納します。その値を変更しない `UPDATE` は、値を CDC に送りません。ほとんどの型では、CDC がソースから値を読み直しますが、次の列では読み直せません。
 
 | 列 | このような `UPDATE` の影響 |
 |---|---|
@@ -680,11 +680,11 @@ PostgreSQL は、大きな値 (約 2 KB 以上) を行の外に格納します�
 | `NOT NULL` の `bytea` または `uuid[]` | Aurora DSQL がその `UPDATE` を拒否し (`23502`)、CDC は dead letter にします。 |
 | 最初の行の列が `NOT NULL` の場合 | ソースコネクタが停止し、**すべてのテーブルの CDC が止まります**。 |
 
-`text`、`varchar`、`json`、`jsonb`、`integer[]`、`bigint[]`、`text[]`、`varchar[]`、`date[]`、`json[]`、`jsonb[]` の列は影響を受けません。ただし、大きな値を格納できる列の[名前に ASCII 以外の文字](#cdc-が読み取れない列名)が含まれる場合、同じテーブルのこれらの列は `bytea` と同じ動作になります。
+`text`、`varchar`、`json`、`jsonb`、`integer[]`、`bigint[]`、`text[]`、`varchar[]`、`date[]`、`json[]`、`jsonb[]` の列は影響を受けません。ただし、このうちの列の[名前に ASCII 以外の文字](#cdc-が読み取れない列名)が含まれる場合、その列は `bytea` と同じ動作になります。同じ `UPDATE` がその列の大きな値も変更しない場合は、ほかの列も同じ動作になります。
 
 Full Load は、すべての値を移行します。値が NULL になっても dead letter は発生せず、違いは CHECKSUM で確認できます。
 
-テーブルに大きな値がすでに格納されている場合、前提条件チェックの *Every column's type can be carried by CDC* に、該当する列が表示されます。移行が止まるのは、最初の行の `NOT NULL` の列に大きな値が見つかった場合だけです。
+テーブルに大きな値がすでに格納されている場合、前提条件チェックの *Every column's type can be carried by CDC* に、該当する列が表示されます。移行が止まるのは、最初の行の `NOT NULL` の列に大きな値が見つかった場合だけです。`NOT NULL` の `bytea` または `uuid[]` の列は、最初の 1,000 行にそのような値がない場合 (パスワードハッシュなど)、参考情報としてだけ表示されます。
 
 **これらの値を保つには、** Full Load の前 (CDC only の場合は **Start CDC** の前) に、ソースで次の文を実行します。ツールは実行しません。NULL を許容する `bytea` または `uuid[]` の列では、`UPDATE` がそのような行の主キーを変更する場合にだけ必要です。
 
