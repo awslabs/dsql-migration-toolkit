@@ -54,6 +54,7 @@ from dsql_migrator.core.mysql_zero_dates import (
 )
 from dsql_migrator.core.source_dialect import dialect_for
 from dsql_migrator.core.source_dialect.base import text_safe
+from dsql_migrator.core.source_dialect.mysql import is_single_precision_float
 
 # A length/precision/scale modifier "(N)" / "(p,s)" anywhere in a type string, used to
 # reduce a format_type spelling to its base for a timetz classification (e.g.
@@ -236,7 +237,7 @@ _MYSQL_KINDS: "dict[str, dict[str, str]]" = {
     "numeric": {"integer": "numeric", "numeric": "numeric", "boolean": "boolean",
                 "character": "plain"},
     "bit": {"integer": "bit", "numeric": "numeric", "boolean": "boolean", "character": "bit"},
-    # MySQL's text of a float is not PostgreSQL's (the exponent, and 6 digits of a FLOAT).
+    # MySQL's text of a float is not PostgreSQL's: another exponent, and at other sizes.
     "float": {"float": "float", "integer": "float_integer", "boolean": "boolean"},
     "date": {"date": "plain", "timestamp": "timestamp", "timestamptz": "timestamptz",
              "character": "plain"},
@@ -1239,13 +1240,16 @@ def build_mysql_pk_token_sql(table: TableDef, pk_column: str) -> str:
 
     A DATE / DATETIME / TIMESTAMP key is selected as stored, the key Full Load wrote: a key
     column's zero or invalid date is not mapped (G154,
-    :func:`~dsql_migrator.core.mysql_zero_dates.zero_date_mappings`).
+    :func:`~dsql_migrator.core.mysql_zero_dates.zero_date_mappings`). A FLOAT key is ordered
+    by its qualified column, which the alias of a key named ``pk`` does not replace.
     """
-    pk_sql = _text_mysql_identifier(pk_column)
     table_sql = _text_mysql_table(table.name)
+    pk_sql = _text_mysql_identifier(pk_column)
+    value = _mysql_key_value(table, pk_column)
+    order = pk_sql if value == pk_sql else f"{table_sql}.{pk_sql}"
     return (
-        f"SELECT {pk_sql} AS pk, {_mysql_row_token(table)} AS tok FROM {table_sql} "
-        f"ORDER BY {pk_sql} LIMIT :sample_size"
+        f"SELECT {value} AS pk, {_mysql_row_token(table)} AS tok FROM {table_sql} "
+        f"ORDER BY {order} LIMIT :sample_size"
     )
 
 
@@ -1270,19 +1274,27 @@ def build_pg_pk_token_sql(
     still sorted as itself, on the column qualified by its table. For a MySQL source only a
     time key is read as text (a MySQL TIME of 24:00:00 is written as one), and
     ``validator._norm_pk`` spells the MySQL driver's value the same way; any other key is
-    compared with the MySQL driver's value, as before.
+    compared with the MySQL driver's value, as before. A MySQL FLOAT's ``real`` is read as the
+    number that it holds, as the source's is: psycopg returns its shortest decimal.
     """
     table_sql = _pg_table_identifier(table.name)
     pk = sql.Identifier(pk_column)
+    column = next((c for c in table.columns if c.name == pk_column), None)
     if source_is_postgres or _is_time_of_day_key(table, pk_column):
         selected: sql.Composable = sql.SQL("{}::text").format(pk)
-        column = next((c for c in table.columns if c.name == pk_column), None)
         if source_is_postgres and column is not None and (
             _checksum_kind(column, True)
             in ("numeric", "number", "exact_number", "double_on_real", "inet")
         ):
             selected = _pg_checksum_expr(column, True) or selected
         order: sql.Composable = _pg_qualified_order(table_sql, (pk_column,))
+    elif (
+        column is not None
+        and is_single_precision_float(column.mysql_type)
+        and _type_base(column.target_type) in ("", *_REAL_NAMES)
+    ):
+        selected = sql.SQL("CAST({} AS double precision)").format(pk)
+        order = _pg_qualified_order(table_sql, (pk_column,))
     else:
         selected = order = pk
     return sql.SQL(
@@ -1291,6 +1303,16 @@ def build_pg_pk_token_sql(
         selected=selected, token=_pg_row_token(table, source_is_postgres),
         table=table_sql, order=order, limit=sql.Literal(sample_size),
     )
+
+
+def _mysql_key_value(table: TableDef, column_name: str) -> str:
+    """A key column as MySQL returns its value exactly: the column itself, and a FLOAT as a
+    DOUBLE expression, because MySQL prints 6 digits of a FLOAT (1234570 for 1234567)."""
+    ident = _text_mysql_identifier(column_name)
+    column = next((c for c in table.columns if c.name == column_name), None)
+    if column is not None and is_single_precision_float(column.mysql_type):
+        return f"{ident} * 1e0"
+    return ident
 
 
 def _is_time_of_day_key(table: TableDef, pk_column: str) -> bool:
@@ -1473,7 +1495,8 @@ def _mysql_keyset_key(table: TableDef, pk_column: str) -> str:
 
 
 def _mysql_page_boundary(table: TableDef, pk_column: str) -> str:
-    """The page's last key as a MySQL page checksum selects it: ``MAX(page_pk)``, or for a
+    """The page's last key as a MySQL page checksum selects it: ``MAX(page_pk)``, for a
+    FLOAT key ``MAX(page_pk * 1e0)`` (see :func:`_mysql_key_value`), or for a
     DATE / DATETIME / TIMESTAMP key ``MAX(CAST(page_pk AS CHAR))`` (G155).
 
     MAX() of a date holding a day the month does not have ('2020-02-31', which MySQL stores
@@ -1488,6 +1511,8 @@ def _mysql_page_boundary(table: TableDef, pk_column: str) -> str:
     column = next((c for c in table.columns if c.name == pk_column), None)
     if temporal_base(column) is not None:
         return "MAX(CAST(page_pk AS CHAR))"
+    if column is not None and is_single_precision_float(column.mysql_type):
+        return "MAX(page_pk * 1e0)"
     return "MAX(page_pk)"
 
 
@@ -1780,12 +1805,12 @@ def build_mysql_composite_boundary_sql(table: TableDef, where_sql: str = "") -> 
 
     MySQL has no ``array_agg``, so the page's last key is a second statement in the same
     snapshot -- a range over the primary key, like the page -- run only for a full page.
-    The key columns come back as the driver returns them, as the Full Load reader binds
-    them to its next cursor.
+    The key columns come back as the Full Load reader selects them, and it binds them to its
+    next cursor the same way.
     """
     table_sql = _text_mysql_table(table.name)
     where = f" WHERE {where_sql}" if where_sql else ""
-    keys = ", ".join(_text_mysql_identifier(column) for column in table.primary_key)
+    keys = ", ".join(_mysql_key_value(table, column) for column in table.primary_key)
     return (
         f"SELECT {keys} FROM {table_sql}{where} "
         f"ORDER BY {_mysql_key_order(table)} LIMIT 1 OFFSET :off"

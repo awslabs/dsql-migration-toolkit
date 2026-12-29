@@ -36,7 +36,10 @@ from dsql_migrator.core.models import (
     ValidationMode,
     ValidationReport,
 )
-from dsql_migrator.core.source_dialect.mysql import MySQLSourceDialect
+from dsql_migrator.core.source_dialect.mysql import (
+    MySQLSourceDialect,
+    is_single_precision_float,
+)
 from dsql_migrator.core.source_dialect.postgres import PostgresSourceDialect
 from dsql_migrator.core.validation_sql import (
     _mysql_row_token,
@@ -868,13 +871,14 @@ def test_a_mysql_key_the_index_does_not_keep_in_order_keeps_one_statement(statis
     assert _whole_table_sums(double) == 1
 
 
-def test_a_single_precision_float_key_keeps_one_statement_in_validation() -> None:
+def test_a_single_precision_float_key_is_paged_in_validation() -> None:
     rows = [{"f": x / 10, "n": n, "w": n} for x in (7, 9) for n in range(10)]
     table = _Table("app.fl", ("f", "n"), rows, types={"f": "float", "n": "int", "w": "int"})
     double = MySqlDouble(table)
     assert v._source_checksum(double, table.tabledef(), 3, dialect=_MY, expected_rows=20) == str(
         sum(_tok(r) for r in rows))
-    assert not any("ck_tok" in sql or "STATISTICS" in sql for sql, _ in double.executed)
+    assert _whole_table_sums(double) == 0
+    assert sum("SUM(ck_tok)" in sql for sql, _ in double.executed) == 20 // 3 + 1
 
 
 def test_a_key_the_dialect_cannot_page_keeps_one_statement() -> None:
@@ -1315,7 +1319,7 @@ def test_a_stop_takes_effect_within_one_page_of_a_large_table(make) -> None:
 
 def test_the_reader_pages_a_single_precision_float_key_column() -> None:
     for spelling in ("float", "FLOAT(7,4)", "float unsigned"):
-        assert v.is_single_precision_float(spelling)
+        assert is_single_precision_float(spelling)
     # The source returns the exact value (select_column_sql), so the cursor names it.
     rows = [{"f": x / 10, "n": n} for x in (7, 9) for n in range(10)]
     table = _Table("app.fl", ("f", "n"), rows, types={"f": "float", "n": "int"})

@@ -60,8 +60,8 @@ spatial WKB, BIT(n), boolean, and the temporal (timestamp / timestamptz / time)
 and DECIMAL type-classes each render to the SAME canonical text on MySQL and
 PostgreSQL (driven by the same converter classification the Full Load loader used
 to STORE the value). The exceptions are JSON, and FLOAT / DOUBLE for a MySQL source
-only: no byte-identical cross-engine text form exists (MySQL's float text keeps an
-exponent and only ~6 significant digits for a FLOAT; MySQL's canonical JSON differs
+only: no byte-identical cross-engine text form exists (MySQL writes a float's exponent in
+another form and at other sizes than PostgreSQL; MySQL's canonical JSON differs
 from the CDC sink's compact serialization), so those columns are intentionally
 EXCLUDED from the checksum concatenation entirely (:func:`_checksum_kind` returns
 ``"float"``/``"json"`` and the renderers return ``None`` for them). A PostgreSQL
@@ -94,6 +94,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import Engine
 
 from dsql_migrator.core.exporter import ExportError
+from dsql_migrator.core.exporter_mysql import _float_function
 from dsql_migrator.core.introspector import (
     SOURCE_ROW_SECURITY_HINT,
     _default_engine_factory,
@@ -133,11 +134,7 @@ from dsql_migrator.core.target_introspector import (
 )
 from dsql_migrator.core.source_dialect import SourceDialect, dialect_for
 from dsql_migrator.core.source_dialect.base import error_candidates, keyset_param_names
-from dsql_migrator.core.source_dialect.mysql import (  # noqa: F401
-    _cursor_value,
-    is_single_precision_float,
-    mysql_base_type,
-)
+from dsql_migrator.core.source_dialect.mysql import _cursor_value
 from dsql_migrator.core.validator_postgres import PgSourceConnection
 from dsql_migrator.core.watermark import COMMIT, read_binlog_status_row
 
@@ -153,6 +150,7 @@ from dsql_migrator.core.validation_sql import (  # noqa: F401
     _pg_checksum_expr,
     _pg_table_identifier,
     _text_mysql_table,
+    _type_base,
     build_mysql_checksum_sql,
     build_mysql_composite_boundary_sql,
     build_mysql_composite_page_sql,
@@ -204,7 +202,8 @@ def _norm_pk(value: object) -> str:
     MySQL and psycopg can return a PK as ``int`` / ``Decimal`` / ``str`` depending
     on the column type; normalizing integral values to a plain base-10 string keeps
     a PK that is present on both sides from being spuriously classified as
-    missing/extra purely due to representation (mirrors ``max_pk_source``).
+    missing/extra purely due to representation (mirrors ``max_pk_source``). A number with a
+    fraction keeps it: ``int()`` would make one key of 1.25 and 1.75.
 
     A MySQL TIME key (the driver's ``timedelta``) is spelled as the target's text of the
     time of day it was stored as (``01:00:00.5``, ``24:00:00``; see
@@ -217,9 +216,28 @@ def _norm_pk(value: object) -> str:
         clock = f"{hours:02d}:{rest // 60:02d}:{rest % 60:02d}"
         return clock + (f".{micros:06d}".rstrip("0") if micros else "")
     try:
-        return str(int(value))  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+        whole = int(value)  # type: ignore[call-overload]
+    except (TypeError, ValueError, OverflowError):
         return str(value)
+    if isinstance(value, Decimal) and value != whole:
+        return f"{value.normalize():f}"
+    if isinstance(value, float) and value != whole:
+        return str(value)
+    return str(whole)
+
+
+def _tokens_by_key(rows: "Iterable[Sequence[object]]") -> dict[str, str]:
+    """``{key: token}`` of ``(key, token)`` rows.
+
+    Keys that read the same (a PostgreSQL source's ``1.0000001`` and ``1.0000002``, both
+    ``1.000000`` at the numeric(18,6) Aurora DSQL stored them at) keep every row's token,
+    joined, so the key differs from a side that holds one row for it: the row-diff sample
+    names the key instead of the last row hiding the others."""
+    tokens: dict[str, str] = {}
+    for row in rows:
+        key, token = _norm_pk(row[0]), str(row[1])
+        tokens[key] = f"{tokens[key]}+{token}" if key in tokens else token
+    return tokens
 
 
 # ---------------------------------------------------------------------------
@@ -334,16 +352,14 @@ def _source_checksum(
     Accumulated over bounded keyset pages -- a single-column PK by
     :func:`_source_checksum_keyset`, a composite one by
     :func:`_source_checksum_composite_mysql` -- so a billion-row source is never summed in
-    one statement and the liveness heartbeat beats per page. A table with no primary key,
-    or one with a single-precision FLOAT key part, whose cursor value names no row
-    (:func:`_mysql_key_binds_exactly`), keeps the single whole-table statement (MySQL has
-    no per-statement transaction limit, and the statement is exact whatever the key).
+    one statement and the liveness heartbeat beats per page. A table with no primary key
+    keeps the single whole-table statement (MySQL has no per-statement transaction limit).
     ``expected_rows`` is the live ``COUNT(*)`` of the same snapshot that the pages must
     add up to: a composite key's (``None``: counted here) and, when the caller read it, a
     one-column key's (G141). Pages that cannot be trusted fall back to the one statement.
     """
     key = pk_paging_columns(table)
-    if not key or not _mysql_key_binds_exactly(table, key):
+    if not key:
         return _mysql_whole_table_checksum(connection, table, on_page)
     if len(key) == 1:
         try:
@@ -393,27 +409,6 @@ def _mysql_checksum_fallback(
     return _mysql_whole_table_checksum(connection, table, on_page)
 
 
-# MySQL key column types whose cursor value does not name its row (G140): a single-precision
-# FLOAT comes back rounded to 6 significant digits, which no binding turns back into the
-# stored float (``CAST(:last AS FLOAT)`` names only a value of 6 digits or fewer, and MySQL
-# 5.7 has no such CAST). Paged on such a key, a page started before its cursor and read rows
-# again -- so Validation checksums such a table in one statement on the source, which is
-# exact. A TIME or a BIT key part is paged (G141): the cursor binds it as MySQL compares it
-# (``source_dialect.mysql._cursor_value``: the duration text, the integer its bits hold),
-# exactly, in a one-column key as in a composite one.
-_MYSQL_UNPAGED_KEY_TYPES = frozenset({"float"})
-
-
-def _mysql_key_binds_exactly(table: TableDef, key: "Sequence[str]") -> bool:
-    """Is no part of ``key`` one of :data:`_MYSQL_UNPAGED_KEY_TYPES` (a single-precision
-    FLOAT), as Step 1 recorded ``table``'s column types? Pure."""
-    recorded = {column.name.lower(): column.mysql_type for column in table.columns}
-    return not any(
-        mysql_base_type(recorded.get(column.lower())) in _MYSQL_UNPAGED_KEY_TYPES
-        for column in key
-    )
-
-
 # The source's own PRIMARY index, read once before a composite key's paged checksum (G138):
 # the pages ask for the key in ascending, whole-column order, which the index serves only
 # when every part of it is ascending and whole. A DESC part (MySQL 8.0+) or a prefix part
@@ -433,9 +428,7 @@ def _mysql_key_pages_in_order(connection: _SourceConnection, table: TableDef) ->
 
     True only when the live PRIMARY index is the key Step 1 recorded, every part ascending
     and whole. Otherwise the checksum keeps the single whole-table statement: MySQL has no
-    transaction limit, and the statement is exact whatever the key. (A key part whose
-    cursor value does not name its row -- a single-precision FLOAT -- never reaches here,
-    see :func:`_mysql_key_binds_exactly`.)
+    transaction limit, and the statement is exact whatever the key.
     """
     key = [column.lower() for column in table.primary_key]
     schema, separator, name = table.name.partition(".")
@@ -668,11 +661,16 @@ def _source_pk_tokens(
 
     Bounded by ``LIMIT :sample_size`` -- at most ``sample_size`` rows are read, in
     PK order, via the primary-key index. Both PK and token are stringified for
-    cross-engine comparison against the target.
+    cross-engine comparison against the target, a FLOAT or DOUBLE key as Full Load writes it
+    into a numeric or a text type.
     """
     statement = text(build_mysql_pk_token_sql(table, pk_column))
-    result = connection.execute(statement, {"sample_size": sample_size})  # type: ignore[attr-defined]
-    return {_norm_pk(row[0]): str(row[1]) for row in result}
+    rows = connection.execute(statement, {"sample_size": sample_size})  # type: ignore[attr-defined]
+    column = next((c for c in table.columns if c.name == pk_column), None)
+    written = column and _float_function(column.mysql_type, _type_base(column.target_type))
+    if written:
+        rows = ((written(row[0]), row[1]) for row in rows)
+    return _tokens_by_key(rows)
 
 
 # The source's CURRENT declared column types for ONE table, in the SAME spelling Step 1
@@ -1479,25 +1477,15 @@ def _target_pk_tokens(
     the primary-key index. PK and token stringified for cross-engine comparison.
     ``source_is_postgres`` is forwarded to the PG token builder for the numeric-scale rule
     (and the key read as text, :func:`build_pg_pk_token_sql`).
-
-    Keys that read the same (a PostgreSQL source's ``1.0000001`` and ``1.0000002``, both
-    ``1.000000`` at the numeric(18,6) Aurora DSQL stored them at) keep every row's token,
-    joined, so the key differs from a side that holds one row for it: the row-diff sample
-    names the key instead of the last row hiding the others.
     """
     cursor = connection.cursor()
     try:
         cursor.execute(
             build_pg_pk_token_sql(table, pk_column, sample_size, source_is_postgres)
         )
-        rows = cursor.fetchall()
+        return _tokens_by_key(cursor.fetchall())
     finally:
         _safe_close(cursor)
-    tokens: dict[str, str] = {}
-    for row in rows:
-        key, token = _norm_pk(row[0]), str(row[1])
-        tokens[key] = f"{tokens[key]}+{token}" if key in tokens else token
-    return tokens
 
 
 def _diff_pks(

@@ -5,7 +5,7 @@
 
 - A MySQL TIME / BIT key part: the cursor binds it as MySQL compares it (the duration text,
   the integer its bits hold) -- the driver's own binding started the next page before its
-  cursor -- and Validation checksums such a key (one-column keys too) in one exact statement.
+  cursor -- and Validation pages such a key (one-column keys too) exactly.
 - The source's keyset pages stop as soon as they read more than the snapshot's COUNT(*)
   (read before them), so a cursor that goes back and forth ends in bounded time; a MySQL
   source then falls back to the one exact statement (and logs why), a PostgreSQL source's
@@ -290,7 +290,7 @@ def test_a_float_key_column_loads(key, rows) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Validation: a TIME / BIT key part is paged exactly (G141); a FLOAT one keeps one statement
+# Validation: a TIME, BIT or FLOAT key part is paged exactly
 # ---------------------------------------------------------------------------
 
 
@@ -301,7 +301,7 @@ def _whole_table_sums(double: MySqlDouble) -> int:
 
 @pytest.mark.parametrize("make", [_times, _bits, lambda: _one_column("time"),
                                   lambda: _one_column("bit"), lambda: _one_column("float")])
-def test_a_time_or_bit_key_part_is_paged_and_a_float_one_keeps_one_statement(make) -> None:
+def test_a_time_bit_or_float_key_part_is_paged(make) -> None:
     table = make()
     double = _DriverDouble(table)
     stop = _poll_limit(table)
@@ -312,10 +312,8 @@ def test_a_time_or_bit_key_part_is_paged_and_a_float_one_keeps_one_statement(mak
     total = v._source_checksum(double, table.tabledef(), 3, _beat, dialect=_MY,
                                expected_rows=len(table.rows))
     assert total == str(sum(_tok(r) for r in table.rows))
-    single_precision = table.types[table.key[0]] == "float"
-    assert _whole_table_sums(double) == (1 if single_precision else 0)
-    paged = any("ck_tok" in sql or "page_tok" in sql for sql, _ in double.executed)
-    assert paged is not single_precision
+    assert _whole_table_sums(double) == 0
+    assert any("ck_tok" in sql or "page_tok" in sql for sql, _ in double.executed)
 
 
 @pytest.mark.parametrize("mode", [ValidationMode.ROW_COUNT, ValidationMode.CHECKSUM])
@@ -333,9 +331,8 @@ def test_a_negative_time_key_matches_end_to_end(mode) -> None:
 
 
 def _rereading(monkeypatch) -> None:
-    """Put back the driver's binding and let the pager page a TIME / BIT key, as G138 did."""
+    """Put back the driver's own binding of a TIME / BIT key."""
     monkeypatch.setattr(mysql_dialect, "_cursor_value", lambda _type, value: value)
-    monkeypatch.setattr(v, "_MYSQL_UNPAGED_KEY_TYPES", frozenset({"float"}))
 
 
 @pytest.mark.parametrize("make", [lambda: _times(negative_half_hours=True), _bits])

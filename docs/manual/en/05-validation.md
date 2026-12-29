@@ -155,9 +155,9 @@ you choose. The options name these tables before you run.
 Validation normally reads a table in small pages. These cases are different:
 
 - **One long statement on a MySQL source.** The checksum is read in one statement when the
-  key has a descending part, a prefix part or a single-precision `FLOAT` part, or when a page
-  cannot be trusted. It reports no progress while it runs. On a very large table the
-  15-minute no-progress limit can end the run.
+  key has a descending part or a prefix part, or when a page cannot be trusted. It reports
+  no progress while it runs. On a very large table the 15-minute no-progress limit can end
+  the run.
 - **A page that cannot be trusted on a PostgreSQL source.** The table is an **ERROR**, never
   a match.
 - **A table with no primary key on Aurora DSQL.** The tool does not migrate such a table. If

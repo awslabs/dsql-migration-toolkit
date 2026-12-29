@@ -13,8 +13,8 @@
   Reconciliation reads such a key's text as the integer the source holds: a boolean key (a
   MySQL TINYINT(1) on Aurora DSQL) as 0 / 1.
 - A MySQL TIME / BIT key is paged again, with the exact cursor values (G140 checksummed it
-  in one statement, with no page beat or Stop poll); only a single-precision FLOAT key keeps
-  the one statement, which now beats before and after it.
+  in one statement, with no page beat or Stop poll). The one statement of a table whose
+  pages cannot be trusted, or that has no primary key, beats before and after it.
 - A table not matched ONLY because its orphan check could not run is its own case: no
   backfill runbook, and readiness and the Result badge say "orphan check could not run",
   never a data mismatch; its notice names the checksums only when they ran.
@@ -174,7 +174,7 @@ def test_a_real_keys_pages_count_and_checksum_every_row_once(page, monkeypatch) 
 def test_three_missing_target_rows_are_no_longer_hidden_by_three_rereads(
     mode, monkeypatch
 ) -> None:
-    source = _reals(kind="float")  # MySQL FLOAT: COUNT(*), and one checksum statement
+    source = _reals(kind="float")  # MySQL FLOAT
     target = _Table(source.name, ("f",), source.rows[:-3], types={"f": "real", "v": "int"})
 
     def _run():
@@ -316,7 +316,7 @@ def test_a_fraction_in_a_key_that_was_an_integer_is_an_extra_row() -> None:
 
 
 # ---------------------------------------------------------------------------
-# A MySQL TIME / BIT key is paged with exact cursors; a FLOAT key keeps one statement
+# A MySQL TIME / BIT key is paged with exact cursors
 # ---------------------------------------------------------------------------
 
 
@@ -427,11 +427,15 @@ def test_one_column_pages_are_held_to_the_live_count(counted, why, caplog) -> No
                               dialect=_MY) == "6"
 
 
-def test_a_float_key_keeps_one_statement_which_beats_before_and_after() -> None:
-    table = _one_column("float")
+def _without_a_key(table: _Table):
+    return table.tabledef().model_copy(update={"primary_key": []})
+
+
+def test_the_one_statement_beats_before_and_after() -> None:
+    table = _one_column("time")
     double = _DriverDouble(table)
     beats: list = []
-    total = v._source_checksum(double, table.tabledef(), 3, lambda: beats.append(
+    total = v._source_checksum(double, _without_a_key(table), 3, lambda: beats.append(
         len(double.executed)), dialect=_MY, expected_rows=len(table.rows))
     assert total == str(sum(_tok(r) for r in table.rows))
     assert _whole_table_sums(double) == 1
@@ -441,14 +445,14 @@ def test_a_float_key_keeps_one_statement_which_beats_before_and_after() -> None:
 
 
 def test_a_stop_before_the_one_statement_skips_it() -> None:
-    table = _one_column("float")
+    table = _one_column("time")
     double = _DriverDouble(table)
 
     def _stopped() -> None:
         raise ValidationCancelled("stopped")
 
     with pytest.raises(ValidationCancelled):
-        v._source_checksum(double, table.tabledef(), 3, _stopped, dialect=_MY)
+        v._source_checksum(double, _without_a_key(table), 3, _stopped, dialect=_MY)
     assert _whole_table_sums(double) == 0
 
 
@@ -777,14 +781,14 @@ def _flat(path) -> str:
 @pytest.mark.parametrize("lang, needles", [
     # The page-boundary and row-count-hold mechanics are no longer quoted (5.1 says only which
     # keys fall back to one statement and what that costs).
-    ("en", ("single-precision `FLOAT` part",
+    ("en", ("a descending part or a prefix part",
             "15-minute no-progress limit", "*orphan check could not run*",
             "**Orphan check ran**", "says there is nothing to backfill",
             "`TINYINT(1)` key counts too")),
-    ("ko", ("단정밀도 `FLOAT` 부분이 있거나", "15분 무진행 한도",
+    ("ko", ("내림차순 부분이나 접두사 부분이 있거나", "15분 무진행 한도",
             "*orphan check could not run*", "**Orphan check ran**", "채워 넣을 것이 없다고",
             "`TINYINT(1)` 키는 Aurora DSQL에서 boolean이 되지만 역시 대조합니다")),
-    ("ja", ("単精度 `FLOAT` の部分のいずれかがあると", "15 分の無進捗上限",
+    ("ja", ("降順の部分またはプレフィックスの部分があると", "15 分の無進捗上限",
             "*orphan check could not run*", "**Orphan check ran**", "埋め戻すものがないと",
             "`TINYINT(1)` のキーは、Aurora DSQL では boolean になりますが、これも対象です")),
 ])
@@ -792,9 +796,10 @@ def test_the_manual_says_what_g141_changed(lang, needles) -> None:
     validation = _flat(f"docs/manual/{lang}/05-validation.md")
     for needle in needles:
         assert needle in validation, (lang, needle)
-    # G140's one-statement rule for TIME / BIT keys is gone.
+    # The one-statement rule for TIME, BIT and FLOAT keys is gone.
     for stale in ("`FLOAT`, `TIME` or `BIT` part", "`FLOAT`·`TIME`·`BIT` 부분",
-                  "`FLOAT`・`TIME`・`BIT` の部分"):
+                  "`FLOAT`・`TIME`・`BIT` の部分", "single-precision `FLOAT` part",
+                  "단정밀도 `FLOAT` 부분", "単精度 `FLOAT` の部分"):
         assert stale not in validation, (lang, stale)
     # Chapter 2 no longer quotes the retried SQLSTATEs of the validation count (a user guide
     # since 2026-10-25); the CHANGELOG records them.
