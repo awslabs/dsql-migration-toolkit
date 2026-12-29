@@ -1060,11 +1060,13 @@ _PG_UNSUPPORTED_REMODEL = {
     "halfvec": "jsonb or text (pgvector is an extension Aurora DSQL does not provide)",
     # Its text ('{1:1,3:2}/5') is no JSON, so text only.
     "sparsevec": "text (pgvector is an extension Aurora DSQL does not provide)",
+    "hstore": "text ('\"color\"=>\"red\"'), or as jsonb to read its keys with ->> (hstore is an "
+              "extension Aurora DSQL does not provide)",
 }
 # The types above an EXTENSION defines, advised by NAME whatever schema it was installed in:
 # format_type qualifies a type that is not on the search path ('ext.vector(3)'), which then
 # got the advice for a user-defined type (G173).
-_PG_EXTENSION_REMODEL_TYPES = frozenset({"vector", "halfvec", "sparsevec"})
+_PG_EXTENSION_REMODEL_TYPES = frozenset({"vector", "halfvec", "sparsevec", "hstore"})
 
 # Range / multirange types (int4range, tsrange, ... and the PG14+ multirange variants):
 # their canonical text form round-trips, or split into lower/upper bound columns.
@@ -1086,12 +1088,11 @@ def _pg_remodel_target(base: str, *, type_kind: Optional[str] = None) -> Optiona
             "text (its canonical form, e.g. '[1,5)'), or two columns for the lower and "
             "upper bounds"
         )
-    target = _PG_UNSUPPORTED_REMODEL.get(base)
     bare = base.rpartition(".")[2]
-    # An extension's type is a base type: an enum or composite so named is not one.
-    if target is None and type_kind is None and bare in _PG_EXTENSION_REMODEL_TYPES:
-        target = _PG_UNSUPPORTED_REMODEL[bare]
-    return target
+    if bare in _PG_EXTENSION_REMODEL_TYPES:
+        # An extension's type is a base type: an enum or composite so named is not one.
+        return _PG_UNSUPPORTED_REMODEL[bare] if type_kind is None else None
+    return _PG_UNSUPPORTED_REMODEL.get(base)
 
 
 def _pg_type_schema(name: str) -> Optional[str]:
@@ -1433,7 +1434,11 @@ def pg_domain_reason(column: ColumnDef) -> str:
         )
     clause = pg_domain_base_clause(column)
     if verdict == "base_unsupported":
-        target = substitute_pg_unsupported_type(column.base_type)[0] or "text"
+        target = substitute_pg_unsupported_type(column.base_type)[0] or (
+            # As text, CDC writes the JSON of a domain over hstore where Full Load writes its text.
+            "jsonb" if normalize_pg_base_type(column.base_type).rpartition(".")[2] == "hstore"
+            else "text"
+        )
         return (
             f"'{column.mysql_type}' is {clause}: change the column's type in Schema "
             f"Conversion (for example to {target}) before you apply."

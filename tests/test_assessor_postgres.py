@@ -1388,6 +1388,29 @@ def test_domain_over_an_extension_or_system_type_says_aurora_dsql_lacks_it(base:
     assert "create both domains" not in f.risk + f.recommendation
 
 
+@pytest.mark.parametrize("spelled", ["hstore", "ext.hstore"])
+def test_an_hstore_column_can_be_text_or_jsonb(spelled: str) -> None:
+    """Full Load and CDC store the same value in either, so both are offered, wherever the
+    extension was installed."""
+    f = _type_finding(ColumnDef(name="attrs", mysql_type=spelled))
+    assert f.classification is Classification.UNSUPPORTED
+    assert (
+        "Store it as text ('\"color\"=>\"red\"'), or as jsonb to read its keys with ->>"
+        in f.recommendation
+    ), f.recommendation
+    assert "user-defined type" not in f.recommendation
+    # A type of the user's with that name is not hstore.
+    enum = _type_finding(ColumnDef(name="attrs", mysql_type=spelled, type_kind="enum"))
+    assert "jsonb to read its keys" not in enum.recommendation
+
+
+@pytest.mark.parametrize("base", ["hstore", "ext.hstore"])
+def test_a_domain_over_hstore_becomes_jsonb(base: str) -> None:
+    """As text, CDC would store its JSON where Full Load stores hstore's text."""
+    f = _type_finding(_domain("attrs", "app.tags", base))
+    assert "in Schema Conversion (for example to jsonb)" in f.recommendation, f.recommendation
+
+
 def test_a_domain_over_a_user_type_named_like_a_system_type_is_not_read() -> None:
     """A system type is never qualified by format_type, so a qualified ``app.oid`` is a type
     of the user's (perhaps a domain): still the did-not-read text."""
