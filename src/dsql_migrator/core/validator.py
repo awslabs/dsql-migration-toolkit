@@ -925,9 +925,13 @@ _is_dropped_connection = is_dropped_connection
 
 
 # Once no connection to an end of a run could be opened for this long, over at least this many
-# attempts (three tables' worth), the tables that are left do not each wait for their own.
+# attempts (three tables' worth), the tables that are left do not each wait for their own. The
+# end can answer again, so it is still tried, once, when its last failure is
+# _OUTAGE_RETRY_SECONDS old. A table that loses the connection it is compared on always gets
+# all its attempts: it has work to lose, and there is at most one per worker.
 _OUTAGE_SECONDS = 120.0
 _OUTAGE_ATTEMPTS = 3 * _TARGET_RECONNECT_MAX_ATTEMPTS
+_OUTAGE_RETRY_SECONDS = 10.0
 
 
 class EndpointUnreachable(RuntimeError):
@@ -995,15 +999,19 @@ class _Endpoint:
         self._first_failure = self._last_failure = 0.0
         self._cause = ""
 
-    def attempt(self, connect: Callable[[], Any]) -> Any:
-        """``connect()`` once; :class:`EndpointUnreachable` without a try during an outage."""
+    def attempt(self, connect: Callable[[], Any], *, in_use: bool = False) -> Any:
+        """``connect()`` once; during an outage, :class:`EndpointUnreachable` without a try
+        when the last one failed less than :data:`_OUTAGE_RETRY_SECONDS` ago. ``in_use``: the
+        connection replaces one that a table was compared on, and is always tried."""
+        began = time.monotonic()
         with self._lock:
             if (
-                self._failures >= _OUTAGE_ATTEMPTS
+                not in_use
+                and self._failures >= _OUTAGE_ATTEMPTS
                 and self._last_failure - self._first_failure >= _OUTAGE_SECONDS
+                and began - self._last_failure < _OUTAGE_RETRY_SECONDS
             ):
                 raise EndpointUnreachable(self.name, self._cause)
-        began = time.monotonic()
         try:
             opened = connect()
         except Exception as exc:  # noqa: BLE001 - counted, then the caller's to handle
@@ -1083,18 +1091,24 @@ class _ReconnectingTargetConnection:
     (server unavailable) re-runs the statement on the same connection, which Aurora DSQL
     keeps; any real query / constraint error propagates unchanged. The underlying
     connection is opened EAGERLY, with the same retries, so a target that cannot be reached
-    surfaces here and not in the first read.
+    surfaces here and not in the first read. ``reconnect`` (default: ``factory``) opens the
+    connection that replaces one lost in use.
     """
 
     def __init__(
         self,
         factory: Callable[[], Any],
         *,
+        reconnect: Optional[Callable[[], Any]] = None,
         max_attempts: int = _TARGET_RECONNECT_MAX_ATTEMPTS,
         base_delay: float = _TARGET_RECONNECT_BASE_DELAY_SECONDS,
         sleep: Optional[Callable[[float], None]] = None,
     ) -> None:
         self._factory = factory
+        self._reconnect = reconnect or factory
+        # The statement that runs began on an open connection. False for a table after the
+        # one whose reconnect failed (one worker reads all tables through one object).
+        self._in_use = False
         self._max_attempts = max(1, int(max_attempts))
         self._base_delay = max(0.0, float(base_delay))
         # None -> time.sleep, looked up dynamically at call time so tests can patch it.
@@ -1109,7 +1123,7 @@ class _ReconnectingTargetConnection:
 
     def _live(self) -> Any:
         if self._connection is None:
-            self._connection = self._factory()
+            self._connection = self._reconnect() if self._in_use else self._factory()
         return self._connection
 
     def _discard(self) -> None:
@@ -1151,6 +1165,7 @@ class _ReconnectingCursor:
 
     def execute(self, statement: Any, parameters: Any = _EXECUTE_SENTINEL) -> Any:
         attempt = 0
+        self._owner._in_use = self._owner._connection is not None
         while True:
             # _live() (the DSQL connect factory) and .cursor() are INSIDE the try: the
             # failure this budget exists for -- "a fresh reconnect can transiently hit
@@ -2771,10 +2786,12 @@ class Validator:
         self, target: TargetConnectionConfig, end: _Endpoint
     ) -> _ReconnectingTargetConnection:
         """A target connection, or :class:`EndpointUnreachable`."""
+
+        def connect(in_use: bool = False) -> Any:
+            return end.attempt(lambda: self._target_connection_factory(target), in_use=in_use)
+
         with end.opening():
-            return _ReconnectingTargetConnection(
-                lambda: end.attempt(lambda: self._target_connection_factory(target))
-            )
+            return _ReconnectingTargetConnection(connect, reconnect=lambda: connect(in_use=True))
 
     def _open_source(
         self,

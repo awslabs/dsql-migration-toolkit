@@ -199,6 +199,91 @@ def test_an_end_that_answers_again_is_used_again(monkeypatch) -> None:
     ]
 
 
+class _Outage:
+    """Aurora DSQL on a simulated clock: while it is ``down``, a try fails after 10 s."""
+
+    def __init__(self, monkeypatch) -> None:
+        self.now, self.down, self.tries, self.sessions = 0.0, False, 0, []
+        monkeypatch.setattr(validator_module.time, "monotonic", lambda: self.now)
+        monkeypatch.setattr(validator_module.time, "sleep", self.wait)
+        self._end = validator_module._Endpoint("Aurora DSQL")
+        self._validator = Validator(
+            source_engine_factory=lambda _config: None,
+            target_connection_factory=lambda _config: self._connect(),
+        )
+
+    def wait(self, seconds: float) -> None:
+        self.now += seconds
+
+    def _connect(self):
+        self.tries += 1
+        if self.down:
+            self.now += 10
+            raise _timeout()
+
+        class _Session(_FakeTargetConnection):
+            ended = False
+
+            def cursor(self):
+                if self.ended:
+                    raise psycopg.OperationalError("server closed the connection unexpectedly")
+                return super().cursor()
+
+        self.sessions.append(_Session())
+        return self.sessions[-1]
+
+    def table(self):
+        return self._validator._open_target(_TARGET_CONFIG, self._end)
+
+    def tries_of(self, action, error=EndpointUnreachable) -> int:
+        """The attempts to connect that ``action`` made before it failed."""
+        before = self.tries
+        with pytest.raises(error):
+            action()
+        return self.tries - before
+
+    def begin(self) -> None:
+        """Down for so long that a table no longer waits for its own attempts."""
+        self.down = True
+        assert [self.tries_of(self.table) for _ in range(3)] == [ATTEMPTS] * 3
+        assert self.tries_of(self.table) == 0
+
+
+def test_an_outage_ends_when_the_end_answers_again(monkeypatch) -> None:
+    target = _Outage(monkeypatch)
+    target.begin()
+    # After a while one table tries, once. The others still do not wait.
+    target.wait(validator_module._OUTAGE_RETRY_SECONDS)
+    assert [target.tries_of(target.table) for _ in range(500)] == [1] + [0] * 499
+    target.wait(validator_module._OUTAGE_RETRY_SECONDS)
+    target.down = False
+    for _ in range(5):
+        target.table().cursor().execute("SELECT 1")
+    # The outage is over: a table that gets no connection has all its attempts again.
+    target.down = True
+    assert target.tries_of(target.table) == ATTEMPTS
+
+
+def test_an_outage_never_stops_the_reconnect_of_a_table_that_is_compared(monkeypatch) -> None:
+    """A long table keeps its connection through an outage. When the connection ends later,
+    a new one is tried, however short ago another table was refused one."""
+    target = _Outage(monkeypatch)
+    long_table, longer_table = target.table(), target.table()
+    target.begin()
+
+    def read(table) -> None:
+        table.cursor().execute("SELECT 1")
+
+    target.sessions[0].ended = target.sessions[1].ended = True
+    lost = psycopg.errors.ConnectionTimeout
+    assert target.tries_of(lambda: read(long_table), lost) == ATTEMPTS - 1  # and the read
+    # With one worker the next table is read through the same object: it is not in progress.
+    assert target.tries_of(lambda: read(long_table)) == 0
+    target.down = False
+    read(longer_table)
+    assert len(target.sessions) == 3
+
+
 def test_a_foreign_key_of_a_table_without_a_connection_is_not_called_checked(monkeypatch) -> None:
     foreign_key = ForeignKeyDef(
         name="fk", columns=["a"], referenced_table="t9", referenced_columns=["id"]
