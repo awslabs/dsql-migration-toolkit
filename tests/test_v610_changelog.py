@@ -7,7 +7,6 @@ each fix."""
 from __future__ import annotations
 
 import re
-import tomllib
 from pathlib import Path
 
 import pytest
@@ -31,15 +30,14 @@ def _bullets(language: str) -> "list[int]":
 
 
 @pytest.mark.parametrize("language", ("en", "ko", "ja"))
-def test_the_entry_is_on_top_and_the_languages_match(language: str) -> None:
+def test_the_entry_follows_0_1_611_and_the_languages_match(language: str) -> None:
     versions = re.findall(r"^## (v\d+\.\d+\.\d+)$", _text(language), re.MULTILINE)
-    assert versions[:2] == ["v0.1.610", "v0.1.609"]
+    assert versions.index("v0.1.610") == versions.index("v0.1.611") + 1
+    assert versions.index("v0.1.609") == versions.index("v0.1.610") + 1
     assert _bullets(language) == _bullets("en") == [2, 9, 4]
 
 
-def test_the_entry_is_pyprojects_version_and_says_that_the_sink_plugin_stays() -> None:
-    pyproject = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.1.610"
+def test_the_entry_says_that_the_sink_plugin_stays() -> None:
     # It bundled v61; v62 is a later release's.
     assert ("v61", None) in cdc.SINK_PLUGIN_BUMPS
     for language in _CHANGELOG:

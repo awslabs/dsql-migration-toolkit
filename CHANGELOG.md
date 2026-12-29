@@ -5,6 +5,41 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.611
+
+This release fixes values that were stored changed without an error, makes Full Load, CDC and the checksum agree on columns whose type you changed, and updates the CDC sink plugin to v62.
+
+### Fixed
+
+- **Full Load copies a MySQL `FLOAT` exactly.** It stored only the six digits that MySQL prints: 1234567 became 1234570. See the upgrade notes.
+- **A table with a MySQL `FLOAT` in its primary key loads completely.** Before, it left out a row whose key MySQL prints like another one, or stopped.
+- **CDC stores MySQL `ENUM` and `SET` labels with a comma, a backslash or a line break unchanged** (v62). They got an extra backslash, or went to the dead-letter queue.
+- **CDC writes a MySQL `JSON` document with MySQL's spaces, and a number such as 12345678.9 with its own digits** (v62). It wrote 12345678.90000000037252902984619140625.
+- **CDC writes a PostgreSQL `bit(1)` as `0` or `1`, as Full Load does** (v62). It wrote `false` or `true`.
+- **A PostgreSQL array of text inside an array goes to the dead-letter queue** (v62). CDC stored a Java object name in its place.
+- **Full Load copies a PostgreSQL `real` exactly.** The last digit of a few values changed.
+- **Full Load stops a table when the new type of a key column makes one key of two source keys,** such as `7` and `007` as `bigint`. Before, a row could be lost without an error.
+- **Full Load and CDC (v62) store the same value in more columns whose type you changed:** floating-point, boolean and bit columns in a number type, `char(n)` in `text`, and `hstore` in `text` or `jsonb`. Before, the values were changed or refused.
+- **One invalid value for a text column that you changed to `bytea` no longer stops CDC** (v62). Only its row goes to the dead-letter queue.
+- **The checksum compares a column whose type you changed by the value that the new type stores.** The text `007` matches the number 7, and a lost decimal place shows as a difference. This was a known issue of v0.1.607.
+- **Validation no longer ends in an error for some changed types.** It names a column that it cannot compare.
+
+### Added
+
+- **You can change a MySQL `BINARY(16)` or `VARBINARY(16)` column to `uuid`, also when it is a key.** Schema Conversion, Full Load, CDC (v62), Validation and the Query Converter support it.
+- **The CDC prerequisite checks name a PostgreSQL column whose new type makes CDC store another value than Full Load,** with a type that avoids it. They also warn about a date and time key that you changed to `date`: CDC does not find most deleted rows.
+
+### Known issues
+
+- **CDC still writes a few values in another form than Full Load:** some values in MySQL `JSON` documents, PostgreSQL `bit varying(n)`, and some types that you changed to `text`. [Section 6.2](docs/manual/en/06-limitations.md#columns-that-cdc-writes-differently-from-full-load) of the manual lists them.
+- **The checksum can report a difference for a date, time or address in an unusual form in a MySQL text column,** such as `Jan 2, 2024`, although the stored value is right.
+
+### Upgrade notes
+
+- **Check the MySQL tables with a `FLOAT` column that an earlier version loaded.** The checksum leaves `FLOAT` out. On MySQL 8.0.17 or later, `SELECT COUNT(*) FROM t WHERE CAST(CAST(f AS CHAR) AS FLOAT) <> f` counts the values that lost digits. On an earlier version, compare `f * 1e0` on MySQL with `f::double precision` on Aurora DSQL. **Drop & reload** corrects the table.
+- **From v0.1.608 or later, only the image changes.** From v0.1.607 or earlier, update the app stack with `deploy` or the new template, as the notes of v0.1.608 say.
+- **CDC: to use sink plugin v62, choose Delete CDC infrastructure and deploy it again.** An older plugin keeps working, but has the problems marked v62. Reload the tables that they affect.
+
 ## v0.1.610
 
 This release keeps the source password out of the browser, makes the Query Converter judge a `GROUP BY` as Aurora DSQL does, and fixes a wrong value of `MOD()`.
