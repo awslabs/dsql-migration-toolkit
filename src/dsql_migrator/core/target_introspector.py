@@ -815,6 +815,17 @@ _COLUMN_VALUE_LIMITS_SQL = (
 )
 
 
+def _columns_predicate(table_name: str) -> "tuple[str, dict[str, object]]":
+    """The ``information_schema.columns`` rows of ``table_name``: ``(WHERE, parameters)``."""
+    schema, _, relname = table_name.partition(".")
+    if relname:
+        return (
+            "table_schema = %(schema)s AND table_name = %(table)s",
+            {"schema": schema, "table": relname},
+        )
+    return "table_schema = current_schema() AND table_name = %(table)s", {"table": table_name}
+
+
 def read_column_value_limits(
     connection: Any, table_name: str
 ) -> "dict[str, tuple[str, Optional[int], Optional[int], Optional[int]]]":
@@ -825,13 +836,7 @@ def read_column_value_limits(
     is looked up in ``current_schema()``. One read-only catalog query, names bound as
     parameters.
     """
-    schema, _, relname = table_name.partition(".")
-    if relname:
-        where = "table_schema = %(schema)s AND table_name = %(table)s"
-        params: "dict[str, object]" = {"schema": schema, "table": relname}
-    else:
-        where = "table_schema = current_schema() AND table_name = %(table)s"
-        params = {"table": table_name}
+    where, params = _columns_predicate(table_name)
     cursor = connection.cursor()
     try:
         cursor.execute(_COLUMN_VALUE_LIMITS_SQL.format(where=where), params)
@@ -846,6 +851,51 @@ def read_column_value_limits(
         str(row[0]): (str(row[1] or ""), _int(row[2]), _int(row[3]), _int(row[4]))
         for row in rows or ()
         if row and row[0] is not None
+    }
+
+
+_COLUMN_TYPES_SQL = (
+    "SELECT column_name, data_type, character_maximum_length, numeric_precision, "
+    "numeric_scale, datetime_precision FROM information_schema.columns WHERE {where}"
+)
+
+
+def _declared_type(
+    data_type: str,
+    length: Optional[int],
+    precision: Optional[int],
+    scale: Optional[int],
+    time_precision: Optional[int],
+) -> str:
+    """One ``information_schema.columns`` type as a DDL writes it: ``varchar(5)``,
+    ``numeric(20,4)``, ``timestamp(0)``."""
+    name = {"character varying": "varchar", "character": "char"}.get(data_type, data_type)
+    if length is not None:
+        return f"{name}({length})"
+    if name == "numeric" and precision is not None:
+        return f"{name}({precision},{scale or 0})"
+    if time_precision is not None and name.startswith("time"):
+        head, _, zone = name.partition(" ")
+        return f"{head}({time_precision}){' ' + zone if zone == 'with time zone' else ''}"
+    return name
+
+
+def read_declared_column_types(connection: Any, table_name: str) -> "dict[str, str]":
+    """``{stored column name: declared type}`` of the LIVE table, on an open connection.
+    RAISES. ``table_name`` resolves as in :func:`read_column_value_limits`; one read-only
+    catalog query."""
+    where, params = _columns_predicate(table_name)
+    cursor = connection.cursor()
+    try:
+        cursor.execute(_COLUMN_TYPES_SQL.format(where=where), params)
+        rows = cursor.fetchall()
+    finally:
+        _safe_close(cursor)
+    return {
+        str(row[0]): _declared_type(
+            str(row[1]).lower(), *(None if v is None else int(v) for v in row[2:6])
+        )
+        for row in rows or ()
     }
 
 

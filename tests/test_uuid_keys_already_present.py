@@ -66,6 +66,9 @@ class _Cursor:
     def execute(self, query: Any, params: Optional[list] = None) -> None:
         text = query if isinstance(query, str) else query.as_string(None)
         values = list(params or [])
+        if "information_schema" in text:  # the column types, for a message: not read here
+            self._rows = []
+            return
         if text.lstrip().upper().startswith("SELECT"):
             self._table.selects += 1
             present = [k for k in map(self._table.stored, values) if k in self._table.rows]

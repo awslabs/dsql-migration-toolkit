@@ -159,6 +159,7 @@ from dsql_migrator.core.target_connection import (
 )
 from dsql_migrator.core.target_introspector import (
     read_column_value_limits,
+    read_declared_column_types,
     read_primary_key_index_name,
 )
 from dsql_migrator.core.value_range import (
@@ -1281,32 +1282,46 @@ def _normalize_key_value(value: object, type_code: object) -> object:
     return value
 
 
-def _key_type_mismatch(
-    work: "_BatchWork", description: object, batch: "set[tuple]", existing: "set[tuple]"
-) -> str:
-    """The error for present rows whose keys compare equal to no key of the batch, or whose
-    keys Aurora DSQL cannot compare with the batch's at all (``description`` None).
+def _key_cast(declared: str) -> sql.Composable:
+    """``CAST(%s AS <type>)``: a key value as the column of the ``declared`` type stores it.
+    Without a length, which would cut a longer text that an INSERT refuses."""
+    name = declared.split("(", 1)[0]
+    declared = {"varchar": "varchar", "char": "bpchar"}.get(name, declared)
+    return sql.SQL("CAST({} AS " + declared + ")").format(sql.Placeholder())
 
-    The SELECT was filtered by exactly the batch's keys, so this is never a concurrent
-    insert: the key column's Aurora DSQL type reads back as a value :func:`_normalize_key`
-    does not know, and every retry would insert the same rows into a unique violation.
-    Names the columns and their types, never a value."""
-    columns = tuple(description or ())
-    named = []
-    for position, name in enumerate(work.key_columns):
-        if {key[position] for key in batch} & {key[position] for key in existing}:
-            continue
-        type_code = getattr(columns[position], "type_code", None) if columns else None
-        info = psycopg.adapters.types.get(type_code) if type_code is not None else None
-        named.append(f"'{name}' ({info.name})" if info is not None else f"'{name}'")
-    if not named:
-        named = [f"'{name}'" for name in work.key_columns]
-    return (
-        f"load for table '{work.table_name}' found rows already on Aurora DSQL but cannot "
-        f"match them to the source's: the values of key column {', '.join(named)} compare "
-        "differently from the source column's. Choose Drop & reload for this table, or give "
-        "the column the source column's type in Schema Conversion and apply the table again"
-    )
+
+def _same_key_error(
+    work: "_BatchWork",
+    types: "Mapping[str, tuple[str, str]]",
+    columns: "Sequence[str]",
+    *,
+    certain: bool,
+) -> str:
+    """The error for a row whose primary key on Aurora DSQL another row has. ``types`` maps a
+    key column to its source and Aurora DSQL types ("" when unknown); ``columns`` are the key
+    columns that can be the reason, none when the source itself repeats the key. ``certain``:
+    the other row is of the source too, not one that was on Aurora DSQL before. Names the
+    columns and their types, never a value; :func:`~dsql_migrator.core.target_connection.
+    target_error_hint` says what to do."""
+    def named(name: str) -> str:
+        known = ", ".join(
+            f"{kind} on {side}"
+            for kind, side in zip(types.get(name, ("", "")), ("the source", "Aurora DSQL"))
+            if kind
+        )
+        return f"'{name}'" + (f" ({known})" if known else "")
+
+    shown = columns or work.key_columns
+    keys = f"key column{'s' if len(shown) > 1 else ''} {', '.join(map(named, shown))}"
+    if not certain:
+        return (
+            f"Aurora DSQL already has the primary key of a source row of '{work.table_name}', in "
+            f"{keys}. Choose Drop & reload for this table"
+        )
+    same = f"two source rows of '{work.table_name}' have the same primary key"
+    if not columns:
+        return f"{same}: the source repeats the values of {keys}"
+    return f"{same} in the Aurora DSQL type of {keys}"
 
 
 def _date_key_value(value: object, type_code: object) -> object:
@@ -1457,6 +1472,12 @@ class BatchedImporter:
         # {table: its columns' ranges and types}, read from the target catalog the first time
         # a refused row needs them (_target_columns).
         self._column_types: "dict[str, tuple[dict[str, ColumnRange], dict[str, str]]]" = {}
+        # {table: {column: its source type}}, for naming a key column's two types.
+        self._source_types: "dict[str, dict[str, str]]" = {}
+
+    # Why the table cannot load at all: two of its rows have one key (_same_key_error). Every
+    # further batch fails with it, and the read of the table ends.
+    _stopped: Optional[str] = None
 
     def bind_load_stats(self, stats: LoadStats) -> None:
         """Count into ``stats`` from now on: the collector of the load unit (a table, or one
@@ -1550,6 +1571,8 @@ class BatchedImporter:
             if key_columns
             else (list(self._options.key_columns) or list(table.primary_key))
         )
+        self._source_types[table.name] = {c.name: c.mysql_type for c in table.columns}
+        self._stopped = None
         effective_on_conflict = on_conflict or self._options.on_conflict
         if effective_on_conflict is OnConflictMode.DO_UPDATE and not key_columns:
             raise BatchedImportError(
@@ -2027,6 +2050,8 @@ class BatchedImporter:
                             # the table is reported incomplete (retryable, idempotent).
                             stopped_early = True
                             break
+                        if self._stopped is not None:
+                            break  # the batch that found out is in flight, and fails the table
                         future = executor.submit(self._load_batch_timed, work, pool)
                         in_flight[future] = (work.chunk_id, work.shard_id, work.batch_index)
                         if len(in_flight) >= parallelism:
@@ -2088,6 +2113,8 @@ class BatchedImporter:
         :meth:`import_rows`'s result).
         """
         self._stop_at_quarantine_cap()
+        if self._stopped is not None:
+            raise BatchedImportError(self._stopped)
         try:
             return self._execute_for_mode(work, pool)
         except Exception as exc:  # noqa: BLE001 - classify retryable vs poison
@@ -2353,7 +2380,7 @@ class BatchedImporter:
                         and getattr(exc, "sqlstate", None) == "23505"
                     ):
                         self.load_stats.record_unique_recovery()
-                        return self._select_filter_insert(pool_, work)
+                        return self._select_filter_insert(pool_, work, fresh=attempts == 1)
                     raise
 
             debug_format = (
@@ -2510,7 +2537,7 @@ class BatchedImporter:
         return self._select_filter_insert(pool, work)
 
     def _select_filter_insert(
-        self, pool: _ConnectionPool, work: _BatchWork
+        self, pool: _ConnectionPool, work: _BatchWork, *, fresh: bool = False
     ) -> tuple[int, int]:
         """SELECT the batch's already-present keys, then plain-INSERT only the missing rows.
 
@@ -2526,10 +2553,20 @@ class BatchedImporter:
         once, and :meth:`_load_batch` isolates the row (binary split, quarantine). Every
         23505 still comes here first, so a re-run of a batch that landed (its keys all
         present) is skipped whichever index the server named.
+
+        Two rows whose keys differ on the source and are one key in the column's Aurora DSQL
+        type ('7' and '007' as a bigint, two times of a day as a date) never converge either:
+        the SELECT compares a key as the source has it. Both are asked for in the column's type
+        after the first 23505 (:meth:`_repeated_key_columns`, :meth:`_count_stored_keys`), and
+        the table stops (:func:`_same_key_error`) -- never a row skipped as present. ``fresh``:
+        the table was empty when the load began and this batch has not been sent before, so a
+        key that is there is another source row's.
         """
         unique_violation_sqlstate = "23505"
         key_columns = list(work.key_columns)
         total = len(work.rows)
+        asked = False
+        stored = 0  # rows that hold a key of the batch, compared in the key's own type
 
         def _key_of(row: Mapping[str, object]) -> tuple:
             return tuple(row[name] for name in key_columns)
@@ -2557,21 +2594,20 @@ class BatchedImporter:
                 load_times_as_text(cursor, dates=True)
                 insert_cursor = None
                 try:
-                    self._select_present_keys(cursor, work, select_sql)
+                    if not self._select_present_keys(cursor, work, select_sql):
+                        self._stop_same_key(connection, work, key_columns, certain=False)
                     # getattr: a test double's cursor need not expose ``description``,
                     # and None simply means "no padding to normalise".
                     key_types = getattr(cursor, "description", None)
-                    existing = {
-                        _normalize_key(tuple(row), key_types)
-                        for row in cursor.fetchall()
-                    }
+                    present = cursor.fetchall()
+                    existing = {_normalize_key(tuple(row), key_types) for row in present}
                     keys = [_normalize_key(_key_of(row), key_types) for row in work.rows]
                     missing = [row for row, key in zip(work.rows, keys) if key not in existing]
                     if not missing:
                         return 0, total
-                    if existing and len(missing) == total:
-                        raise BatchedImportError(
-                            _key_type_mismatch(work, key_types, set(keys), existing)
+                    if (existing and len(missing) == total) or stored > len(present):
+                        self._stop_same_key(
+                            connection, work, key_columns, certain=fresh, described=key_types
                         )
                     insert_sql = self._inserts.statement(
                         work.table_name, work.columns, len(missing), OnConflictMode.NONE,
@@ -2590,6 +2626,12 @@ class BatchedImporter:
                             # splits the batch down to that row and quarantines it.
                             if self._violates_secondary_unique(connection, work, exc):
                                 raise
+                            if not asked:
+                                asked = True
+                                repeated = self._repeated_key_columns(connection, work)
+                                if repeated is not None:
+                                    self._stop_same_key(connection, work, repeated, certain=True)
+                                stored = self._count_stored_keys(connection, work)
                             # A concurrent insert won the race for a missing key;
                             # re-derive existing and retry the remainder.
                             self.load_stats.record_unique_recovery()
@@ -2615,8 +2657,9 @@ class BatchedImporter:
 
     def _select_present_keys(
         self, cursor: Any, work: _BatchWork, select_sql: sql.Composable
-    ) -> None:
-        """Run ``select_sql`` for the batch's keys, each in its own type.
+    ) -> bool:
+        """Run ``select_sql`` for the batch's keys, each in its own type. ``False`` when Aurora
+        DSQL cannot compare them with the key columns at all.
 
         A number or date key held in a text, varchar or char column is compared as its text:
         Aurora DSQL casts what an INSERT assigns, but not what it compares (42883), and that is
@@ -2627,7 +2670,7 @@ class BatchedImporter:
         if work.table_name not in self._text_key_tables:
             try:
                 cursor.execute(select_sql, [_key_parameter(value) for value in values])
-                return
+                return True
             except Exception as exc:  # noqa: BLE001 - inspect sqlstate
                 if getattr(exc, "sqlstate", None) != _UNDEFINED_FUNCTION_SQLSTATE:
                     raise
@@ -2637,7 +2680,108 @@ class BatchedImporter:
         except Exception as exc:  # noqa: BLE001 - inspect sqlstate
             if getattr(exc, "sqlstate", None) != _UNDEFINED_FUNCTION_SQLSTATE:
                 raise
-            raise BatchedImportError(_key_type_mismatch(work, None, set(), set())) from exc
+            return False
+        return True
+
+    def _stop_same_key(
+        self,
+        connection: Any,
+        work: _BatchWork,
+        columns: "Sequence[str]",
+        *,
+        certain: bool,
+        described: object = None,
+    ) -> None:
+        """Fail the batch, and the table with it, with :func:`_same_key_error`. ``described``:
+        the description of the SELECT of the keys, whose types name what the catalog does not."""
+        declared = self._key_types(connection, work)
+        for name, column in zip(work.key_columns, tuple(described or ())):
+            info = psycopg.adapters.types.get(getattr(column, "type_code", None) or 0)
+            if info is not None:
+                declared.setdefault(name, info.name)
+        sources = self._source_types.get(work.table_name, {})
+        types = {
+            # An ENUM's or a SET's members say nothing here, and there can be thousands.
+            name: (re.sub(r"(?is)^((?:enum|set)\b).*", r"\1", sources.get(name, "")),
+                   declared.get(name, ""))
+            for name in work.key_columns
+        }
+        self._stopped = _same_key_error(work, types, columns, certain=certain)
+        raise BatchedImportError(self._stopped)
+
+    def _key_types(self, connection: Any, work: _BatchWork) -> "dict[str, str]":
+        """``{key column: its declared type}`` on Aurora DSQL, empty when it cannot be read."""
+        try:
+            declared = read_declared_column_types(connection, work.table_name)
+            return {name: declared[pg_stored_name(name)] for name in work.key_columns}
+        except Exception:  # noqa: BLE001 - unknown: the message names the columns alone
+            return {}
+
+    def _repeated_key_columns(
+        self, connection: Any, work: _BatchWork
+    ) -> "Optional[tuple[str, ...]]":
+        """The key columns whose Aurora DSQL type makes one value of two in ``work``, when two
+        of its rows have the same key in those types (none: the rows repeat the key as it is).
+        ``None`` when no two do, or when that cannot be told. Reads no table."""
+        types = self._key_types(connection, work)
+        if not types:
+            return None
+        names = [sql.Identifier(f"k{i}") for i in range(len(work.key_columns))]
+        listed = sql.SQL(", ").join(names)
+        statement = sql.SQL(
+            "WITH b ({keys}) AS (VALUES {rows}) SELECT (SELECT count(*) FROM (SELECT DISTINCT "
+            "{keys} FROM b) AS d), {each} FROM b"
+        ).format(
+            keys=listed,
+            rows=self._key_rows(work, types),
+            each=sql.SQL(", ").join(sql.SQL("count(DISTINCT {})").format(n) for n in names),
+        )
+        counts = self._ask_counts(connection, statement, work)
+        if len(counts) != 1 + len(names) or counts[0] >= len(work.rows):
+            return None
+        return tuple(
+            name
+            for name, distinct in zip(work.key_columns, counts[1:])
+            if distinct < len({row[name] for row in work.rows})
+        )
+
+    def _count_stored_keys(self, connection: Any, work: _BatchWork) -> int:
+        """How many rows of the table hold a key of ``work``, each key taken as its column's
+        type stores it (0 when unknown): the primary key serves it, as it serves the SELECT of
+        the present keys."""
+        types = self._key_types(connection, work)
+        if not types:
+            return 0
+        statement = sql.SQL("SELECT count(*) FROM {table} WHERE ({keys}) IN ({rows})").format(
+            table=_pg_table_identifier(work.table_name, _ParamSafeIdentifier),
+            keys=sql.SQL(", ").join(_ParamSafeIdentifier(name) for name in work.key_columns),
+            rows=self._key_rows(work, types),
+        )
+        counts = self._ask_counts(connection, statement, work)
+        return counts[0] if len(counts) == 1 else 0
+
+    @staticmethod
+    def _key_rows(work: _BatchWork, types: "Mapping[str, str]") -> sql.Composable:
+        row = sql.SQL("({})").format(
+            sql.SQL(", ").join(_key_cast(types[name]) for name in work.key_columns)
+        )
+        return sql.SQL(", ").join(row for _ in work.rows)
+
+    @staticmethod
+    def _ask_counts(
+        connection: Any, statement: sql.Composable, work: _BatchWork
+    ) -> "tuple[int, ...]":
+        """The one row of counts ``statement`` returns for the batch's keys, bound as the
+        INSERT binds them; empty when Aurora DSQL refuses the question."""
+        cursor = connection.cursor()
+        try:
+            cursor.execute(statement, [row[n] for row in work.rows for n in work.key_columns])
+            rows = cursor.fetchall()
+            return tuple(int(count) for count in rows[0]) if len(rows) == 1 else ()
+        except Exception:  # noqa: BLE001 - the caller retries as for a concurrent insert
+            return ()
+        finally:
+            _safe_close(cursor)
 
     def _violates_secondary_unique(
         self, connection: Any, work: _BatchWork, exc: BaseException
