@@ -46,9 +46,11 @@ from dsql_migrator.core.models import (
     TargetConnectionConfig,
 )
 from dsql_migrator.core.secrets import (
+    SECRET_HOST_REFUSED,
     SecretResolutionError,
     SourceSecretResolver,
     granted_source_secret_arn,
+    host_may_get_secret,
     resolve_source_secret,
 )
 from dsql_migrator.core.target_connection import (
@@ -76,7 +78,7 @@ from dsql_migrator.ui.ai_assist import (
     map_access_check_display,
     run_verify_ai_access,
 )
-from dsql_migrator.ui.session import SessionStore
+from dsql_migrator.ui.session import SessionConnectionState, SessionStore
 
 # An AWS region token, e.g. "us-east-1", "ap-southeast-2", "eu-central-1".
 _AWS_REGION_RE = re.compile(r"^[a-z]{2}-[a-z]+-\d+$")
@@ -415,6 +417,38 @@ def prefill_provenance(
     return _PREFILL_PROVENANCE.get(field)
 
 
+def stored_source_password(
+    state: SessionConnectionState,
+    defaults: ConnectDefaults,
+    *,
+    source_type: SourceType,
+    host: str,
+    port: int,
+    username: Optional[str],
+) -> Optional[SecretValue]:
+    """The password that an empty Password field stands for, or ``None``.
+
+    A password never goes back to the browser (Property 7), so the field always starts
+    empty and the server fills it in: the password typed in this session, else the
+    ``DB_PASSWORD`` default. Only for the host, port and user name it was entered for,
+    because the server that the tool connects to receives it."""
+    login = (host, port, username or None)
+    config = state.source_config
+    if (
+        config is not None
+        and state.source_password is not None
+        and state.source_password_typed
+        and login == (config.host, config.port, config.username or None)
+    ):
+        return state.source_password
+    default_login = (
+        defaults.source_host,
+        defaults.source_port or dialect_for(source_type).default_port,
+        defaults.source_username or None,
+    )
+    return defaults.source_password if login == default_login else None
+
+
 def build_connect_page(
     store: SessionStore,
     session_id: str,
@@ -566,8 +600,8 @@ def build_connect_page(
     # already entered this session, prefill the (non-secret) fields from it so
     # returning to Connect (e.g. just to toggle AI assist) shows the real, still
     # verified connection instead of blank defaults -- the user does not have to
-    # re-enter or re-test. The in-memory password/secret is intentionally not
-    # re-shown (Property 7); a prior successful test stays valid regardless.
+    # re-enter or re-test. The password is never sent back to the browser (Property 7, see
+    # stored_source_password); a prior successful test stays valid regardless.
     _sc = state.source_config
     _tc = state.target_config
 
@@ -949,22 +983,23 @@ def build_connect_page(
                 source_username = ui.input(
                     "Username", value=src_username or ""
                 ).classes("w-full")
+                # NEVER give this field a value: NiceGUI sends the value of every input to
+                # the browser each time the page is built, in clear text.
                 source_password = ui.input(
-                    "Password",
-                    # The SESSION's password outranks the deployment default. Every other
-                    # source field already prefers the session (``_eff``); this one did
-                    # not, so after the operator re-pointed to a different database the
-                    # rebuilt form showed the new host and username beside the .env
-                    # DEFAULT password -- a mismatched credential set that the next test
-                    # then wrote over the working in-memory one.
-                    value=(
-                        state.source_password.reveal()
-                        if getattr(state, "source_password", None)
-                        else (d.source_password.reveal() if d.source_password else "")
-                    ),
-                    password=True,
-                    password_toggle_button=True,
+                    "Password", password=True, password_toggle_button=True
                 ).classes("w-full")
+                if stored_source_password(
+                    state,
+                    d,
+                    source_type=_engine["type"],
+                    host=str(src_host or ""),
+                    port=int(src_port or 0),
+                    username=str(src_username or ""),
+                ):
+                    source_password.props(
+                        'hint="A password is already set for this host, port and user name. '
+                        'Leave this empty to use it."'
+                    )
 
             secret_auth = ui.column().classes("w-full gap-2")
             with secret_auth:
@@ -1067,7 +1102,16 @@ def build_connect_page(
             async def on_test_source() -> None:
                 use_secret = source_auth_method.value == AUTH_METHOD_SECRET
                 secret_id = ""
+                # Read once: the host checked below must be the host that gets the password,
+                # and the field can change while the secret is read.
+                host_value = (source_host.value or "").strip()
                 if use_secret:
+                    if not host_may_get_secret(host_value):
+                        fail_source(
+                            f"{SECRET_HOST_REFUSED} Enter that endpoint as the Host, or "
+                            f"choose {AUTH_METHOD_PASSWORD}."
+                        )
+                        return
                     secret_id = (source_secret_id.value or "").strip()
                     source_status.set_text("Resolving secret...")
                     # For a bare secret NAME (no region in the id), resolve it in the
@@ -1077,7 +1121,7 @@ def build_connect_page(
                     # A full ARN carries its own region and ignores this.
                     from dsql_migrator.core.rds_metadata import parse_rds_region
 
-                    secret_region = parse_rds_region((source_host.value or "").strip())
+                    secret_region = parse_rds_region(host_value)
                     try:
                         username_value, password = await run.io_bound(
                             lambda: secret_resolver(
@@ -1104,7 +1148,7 @@ def build_connect_page(
 
                 try:
                     config = build_source_config(
-                        host=(source_host.value or "").strip(),
+                        host=host_value,
                         port=int(source_port.value or 0),
                         database=(source_database.value or "").strip(),
                         username=username_value,
@@ -1114,9 +1158,29 @@ def build_connect_page(
                 except (ValueError, TypeError):
                     fail_source("Please check the source connection fields.")
                     return
+                if not use_secret and password is None:
+                    password = stored_source_password(
+                        state,
+                        d,
+                        source_type=config.source_type,
+                        host=config.host,
+                        port=config.port,
+                        username=config.username,
+                    )
+                    if password is None and (state.source_password or d.source_password):
+                        fail_source(
+                            "Enter the source password. A password that is already set is "
+                            "used only for the host, port and user name it was entered for."
+                        )
+                        return
 
                 # Keep credentials in memory for this session only.
-                state.set_source(config, password)
+                state.set_source(
+                    config,
+                    password,
+                    secret_id=secret_id if use_secret else None,
+                    password_typed=not use_secret,
+                )
 
                 source_status.set_text("Testing source connection...")
                 result = await run.io_bound(source_tester, config, password)

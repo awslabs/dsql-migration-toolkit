@@ -1985,8 +1985,10 @@ def _drop_pg_source_replication(
     try:
         from dsql_migrator.core.models import SourceConnectionConfig, SourceType
         from dsql_migrator.core.secrets import (
+            SECRET_HOST_REFUSED,
             SecretResolutionError,
             cdc_source_secret_name,
+            host_may_get_secret,
             resolve_source_secret,
         )
 
@@ -1997,6 +1999,10 @@ def _drop_pg_source_replication(
         # "Access denied reading the secret" and left the slot pinning WAL.
         if source_credentials and (source_credentials[1] or "").strip():
             username, password = source_credentials
+        elif not host_may_get_secret(host):
+            # The host can be the session's (a slot left on its source), the secret another
+            # deployment's.
+            raise SecretResolutionError(SECRET_HOST_REFUSED)
         else:
             # The tool-managed secret is only created for a username/password source. For a
             # Secrets-Manager-auth source it was never created, so fall back to the stack's

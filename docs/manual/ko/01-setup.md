@@ -131,7 +131,8 @@ Aurora DSQL 클러스터가 필요합니다. 도구가 대신 만들어 주지�
 | 소스 | `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_REQUIRE_TLS` (`true`) |
 | Aurora DSQL | `TARGET_ENDPOINT`, `TARGET_REGION`, `TARGET_USERNAME` |
 
-Git은 이 파일을 무시합니다. 비밀번호가 평문으로 저장되므로 로컬 작업에만 쓰세요.
+Git은 이 파일을 무시합니다. 비밀번호가 평문으로 저장되므로 로컬 작업에만 쓰세요. **Password** 필드는
+비어 있습니다. 비워 두면 `DB_PASSWORD`를 씁니다.
 
 > [!TIP]
 > 다시 시작한 뒤에도 같은 세션으로 돌아오려면 `DSQL_MIGRATOR_STORAGE_SECRET`도 한 번 설정하세요. 배포
@@ -261,8 +262,13 @@ Full load + CDC를 쓸 계획이라면 Full Load를 시작하기 전에 소스�
 | **Authentication** | **Username & password** 또는 **AWS Secrets Manager**. 소스에는 IAM 인증을 지원하지 않습니다. |
 
 **AWS Secrets Manager**를 선택했다면 `username`과 `password`가 들어 있는 시크릿의 ARN이나 이름을 입력하세요.
-호스트와 포트는 직접 입력해야 합니다. AWS에 배포한 도구는 스택의 `SourceSecretArn` 파라미터에 지정한 시크릿만
-읽을 수 있습니다. 이 값은 배포할 때 `--set SourceSecretArn=<시크릿 ARN>`으로 지정합니다.
+호스트와 포트는 직접 입력해야 합니다. 호스트는 RDS나 Aurora 엔드포인트(`.rds.amazonaws.com`으로 끝나는
+이름)이거나, 터널을 쓴다면 `localhost`여야 합니다. 도구는 시크릿의 비밀번호를 다른 곳으로 보내지 않습니다.
+AWS에 배포한 도구는 스택의 `SourceSecretArn` 파라미터에 지정한 시크릿만 읽을 수 있습니다. 이 값은 배포할 때
+`--set SourceSecretArn=<시크릿 ARN>`으로 지정합니다.
+
+이 화면으로 돌아오면 **Password** 필드가 비어 있습니다. 도구는 비밀번호를 브라우저로 다시 보내지 않습니다.
+호스트, 포트, 사용자 이름이 같으면 비워 두어도 앞서 입력한 비밀번호를 씁니다.
 
 ### 타깃 필드
 

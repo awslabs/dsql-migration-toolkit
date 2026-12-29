@@ -931,32 +931,6 @@ def test_the_secret_field_prefers_the_session_over_the_granted_default() -> None
     assert value.index("source_secret_id") < value.index("_granted_secret"), value
 
 
-def test_the_password_field_prefers_the_session_over_the_env_default() -> None:
-    """Every other source field already preferred the session; this one did not.
-
-    So after re-pointing to a different database the rebuilt form showed the new host and
-    username beside the .env DEFAULT password — a mismatched credential set that the next
-    test then wrote over the working in-memory one.
-    """
-    import ast
-
-    tree = _connect_page_tree()
-    inputs = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "input"
-        and node.args
-        and isinstance(node.args[0], ast.Constant)
-        and node.args[0].value == "Password"
-    ]
-    assert len(inputs) == 1
-    value = next(ast.unparse(kw.value) for kw in inputs[0].keywords if kw.arg == "value")
-    assert "state.source_password" in value, value
-    assert value.index("state.source_password") < value.index("d.source_password"), value
-
-
 def test_a_prefilled_credential_field_says_where_the_value_came_from() -> None:
     """After Start over the deployment's declared ARNs reappear, and that read as a bug.
 

@@ -70,6 +70,7 @@ class SessionConnectionState:
         "source_secret_id",
         "restored_source_type",
         "source_engine_choice",
+        "source_password_typed",
     )
 
     def __init__(self) -> None:
@@ -188,19 +189,29 @@ class SessionConnectionState:
         # workbench does not land on the MySQL default. Cleared once a live source is
         # reconnected (set_source) or on Start over.
         self.restored_source_type: Optional[SourceType] = None
+        # Whether the password was typed on Connect (not read from a secret). Connect uses
+        # only a typed one again when its Password field is left empty.
+        self.source_password_typed: bool = False
 
     def set_source(
         self,
         config: SourceConnectionConfig,
         password: Optional[SecretValue],
+        *,
+        secret_id: Optional[str] = None,
+        password_typed: bool = False,
     ) -> None:
         """Record the source config and its in-memory password.
 
         ``password`` is kept only as a :class:`SecretValue`; the plaintext is
-        never stored on the (log-safe) :class:`SourceConnectionConfig`.
+        never stored on the (log-safe) :class:`SourceConnectionConfig`. ``secret_id`` is the
+        secret it was read from: a reference of an earlier source never stays beside a new
+        host, because CDC gives the pair to the connector.
         """
         self.source_config = config
         self._source_password = password
+        self.source_password_typed = password_typed
+        self.set_source_secret_id(secret_id)
         # A live source supersedes any restored-engine hint AND any pending pick (the
         # picker now reads the real config's source_type).
         self.restored_source_type = None
@@ -478,6 +489,7 @@ class SessionConnectionState:
         self._migration_type_chosen = False
         self._cdc_infra_inputs = {}
         self.source_secret_id = None
+        self.source_password_typed = False
         self.source_engine_choice = None
         self.restored_source_type = None
 

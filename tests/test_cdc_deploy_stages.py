@@ -1087,7 +1087,7 @@ def _patch_pg_teardown(monkeypatch, *, engine):
 
 _PG_DELETE_PARAMS = {
     "EngineType": "postgres",
-    "SourceDbHostname": "pg.example.com",
+    "SourceDbHostname": "pg.abc.us-east-1.rds.amazonaws.com",
     "SourceDbPort": "5432",
     "PgDatabaseName": "app",
 }
@@ -2192,7 +2192,7 @@ def test_the_infra_deploy_uploads_exactly_the_artifacts_its_stack_references(
 def _pg_teardown_params(**over):
     p = {
         "EngineType": "postgres",
-        "SourceDbHostname": "src.example.com",
+        "SourceDbHostname": "src.abc.us-east-1.rds.amazonaws.com",
         "SourceDbPort": "5432",
         "PgDatabaseName": "app",
         "PgSlotName": "dsqlmig_s1",

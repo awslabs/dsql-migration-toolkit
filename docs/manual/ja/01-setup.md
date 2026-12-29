@@ -111,7 +111,7 @@ Aurora DSQL クラスターが必要です。ツールはクラスターを作�
 | ソース | `DB_HOST`、`DB_PORT`、`DB_USER`、`DB_PASSWORD`、`DB_REQUIRE_TLS` (`true`) |
 | Aurora DSQL | `TARGET_ENDPOINT`、`TARGET_REGION`、`TARGET_USERNAME` |
 
-このファイルは Git の管理対象外です。パスワードが平文で入るため、ローカルでの作業だけに使ってください。
+このファイルは Git の管理対象外です。パスワードが平文で入るため、ローカルでの作業だけに使ってください。**Password** フィールドは空で表示されます。空のままにすると `DB_PASSWORD` を使います。
 
 > [!TIP]
 > 再起動の後も同じセッションに戻れるようにするには、`DSQL_MIGRATOR_STORAGE_SECRET` も一度設定しておきます。デプロイガイドの [ローカルで実行](../../../deploy/DEPLOYMENT.ja.md#ローカルで実行) を参照してください。
@@ -216,7 +216,9 @@ Full load + CDC を使う予定なら、Full Load を開始する前にソース
 | **Database** | **MySQL:** 空のままにすると、すべてのデータベースを評価します。1 つだけ指定することもできます。**PostgreSQL:** 移行するデータベースを 1 つ指定します。スキーマ名ではありません。空の場合は、ユーザーの既定のデータベースになります。 |
 | **Authentication** | **Username & password** または **AWS Secrets Manager**。ソースの IAM 認証はサポートしていません。 |
 
-**AWS Secrets Manager** を選んだ場合は、`username` と `password` を含むシークレットの ARN または名前を入力します。ホストとポートは、この場合も自分で入力します。AWS にデプロイしたツールが読み取れるのは、スタックの `SourceSecretArn` パラメータに指定したシークレットだけです。このパラメータは、`--set SourceSecretArn=<シークレット ARN>` を付けてデプロイすると設定できます。
+**AWS Secrets Manager** を選んだ場合は、`username` と `password` を含むシークレットの ARN または名前を入力します。ホストとポートは、この場合も自分で入力します。ホストには、RDS または Aurora のエンドポイント (`.rds.amazonaws.com` で終わる名前) を入力します。トンネルを使う場合は `localhost` も使えます。ツールは、シークレットのパスワードをほかの場所には送りません。AWS にデプロイしたツールが読み取れるのは、スタックの `SourceSecretArn` パラメータに指定したシークレットだけです。このパラメータは、`--set SourceSecretArn=<シークレット ARN>` を付けてデプロイすると設定できます。
+
+この画面に戻ると、**Password** フィールドは空です。ツールはパスワードをブラウザに送り返しません。ホスト、ポート、ユーザー名が同じなら、空のままでも、前に入力したパスワードを使います。
 
 ### ターゲットのフィールド
 

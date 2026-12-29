@@ -34,7 +34,7 @@ def _bullets(language: str) -> "list[int]":
 def test_the_entry_is_on_top_and_the_languages_match(language: str) -> None:
     versions = re.findall(r"^## (v\d+\.\d+\.\d+)$", _text(language), re.MULTILINE)
     assert versions[:2] == ["v0.1.610", "v0.1.609"]
-    assert _bullets(language) == _bullets("en") == [7, 3]
+    assert _bullets(language) == _bullets("en") == [2, 7, 4]
 
 
 def test_the_entry_is_pyprojects_version_and_says_that_the_sink_plugin_stays() -> None:

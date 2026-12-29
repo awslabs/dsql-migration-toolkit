@@ -10961,11 +10961,12 @@ class _CdcSourceSecret:
     error_type: str = "warning"
 
 def _resolve_cdc_source_secret(
-    session, *, stack_name: str, aws_profile, region, kms_key_id=None
+    session, *, source_host: str, stack_name: str, aws_profile, region, kms_key_id=None
 ) -> _CdcSourceSecret:
     """Resolve the source-credentials secret the CDC connector reads from.
 
-    - Source connected with Secrets Manager auth -> reuse that secret's ARN/name.
+    - Source connected with Secrets Manager auth -> reuse that secret's ARN/name, for a
+      ``source_host`` (the one the deploy passes to the stack) that may get it.
     - Source connected with username/password -> create (or upsert) a tool-managed
       secret from the in-memory credentials so the user never re-enters them. When
       ``kms_key_id`` is set, the created secret is encrypted with that customer-
@@ -10977,7 +10978,19 @@ def _resolve_cdc_source_secret(
     source_secret_id = getattr(session, "source_secret_id", None)
     if source_secret_id:
         from dsql_migrator.core.s3_provision import extract_secret_name
+        from dsql_migrator.core.secrets import SECRET_HOST_REFUSED, host_may_get_secret
 
+        # Connect refuses such a host too, but a session saved by an earlier version may hold
+        # one, and the session can be connected again while this deploy prepares.
+        if not host_may_get_secret(source_host):
+            return _CdcSourceSecret(
+                ok=False,
+                error=(
+                    f"{SECRET_HOST_REFUSED} Test the source connection again on the Connect "
+                    "step with that endpoint, or with a user name and password."
+                ),
+                error_type="negative",
+            )
         return _CdcSourceSecret(
             ok=True,
             arn=source_secret_id,
@@ -11330,6 +11343,7 @@ async def _start_cdc_infra_deploy(
     secret = await run.io_bound(
         _resolve_cdc_source_secret,
         session,
+        source_host=fields.get("source_db_hostname", ""),
         stack_name=migration_state.cdc_stack_name,
         aws_profile=aws_profile,
         region=region,

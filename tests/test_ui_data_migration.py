@@ -10170,6 +10170,7 @@ def test_resolve_cdc_secret_reuses_sm_arn_without_creating(monkeypatch) -> None:
     arn = "arn:aws:secretsmanager:us-east-1:111122223333:secret:my/src-AbCdEf"
     out = dm._resolve_cdc_source_secret(
         _secret_session(secret_id=arn),
+        source_host="db.abc.us-east-1.rds.amazonaws.com",
         stack_name="mysql-dsql-cdc-stack",
         aws_profile=None,
         region="us-east-1",
@@ -10198,6 +10199,7 @@ def test_resolve_cdc_secret_autocreates_for_password_auth(monkeypatch) -> None:
 
     out = dm._resolve_cdc_source_secret(
         _secret_session(username="appuser", password="s3cr3t"),
+        source_host="db.abc.us-east-1.rds.amazonaws.com",
         stack_name="mysql-dsql-cdc-stack",
         aws_profile="prof",
         region="us-east-1",
@@ -10221,6 +10223,7 @@ def test_resolve_cdc_secret_warns_when_no_credentials() -> None:
     # Password auth but the source was never tested (no password) -> warning, no create.
     out = dm._resolve_cdc_source_secret(
         _secret_session(username="appuser", password=None),
+        source_host="db.abc.us-east-1.rds.amazonaws.com",
         stack_name="s",
         aws_profile=None,
         region="us-east-1",
@@ -10245,6 +10248,7 @@ def test_resolve_cdc_secret_wraps_provision_error_without_leaking(monkeypatch) -
 
     out = dm._resolve_cdc_source_secret(
         _secret_session(username="u", password="leaky-password"),
+        source_host="db.abc.us-east-1.rds.amazonaws.com",
         stack_name="s",
         aws_profile=None,
         region="us-east-1",

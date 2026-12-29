@@ -228,7 +228,7 @@ def _switch(ui):  # noqa: ANN001, ANN202
 
 def test_the_connect_switch_needs_a_new_test_and_reaches_the_config() -> None:
     def setup(state) -> None:  # noqa: ANN001
-        state.set_source(_config(SourceType.MYSQL), _PW)
+        state.set_source(_config(SourceType.MYSQL), _PW, password_typed=True)
         state.set_source_verified(True)
         state.set_target_verified(True)
 

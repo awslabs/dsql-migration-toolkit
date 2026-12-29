@@ -136,7 +136,8 @@ root of the repository, one `KEY=value` per line. Restart the tool after you cha
 | Source | `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_REQUIRE_TLS` (`true`) |
 | Aurora DSQL | `TARGET_ENDPOINT`, `TARGET_REGION`, `TARGET_USERNAME` |
 
-Git ignores this file. Use it for local work only, because the password in it is plain text.
+Git ignores this file. Use it for local work only, because the password in it is plain text. The
+**Password** field stays empty: leave it empty to use `DB_PASSWORD`.
 
 > [!TIP]
 > To return to the same session after a restart, also set `DSQL_MIGRATOR_STORAGE_SECRET`
@@ -275,9 +276,15 @@ If you plan to use Full load + CDC, also prepare the source
 | **Authentication** | **Username & password**, or **AWS Secrets Manager**. IAM authentication is not supported for a source. |
 
 With **AWS Secrets Manager**, enter the ARN or name of a secret that holds `username` and
-`password`. You still enter the host and port yourself. A tool deployed on AWS can read only
-the secret named in its stack's `SourceSecretArn` parameter. To set it, deploy with
+`password`. You still enter the host and port yourself. The host must be an RDS or Aurora
+endpoint (a name that ends in `.rds.amazonaws.com`), or `localhost` for a tunnel: the tool sends
+the password of a secret nowhere else. A tool deployed on AWS can read only the secret named in
+its stack's `SourceSecretArn` parameter. To set it, deploy with
 `--set SourceSecretArn=<secret ARN>`.
+
+When you return to this page, the **Password** field is empty, because the tool never sends a
+password back to the browser. Leave it empty to use the password that you typed before, for the
+same host, port and user name.
 
 ### Target fields
 

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+import ipaddress
 import json
 import os
 import re
@@ -216,6 +217,37 @@ def _friendly_error(secret_id: str, exc: Exception) -> str:
         "Could not read the secret. Check the ARN or name, region, and that the "
         "AWS identity can call secretsmanager:GetSecretValue."
     )
+
+
+# An RDS / Aurora endpoint, RDS Proxy included. In the China Regions the Region follows
+# "rds". Only AWS creates names in these domains.
+_RDS_ENDPOINT = re.compile(
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"rds\.(?:amazonaws\.com|(?:cn-[a-z]+-[0-9]\.)?amazonaws\.com\.cn)"
+)
+
+SECRET_HOST_REFUSED = (
+    "A password from AWS Secrets Manager is sent only to an RDS or Aurora endpoint (a name "
+    "that ends in .rds.amazonaws.com) or to a tunnel on localhost."
+)
+
+
+def host_may_get_secret(host: str) -> bool:
+    """Whether the password of a secret may be sent to ``host``.
+
+    The app reads a secret with its own AWS identity, and the user of the web page chooses
+    the host. A database login gives the server the password, so any other host would let
+    that user read a secret that their own identity may not read. Call this BEFORE the
+    secret is read, with the very host that is then connected to."""
+    name = (host or "").lower()
+    if not name.isascii():
+        return False
+    if name == "localhost" or _RDS_ENDPOINT.fullmatch(name):
+        return True
+    try:
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
 
 
 def resolve_source_secret(
@@ -597,6 +629,8 @@ __all__ = [
     "SourceSecretResolver",
     "SecretResolutionError",
     "SecretProvisionError",
+    "SECRET_HOST_REFUSED",
+    "host_may_get_secret",
     "resolve_source_secret",
     "cdc_source_secret_name",
     "extract_secret_name",

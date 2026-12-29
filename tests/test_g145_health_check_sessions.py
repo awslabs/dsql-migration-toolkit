@@ -135,6 +135,13 @@ def test_health_checks_leave_no_session_and_a_browser_gets_its_page(tmp_path) ->
     assert result["browser_sees_app"] is True and result["browser_sees_failure"] is False
     assert set(result["after_browser"].values()) == {1}, result["after_browser"]  # one session
     assert result["source_after_restart"] == "saved.example"
+    # The page is built again on every load, and the value of each field goes to the browser.
+    assert result["passwords_sent"] == {
+        f"{origin}, test {verdict}": {
+            "form": True, "hint": origin == "typed", "password": False
+        }
+        for origin in ("typed", "secret") for verdict in ("passed", "failed")
+    }
     assert result["aws_refused"] == []
 
 
