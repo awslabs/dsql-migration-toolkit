@@ -22,6 +22,7 @@ This release fixes values that were stored changed without an error, and makes F
 - **Full Load and CDC (v62) store the same value in more columns whose type you changed:** floating-point, boolean and bit columns in a number type, `char(n)` in `text`, and `hstore` in `text` or `jsonb`.
 - **One invalid value for a text column that you changed to `bytea` no longer stops CDC** (v62). Only its row goes to the dead-letter queue.
 - **The checksum compares a column whose type you changed by the value that the new type stores.** The text `007` matches the number 7, and a lost decimal place shows as a difference. This was a known issue of v0.1.607. Validation names a column that it cannot compare.
+- **Validation finishes when a connection to Aurora DSQL or the source cannot be opened for one table.** It tries again, and then reports only that table as not compared. Before, the whole run ended with an error.
 - **The log no longer shows key values of your rows** when Full Load loses the source connection.
 
 ### Added

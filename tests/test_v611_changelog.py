@@ -37,7 +37,7 @@ def _bullets(language: str) -> "list[list[str]]":
 @pytest.mark.parametrize("language", ("en", "ko", "ja"))
 def test_the_entry_is_on_top_and_the_languages_match(language: str) -> None:
     assert _versions(language)[:2] == ["v0.1.611", "v0.1.610"]
-    assert [len(section) for section in _bullets(language)] == [12, 2, 2, 4]
+    assert [len(section) for section in _bullets(language)] == [13, 2, 2, 4]
     # The same bullets need the new sink plugin in each language.
     needs_v62 = [["v62" in bullet for bullet in section] for section in _bullets(language)]
     assert needs_v62 == [["v62" in bullet for bullet in section] for section in _bullets("en")]
