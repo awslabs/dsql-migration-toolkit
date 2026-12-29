@@ -22,6 +22,7 @@ import threading
 import uuid
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from pathlib import Path
 from time import monotonic
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
@@ -428,6 +429,13 @@ def test_an_append_over_an_earlier_load_says_how_to_load_the_table_again(key, ke
     assert "Choose Drop & reload for this table" in message
     assert "can be from an earlier load" in _hint(message)
     assert len(target.rows) == 2
+
+
+@pytest.mark.parametrize("language", ("en", "ko", "ja"))
+def test_the_manual_names_the_key_types_that_an_append_cannot_continue(language: str) -> None:
+    manual = Path(__file__).resolve().parents[1] / "docs" / "manual" / language / "03-full-load.md"
+    (paragraph,) = [p for p in manual.read_text(encoding="utf-8").split("\n\n") if "`2026-01-31`" in p]
+    assert all(name in paragraph for name in ("`date`", "`timestamptz`", "`timestamp`", "**Drop & reload**"))
 
 
 def test_an_append_stops_at_once_when_only_some_keys_have_another_spelling() -> None:

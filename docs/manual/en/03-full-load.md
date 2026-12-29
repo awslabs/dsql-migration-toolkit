@@ -228,6 +228,11 @@ temporary "server unavailable" error.
 When a table may already hold rows, the load adds only the rows whose primary key is missing.
 It never overwrites an existing row, so it cannot replace a newer value that CDC wrote.
 
+If you changed the type of a key column in one of these ways, the load cannot tell which rows are
+already there, and a partly loaded table needs **Drop & reload**: text to a number, a date with a
+time to `date`, PostgreSQL `timestamptz` to `timestamp`, or text in a form other than `2026-01-31`
+to `date`.
+
 It cannot know that CDC deleted a row, and would add that row again. For this reason, no Full
 Load runs while CDC streams, and Start CDC waits for a running Full Load. This also applies to a
 pipeline that [another session started](04-cdc-and-dsql-constraints.md#if-another-session-started-cdc).
