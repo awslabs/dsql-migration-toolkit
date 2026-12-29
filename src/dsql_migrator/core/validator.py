@@ -3689,11 +3689,20 @@ def _build_drift(
     )
 
 
+# PostgreSQL source errors that Full Load retries, but that stop only the statement: 57014
+# (canceled, for example by the server's statement_timeout) and 53400 (a configured limit,
+# for example temp_file_limit). The session goes on, and a new one meets the same limit.
+_SOURCE_STATEMENT_STOPPED_SQLSTATES = frozenset({"57014", "53400"})
+
+
 def _lost_end(exc: BaseException, source_dialect: SourceDialect) -> Optional[str]:
     """The end of the run whose connection ``exc`` lost, or ``None`` for any other error. The
     source is read through SQLAlchemy, which wraps the driver's error; the target is not."""
     if isinstance(exc, SQLAlchemyError):
-        lost = source_dialect.is_transient_error(exc)
+        lost = source_dialect.is_transient_error(exc) and not any(
+            getattr(candidate, "sqlstate", None) in _SOURCE_STATEMENT_STOPPED_SQLSTATES
+            for candidate in error_candidates(exc)
+        )
         return f"the source {source_dialect.engine_display_name}" if lost else None
     return "Aurora DSQL" if _is_dropped_connection(exc) else None
 

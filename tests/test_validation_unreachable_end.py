@@ -360,6 +360,15 @@ def test_the_error_names_the_engine_of_the_source() -> None:
     assert lost_end(OperationalError("SELECT", {}, dropped), dialect) == "the source PostgreSQL"
     assert lost_end(dropped, dialect) == "Aurora DSQL"
     assert lost_end(psycopg.errors.UndefinedTable("no such table"), dialect) is None
+    ended = psycopg.errors.AdminShutdown("terminating connection due to administrator command")
+    assert lost_end(OperationalError("SELECT", {}, ended), dialect) == "the source PostgreSQL"
+    # The server stopped the statement, not the session: a test of the connection finds nothing.
+    for stopped in (
+        psycopg.errors.QueryCanceled("canceling statement due to statement timeout"),
+        psycopg.errors.ConfigurationLimitExceeded("temporary file size exceeds temp_file_limit"),
+    ):
+        assert dialect.is_transient_error(OperationalError("SELECT", {}, stopped))
+        assert lost_end(OperationalError("SELECT", {}, stopped), dialect) is None
     denied = pymysql.err.OperationalError(1142, "SELECT command denied")
     assert lost_end(OperationalError("SELECT", {}, denied), dialect_for(SourceType.MYSQL)) is None
 
