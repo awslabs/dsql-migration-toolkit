@@ -3,13 +3,10 @@
 package dev.dsqlmigrator.connect;
 
 import java.math.BigDecimal;
-import java.math.BigInteger;
-import java.math.MathContext;
-import java.math.RoundingMode;
 
 /**
- * MySQL's own text of the values Debezium's MySQL connector spells in another way: an ENUM or SET
- * label, and a JSON document. Full Load writes MySQL's text, and so does the sink.
+ * The values Debezium's MySQL connector spells in another way than MySQL, an ENUM or SET label and
+ * a JSON document, in MySQL's own text, which Full Load writes: as far as the event tells it.
  */
 final class MySqlText {
 
@@ -20,6 +17,10 @@ final class MySqlText {
    * of a statement (SHOW CREATE TABLE, and later the ALTER TABLE a user runs), undoes only its
    * quotes, and puts a backslash before each comma: {@code a\,b} is the label {@code a,b}, and
    * {@code C:\\new} is {@code C:\new}.
+   *
+   * <p>After an ALTER TABLE in a session with NO_BACKSLASH_ESCAPES the event looks the same, but
+   * its backslashes are the label's own: such a label is read wrong ({@code \n} as a line break)
+   * until the connector reads the table's definition again.
    */
   static String enumLabel(String option) {
     return option.indexOf('\\') < 0 ? option : unescaped(option.replace("\\,", ","));
@@ -61,15 +62,18 @@ final class MySqlText {
   }
 
   /**
-   * {@code json} -- a JSON document as Debezium writes it -- as MySQL prints it: a space after
-   * each comma and colon, and each DOUBLE by its shortest digits ({@code 0.0005}, where Debezium
-   * writes {@code 0.0005000000000000000104083408558608425664715468883514404296875}). Everything
-   * else, and a document already in MySQL's form, is unchanged. One pass over the text.
+   * {@code json} -- a JSON document as Debezium writes it -- closer to MySQL's own text: a space
+   * after each comma and colon, and a DOUBLE with a fraction by its shortest digits
+   * ({@code 0.0005}, where Debezium writes
+   * {@code 0.0005000000000000000104083408558608425664715468883514404296875}). Everything else,
+   * and a document already in MySQL's form, is unchanged. One pass over the text.
    *
-   * <p>Two DOUBLEs stay as Debezium writes them, because the document also spells an integer or a
-   * DECIMAL so: a whole number under 2^64 ({@code 10000000}, MySQL's {@code 10000000.0}) and one
-   * whose shortest digits Debezium wrote out ({@code 100000000000000000000}, MySQL's
-   * {@code 1e20}).
+   * <p>These stay as Debezium writes them, because the document also spells an integer, a DECIMAL
+   * or a string so ({@link #doubleText}): a whole DOUBLE ({@code 10000000}, MySQL's
+   * {@code 10000000.0}), a DOUBLE from 1e7 on whose exact digits have fewer than 16 decimals, a
+   * date or time ({@code "03:04:05"}, MySQL's {@code "03:04:05.000000"}), a BINARY or BIT value
+   * (its base64 text without MySQL's {@code base64:type15:}), and an escaped control character
+   * (hexadecimal digits in upper case, MySQL's are in lower case).
    */
   static String json(String json) {
     int length = json.length();
@@ -120,11 +124,10 @@ final class MySqlText {
     return c >= '0' && c <= '9' || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E';
   }
 
-  // A DOUBLE's exact digits differ from its shortest ones only from 17 digits on; the longest,
-  // the least DOUBLE's, take 1,076 characters with their zeros and one more for the sign.
-  private static final int MIN_EXACT_LENGTH = 17;
+  // The shortest and the longest number that is rewritten: eight digits and 16 decimals, and the
+  // least DOUBLE's 1,074 decimals, each with its point, and the zero and the sign of the latter.
+  private static final int MIN_EXACT_LENGTH = 25;
   private static final int MAX_EXACT_LENGTH = 1_077;
-  private static final BigDecimal TWO_TO_64 = new BigDecimal(BigInteger.ONE.shiftLeft(64));
 
   private static void appendNumber(StringBuilder out, String json, int start, int end) {
     int length = end - start;
@@ -140,7 +143,12 @@ final class MySqlText {
 
   /**
    * MySQL's text of the DOUBLE whose exact digits {@code number} spells, or {@code null} when it
-   * spells no DOUBLE for certain (an integer or a DECIMAL) or already has MySQL's digits.
+   * can as well be a DECIMAL or an integer.
+   *
+   * <p>A whole number can always be one, and so can a fraction with as many decimals as a DECIMAL
+   * column takes (30). Nearly every DOUBLE below 1e-3 has more. One from 1e7 on has at most 29, so
+   * there 16 are enough: of the DECIMALs with 16 decimals fewer than one in 10^11 has a DOUBLE's
+   * digits.
    */
   private static String doubleText(String number) {
     BigDecimal exact;
@@ -151,45 +159,19 @@ final class MySqlText {
     }
     double value = Math.abs(exact.doubleValue());
     // Debezium writes the exact digits only below 1e-3 and from 1e7 on.
-    if (value == 0.0 || Double.isInfinite(value) || value >= 1e-3 && value < 1e7) {
+    boolean certain = value < 1e-3 ? exact.scale() > 30 : value >= 1e7 && exact.scale() >= 16;
+    // equals() compares the decimals too: a DOUBLE's exact digits do not end in a zero.
+    if (!certain || Double.isInfinite(value) || !new BigDecimal(value).equals(exact.abs())) {
       return null;
     }
-    BigDecimal magnitude = exact.abs();
-    if (magnitude.compareTo(TWO_TO_64) < 0 && number.indexOf('.') < 0) {
-      return null; // an integer has as many digits
-    }
-    if (new BigDecimal(value).compareTo(magnitude) != 0) {
-      return null;
-    }
-    BigDecimal shortest = shortest(value);
-    if (shortest.compareTo(magnitude) == 0) {
-      return null;
-    }
-    // MySQL's rule: plain digits with at most 14 zeros after the decimal point, and for a whole
-    // number with at most 15 digits; else an exponent with no '+' and no zero before it.
-    int point = shortest.precision() - shortest.scale();
+    BigDecimal shortest = DebeziumTypeConverter.shortestDecimal(value, false).stripTrailingZeros();
     String sign = exact.signum() < 0 ? "-" : "";
-    if (point >= -14 && (point <= 15 || shortest.scale() > 0)) {
+    int point = shortest.precision() - shortest.scale();
+    if (point >= -14) { // MySQL's rule: at most 14 zeros after the decimal point
       return sign + shortest.toPlainString();
     }
     String digits = shortest.unscaledValue().toString();
     String fraction = digits.length() == 1 ? "" : "." + digits.substring(1);
     return sign + digits.charAt(0) + fraction + "e" + (point - 1);
-  }
-
-  /**
-   * The shortest decimal that reads back as {@code value}. MySQL counts one exactly half way to
-   * the next DOUBLE ({@code 1e23}); PostgreSQL's rule does not, and has a digit more.
-   */
-  private static BigDecimal shortest(double value) {
-    BigDecimal exact = new BigDecimal(value);
-    BigDecimal shortest = DebeziumTypeConverter.shortestDecimal(value, false).stripTrailingZeros();
-    for (int digits = 1; digits < shortest.precision(); digits++) {
-      BigDecimal shorter = exact.round(new MathContext(digits, RoundingMode.HALF_EVEN));
-      if (shorter.doubleValue() == value) {
-        return shorter.stripTrailingZeros();
-      }
-    }
-    return shortest;
   }
 }
