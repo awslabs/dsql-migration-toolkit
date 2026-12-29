@@ -1,0 +1,525 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Sink plugin v62: CDC writes a value the way Full Load does, and a driver failure costs one row.
+
+The Java tests cover what the sink writes. Here:
+
+- the bump, its history note, and what a stack on an older plugin is told;
+- the column check, which names a column that CDC still stores in another form than Full Load
+  because of its type on Aurora DSQL, or that only an older plugin does;
+- the warning for a date and time key that is a date on Aurora DSQL.
+
+Doubles only: no AWS, no source, no Aurora DSQL.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+
+import pytest
+
+from dsql_migrator.core import cdc, s3_provision
+from dsql_migrator.core.models import (
+    ColumnDef,
+    MigrationMode,
+    PrerequisiteCheckId,
+    PrerequisiteCheckRequest,
+    PrerequisiteReport,
+    PrerequisiteStatus,
+    SourceInventory,
+    SourceType,
+    TableDef,
+)
+from dsql_migrator.core.prerequisites import PrerequisiteChecker, check_date_key
+from dsql_migrator.core.prerequisites_postgres import (
+    UNCARRYABLE_COLUMN_ARRIVES_WRONG as WRONG,
+    UNCARRYABLE_ROW_DEAD_LETTERS as REFUSED,
+    PostgresCdcFacts,
+    altered_columns_of,
+    check_columns_replicable,
+    check_postgres_cdc_prerequisites,
+    uncarryable_columns_of,
+)
+from tests.test_sink_plugin_v60 import _advisories
+
+_NOTHING_FOUND = PostgresCdcFacts(cdc_uncarryable_columns={})
+
+
+# ---------------------------------------------------------------------------
+# 1. The bump, and what a stack on an older plugin is told
+# ---------------------------------------------------------------------------
+
+
+def test_the_bundled_sink_plugin_is_v62_with_its_history_note() -> None:
+    assert s3_provision.PLUGIN_VERSION == "v62"
+    source = Path(s3_provision.__file__).read_text("utf-8")
+    note = source.split("\n# v62 (", 1)[1].split('PLUGIN_VERSION = "v62"', 1)[0]
+    note = " ".join(line.lstrip("# ") for line in note.splitlines())
+    for fact in ("Connection.isValid", "not valid bytea input", "an ENUM or SET label",
+                 "in a NO_BACKSLASH_ESCAPES session", "a JSON document has MySQL's spaces",
+                 "A DECIMAL is left alone", "Still not MySQL's text: a BINARY or BIT value",
+                 "shortest decimal", "hstore's own text", "has no padding",
+                 "datatype.propagate.source.type", "the number its bits mean",
+                 "A v61 sink ignores the source types", "altered_columns_of",
+                 "needs Delete + Deploy CDC infrastructure", "restarts the stream"):
+        assert fact in note, fact
+
+
+def test_an_older_plugin_does_not_write_as_v62_does() -> None:
+    assert cdc.SINK_PLUGIN_BUMPS[-1] == ("v62", None)
+    assert cdc.BUNDLED_WRITES_MIN_PLUGIN_VERSION == "v62"
+    for deployed in ("v58", "v61", None, "", "latest"):
+        assert not cdc.plugin_writes_full_load_forms(deployed), deployed
+        assert not cdc.plugin_writes_as_bundled(deployed), deployed
+    assert cdc.plugin_writes_full_load_forms("v62") and cdc.plugin_writes_as_bundled("v62")
+    assert cdc.plugin_writes_full_load_forms(s3_provision.PLUGIN_VERSION)
+    assert cdc.dead_letter_changes_since("v61", "v62") == ()
+
+
+_BYTEA_STOP = "one value that is not valid there stops CDC for every table"
+
+
+@pytest.mark.parametrize("deployed, bytea", [("v60", False), ("v61", True)])
+def test_a_mysql_stack_is_told_when_the_redeploy_matters(monkeypatch, deployed, bytea) -> None:
+    (hit,) = _advisories(monkeypatch, deployed, SourceType.MYSQL)
+    assert hit["tone"] == "warning"
+    body = hit["body"]
+    assert "registers v62" in body
+    for case in ("an ENUM or SET label with a comma, a backslash or a line break",
+                 "a JSON column (held as json or text, every document: the spaces are missing",
+                 "held as jsonb, a number with a fraction below 0.001 or from 10,000,000 up",
+                 "a FLOAT or DOUBLE column changed to numeric",
+                 "a BIT(1) column changed to numeric, real or double precision"):
+        assert case in body, case
+    # An older sink than v61 sent the text of such a column as varchar, which Aurora DSQL refused.
+    assert (_BYTEA_STOP in body) is bytea
+    for other_engine in ("inet", "hstore", "char(n)", "array"):
+        assert other_engine not in body
+
+
+def test_a_postgresql_stack_is_told_its_own_cases(monkeypatch) -> None:
+    (hit,) = _advisories(monkeypatch, "v61", SourceType.POSTGRES)
+    assert hit["tone"] == "warning"
+    for case in ("a bit(1) column, or an hstore or char(n) column stored as text",
+                 "a real, double precision, bit or boolean column changed to a number type",
+                 "an array inside an array", _BYTEA_STOP):
+        assert case in hit["body"], case
+    for other in ("ENUM", "JSON column", "whose type you changed in Schema Conversion"):
+        assert other not in hit["body"]
+    assert _advisories(monkeypatch, "v62", SourceType.POSTGRES) == []
+    assert _advisories(monkeypatch, "v62", SourceType.MYSQL) == []
+
+
+def test_the_stack_sends_the_source_types_the_sink_reads() -> None:
+    root = Path(__file__).resolve().parents[1]
+    template = (root / "deploy/cdc-stack/cdc-stack.yaml").read_text("utf-8")
+    (line,) = [text for text in template.splitlines() if "datatype.propagate.source.type:" in text]
+    for name in ("inet", "hstore", "bit", "bpchar"):
+        assert name in line, name
+    readme = (root / "connectors/dsql-sink/README.md").read_text("utf-8")
+    assert "also of `hstore`, `bit` and `char(n)` columns" in " ".join(readme.split())
+
+
+# ---------------------------------------------------------------------------
+# 2. The columns CDC stores in another form than Full Load
+# ---------------------------------------------------------------------------
+
+
+def _table(declared: str, *, key: bool = False, **column) -> TableDef:
+    return TableDef(
+        name="app.items",
+        columns=[
+            ColumnDef(name="id", mysql_type="integer", nullable=False),
+            ColumnDef(name="v", mysql_type=declared, nullable=not key, **column),
+        ],
+        primary_key=["v"] if key else ["id"],
+    )
+
+
+def _ddl(target: str) -> str:
+    return f'CREATE TABLE "app"."items" ("id" INTEGER NOT NULL, "v" {target})'
+
+
+def _domain(base: str) -> dict:
+    return {"type_kind": "domain", "base_type": base}
+
+
+def _verdicts(table: TableDef, ddl: str) -> tuple:
+    """(what this version's sink does, what an older one does) to column ``v``."""
+    out = []
+    for older in (False, True):
+        found = altered_columns_of(table, ddl, older_sink=older)
+        out.append(found[0].reason if found else None)
+    return tuple(out)
+
+
+# source type, type on Aurora DSQL, this version's sink, an older one
+_FORMS = [
+    # Written as Full Load does since v62.
+    ("hstore", "TEXT", None, WRONG),
+    ("ext.hstore", "VARCHAR(50)", None, WRONG),
+    ("hstore", "JSONB", None, None),
+    ("bit(1)", "TEXT", None, WRONG),
+    ("bit", "CHAR(3)", None, WRONG),
+    ("bit(1)", "SMALLINT", None, None),
+    ("bit(1)", "NUMERIC(3,0)", None, REFUSED),
+    ("boolean", "DOUBLE PRECISION", None, REFUSED),
+    ("boolean", "TEXT", None, None),
+    ("character(5)", "TEXT", None, WRONG),
+    ("character(5)", "VARCHAR(9)", None, WRONG),
+    ("character(5)", "CHAR(5)", None, None),
+    ("bit(8)", "INTEGER", None, WRONG),
+    ("bit(8)", "TEXT", None, None),
+    ("bit varying(8)", "BIGINT", None, WRONG),
+    ("real", "NUMERIC(12,4)", None, WRONG),
+    ("double precision", "NUMERIC", None, WRONG),
+    ("double precision", "TEXT", None, None),
+    # Another value than Full Load's, or refused, on every version.
+    ("bit varying(8)", "TEXT", WRONG, WRONG),
+    ("bit varying(1)", "TEXT", WRONG, WRONG),
+    ("numeric", "TEXT", WRONG, WRONG),
+    ("numeric(10,2)", "TEXT", None, None),
+    ("numeric", "NUMERIC(20,4)", None, None),
+    ("integer[]", "TEXT", WRONG, WRONG),
+    ("text[]", "VARCHAR(100)", WRONG, WRONG),
+    ("text[]", "JSONB", None, None),
+    ("money", "TEXT", WRONG, WRONG),
+    ("money", "NUMERIC(20,2)", None, None),
+    ("time with time zone", "TEXT", WRONG, WRONG),
+    ("time(3) with time zone", "TIME", WRONG, WRONG),
+    ("interval", "TIME", REFUSED, REFUSED),
+    ("interval(3)", "INTERVAL", None, None),
+]
+
+
+@pytest.mark.parametrize("source, target, now, older", _FORMS)
+def test_each_source_and_target_type(source, target, now, older) -> None:
+    assert _verdicts(_table(source), _ddl(target)) == (now, older)
+
+
+@pytest.mark.parametrize("base, target, now", [
+    # The event of a domain's value names the domain, not the type it is built on.
+    ("hstore", "TEXT", WRONG),
+    ("bit(1)", "TEXT", WRONG),
+    ("character(5)", "TEXT", WRONG),
+    # These need no source type.
+    ("real", "NUMERIC(12,4)", None),
+    ("bit(8)", "INTEGER", None),
+    ("numeric", "TEXT", WRONG),
+])
+def test_a_domain_is_judged_by_its_base_type(base, target, now) -> None:
+    table = _table("app.d1", **_domain(base))
+    assert _verdicts(table, _ddl(target))[0] == now
+
+
+def test_what_is_not_judged() -> None:
+    assert _verdicts(_table("integer"), _ddl("TEXT")) == (None, None)
+    assert _verdicts(_table("app.money", type_kind="enum"), _ddl("TEXT")) == (None, None)
+    # Never sent, so CDC writes nothing for it.
+    assert _verdicts(_table("numeric", generated=True), _ddl("TEXT")) == (None, None)
+    # An unedited column with no applied DDL is judged by the default conversion.
+    assert _verdicts(_table("numeric"), "") == (None, None)
+    assert _verdicts(_table("bit(1)"), "") == (None, WRONG)
+    assert _verdicts(_table("bit varying(8)"), "") == (WRONG, WRONG)
+
+
+def test_evaluation_names_only_what_this_version_changes() -> None:
+    assert uncarryable_columns_of(_table("hstore")) == []
+    assert uncarryable_columns_of(_table("bit(1)")) == []
+    (column,) = uncarryable_columns_of(_table("app.flag", **_domain("bit(1)")))
+    assert (column.column, column.reason) == ("v", WRONG)
+    # One column is named once, by the reason that weighs more.
+    (column,) = uncarryable_columns_of(_table("bit varying"))
+    assert column.reason == REFUSED
+
+
+_REDEPLOY = "delete the CDC infrastructure and deploy it again with this version of the tool"
+
+
+def test_the_check_names_the_column_both_types_and_a_way_out() -> None:
+    result = check_columns_replicable(_table("money"), _NOTHING_FOUND, applied_ddl=_ddl("TEXT"))
+    assert (result.status, result.required) == (PrerequisiteStatus.WARN, False)
+    assert "`v` (money, text on Aurora DSQL)" in result.detail
+    assert "arrives with a different value than Full Load" in result.detail
+    assert "that is the same on both paths (`v` numeric)" in result.remediation
+    assert _REDEPLOY not in result.remediation
+
+    fits = check_columns_replicable(
+        _table("money"), _NOTHING_FOUND, applied_ddl=_ddl("NUMERIC(20,2)"))
+    assert fits is None or fits.status is PrerequisiteStatus.PASS
+
+
+def test_an_older_stack_is_told_to_redeploy() -> None:
+    table, ddl = _table("hstore"), _ddl("TEXT")
+    now = check_columns_replicable(table, _NOTHING_FOUND, applied_ddl=ddl)
+    assert now is None or now.status is PrerequisiteStatus.PASS
+    older = check_columns_replicable(table, _NOTHING_FOUND, applied_ddl=ddl, older_sink=True)
+    assert older.status is PrerequisiteStatus.WARN
+    assert _REDEPLOY in older.remediation and "writes `v` as Full Load does" in older.remediation
+
+
+@pytest.mark.parametrize("source, target, older_sink, redeploy", [
+    ("bit(1)", "TEXT", True, True),
+    ("character(5)", "TEXT", True, True),
+    ("numeric", "TEXT", False, False),
+])
+def test_such_a_key_column_holds_the_table(source, target, older_sink, redeploy) -> None:
+    result = check_columns_replicable(
+        _table(source, key=True), _NOTHING_FOUND, applied_ddl=_ddl(target), older_sink=older_sink)
+    assert (result.status, result.required) == (PrerequisiteStatus.FAIL, True)
+    assert "is part of the primary key" in result.detail
+    assert (_REDEPLOY in result.remediation) is redeploy
+    assert "that is the same on both paths (`v` " in result.remediation
+
+
+def test_a_char_key_is_not_held_by_this_versions_sink() -> None:
+    for source in ("character(5)", "bit(1)", "hstore"):
+        result = check_columns_replicable(
+            _table(source, key=True), _NOTHING_FOUND, applied_ddl=_ddl("TEXT"))
+        assert result is None or result.status is PrerequisiteStatus.PASS, source
+
+
+def test_an_excluded_column_is_not_named() -> None:
+    result = check_columns_replicable(
+        _table("money"), _NOTHING_FOUND, applied_ddl=_ddl("TEXT"), excluded=["v"])
+    assert result is None or result.status is PrerequisiteStatus.PASS
+
+
+def test_the_applied_type_is_judged_when_the_catalog_cannot_be_read() -> None:
+    unread = PostgresCdcFacts()
+    result = check_columns_replicable(_table("money"), unread, applied_ddl=_ddl("TEXT"))
+    assert result.status is PrerequisiteStatus.WARN
+    assert "`v` (money, text on Aurora DSQL)" in result.detail
+    assert "could not be read, so no other type was checked" in result.detail
+
+
+def test_the_postgresql_checks_pass_the_older_sink_on() -> None:
+    def status(older_sink: bool) -> "set[PrerequisiteStatus]":
+        return {
+            r.status for r in check_postgres_cdc_prerequisites(
+                _NOTHING_FOUND, [_table("hstore")], applied_ddls={"app.items": _ddl("TEXT")},
+                older_sink=older_sink)
+            if r.check_id is PrerequisiteCheckId.COLUMN_REPLICABLE
+        }
+
+    assert PrerequisiteStatus.WARN in status(True)
+    assert PrerequisiteStatus.WARN not in status(False)
+
+
+# ---------------------------------------------------------------------------
+# 3. A date and time key that is a date on Aurora DSQL
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("source", [
+    "datetime", "datetime(6)", "timestamp", "timestamp without time zone",
+    "timestamp(3) with time zone",
+])
+def test_a_delete_by_a_date_and_time_key_held_as_a_date(source) -> None:
+    result = check_date_key(_table(source, key=True), _ddl("DATE"))
+    assert (result.status, result.required) == (PrerequisiteStatus.WARN, False)
+    assert result.target == "app.items"
+    assert f"`v` ({source}) is part of the primary key and a date" in result.detail
+    assert "only when the time is 00:00:00" in result.detail
+    assert "nothing is dead-lettered" in result.detail
+    assert "Validation" in result.remediation
+
+
+def test_no_other_key_is_warned_about() -> None:
+    assert check_date_key(_table("datetime", key=True), _ddl("TIMESTAMP")) is None
+    assert check_date_key(_table("datetime", key=True), "") is None
+    assert check_date_key(_table("date", key=True), _ddl("DATE")) is None
+    assert check_date_key(_table("datetime"), _ddl("DATE")) is None
+    # The key CDC applies a change by, where it is not the primary key.
+    assert check_date_key(_table("datetime"), _ddl("DATE"), ["v"]) is not None
+
+
+@pytest.mark.parametrize("source_type", [SourceType.MYSQL, SourceType.POSTGRES])
+@pytest.mark.parametrize("mode", [MigrationMode.CDC, MigrationMode.FULL_LOAD])
+def test_the_checker_warns_only_in_a_cdc_migration(source_type, mode) -> None:
+    from tests.test_prerequisites import _FakeMsk, _FakeSource, _FakeTarget, _pg_facts_healthy
+
+    table = _table("datetime" if source_type is SourceType.MYSQL else "timestamp", key=True)
+    checker = PrerequisiteChecker(
+        source_probe=_FakeSource(cdc_facts=_pg_facts_healthy()),
+        target_probe=_FakeTarget(existing={table.name}),
+        msk_probe=_FakeMsk(),
+    )
+    report = checker.check(
+        PrerequisiteCheckRequest(mode=mode, tables=[table.name], source_type=source_type),
+        tables=[table], applied_ddls={table.name: _ddl("DATE")},
+    )
+    warned = [r.title for r in report.results if r.status is PrerequisiteStatus.WARN]
+    assert ("CDC finds each deleted row by its key" in warned) is (mode is MigrationMode.CDC)
+
+
+# ---------------------------------------------------------------------------
+# 4. The Data Migration step says which sink the stack runs
+# ---------------------------------------------------------------------------
+
+
+def _screen(monkeypatch):
+    """A PostgreSQL Full load + CDC screen whose Full Load ran, with verified connections."""
+    from tests.test_g12_table_set_after_load import _loaded
+    from tests.test_g16_full_load_and_cdc_narrowing import _fc_screen
+    from tests.test_g25_fl_r6 import NEVER_STARTED, _probe
+
+    s = _fc_screen(monkeypatch, job=_loaded(), selected=["app.a"], pg=True, render=False)
+    s.session.set_source_verified(True)
+    s.session.set_target_verified(True)
+    _probe(monkeypatch, s.state, NEVER_STARTED)
+    return s
+
+
+def _set_stack(state, case: str, plugin=None) -> None:
+    """What the read-only probe found, or that it has not reported or failed."""
+    if case in ("not probed", "probe failed"):
+        state.cdc_stack_phase, state.cdc_stack_phase_checked = None, False
+        if case == "probe failed":
+            state.set_cdc_probe_error("AccessDenied")
+        return
+    phase, status = {
+        "deployed": ("infra", "CREATE_COMPLETE"),
+        "being deleted": ("unstable", "DELETE_IN_PROGRESS"),
+        "none": ("absent", None),
+        "another stack": ("absent", None),
+    }[case]
+    state.set_cdc_stack_phase(phase, status=status)
+    state.set_cdc_deployed_plugin_version(plugin)
+    if case == "another stack":
+        state.set_cdc_other_stacks([("dsql-cdc-other", "CREATE_COMPLETE")])
+
+
+@pytest.mark.parametrize("case, plugin, older_sink", [
+    ("deployed", "v61", True),
+    ("deployed", "v62", False),
+    ("deployed", None, True),       # its version is not known
+    ("not probed", None, True),
+    ("probe failed", None, True),
+    ("none", None, False),          # the next deploy registers this version's plugin
+    ("being deleted", "v61", False),
+    ("another stack", None, False),  # not this migration's before an Attach
+])
+def test_run_checks_says_whether_the_deployed_sink_is_older(
+    monkeypatch, case, plugin, older_sink
+) -> None:
+    from types import SimpleNamespace
+
+    from dsql_migrator.ui import data_migration as dm
+
+    s = _screen(monkeypatch)
+    _set_stack(s.state, case, plugin)
+    applied = {"app.a": SimpleNamespace(target_ddl='CREATE TABLE "app"."a" ("id" BIGINT)')}
+    monkeypatch.setattr(s.state, "applied_conversions", lambda: (applied, True))
+    captured: dict = {}
+    real_panel = dm._render_prerequisites_panel
+
+    def _spy(ui_, state, run_checks, *a, **k):
+        captured["run_checks"] = run_checks
+        return real_panel(ui_, state, run_checks, *a, **k)
+
+    calls: list = []
+
+    class _Checker:
+        def check(self, request, **kwargs):
+            calls.append(kwargs)
+            return PrerequisiteReport.build(request.mode, [])
+
+    monkeypatch.setattr(dm, "_render_prerequisites_panel", _spy)
+    monkeypatch.setattr(dm, "build_prerequisite_checker", lambda **k: _Checker())
+    s.content(lambda: None)
+    asyncio.run(captured["run_checks"](MigrationMode.CDC))
+    (kwargs,) = calls
+    assert kwargs["older_sink"] is older_sink
+
+
+@pytest.mark.parametrize("source, target, older_sink, judged", [
+    ("hstore", "TEXT", False, False),
+    ("hstore", "TEXT", True, True),
+    ("hstore", "JSONB", False, None),
+    ("numeric", "TEXT", True, None),  # the same on every sink plugin
+])
+def test_the_report_says_which_sink_a_column_was_judged_for(
+    source, target, older_sink, judged
+) -> None:
+    from tests.test_prerequisites import _FakeMsk, _FakeSource, _FakeTarget, _pg_facts_healthy
+
+    table = _table(source, key=True)
+    report = PrerequisiteChecker(
+        source_probe=_FakeSource(cdc_facts=_pg_facts_healthy()),
+        target_probe=_FakeTarget(existing={table.name}),
+        msk_probe=_FakeMsk(),
+    ).check(
+        PrerequisiteCheckRequest(
+            mode=MigrationMode.CDC, tables=[table.name], source_type=SourceType.POSTGRES),
+        tables=[table], applied_ddls={table.name: _ddl(target)}, older_sink=older_sink,
+    )
+    assert report.older_sink is judged
+
+
+def _report(older_sink) -> PrerequisiteReport:
+    from dsql_migrator.core.models import PrerequisiteResult
+
+    report = PrerequisiteReport.build(MigrationMode.CDC, [
+        PrerequisiteResult(
+            check_id=PrerequisiteCheckId.WAL_LEVEL_LOGICAL, title="wal_level is logical",
+            status=PrerequisiteStatus.PASS, required=True)
+    ])
+    report.older_sink = older_sink
+    return report
+
+
+@pytest.mark.parametrize("judged, plugin, again", [
+    (False, "v61", True),   # passed for this version's plugin; the attached stack is older
+    (False, None, True),    # not probed yet after the Attach
+    (False, "v62", False),
+    (True, "v62", True),    # failed for an older plugin, which this stack does not have
+    (True, "v61", False),
+    (None, "v61", False),   # no column depends on it
+])
+def test_an_attach_to_a_stack_with_another_sink_asks_for_the_checks_again(
+    monkeypatch, judged, plugin, again
+) -> None:
+    from dsql_migrator.ui import data_migration as dm
+    from dsql_migrator.ui.data_migration._cdc_ui import cdc_sink_is_older
+
+    s = _screen(monkeypatch)
+    state = s.state
+    _set_stack(state, "another stack")
+    assert not cdc_sink_is_older(state, s.jobs)
+    state.set_prereq_report(MigrationMode.CDC, _report(judged))
+    assert state.adopt_cdc_stack("dsql-cdc-other")
+    if plugin is not None:
+        _set_stack(state, "deployed", plugin)
+
+    older = cdc_sink_is_older(state, s.jobs)
+    report = state.get_prereq_report(MigrationMode.CDC)
+    start = dm.cdc_prerequisite_block_reason(
+        report, cdc_checks_already_passed=True, older_sink=older)
+    load = dm.full_load_run_guard_reason(
+        state, SourceInventory(tables=[_table("hstore", key=True)]),
+        prereq_mode=MigrationMode.CDC, has_run=True, older_sink=older)
+    assert start == load
+    assert ("Run the checks again" in (start or "")) is again
+    header = dm.cdc_prerequisite_block_header(
+        report, cdc_checks_already_passed=True, older_sink=older)
+    assert (header == "Run the CDC prerequisite checks again") is again
+
+
+@pytest.mark.parametrize("plugin, again", [("v61", True), ("v62", False)])
+def test_start_cdc_asks_for_the_checks_again_after_the_attach(monkeypatch, plugin, again) -> None:
+    from dsql_migrator.ui.data_migration import _cdc_ui
+
+    s = _screen(monkeypatch)
+    s.state.set_prereq_report(MigrationMode.CDC, _report(False))
+    _set_stack(s.state, "deployed", plugin)
+    headers: list = []
+    real = _cdc_ui.render_notice
+    monkeypatch.setattr(
+        _cdc_ui, "render_notice",
+        lambda ui, *a, **k: headers.append(k.get("header")) or real(ui, *a, **k))
+    s.state.set_active_substep("cdc")
+    s.content(lambda: None)
+    assert ("Run the CDC prerequisite checks again" in headers) is again

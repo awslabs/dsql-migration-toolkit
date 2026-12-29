@@ -2966,6 +2966,30 @@ def test_the_committed_sink_zip_contains_the_current_java_sources() -> None:
     # A marker a shaded dependency also holds proves nothing blob-wide, so it is looked for
     # in the class that owns it.
     class_markers = {
+        # v62: an unchecked exception of the driver drops the connection and dead-letters its row
+        # (it ended the task); text for a bytea column is sent as bytes; a MySQL label is the
+        # label itself and a double of a JSON document has MySQL's digits; a PostgreSQL hstore,
+        # bit(1) and char(n) held as text, and a float held as numeric, are written as Full Load
+        # writes them; an array of nothing but names of Java objects is refused.
+        "driver failure survived": (
+            "dev/dsqlmigrator/connect/DsqlSinkTask.class", b"The PostgreSQL driver failed on"
+        ),
+        "bytea text decoded": (
+            "dev/dsqlmigrator/connect/ValueFit$Rule.class", b"text that is not valid bytea input"
+        ),
+        "mysql label restored": (
+            "dev/dsqlmigrator/connect/DebeziumEvents.class", b"io.debezium.data.EnumSet"
+        ),
+        "mysql json text": ("dev/dsqlmigrator/connect/MySqlText.class", b"shortestDecimal"),
+        "hstore text": ("dev/dsqlmigrator/connect/DsqlSinkTask.class", b"HstoreText"),
+        "char(n) padding": ("dev/dsqlmigrator/connect/DsqlSinkTask.class", b"BPCHAR"),
+        "float as its shortest decimal": (
+            "dev/dsqlmigrator/connect/DsqlSinkTask.class", b"shortestDecimalText"
+        ),
+        "nested array refused": (
+            "dev/dsqlmigrator/connect/DebeziumTypeConverter.class",
+            b"a PostgreSQL array that holds only names of Java objects",
+        ),
         # v61: a string is bound by its column's type, untyped for any that is not text, varchar
         # or char (42804 before); a delete by a character key sends the key's text (42883
         # before); a MySQL TIMESTAMP or BIT(1), or a PostGIS value, held as text is written as
@@ -3696,9 +3720,10 @@ def test_plugin_v52_history_records_the_g22_rebuild() -> None:
     text = (source / "s3_provision.py").read_text(encoding="utf-8")
     history = " ".join(text.replace("#", " ").split())
     # v55 A7, v56 T1, v57 dotted table names, v58 network-address types, v59 the column a
-    # 22001 / 22003 refused, v60 inet held as text, v61 a value written by its column's type
+    # 22001 / 22003 refused, v60 inet held as text, v61 a value written by its column's type,
+    # v62 a value written as Full Load writes it
     # (s3_provision's history lists every bump).
-    assert 'PLUGIN_VERSION = "v61"' in text
+    assert 'PLUGIN_VERSION = "v62"' in text
     assert "rebuilt in place (G22" in history
     assert "XX000" in history
     # G22 also changed paths other than XX000 (a failed error-path rollback drops the

@@ -1092,6 +1092,58 @@ class DebeziumTypeConverterTest {
     assertThrowsWith("array", INT32, java.util.List.of(java.util.List.of("nested")));
   }
 
+  @Test
+  void anArrayOfMoreThanOneDimensionIsRefusedInsteadOfStoringJavasNameOfIt() {
+    // What Debezium 2.7.4 sends for '{{a,b},{c,d}}'::text[].
+    for (String identity :
+        java.util.List.of(
+            "[Ljava.lang.String;@23355756", "[[Ljava.lang.String;@1b", "[Ljava.util.UUID;@7e0ea639")) {
+      assertThrowsWith(
+          "more than one dimension",
+          Schema.OPTIONAL_STRING_SCHEMA,
+          java.util.List.of(identity, identity));
+      assertThrowsWith(
+          "more than one dimension",
+          named(Schema.OPTIONAL_STRING_SCHEMA, DebeziumTypeConverter.JSON_TYPE),
+          java.util.List.of(identity));
+    }
+  }
+
+  @Test
+  void textThatLooksLikeAJavaNameIsStoredUnlessEveryElementDoes() {
+    String name = "[Ljava.lang.String;@23355756";
+    for (java.util.List<String> elements :
+        java.util.List.of(
+            java.util.List.of("[I@1b28cdfa"),
+            java.util.List.of("[a, b]", "[Ljava.lang.String;", "x" + name),
+            java.util.List.of(name, "a"),
+            java.util.Arrays.asList(name, null))) {
+      String expected =
+          elements.stream()
+              .map(text -> text == null ? "null" : "\"" + text + "\"")
+              .collect(java.util.stream.Collectors.joining(", ", "[", "]"));
+      assertEquals(
+          expected,
+          DebeziumTypeConverter.pgArrayAsJsonb(elements, Schema.OPTIONAL_STRING_SCHEMA)
+              .getValue());
+    }
+    assertEquals(
+        "[]",
+        DebeziumTypeConverter.pgArrayAsJsonb(java.util.List.of(), Schema.OPTIONAL_STRING_SCHEMA)
+            .getValue());
+  }
+
+  @Test
+  void theShortestDecimalOfAFloatIsInPlainDigits() {
+    assertEquals("123456.7", DebeziumTypeConverter.shortestDecimalText(123456.7f));
+    assertEquals("16777216", DebeziumTypeConverter.shortestDecimalText(16777216f));
+    assertEquals("-0.00001", DebeziumTypeConverter.shortestDecimalText(-1e-5f));
+    assertEquals("0", DebeziumTypeConverter.shortestDecimalText(-0.0f));
+    assertEquals("0.1", DebeziumTypeConverter.shortestDecimalText(0.1d));
+    assertEquals("0.10000000149011612", DebeziumTypeConverter.shortestDecimalText((double) 0.1f));
+    assertEquals("100000000000000000000", DebeziumTypeConverter.shortestDecimalText(1e20d));
+  }
+
   private static void assertThrowsWith(
       String expectedInMessage, Schema elementSchema, java.util.List<?> value) {
     org.apache.kafka.connect.errors.DataException thrown =

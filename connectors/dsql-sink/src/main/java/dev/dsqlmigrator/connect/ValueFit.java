@@ -54,8 +54,8 @@ import org.postgresql.util.PGobject;
  * core/exporter.py calls); the shared verdict table is tests/fixtures/value_fit_contract.tsv.
  *
  * <p>Not checked (documented residuals, the same on both write paths): a {@code double}/
- * {@code float} value for a {@code numeric} column (PostgreSQL first renders it to 15
- * significant digits, so exact detection is not reliable), and any value for a
+ * {@code float} value for a {@code numeric} column (its shortest decimal is sent, and Aurora DSQL
+ * rounds one with more decimal places than the column keeps), and any value for a
  * {@code real}/{@code double precision} column.
  *
  * <p><b>A string for a column of another type (plugin v61; network addresses since v58).</b>
@@ -134,6 +134,15 @@ final class ValueFit {
       return kind != Kind.CHARACTER;
     }
 
+    boolean isBytea() {
+      return "bytea".equals(sqlName);
+    }
+
+    /** Whether the column is numeric, real or double precision. */
+    boolean isDecimal() {
+      return kind == Kind.NUMERIC || "real".equals(sqlName) || "double precision".equals(sqlName);
+    }
+
     /**
      * Map one {@code information_schema.columns} row to its type, or {@code null} when it names
      * none. {@code precision}/{@code scale} are null for a numeric declared without them.
@@ -179,6 +188,9 @@ final class ValueFit {
     NOT_ZERO_OR_ONE("a number other than 0 or 1 would be stored as true or false"),
     FRACTION("a number with a fractional part would be rounded to a whole number"),
     SCALE("a number with more than %d decimal places would be rounded"),
+    NOT_BYTEA(
+        "text that is not valid bytea input (\\x and pairs of hexadecimal digits, or text with"
+            + " each backslash doubled) cannot be stored"),
     DURATION(
         "a MySQL TIME outside 00:00:00..24:00:00 is a duration, which a time-of-day column"
             + " cannot hold (remap the column to interval at Schema Conversion, as for Full"
@@ -243,6 +255,9 @@ final class ValueFit {
     if (v instanceof String text) {
       // Sent untyped, so Aurora DSQL parses and rounds it. Text that spells no number, and text
       // for another kind, it refuses itself (22P02).
+      if (target.isBytea()) {
+        return Rule.NOT_BYTEA; // the sink has already read valid text as bytes
+      }
       if (target.kind() != Kind.NUMERIC) {
         return null;
       }

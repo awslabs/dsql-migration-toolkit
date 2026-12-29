@@ -458,9 +458,9 @@ def test_every_sink_plugin_bump_says_whether_an_older_stack_writes_the_same() ->
     src = (ROOT / "src" / "dsql_migrator" / "core" / "s3_provision.py").read_text("utf-8")
     for version in versions:
         assert f"\n# {version} (" in src, f"{version} has no history note"
-    # Today: v61 changed what the sink writes. v58 writes every change as v59 does; the words
+    # Today: v62 changed what the sink writes. v58 writes every change as v59 does; the words
     # are the notice's.
-    assert cdc.BUNDLED_WRITES_MIN_PLUGIN_VERSION == "v61"
+    assert cdc.BUNDLED_WRITES_MIN_PLUGIN_VERSION == "v62"
     assert cdc.dead_letter_changes_since("v58", "v59") == (
         "a dead letter for a value its Aurora DSQL column cannot hold names the column",
     )

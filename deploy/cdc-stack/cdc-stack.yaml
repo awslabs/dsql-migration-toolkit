@@ -2326,10 +2326,12 @@ Resources:
         # string, bytea -> raw bytes, time/timestamp -> microseconds.
         decimal.handling.mode: precise
         interval.handling.mode: string
-        # Sends the source type of an inet column with its values (no other type's), so the
-        # sink (plugin v60 or later) can write a host address into a text column with its
-        # netmask, as Full Load does. An older sink ignores it.
-        datatype.propagate.source.type: ".*\\.inet"
+        # Sends the source type of these columns with their values (no other type's), so the
+        # sink can write into a text column what Full Load writes: an inet host address with
+        # its netmask (plugin v60 or later), and since plugin v62 an hstore's own text, a
+        # bit(1)'s digit and a char(n) without its padding. bpchar is char(n)'s name here; an
+        # hstore in a schema outside the search path is quoted. An older sink ignores it.
+        datatype.propagate.source.type: ".*\\.(inet|\"?hstore\"?|bit|bpchar)"
         binary.handling.mode: bytes
         time.precision.mode: adaptive_time_microseconds
         # Same source-reboot resilience as the MySQL source (RETRIABLE errors retried

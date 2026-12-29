@@ -258,6 +258,7 @@ from dsql_migrator.ui.data_migration._models import (
     MigrationTableStatus,
     build_migration_table_status,
     summarize_table_states,
+    prereq_judged_other_sink,
     prereq_scope_gap,
     schema_recreate_tables,
     prerequisite_block_reason,
@@ -1490,7 +1491,8 @@ def build_data_migration_screen(
                     if table.name in _prereq_lob_columns
                 }
                 # Each table's applied DDL: whether Aurora DSQL refuses a column CDC leaves out
-                # of its change events is the target's NULL rule (PostgreSQL CDC).
+                # of its change events is the target's NULL rule, and a column's type decides
+                # whether CDC stores there what Full Load stores.
                 _prereq_applied_ddls = {
                     name: getattr(conversion, "target_ddl", None)
                     for name, conversion in _applied_now.items()
@@ -1502,6 +1504,7 @@ def build_data_migration_screen(
                 from dsql_migrator.ui.data_migration._cdc_status import cdc_stack_has_streamed
 
                 _stack_started = bool(cdc_stack_has_streamed(migration_state))
+                _older_sink = cdc_sink_is_older(migration_state, job_manager)
                 report = await run.io_bound(
                     lambda: checker.check(
                         request,
@@ -1512,6 +1515,7 @@ def build_data_migration_screen(
                         lob_limit_types=_prereq_limit_types,
                         cdc_stack_started=_stack_started,
                         applied_ddls=_prereq_applied_ddls,
+                        older_sink=_older_sink,
                         foreign_keys=foreign_key_columns(
                             _applied_now, [table.name for table in tables]
                         ),
@@ -2098,6 +2102,7 @@ def build_data_migration_screen(
                 has_run=job is not None or status is StepStatus.DONE,
                 exclusion_block=_exclusion_block,
                 added_since_run=_scope_added,
+                older_sink=cdc_sink_is_older(migration_state, job_manager),
             )
             active = resolve_active_substep_for_type(
                 migration_state.active_substep,
@@ -4563,6 +4568,7 @@ def full_load_run_guard_reason(
     has_run: bool = False,
     exclusion_block: Optional[str] = None,
     added_since_run: Sequence[str] = (),
+    older_sink: Optional[bool] = None,
 ) -> Optional[str]:
     """Return a disable reason for the Data Migration Run button, or ``None``.
 
@@ -4613,6 +4619,8 @@ def full_load_run_guard_reason(
     the set change, G12). The ``has_run`` excuse vouches only for the tables that run
     covered, so with no report to check them these require the checks again -- a
     never-checked table can fail the whole run (FullLoadIncompleteError).
+
+    ``older_sink`` is what :func:`prereq_judged_other_sink` compares the report with.
     """
     if inventory is None or not inventory.tables:
         return "Run Step 1 (Evaluation) first to introspect the source schema."
@@ -4653,6 +4661,9 @@ def full_load_run_guard_reason(
     if added:
         # The same words as the no-report case (after the last Full Load), pronoun by count.
         return added_since_run_reason(added, since="the checks ran")
+    other_sink = prereq_judged_other_sink(report, older_sink)
+    if other_sink:
+        return other_sink
     # A column excluded AFTER the checks no longer blocks: the load's overlay makes it
     # nullable with no DEFAULT before the first write, so it cannot turn a passed
     # loadability check into a mid-load 23502. The screen shows a neutral hint instead
@@ -4700,6 +4711,7 @@ def retry_added_tables_guard(
             migration_state, job_manager, session, inventory
         ),
         added_since_run=list(added),
+        older_sink=cdc_sink_is_older(migration_state, job_manager),
     )
 
 
@@ -5843,6 +5855,7 @@ from dsql_migrator.ui.data_migration._cdc_ui import (  # noqa: E402
     _render_cdc_infra_prep_section,
     _render_cdc_attach_row,
     cdc_infra_prep_state,
+    cdc_sink_is_older,
     _render_cdc_least_privilege_note,
     _topic_name_context,
     _judged_sink_plugin,

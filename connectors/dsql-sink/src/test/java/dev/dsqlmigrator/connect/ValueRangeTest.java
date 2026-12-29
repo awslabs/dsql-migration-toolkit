@@ -169,11 +169,11 @@ class ValueRangeTest {
   }
 
   @Test
-  void aFloatIsNotJudgedForANumericButIsForAnInteger() {
-    // PostgreSQL renders a float4 with 6 significant digits; that is not proven on Aurora DSQL,
-    // so a Float for a numeric column is never blamed. Into an integer column it is rounded half
-    // to even, as a double is.
-    assertFalse(out(1e30f, N186, "22003"));
+  void aFloatIsJudgedByItsShortestDecimalAndRoundedForAnInteger() {
+    // A numeric column is sent the shortest decimal. Into an integer column a float is rounded
+    // half to even, as a double is.
+    assertTrue(out(1e30f, N186, "22003"));
+    assertFalse(out(123456.7f, N186, "22003"));
     assertFalse(out(Float.POSITIVE_INFINITY, N186, "22003"));
     assertTrue(out(3e9f, INT4, "22003"));
     assertTrue(out(Float.NaN, INT4, "22003"));

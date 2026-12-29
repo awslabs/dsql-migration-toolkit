@@ -191,13 +191,6 @@ _CDC_CARRIED_EXTENSION_TYPES = frozenset(
     {"citext", "geography", "geometry", "hstore", "isbn", "ltree"}
 )
 CDC_CARRIED_EXTENSION_TYPES = tuple(sorted(_CDC_CARRIED_EXTENSION_TYPES))
-# ...and of those, the one whose value CDC writes in another form than Full Load does: an
-# hstore is its own text there ("a"=>"1") and JSON in the change event ({"a": "1"}).
-_CDC_ALTERED_EXTENSION_TYPE = "hstore"
-# What the probe binds: it returns every base type outside pg_catalog EXCEPT these.
-CDC_UNALTERED_EXTENSION_TYPES = tuple(
-    sorted(_CDC_CARRIED_EXTENSION_TYPES - {_CDC_ALTERED_EXTENSION_TYPE})
-)
 
 # The extension types Evaluation recognises, by NAME: it reads no catalog for this check, and
 # an inventory type string does not say which schema a type lives in. Each one is a base type
@@ -243,9 +236,11 @@ def classify_uncarryable_cdc_column(
     ``extension`` says that type is defined OUTSIDE pg_catalog, which the probe reads from
     the catalog: the connector then carries it only when it knows its name
     (:data:`_CDC_CARRIED_EXTENSION_TYPES`), scalar or array, whatever its modifier, and leaves
-    any other out of every change event, so the column arrives NULL. A scalar hstore arrives
-    as JSON, not the text Full Load writes. The pg_catalog tables are not consulted for it: an
-    extension's type that shares a built-in's name is not one.
+    any other out of every change event, so the column arrives NULL. The pg_catalog tables are
+    not consulted for it: an extension's type that shares a built-in's name is not one.
+
+    A column that is carried, but that CDC stores in another form than Full Load because of its
+    type on Aurora DSQL, is not judged here (:func:`altered_columns_of`).
 
     ``element_domain`` says the column is an ARRAY whose element is a domain, at any depth
     and over any base: the connector has no schema for such an element and leaves the column
@@ -273,14 +268,14 @@ def classify_uncarryable_cdc_column(
     if not base_type_name:
         return None
     if extension:
-        if base_type_name == _CDC_ALTERED_EXTENSION_TYPE and not is_array:
-            return UNCARRYABLE_COLUMN_ARRIVES_WRONG
         if base_type_name in _CDC_CARRIED_EXTENSION_TYPES:
             return None
         return UNCARRYABLE_COLUMN_ARRIVES_NULL
     if not is_array:
         if base_type_name in ("bit", "varbit"):
-            return _classify_scalar_bit_width(base_type_name, element_typmod)
+            # No modifier (an unbounded bit varying), or wider than the sink accepts.
+            storable = 0 <= element_typmod <= _MAX_STORABLE_BIT_LENGTH
+            return None if storable else UNCARRYABLE_ROW_DEAD_LETTERS
         return _CDC_UNCARRYABLE_SCALARS.get(base_type_name)
     if base_type_name == "numeric" and element_typmod != -1:
         return None
@@ -387,17 +382,15 @@ def uncarryable_columns_of(table: TableDef) -> "list[UncarryableCdcColumn]":
     chain with one reader); a composite, a multirange and a range other than the built-in six
     by their kind. An ARRAY of a domain, or of a composite or range type of the user's, is
     not seen here (the inventory records no element kind), nor an extension's type
-    :func:`cdc_drops_extension_type` does not name (hstore apart); the probe still sees each
-    of them.
+    :func:`cdc_drops_extension_type` does not name; the probe still sees each of them. Last,
+    the columns the default conversion makes CDC store in another form than Full Load
+    (:func:`altered_columns_of`).
     Pure."""
     found: list[UncarryableCdcColumn] = []
     for column in table.columns:
         declared, kind = _judged_type(column)
         is_array, base, typmod = _catalog_discriminators(declared)
-        extension = cdc_drops_extension_type(column) or (
-            kind not in _USER_DEFINED_TYPE_KINDS
-            and base.rpartition(".")[2] == _CDC_ALTERED_EXTENSION_TYPE
-        )
+        extension = cdc_drops_extension_type(column)
         if kind in ("composite", "multirange") or (
             kind == "range" and base.rpartition(".")[2] not in _CDC_CARRIED_RANGES
         ):
@@ -422,43 +415,106 @@ def uncarryable_columns_of(table: TableDef) -> "list[UncarryableCdcColumn]":
                     target_nullable=True if column.not_null_not_valid else None,
                 )
             )
+    named = {c.column for c in found}
+    return found + [c for c in altered_columns_of(table) if c.column not in named]
+
+
+# --- A column that CDC stores in another form than Full Load --------------------------------
+# Its value arrives, and the type the column has on Aurora DSQL decides what is stored. One row
+# for each case: the source types (_source_form), the applied types (as
+# parse_target_column_types spells them), what CDC does, for which columns a sink plugin of
+# core.cdc FULL_LOAD_FORM_MIN_PLUGIN_VERSION or later stores what Full Load stores ("own": not a
+# domain, whose event does not name the source type), and a type that is the same on both paths.
+# Each row was measured through both write paths.
+_TEXT_TYPES = frozenset({"text", "varchar"})
+_CHARACTER_TYPES = _TEXT_TYPES | {"char", "bpchar"}
+_INTEGER_TYPES = frozenset({"smallint", "int", "bigint"})
+_DECIMAL_TYPES = frozenset({"decimal", "real", "double precision"})
+_ALTERED_FORMS = (
+    ({"hstore"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "own", "jsonb"),
+    ({"bit(1)"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "own", "smallint"),
+    # Its event carries no length, so a shorter value is padded to the declared one.
+    ({"varbit(1)", "varbit"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "", ""),
+    ({"char"}, _TEXT_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "own", "char(n)"),
+    ({"bit(1)", "varbit(1)", "boolean"}, _DECIMAL_TYPES, UNCARRYABLE_ROW_DEAD_LETTERS, "all",
+     "smallint"),
+    ({"bit"}, _INTEGER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "all", "text"),
+    ({"varbit"}, _INTEGER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "all", ""),
+    ({"real"}, {"decimal"}, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "all", "real"),
+    ({"double precision"}, {"decimal"}, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "all",
+     "double precision"),
+    ({"numeric"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "", "numeric"),
+    ({"array"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "", "jsonb"),
+    ({"money"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "", "numeric"),
+    ({"timetz"}, _CHARACTER_TYPES | {"time"}, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "",
+     "time with time zone"),
+    ({"interval"}, {"time"}, UNCARRYABLE_ROW_DEAD_LETTERS, "", "interval"),
+)
+# Judged as text with no applied type: what Schema Conversion makes of a bit string, and the
+# usual choice for an hstore, which Aurora DSQL does not have.
+_TEXT_BY_DEFAULT = frozenset({"hstore", "bit(1)", "varbit(1)", "varbit"})
+_ALTERED_SOURCES = frozenset().union(*(row[0] for row in _ALTERED_FORMS))
+_SPELLED_TYPES = {"decimal": "numeric", "int": "integer", "timetz": "time with time zone"}
+
+
+def _source_form(column: ColumnDef) -> str:
+    """``column``'s source type as :data:`_ALTERED_FORMS` names it, a domain's by its base type;
+    ``""`` for a user-defined type. A numeric with a precision is ``numeric(p,s)``. Pure."""
+    declared, kind = _judged_type(column)
+    is_array, base, typmod = _catalog_discriminators(declared)
+    if is_array:
+        return "array"
+    if kind in _USER_DEFINED_TYPE_KINDS:
+        return ""
+    if base in ("bit", "varbit"):
+        return f"{base}(1)" if typmod == 1 else base
+    if base == "numeric":
+        return "numeric" if typmod == -1 else "numeric(p,s)"
+    if base in ("character", "bpchar"):
+        return "char"
+    # An extension's type is qualified when its schema is not on the search path.
+    return "hstore" if base.rpartition(".")[2] == "hstore" else base
+
+
+def altered_columns_of(
+    table: TableDef, applied_ddl: str = "", *, older_sink: bool = False
+) -> "list[UncarryableCdcColumn]":
+    """The columns of ``table`` whose value CDC stores in another form than Full Load, or
+    dead-letters, because of their type on Aurora DSQL (:data:`_ALTERED_FORMS`): the one
+    ``applied_ddl`` gives, else the default conversion's. ``older_sink``: the deployed CDC
+    infrastructure's sink plugin is older than core.cdc ``FULL_LOAD_FORM_MIN_PLUGIN_VERSION``.
+    A generated column is never sent. Pure; the DDL is read only for a table with such a
+    source type."""
+    from dsql_migrator.core.converter import parse_target_column_types
+
+    forms = [
+        (column, form) for column in table.columns
+        if not column.generated and (form := _source_form(column)) in _ALTERED_SOURCES
+    ]
+    applied = parse_target_column_types(applied_ddl) if forms and applied_ddl else {}
+    found: list[UncarryableCdcColumn] = []
+    for column, form in forms:
+        target = applied.get(column.name) or ("text" if form in _TEXT_BY_DEFAULT else "")
+        for sources, targets, reason, fixed, instead in _ALTERED_FORMS:
+            if form not in sources or target not in targets:
+                continue
+            by_newer_sink = fixed == "all" or (fixed == "own" and column.type_kind != "domain")
+            if by_newer_sink and not older_sink:
+                break
+            found.append(
+                UncarryableCdcColumn(
+                    column=column.name,
+                    declared_type=column.mysql_type,
+                    reason=reason,
+                    nullable=False if column.not_null_not_valid else column.nullable,
+                    target_nullable=True if column.not_null_not_valid else None,
+                    target_type=_SPELLED_TYPES.get(target, target),
+                    needs_newer_sink=by_newer_sink,
+                    same_type=instead,
+                )
+            )
+            break
     return found
-
-
-def _classify_scalar_bit_width(base_type_name: str, typmod: int) -> Optional[str]:
-    """Grade a SCALAR ``bit(n)`` / ``bit varying(n)`` by its declared width.
-
-    Three of the four width bands lose data, all live-measured on Aurora PostgreSQL 17.7
-    against the shipped sink, and NONE of them is fixable in the sink at any plugin version
-    -- which is why this has to be a prerequisite:
-
-    * **unbounded, or wider than 65535** -> the whole ROW dead-letters. An unbounded ``bit
-      varying`` has ``atttypmod = -1`` and Debezium reports its length as 2147483647, and
-      the sink refuses any declared length above
-      :data:`_MAX_STORABLE_BIT_LENGTH` (it once tried to pad to it and the JVM raised
-      ``OutOfMemoryError``, killing the task). ``bit varying(70000)`` dead-letters the same
-      way. This is the CORRECT sink behaviour -- the value cannot be stored -- so the fix
-      belongs here, telling the operator before the billable infrastructure exists.
-    * **width <= 1** (bare ``bit``, ``bit(1)``, ``bit varying(1)``) -> the column arrives
-      WRONG, silently: Debezium maps a 1-bit column to a Connect BOOLEAN, so the value
-      lands as ``true``/``false`` where the source (and Full Load) render ``1``/``0``. The
-      wire carries a bare boolean indistinguishable from a real PostgreSQL ``boolean``, so
-      the sink cannot recover the source type.
-    * **``bit varying(n)``, 2..65535** -> arrives WRONG when a value is SHORTER than ``n``:
-      the Bits payload carries no per-value length, so the sink left-pads to the declared
-      width (``bit varying(8)``: ``1010`` -> ``00001010``). An exactly-``n``-bit value round
-      trips, so this warns on a column whose values may all happen to be full width -- kept
-      because variable length is the entire purpose of ``varbit``, and the warning is
-      non-blocking and names the consequence.
-    * **``bit(n)``, 2..65535** -> exact. Fixed width means the padding IS the value.
-    """
-    if typmod == -1 or typmod > _MAX_STORABLE_BIT_LENGTH:
-        return UNCARRYABLE_ROW_DEAD_LETTERS
-    if typmod <= 1:
-        return UNCARRYABLE_COLUMN_ARRIVES_WRONG
-    if base_type_name == "varbit":
-        return UNCARRYABLE_COLUMN_ARRIVES_WRONG
-    return None
 
 
 @dataclass(frozen=True)
@@ -491,6 +547,12 @@ class UncarryableCdcColumn:
     # over any type CDC cannot carry, so Schema Conversion's domain note asks for another
     # type, and the column then has the NOT NULL it writes one level deep (``nullable``).
     domain_not_null: bool = False
+    # Set by altered_columns_of, for a column whose type on Aurora DSQL is what makes CDC store
+    # another value than Full Load: that type, whether CDC infrastructure deployed with this
+    # version would store the same, and a type that is the same on both paths ("": none).
+    target_type: str = ""
+    needs_newer_sink: bool = False
+    same_type: str = ""
 
 
 @dataclass(frozen=True)
@@ -1427,8 +1489,13 @@ _COLUMN_REPLICABLE_TITLE = "Every column's type can be carried by CDC"
 def _describe_columns(
     columns: "Sequence[UncarryableCdcColumn | UnchangedLargeValueColumn]",
 ) -> str:
-    """``\\`col\\` (type)`` for each column, in catalog order -- the house listing shape."""
-    return ", ".join(f"`{c.column}` ({c.declared_type})" for c in columns)
+    """``\\`col\\` (type)`` for each column, in catalog order -- the house listing shape; with
+    the type on Aurora DSQL where that is what matters."""
+    return ", ".join(
+        f"`{c.column}` ({c.declared_type}"
+        f"{f', {held} on Aurora DSQL' if (held := getattr(c, 'target_type', '')) else ''})"
+        for c in columns
+    )
 
 
 def _is_are(columns: "Sequence[object]") -> str:
@@ -1446,8 +1513,13 @@ def check_columns_replicable(
     excluded: "Iterable[str]" = (),
     key_columns: "Iterable[str]" = (),
     applied_ddl: str = "",
+    older_sink: bool = False,
 ) -> Optional[PrerequisiteResult]:
     """WARN when a column's type cannot survive the CDC hop, NAMING each column and type.
+
+    It also names a column that arrives, but that CDC stores in another form than Full Load
+    because of its type in ``applied_ddl`` (:func:`altered_columns_of`, which ``older_sink`` is
+    for).
 
     Whether the target refuses a column left out of the change event is the TARGET's NULL
     rule: ``applied_ddl``, the table's applied target DDL, where it names the column (an
@@ -1515,8 +1587,14 @@ def check_columns_replicable(
     unchanged (``facts.unchanged_large_values``). WARN too: it is FAIL only for a NOT NULL
     column that already holds such a value, where that UPDATE stops CDC for every table.
     """
+    # Only columns this migration still writes: an excluded column is never captured.
+    skip = set(excluded or ())
+    altered = [
+        c for c in altered_columns_of(table, applied_ddl, older_sink=older_sink)
+        if c.column not in skip
+    ]
     per_table = facts.cdc_uncarryable_columns
-    if per_table is None:
+    if per_table is None and not altered:
         return PrerequisiteResult(
             check_id=PrerequisiteCheckId.COLUMN_REPLICABLE,
             title=_COLUMN_REPLICABLE_TITLE,
@@ -1532,11 +1610,16 @@ def check_columns_replicable(
                 "then re-run the checks."
             ),
         )
-    # Only columns this migration still writes: an excluded column is never captured.
-    skip = set(excluded or ())
     # The probe reads the SOURCE's NOT NULL; a NOT NULL added NOT VALID is created without
     # it on the target (G167), so what an insert there does is judged by the target's.
-    probed = [c for c in (per_table.get(table.name) or ()) if c.column not in skip]
+    probed = [c for c in ((per_table or {}).get(table.name) or ()) if c.column not in skip]
+    if altered:
+        known = {c.column for c in probed}
+        order = {c.name: i for i, c in enumerate(table.columns)}
+        probed = sorted(
+            [*probed, *(c for c in altered if c.column not in known)],
+            key=lambda c: order.get(c.column, len(order)),
+        )
     # A column CDC never carries is not reported a second time for its large values.
     never = {c.column for c in probed}
     large = [
@@ -1577,6 +1660,8 @@ def check_columns_replicable(
         key_columns=keys,
         primary_key=table.primary_key,
     )
+    if per_table is None:
+        detail += " The source's catalog could not be read, so no other type was checked."
     # A column that stops the source connector halts CDC for EVERY captured table, as an
     # UNLOGGED table aborts the whole publication, and a key column CDC cannot carry breaks
     # every change to this one: both graded like TABLE_REPLICABLE.
@@ -1851,6 +1936,28 @@ _UNCARRIED_KEY_REMEDY = (
 )
 
 
+def _other_form_routes(
+    columns: "Sequence[UncarryableCdcColumn]", *, each: bool = False
+) -> "list[str]":
+    """The ways out for columns :func:`altered_columns_of` found. One that does not help every
+    column of ``columns`` is left out, unless ``each`` (it then names those it helps). Pure."""
+    routes = []
+    newer = [c for c in columns if c.needs_newer_sink]
+    if newer and (each or len(newer) == len(columns)):
+        routes.append(
+            "delete the CDC infrastructure and deploy it again with this version of the tool, "
+            f"whose sink writes {_names([c.column for c in newer])} as Full Load does"
+        )
+    retyped = [c for c in columns if c.same_type]
+    if retyped and (each or len(retyped) == len(columns)):
+        types = ", ".join(f"`{c.column}` {c.same_type}" for c in retyped)
+        routes.append(
+            f"choose a type in Schema Conversion that is the same on both paths ({types}), apply "
+            "it and load the table with Drop & reload"
+        )
+    return routes
+
+
 def uncarryable_column_texts(
     found: "Sequence[UncarryableCdcColumn]",
     *,
@@ -1870,6 +1977,7 @@ def uncarryable_column_texts(
     keyed = uncarried_key_columns(found, keys)
     found = [c for c in found if c not in keyed]
     unexcludable = [c for c in found if c.column in set(primary_key or ())]
+    keyed_routes = _other_form_routes(keyed)
     fatal = [c for c in found if c.reason == UNCARRYABLE_ROW_DEAD_LETTERS]
     has_default = set(defaulted)
     lost = [c for c in found if c.reason == UNCARRYABLE_COLUMN_ARRIVES_NULL]
@@ -1984,7 +2092,9 @@ def uncarryable_column_texts(
     if keyed:
         # None of the routes below is one for a key column: it cannot be excluded, its NOT
         # NULL cannot be dropped, and accepting it is not a gap a reload closes.
-        return " ".join(sentences), _UNCARRIED_KEY_REMEDY
+        return " ".join(sentences), _UNCARRIED_KEY_REMEDY + "".join(
+            f" Or {route}, then re-run the checks." for route in keyed_routes
+        )
     # Nor can a column whose type is still a NOT NULL domain be excluded, refused or not
     # (the exclusion rule B5): the overlay drops its DEFAULT, and the domain refuses NULL.
     domain_kept = [c for c in found if c.domain_not_null and c not in unexcludable]
@@ -1994,8 +2104,11 @@ def uncarryable_column_texts(
         if len({c.column for c in (*unexcludable, *domain_kept)}) < len(found)
         else ""
     )
+    other_form = [c for c in found if c.target_type]
     remediation = (
-        "Decide before the CDC infrastructure is created: "
+        ("Decide before you start CDC: " if any(c.needs_newer_sink for c in found)
+         else "Decide before the CDC infrastructure is created: ")
+        + "".join(f"{route}, " for route in _other_form_routes(other_form, each=True))
         + numeric_route
         + not_null_route
         + exclude_route
@@ -2586,11 +2699,13 @@ def check_postgres_cdc_prerequisites(
     pending_tables: Sequence[str] = (),
     cdc_stack_started: bool = False,
     applied_ddls: "Optional[Mapping[str, str]]" = None,
+    older_sink: bool = False,
 ) -> list[PrerequisiteResult]:
     """Run all PostgreSQL CDC readiness checks (global + per-table REPLICA IDENTITY).
 
     ``applied_ddls`` (table -> its applied target DDL) is what :func:`check_columns_replicable`
-    judges the target's NULL rule by.
+    judges the target's NULL rule and each column's type by, with ``older_sink``
+    (:func:`altered_columns_of`).
 
     ``provisions_replication`` defaults True -- "this run creates the objects itself" --
     so every existing caller and the whole Full-load-+-CDC path is unchanged and the
@@ -2633,7 +2748,8 @@ def check_postgres_cdc_prerequisites(
         _columns = check_columns_replicable(
             table, facts, excluded=(excluded_columns or {}).get(table.name, ()),
             key_columns=_keys.get(table.name) or (),
-            applied_ddl=(applied_ddls or {}).get(table.name) or "")
+            applied_ddl=(applied_ddls or {}).get(table.name) or "",
+            older_sink=older_sink)
         if _columns is not None:
             results.append(_columns)
         _covers = check_replica_identity_covers_key(
@@ -2744,7 +2860,6 @@ __all__ = [
     "loses_unchanged_large_value",
     "cdc_drops_extension_type",
     "CDC_CARRIED_EXTENSION_TYPES",
-    "CDC_UNALTERED_EXTENSION_TYPES",
     "CDC_UNCARRYABLE_CANDIDATE_ARRAY_ELEMENTS",
     "CDC_UNCARRYABLE_CANDIDATE_SCALARS",
     "UNCARRYABLE_ROW_DEAD_LETTERS",

@@ -12,10 +12,12 @@
 package dev.dsqlmigrator.connect;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.List;
+import org.apache.kafka.connect.sink.SinkRecord;
 import org.junit.jupiter.api.Test;
 
 class DsqlSinkBatchGroupingTest {
@@ -128,6 +130,26 @@ class DsqlSinkBatchGroupingTest {
     assertEquals(List.of(1), pkOf(out.get(0)));
     assertEquals(30, out.get(0).event().values().get(1)); // last amt for pk 1
     assertEquals(List.of(2), pkOf(out.get(1)));
+  }
+
+  @Test
+  void aLaterChangeOfARowWithABytesKeyReplacesTheEarlierOne() {
+    DsqlSinkTask.Applicable first = upsertKey(1, new byte[] {'k', 1});
+    DsqlSinkTask.Applicable later = upsertKey(2, new byte[] {'k', 1});
+    DsqlSinkTask.Applicable other = upsertKey(3, new byte[] {'k', 2});
+    assertTrue(DsqlSinkTask.replaces(first, later.record(), later.event()));
+    assertFalse(DsqlSinkTask.replaces(later, first.record(), first.event())); // an earlier one
+    assertFalse(DsqlSinkTask.replaces(first, other.record(), other.event()));
+    assertEquals(
+        List.of(later, other),
+        DsqlSinkTask.dedupeRunByPk(List.of(first, later, other), 0, 3)); // the same rule
+  }
+
+  private static DsqlSinkTask.Applicable upsertKey(long offset, byte[] key) {
+    return new DsqlSinkTask.Applicable(
+        new SinkRecord("t", 0, null, null, null, null, offset),
+        ChangeEvent.upsert(
+            "docs", List.of("k", "amt"), List.of(key, offset), List.of("k"), List.of(key), 0L));
   }
 
   @Test

@@ -1066,6 +1066,49 @@ def _as_int(value: Optional[str]) -> Optional[int]:
 _MIN_BINLOG_RETENTION_HOURS = 24
 
 
+def check_date_key(
+    table: TableDef, applied_ddl: str, key_columns: "Iterable[str]" = ()
+) -> Optional[PrerequisiteResult]:
+    """WARN when a DATETIME or timestamp column of the key CDC applies a change by is a
+    ``date`` in ``applied_ddl``: the sink compares the source's date and time with the date, so
+    a DELETE finds only a row whose time is midnight. ``None`` for any other table. Pure; the
+    DDL is read only for a table with such a key."""
+    from dsql_migrator.core.converter import parse_target_column_types
+
+    keys = set(table.primary_key or ()) | set(key_columns or ())
+    timed = [
+        c for c in table.columns
+        if c.name in keys
+        and (c.base_type or c.mysql_type).lower().startswith(("datetime", "timestamp"))
+    ]
+    applied = parse_target_column_types(applied_ddl) if timed and applied_ddl else {}
+    dated = [c for c in timed if applied.get(c.name) == "date"]
+    if not dated:
+        return None
+    names = ", ".join(f"`{c.name}` ({c.mysql_type})" for c in dated)
+    one = len(dated) == 1
+    return PrerequisiteResult(
+        check_id=PrerequisiteCheckId.COLUMN_REPLICABLE,
+        title="CDC finds each deleted row by its key",
+        status=PrerequisiteStatus.WARN,
+        required=False,
+        target=table.name,
+        detail=(
+            f"{names} {'is' if one else 'are'} part of the primary key and "
+            f"{'a date' if one else 'dates'} on Aurora DSQL. CDC looks for a deleted row by the "
+            "source's date and time, so a DELETE finds the row only when the time is 00:00:00. "
+            "Any other deleted row stays on Aurora DSQL, and nothing is dead-lettered. Inserts "
+            "and updates are applied."
+        ),
+        remediation=(
+            f"Set the key column{'' if one else 's'} back to the converted type (timestamp) in "
+            "Schema Conversion, apply it and load the table with Drop & reload. If you keep the "
+            "date, compare the table in Validation before you cut over: a row that stayed shows "
+            "as an extra row."
+        ),
+    )
+
+
 def check_binlog_row_format(variables: dict[str, str]) -> PrerequisiteResult:
     """PASS when binary logging is on with ROW format and a FULL row image, and JSON
     updates are logged whole.
@@ -1610,6 +1653,7 @@ class PrerequisiteChecker:
         lob_limit_types: Optional[Mapping[str, Mapping[str, str]]] = None,
         cdc_stack_started: bool = False,
         applied_ddls: Optional[Mapping[str, str]] = None,
+        older_sink: bool = False,
         foreign_keys: "Sequence[ForeignKeyColumns]" = (),
     ) -> PrerequisiteReport:
         """Run all checks for ``request.mode`` over the resolved ``tables``.
@@ -1617,8 +1661,14 @@ class PrerequisiteChecker:
         ``foreign_keys`` (optional) are the foreign keys the migration adds, with each
         column's type in the applied DDL (:func:`check_foreign_key_types`).
 
-        ``applied_ddls`` (optional, table name -> its applied target DDL, PostgreSQL CDC only):
-        what the column-replicable row judges each column's NULL rule on the target by.
+        ``applied_ddls`` (optional, table name -> its applied target DDL, CDC only): what the
+        column-replicable row judges each column's NULL rule and type on the target by, and
+        :func:`check_date_key` the key's type.
+
+        ``older_sink`` (PostgreSQL CDC only): the CDC infrastructure is deployed, with a sink
+        plugin that does not write every value as Full Load does (core.cdc
+        ``plugin_writes_full_load_forms``), or it is not known. The report says so where a
+        column's result depends on it.
 
         ``cdc_stack_started`` (G25, PostgreSQL CDC only): the CDC stack's connectors were
         started before, as the caller's stack-phase cache reads it. Its publication/slot row
@@ -1805,6 +1855,16 @@ class PrerequisiteChecker:
             )
 
         # CDC-only checks (SKIP in Full Load).
+        judged_older_sink: Optional[bool] = None
+        if request.mode == MigrationMode.CDC:
+            results.extend(
+                check_date_key(
+                    effective[table.name],
+                    (applied_ddls or {}).get(table.name) or "",
+                    (request.message_key_columns or {}).get(table.name) or (),
+                )
+                for table in tables
+            )
         if request.mode == MigrationMode.CDC and request.source_type is SourceType.POSTGRES:
             # PostgreSQL CDC readiness: logical replication (pgoutput) needs
             # wal_level=logical, a slot-creating role, slot/wal-sender headroom, a writer
@@ -1894,8 +1954,20 @@ class PrerequisiteChecker:
                             excluded_columns=exclusions,
                             cdc_stack_started=cdc_stack_started,
                             applied_ddls=applied_ddls,
+                            older_sink=older_sink,
                         )
                     )
+                    if any(
+                        column.needs_newer_sink
+                        and column.column not in (exclusions.get(table.name) or ())
+                        for table in tables
+                        for column in prerequisites_postgres.altered_columns_of(
+                            effective[table.name],
+                            (applied_ddls or {}).get(table.name) or "",
+                            older_sink=True,
+                        )
+                    ):
+                        judged_older_sink = older_sink
             # MySQL's binlog/GTID rows are NOT listed for a PostgreSQL source, in either
             # mode. They were kept as SKIPs to satisfy a mode-symmetry rule (a check id
             # present in the weaker mode but absent in the stronger one reads as an
@@ -2015,9 +2087,11 @@ class PrerequisiteChecker:
 
         # check_source_value_size returns None for a table with no LOB column, so a
         # schema of ordinary columns adds no row at all.
-        return PrerequisiteReport.build(
+        report = PrerequisiteReport.build(
             request.mode, [r for r in results if r is not None]
         )
+        report.older_sink = judged_older_sink
+        return report
 
 
 __all__ = [

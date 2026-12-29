@@ -519,7 +519,7 @@ public class DsqlSinkTask extends SinkTask {
    * <p>A failure to OPEN it is transient ({@link #connectFailure}), whatever its SQLSTATE.
    */
   private Connection connection() throws SQLException {
-    if (connection != null && !connection.isClosed() && connection.isValid(2)) {
+    if (usable()) {
       return connection;
     }
     // reWriteBatchedInserts=true: pgjdbc collapses a batch of single-row INSERTs
@@ -542,7 +542,7 @@ public class DsqlSinkTask extends SinkTask {
     Connection conn;
     try {
       conn = openConnection(url, props);
-    } catch (SQLException e) {
+    } catch (SQLException | RuntimeException e) {
       // The next connect signs a new token: Aurora DSQL may have refused this one (signed with
       // credentials that expired within the 13 minutes it is cached).
       tokenProvider.invalidate();
@@ -551,6 +551,23 @@ public class DsqlSinkTask extends SinkTask {
     conn.setAutoCommit(false); // batch within a transaction (<=3000 rows)
     this.connection = conn;
     return conn;
+  }
+
+  /**
+   * Whether the cached connection still answers. pgjdbc's own state can be broken (an unchecked
+   * exception while it read an earlier answer): its check then throws one too, and the connection
+   * is dropped like any other that does not answer.
+   */
+  private boolean usable() throws SQLException {
+    if (connection == null) {
+      return false;
+    }
+    try {
+      return !connection.isClosed() && connection.isValid(2);
+    } catch (RuntimeException e) {
+      discardConnection();
+      return false;
+    }
   }
 
   /**
@@ -661,6 +678,9 @@ public class DsqlSinkTask extends SinkTask {
       ChangeEvent event;
       try {
         event = DebeziumEvents.parse(record, targetKeys);
+        if (!event.isDelete() || config.deleteEnabled()) {
+          event = asFullLoadSends(record, event, now);
+        }
       } catch (DataException e) {
         // Unparseable/poison envelope: quarantine the record, keep going.
         reportOrThrow(record, e);
@@ -670,7 +690,6 @@ public class DsqlSinkTask extends SinkTask {
       if (event.isDelete() && !config.deleteEnabled()) {
         continue;
       }
-      event = asFullLoadSends(record, event, now);
       // Size guard: a bytea value over DSQL's 1 MiB limit can never be applied, so quarantine
       // it here (before any DSQL write) rather than send it. Text and JSON are limited by their
       // stored, compressed size, so they are sent and Aurora DSQL decides.
@@ -1366,12 +1385,12 @@ public class DsqlSinkTask extends SinkTask {
    * partial image never replaces a full one). The rule of {@link #supersededInPut} and
    * {@link #endLookaheads}.
    *
-   * <p>The row is matched by exact {@link ChangeEvent#pkValues()} equality, the rule of
-   * {@link #dedupeRunByPk}, not by the looser {@link #rowIdentity}: a false match would skip a
-   * change that still has to be written, a missed one leaves it to the hold or the dead-letter
-   * path. The sink's third row-key rule is {@link DebeziumEvents#sameKey}.
+   * <p>The row is matched by the equality of {@link #byContent}, as in {@link #dedupeRunByPk},
+   * not by the looser {@link #rowIdentity}: a false match would skip a change that still has to
+   * be written, a missed one leaves it to the hold or the dead-letter path. The sink's third
+   * row-key rule is {@link DebeziumEvents#sameKey}. Package-private for unit tests.
    */
-  private static boolean replaces(Applicable failing, SinkRecord lr, ChangeEvent le) {
+  static boolean replaces(Applicable failing, SinkRecord lr, ChangeEvent le) {
     SinkRecord fr = failing.record();
     ChangeEvent fe = failing.event();
     if (lr.kafkaOffset() <= fr.kafkaOffset()
@@ -1382,7 +1401,7 @@ public class DsqlSinkTask extends SinkTask {
     if (le.hasSourceKey()
         || le.isMove()
         || !le.table().equals(fe.table())
-        || !java.util.Objects.equals(le.pkValues(), fe.pkValues())) {
+        || !byContent(le.pkValues()).equals(byContent(fe.pkValues()))) {
       return false;
     }
     if (le.isDelete()) {
@@ -1849,7 +1868,11 @@ public class DsqlSinkTask extends SinkTask {
     try {
       return loadColumnRanges(key[0], key[1]);
     } catch (SQLException | RuntimeException e) {
-      rollbackQuietly();
+      if (e instanceof RuntimeException) {
+        discardConnection(); // the driver's state is unknown
+      } else {
+        rollbackQuietly();
+      }
       log.debug(
           "Column ranges of table {} could not be read; its dead letter names no column "
               + "(sqlstate={})",
@@ -2081,56 +2104,136 @@ public class DsqlSinkTask extends SinkTask {
 
   /** The Debezium type name of {@code column} in the after-image, or {@code null}. */
   private static String afterFieldType(SinkRecord record, String column) {
+    Schema schema = afterFieldSchema(record, column);
+    return schema == null ? null : schema.name();
+  }
+
+  /** The PostgreSQL type of {@code column} ({@link DebeziumEvents#sourceType}), or {@code ""}. */
+  private static String sourceType(SinkRecord record, String column) {
+    Schema schema = afterFieldSchema(record, column);
+    return schema == null ? "" : DebeziumEvents.sourceType(schema);
+  }
+
+  /**
+   * The schema of {@code column} in the after-image, which every event has, a delete's included,
+   * or {@code null}.
+   */
+  private static Schema afterFieldSchema(SinkRecord record, String column) {
     try {
       if (record == null || !(record.value() instanceof Struct envelope)) {
         return null;
       }
       Field after = envelope.schema().field("after");
       Field field = after == null ? null : after.schema().field(column);
-      return field == null ? null : field.schema().name();
+      return field == null ? null : field.schema();
     } catch (RuntimeException e) {
       return null;
     }
   }
 
   /**
-   * {@code event} with each value for a text, varchar or char column in the form Full Load sends
-   * it there, where Debezium's is another: the two then store one text, and a key finds the row
-   * the other wrote.
+   * {@code event} with each value in the form Full Load sends to its column, where Debezium's is
+   * another: the two then store one value, and a key finds the row the other wrote.
    *
    * <ul>
-   *   <li>A MySQL TIMESTAMP is its date and time in UTC, with no offset (else Aurora DSQL stores
-   *       {@code ...+00}), and a MySQL BIT(1) is 0 or 1 (else {@code false} or {@code true}).
-   *   <li>A PostGIS value of a PostgreSQL source is PostGIS's own text, its bytes (EWKB) in
-   *       upper-case hex (else {@code \x0101...}).
+   *   <li>Text for a bytea column is the bytes it means ({@link ByteaText}); text that means none
+   *       stays text and is refused ({@link ValueFit}).
+   *   <li>A boolean or a BIT(1) for a numeric, real or double precision column is 1 or 0.
+   *   <li>For a text, varchar or char column a MySQL TIMESTAMP is its date and time in UTC, with
+   *       no offset (else Aurora DSQL stores {@code ...+00}), a MySQL BIT(1) or PostgreSQL bit(1)
+   *       is 0 or 1 (else {@code false} or {@code true}), and an hstore ({@link HstoreText}) and a
+   *       PostGIS value (its EWKB in upper-case hex) are PostgreSQL's own text.
+   *   <li>A PostgreSQL char(n) for a text or varchar column has no padding.
+   *   <li>A PostgreSQL bit(n) for an integer column is the number its bits mean.
    * </ul>
    *
-   * Into a column of any other type the value is unchanged. The table's column types are looked up
-   * only for a value of one of these classes.
+   * Any other value is unchanged, and so is each value of a table whose column types are unknown.
    */
   private ChangeEvent asFullLoadSends(SinkRecord record, ChangeEvent event, long nowNanos) {
+    Map<String, ValueFit.TargetType> types = targetTypes.get(event.table(), nowNanos);
+    if (types.isEmpty()) {
+      return event;
+    }
+    boolean postgres = DebeziumEvents.isPostgresSource((Struct) record.value());
     return event.mapValues(
         (column, value) -> {
-          if (!(value instanceof OffsetDateTime
+          if (!(value instanceof String
               || value instanceof Boolean
-              || value instanceof byte[])) {
+              || value instanceof OffsetDateTime
+              || value instanceof byte[]
+              || value instanceof org.postgresql.util.PGobject)) {
             return value;
           }
-          ValueFit.TargetType type =
-              targetTypes.get(event.table(), nowNanos).get(ValueRange.storedName(column));
-          if (type == null || type.kind() != ValueFit.Kind.CHARACTER) {
+          ValueFit.TargetType type = types.get(ValueRange.storedName(column));
+          if (type == null) {
             return value;
           }
-          if (DebeziumEvents.isPostgresSource((Struct) record.value())) {
-            return value instanceof byte[] wkb && isPostgis(record, column)
-                ? java.util.HexFormat.of().withUpperCase().formatHex(wkb)
-                : value;
+          if (value instanceof Boolean bit && type.isDecimal()) {
+            return bit ? 1 : 0;
           }
-          if (value instanceof OffsetDateTime at) {
-            return at.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime();
+          Object sent = postgres ? fromPostgres(record, column, value, type) : fromMySql(value, type);
+          if (sent instanceof String text && type.isBytea()) {
+            byte[] bytes = ByteaText.decode(text);
+            return bytes == null ? text : bytes;
           }
-          return Boolean.TRUE.equals(value) ? 1 : Boolean.FALSE.equals(value) ? 0 : value;
+          return sent;
         });
+  }
+
+  /** {@link #asFullLoadSends} for the types of a MySQL source. */
+  private static Object fromMySql(Object value, ValueFit.TargetType type) {
+    if (type.kind() != ValueFit.Kind.CHARACTER) {
+      return value;
+    }
+    if (value instanceof OffsetDateTime at) {
+      return at.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime();
+    }
+    return value instanceof Boolean bit ? (Object) (bit ? 1 : 0) : value;
+  }
+
+  /** {@link #asFullLoadSends} for the types of a PostgreSQL source. */
+  private static Object fromPostgres(
+      SinkRecord record, String column, Object value, ValueFit.TargetType type) {
+    boolean character = type.kind() == ValueFit.Kind.CHARACTER;
+    if (value instanceof String text) {
+      if (type.kind() == ValueFit.Kind.INTEGRAL
+          && DebeziumTypeConverter.BITS_TYPE.equals(afterFieldType(record, column))) {
+        return new BigDecimal(new BigInteger(text, 2));
+      }
+      return character
+              && !"character".equals(type.sqlName())
+              && "BPCHAR".equals(sourceType(record, column))
+          ? withoutPadding(text)
+          : text;
+    }
+    if (!character) {
+      return value;
+    }
+    if (value instanceof Boolean bit && "BIT".equals(sourceType(record, column))) {
+      return bit ? 1 : 0;
+    }
+    if (value instanceof org.postgresql.util.PGobject json
+        && "HSTORE".equals(sourceType(record, column))) {
+      try {
+        return HstoreText.of(json.getValue());
+      } catch (RuntimeException e) {
+        throw new DataException( // the cause's message could hold a part of the value
+            "Cannot convert the value of column '" + column + "' (hstore): it is not the JSON"
+                + " object of strings that Debezium writes");
+      }
+    }
+    return value instanceof byte[] wkb && isPostgis(record, column)
+        ? java.util.HexFormat.of().withUpperCase().formatHex(wkb)
+        : value;
+  }
+
+  /** {@code text} with no spaces at its end: the padding of a PostgreSQL char(n). */
+  private static String withoutPadding(String text) {
+    int end = text.length();
+    while (end > 0 && text.charAt(end - 1) == ' ') {
+      end--;
+    }
+    return text.substring(0, end);
   }
 
   /** True when {@code column}'s value is a PostGIS geometry or geography. */
@@ -2286,8 +2389,8 @@ public class DsqlSinkTask extends SinkTask {
    * <p>The loosest of the sink's three row-key equality rules, on purpose: two moves share a
    * group ({@link #moveGroupEnd}) only when they cannot be one row, because a group runs all its
    * deletes before its upserts; a doubt only costs batching. The others are
-   * {@link DebeziumEvents#sameKey} (did one update move its key) and the exact
-   * {@link ChangeEvent#pkValues()} equality of {@link #dedupeRunByPk} and {@link #replaces}.
+   * {@link DebeziumEvents#sameKey} (did one update move its key) and the equality of
+   * {@link #byContent} in {@link #dedupeRunByPk} and {@link #replaces}.
    */
   private static List<Object> rowIdentity(List<Object> key) {
     if (key == null || key.isEmpty()) {
@@ -2345,11 +2448,10 @@ public class DsqlSinkTask extends SinkTask {
    * rewritten multi-row {@code ON CONFLICT} rejects a duplicate conflict key
    * ("cannot affect row a second time").
    *
-   * <p>Primary keys are equal by exact {@link ChangeEvent#pkValues()} equality
-   * ({@code List.equals}), one of the sink's three row-key equality rules, which
-   * {@link #replaces} shares: only equal values are folded, so two keys Aurora DSQL compares
-   * equal but Java does not ({@code 5.0} and {@code 5.00}) keep both images, in order. The
-   * others are {@link DebeziumEvents#sameKey} and {@link #rowIdentity}.
+   * <p>Primary keys are equal by {@link #byContent}, one of the sink's three row-key equality
+   * rules, which {@link #replaces} shares: only equal values are folded, so two keys Aurora DSQL
+   * compares equal but Java does not ({@code 5.0} and {@code 5.00}) keep both images, in order.
+   * The others are {@link DebeziumEvents#sameKey} and {@link #rowIdentity}.
    */
   static List<Applicable> dedupeRunByPk(List<Applicable> chunk, int start, int end) {
     // LinkedHashMap keyed by PK: a re-put keeps the key's FIRST-seen position but
@@ -2359,9 +2461,24 @@ public class DsqlSinkTask extends SinkTask {
     java.util.LinkedHashMap<List<Object>, Applicable> byPk = new java.util.LinkedHashMap<>();
     for (int j = start; j < end; j++) {
       Applicable a = chunk.get(j);
-      byPk.put(a.event().pkValues(), a);
+      byPk.put(byContent(a.event().pkValues()), a);
     }
     return new ArrayList<>(byPk.values());
+  }
+
+  /**
+   * {@code key} as a list to compare with {@code equals}: each value by its own {@code equals},
+   * and a {@code byte[]} by its bytes.
+   */
+  private static List<Object> byContent(List<Object> key) {
+    List<Object> out = key;
+    for (int i = 0; i < key.size(); i++) {
+      if (key.get(i) instanceof byte[] bytes) {
+        out = out == key ? new ArrayList<>(key) : out;
+        out.set(i, java.nio.ByteBuffer.wrap(bytes));
+      }
+    }
+    return out;
   }
 
   /**
@@ -2869,8 +2986,9 @@ public class DsqlSinkTask extends SinkTask {
    * as {@code varchar} (pgjdbc's default for a string) it is rejected: 42804 on an insert or
    * update, 42883 on the key compare of a delete. A delete's value of another type for a text,
    * varchar or char key is bound as its text ({@link DebeziumTypeConverter#keyText}): an insert
-   * casts it to the column's type, a compare does not (42883). Every other value, and every value
-   * when {@code types} is empty, binds by its own type. Static: it can read no catalog.
+   * casts it to the column's type, a compare does not (42883). A float for a numeric column is
+   * bound as its shortest decimal text. Every other value, and every value when {@code types} is
+   * empty, binds by its own type. Static: it can read no catalog.
    */
   private static void bind(
       PreparedStatement ps,
@@ -2903,11 +3021,30 @@ public class DsqlSinkTask extends SinkTask {
             "22008");
       }
       ValueFit.TargetType type =
-          value instanceof String || event.isDelete()
+          value instanceof String
+                  || value instanceof Float
+                  || value instanceof Double
+                  || event.isDelete()
               ? types.get(ValueRange.storedName(bindColumn(event, i)))
               : null;
       if (type != null && value instanceof String text && type.bindsStringUntyped()) {
+        if (type.isBytea()) {
+          throw new SQLException( // a delete's key: an insert or update was refused before
+              "Column " + bindColumn(event, i) + ": " + ValueFit.Rule.NOT_BYTEA.phrase(type),
+              "22P02");
+        }
         ps.setObject(i + 1, text, java.sql.Types.OTHER); // untyped: Aurora DSQL parses it
+        continue;
+      }
+      if (type != null
+          && type.kind() == ValueFit.Kind.NUMERIC
+          && (value instanceof Float || value instanceof Double)
+          && Double.isFinite(((Number) value).doubleValue())) {
+        // Bound as a float, a numeric keeps 6 or 15 digits of it (123456.7 becomes 123457).
+        ps.setObject(
+            i + 1,
+            DebeziumTypeConverter.shortestDecimalText((Number) value),
+            java.sql.Types.OTHER);
         continue;
       }
       if (type != null && type.kind() == ValueFit.Kind.CHARACTER) {
@@ -3075,7 +3212,7 @@ public class DsqlSinkTask extends SinkTask {
       if (connection != null && !connection.isClosed()) {
         connection.rollback();
       }
-    } catch (SQLException e) {
+    } catch (SQLException | RuntimeException e) {
       // A failed rollback, whatever its SQLSTATE, may leave the session holding the aborted
       // transaction (pgjdbc's isValid() still answers true in one, and Aurora DSQL keeps a
       // connection open across an XX000): drop it, so the next transaction opens a new session
@@ -3090,10 +3227,40 @@ public class DsqlSinkTask extends SinkTask {
    * ({@link #beforeRetry}). Every in-process retry of the sink runs through it: a chunk
    * ({@link #applyChunk}), one row ({@link #commitOne}) and the two catalog reads
    * ({@link #readTargetTypes}, {@link #readSourceKeyIndex}).
+   *
+   * <p>An unchecked exception is the driver's: its connection is dropped, and the work runs once
+   * more on a new one, so a row is never refused for what an earlier one did to the driver. A
+   * second one is the work's own: a chunk is then applied row by row, and a single row is
+   * dead-lettered ({@link #driverFailure}).
    */
   private <T> T retried(OccRetry.SqlWork<T> work) throws SQLException {
-    return OccRetry.withRetry(
-        work, this::beforeRetry, config.maxRetries(), config.retryBackoffMs());
+    for (int attempt = 1; ; attempt++) {
+      try {
+        return OccRetry.withRetry(
+            work, this::beforeRetry, config.maxRetries(), config.retryBackoffMs());
+      } catch (ConnectException e) {
+        throw e; // the sink's own
+      } catch (RuntimeException e) {
+        discardConnection();
+        if (attempt == 2) {
+          throw driverFailure(e);
+        }
+      }
+    }
+  }
+
+  /**
+   * A permanent failure with SQLSTATE HY000 (a general error) for an unchecked exception of the
+   * driver. It names the exception's class and not its message, which can hold a value.
+   */
+  private static SQLException driverFailure(RuntimeException e) {
+    SQLException failure =
+        new SQLException(
+            "The PostgreSQL driver failed on this statement, on two connections: "
+                + e.getClass().getName(),
+            "HY000");
+    failure.setStackTrace(e.getStackTrace());
+    return failure;
   }
 
   /**
@@ -3146,12 +3313,12 @@ public class DsqlSinkTask extends SinkTask {
       if (connection != null && !connection.isClosed()) {
         connection.rollback();
       }
-    } catch (SQLException e) {
+    } catch (SQLException | RuntimeException e) {
       // SQLSTATE only: the driver message is not logged (Property 7).
       log.warn(
           "Could not roll back the failed attempt before its retry (sqlstate={}); the retry "
               + "opens a new connection",
-          e.getSQLState());
+          e instanceof SQLException sql ? sql.getSQLState() : null);
       discardConnection();
     }
   }
@@ -3168,7 +3335,7 @@ public class DsqlSinkTask extends SinkTask {
     if (stale != null) {
       try {
         stale.close();
-      } catch (SQLException ignored) {
+      } catch (SQLException | RuntimeException ignored) {
         // best-effort; the field is already cleared so the next call reconnects
       }
     }
@@ -3219,7 +3386,7 @@ public class DsqlSinkTask extends SinkTask {
       if (connection != null && !connection.isClosed()) {
         connection.close();
       }
-    } catch (SQLException ignored) {
+    } catch (SQLException | RuntimeException ignored) {
       // best-effort
     }
   }

@@ -2234,8 +2234,8 @@ NETWORK_TYPE_MIN_PLUGIN_VERSION = "v58"
 NETWORK_COLUMN_TYPES = frozenset({"inet", "cidr", "macaddr", "macaddr8"})
 # The sink plugin version that writes a PostgreSQL inet value into a character column as Full
 # Load does, a single host with its netmask (1.2.3.4/32): the stack's PostgreSQL source sends
-# it the column's source type (datatype.propagate.source.type, inet alone -- not a domain over
-# it). An older sink writes 1.2.3.4, so it does not find a row Full Load wrote by such a key
+# it the column's source type (datatype.propagate.source.type -- not for a domain over inet).
+# An older sink writes 1.2.3.4, so it does not find a row Full Load wrote by such a key
 # (:func:`plugin_writes_inet_netmask`).
 INET_NETMASK_MIN_PLUGIN_VERSION = "v60"
 # The sink plugin version that writes a value by its Aurora DSQL column's type: text into a
@@ -2245,6 +2245,13 @@ INET_NETMASK_MIN_PLUGIN_VERSION = "v60"
 # whose type was edited that way in Schema Conversion (:func:`plugin_writes_by_column_type`,
 # :func:`edited_type_warning`).
 COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION = "v61"
+# The sink plugin version that writes a value the way Full Load does where Debezium's form is
+# another one: a PostgreSQL hstore, bit(1) or char(n) as text (the stack's source sends their
+# source type too), a bit(n) as an integer, a float or a boolean as numeric; and MySQL's own
+# text for an ENUM or SET label, and nearly so for a JSON document. An older sink stores another
+# value, or dead-letters the change (:func:`plugin_writes_full_load_forms`,
+# core.prerequisites_postgres ``altered_columns_of``).
+FULL_LOAD_FORM_MIN_PLUGIN_VERSION = "v62"
 # The sink plugin bumps from the newest one that changed what the sink writes up to the
 # bundled one, oldest first, with what a stack deployed with the version before each misses.
 # ``None``: the bump changed what the sink writes, so the CDC step's older-plugin notice warns
@@ -2261,6 +2268,7 @@ SINK_PLUGIN_BUMPS: "tuple[tuple[str, Optional[str]], ...]" = (
     ("v60", "a dead letter for a row with both an out-of-range number and a too-long value "
             "names the columns of both"),
     ("v61", None),  # writes a value by its column's type; keeps unchanged arrays and hstore
+    ("v62", None),  # writes labels, JSON, hstore, bits, char(n) and floats as Full Load does
 )
 POSTGRES_WRITE_BUMPS = frozenset({"v60"})  # an inet value held as text gets its netmask
 # The oldest sink plugin version that writes every change as the bundled one does, whatever
@@ -2346,6 +2354,16 @@ def plugin_writes_by_column_type(plugin_version: object) -> bool:
     (:func:`edited_type_warning`). Pure.
     """
     return _plugin_at_least(plugin_version, COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION)
+
+
+def plugin_writes_full_load_forms(plugin_version: object) -> bool:
+    """Does a stack whose ``PluginVersion`` parameter is ``plugin_version`` write the values
+    :data:`FULL_LOAD_FORM_MIN_PLUGIN_VERSION` names as Full Load does?
+
+    ``v<N>`` with N at least that version's. ``None``, ``""`` and any other shape are
+    ``False``. Pure.
+    """
+    return _plugin_at_least(plugin_version, FULL_LOAD_FORM_MIN_PLUGIN_VERSION)
 
 
 def plugin_writes_as_bundled(plugin_version: object, *, postgres: bool = False) -> bool:

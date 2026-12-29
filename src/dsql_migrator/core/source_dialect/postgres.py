@@ -481,9 +481,8 @@ _PG_DOMAIN_CHAIN_LATERAL = (
 # A type defined OUTSIDE pg_catalog -- an extension's, such as pgvector's ``vector`` -- is
 # returned by a third branch with no candidate list (G153): every BASE type
 # (``typtype = 'b'``; an array's element type, through one domain) outside pg_catalog whose
-# name the bundled connector does not know, and hstore, which arrives as JSON
-# (``:carried_extension_types`` holds the others, see
-# ``prerequisites_postgres.CDC_UNALTERED_EXTENSION_TYPES``), flagged ``outside_catalog``, and
+# name the bundled connector does not know (``:carried_extension_types`` holds those it knows,
+# ``prerequisites_postgres.CDC_CARRIED_EXTENSION_TYPES``), flagged ``outside_catalog``, and
 # every COMPOSITE, RANGE or MULTIRANGE type outside pg_catalog (G171: the connector leaves
 # them out too, verified with its own schema builder). An enum is carried, so it is not
 # returned; a domain over a domain is judged by the type its chain is built on, as any
@@ -2555,7 +2554,7 @@ class PostgresSourceDialect(SourceDialect):
         # source degrades to "unknown" rather than erroring the gate). All plain SHOW /
         # SELECT on system catalogs, so it passes the read-only guard.
         from dsql_migrator.core.prerequisites_postgres import (
-            CDC_UNALTERED_EXTENSION_TYPES,
+            CDC_CARRIED_EXTENSION_TYPES,
             CDC_UNCARRYABLE_CANDIDATE_ARRAY_ELEMENTS,
             CDC_UNCARRYABLE_CANDIDATE_SCALARS,
             PostgresCdcFacts,
@@ -2783,7 +2782,7 @@ class PostgresSourceDialect(SourceDialect):
                     "names": names,
                     "array_elements": list(CDC_UNCARRYABLE_CANDIDATE_ARRAY_ELEMENTS),
                     "scalars": list(CDC_UNCARRYABLE_CANDIDATE_SCALARS),
-                    "carried_extension_types": list(CDC_UNALTERED_EXTENSION_TYPES),
+                    "carried_extension_types": list(CDC_CARRIED_EXTENSION_TYPES),
                 },
             )
             if carry_rows is not None:

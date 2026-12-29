@@ -49,6 +49,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class DsqlSinkEditedTypeBindTest {
 
@@ -159,7 +160,6 @@ class DsqlSinkEditedTypeBindTest {
         "double precision|1.5",
         "integer|7",
         "boolean|1",
-        "bytea|\\x00ff",
       })
   void aStringForAColumnOfAnotherTypeIsBoundUntyped(String type, String value) throws Exception {
     // FAILS WITHOUT THE FIX (plugin v60): bound as varchar, refused with 42804.
@@ -476,5 +476,298 @@ class DsqlSinkEditedTypeBindTest {
                     "postgresql", "c", Schema.INT64_SCHEMA, 1L, Schema.OPTIONAL_BYTES_SCHEMA,
                     new byte[] {1, 2})));
     assertTrue(onlyCommittedBinds().get(1).value() instanceof byte[]);
+  }
+
+  // --- Text into a bytea column --------------------------------------------------------------------
+
+  private static void assertBytes(String hex, Bind bind) {
+    assertNull(bind.sqlType());
+    assertEquals(hex, HexFormat.of().formatHex((byte[]) bind.value()));
+  }
+
+  @ParameterizedTest
+  @CsvSource({"\\x00ff,00ff", "\\x41 0a,410a", "a\\\\b,615c62", "\\001,01", "abc,616263"})
+  void textForAByteaColumnIsSentAsTheBytesItMeans(String text, String hex) throws Exception {
+    // Sent as text, pgjdbc throws an unchecked exception when Aurora DSQL refuses the row for any
+    // reason, and the task died.
+    items("bigint", "bytea");
+    task().put(List.of(insertText(text)));
+    assertBytes(hex, onlyCommittedBinds().get(1));
+    dsql.committed.clear();
+    items("bytea", "text");
+    task()
+        .put(
+            List.of(
+                change(
+                    "postgresql", "d", Schema.STRING_SCHEMA, text, Schema.OPTIONAL_STRING_SCHEMA,
+                    "x")));
+    assertBytes(hex, onlyCommittedBinds().get(0));
+  }
+
+  @Test
+  void twoChangesOfOneByteaKeyAreOneRowOfABatch() throws Exception {
+    // Two rows with one key in the statement pgjdbc makes of a batch: Aurora DSQL refuses it.
+    items("bytea", "text");
+    List<SinkRecord> changes = new ArrayList<>();
+    for (String text : List.of("old", "new")) {
+      changes.add(
+          change("mysql", "c", Schema.STRING_SCHEMA, "k", Schema.OPTIONAL_STRING_SCHEMA, text));
+    }
+    task().put(changes);
+    assertEquals(Bind.plain("new"), onlyCommittedBinds().get(1));
+  }
+
+  @Test
+  void textThatIsNoByteaIsDeadLetteredByNameAndTheOthersAreWritten() throws Exception {
+    items("bigint", "bytea");
+    SinkRecord bad = insertText("\\xsecret");
+    task().put(List.of(insertText("a"), bad, insertText("b")));
+    assertEquals(1, dlq.causes.size());
+    String reason = dlq.causes.get(0).getMessage();
+    assertTrue(reason.startsWith(ValueFit.REASON_PREFIX + "v' of type bytea: "), reason);
+    assertTrue(!reason.contains("secret"), reason);
+    assertEquals(1, dsql.committed.size()); // both have key 1: the later one is written
+    assertBytes("62", dsql.committed.get(0).binds().get(1));
+  }
+
+  @Test
+  void aDeleteByAKeyThatIsNoByteaIsDeadLetteredAndNeverSent() throws Exception {
+    items("bytea", "text");
+    task()
+        .put(
+            List.of(
+                change(
+                    "mysql", "d", Schema.STRING_SCHEMA, "\\xsecret", Schema.OPTIONAL_STRING_SCHEMA,
+                    "x")));
+    assertTrue(dsql.committed.isEmpty(), dsql.committed::toString);
+    SQLException cause = (SQLException) dlq.causes.get(0);
+    assertEquals("22P02", cause.getSQLState());
+    assertTrue(cause.getMessage().startsWith("Column id: "), cause::getMessage);
+    assertTrue(!cause.getMessage().contains("secret"), cause::getMessage);
+  }
+
+  // --- Numbers -------------------------------------------------------------------------------------
+
+  private static SinkRecord insert(String connector, Schema schema, Object value) {
+    return change(connector, "c", Schema.INT64_SCHEMA, 1L, schema, value);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "true, 123456.7, 123456.7", "true, 16777216, 16777216", "true, 1.0E-7, 0.0000001",
+    "true, -0.1, -0.1", "false, 123456.7, 123456.7", "false, 0.1, 0.1", "false, 0, 0",
+    "false, 1234567890123.456, 1234567890123.456", "false, 1.0E20, 100000000000000000000",
+  })
+  void aFloatForANumericColumnIsItsShortestDecimal(boolean single, String value, String text)
+      throws Exception {
+    // Bound as a float, 123456.7 became 123457: PostgreSQL's cast keeps 6 digits of a real.
+    items("bigint", "numeric(38,8)");
+    for (String connector : List.of("mysql", "postgresql")) {
+      task()
+          .put(
+              List.of(
+                  single
+                      ? insert(connector, Schema.OPTIONAL_FLOAT32_SCHEMA, Float.valueOf(value))
+                      : insert(connector, Schema.OPTIONAL_FLOAT64_SCHEMA, Double.valueOf(value))));
+      assertEquals(Bind.untyped(text), onlyCommittedBinds().get(1));
+      dsql.committed.clear();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {"numeric(10,2)", "real", "double precision", "text", "character varying"})
+  void aBitIsOneOrZeroInANumberOrTextColumn(String type) throws Exception {
+    items("bigint", type);
+    for (boolean bit : new boolean[] {true, false}) {
+      task().put(List.of(insert("mysql", Schema.OPTIONAL_BOOLEAN_SCHEMA, bit)));
+      task().put(List.of(insert("postgresql", typed(SchemaBuilder.bool(), "BIT"), bit)));
+      assertTrue(dlq.causes.isEmpty(), dlq.causes::toString);
+      for (DsqlSinkNetworkTypeBindTest.Executed row : dsql.committed) {
+        assertEquals(Bind.plain(bit ? 1 : 0), row.binds().get(1));
+      }
+      assertEquals(2, dsql.committed.size());
+      dsql.committed.clear();
+    }
+  }
+
+  @Test
+  void aPostgresBooleanIsOneOrZeroInANumericColumnAndAWordInText() throws Exception {
+    items("bigint", "numeric(10,2)");
+    task().put(List.of(insert("postgresql", typed(SchemaBuilder.bool(), "BOOL"), true)));
+    assertEquals(Bind.plain(1), onlyCommittedBinds().get(1));
+    for (Schema schema :
+        List.of(Schema.OPTIONAL_BOOLEAN_SCHEMA, typed(SchemaBuilder.bool(), "BOOL"))) {
+      dsql.committed.clear();
+      items("bigint", "text");
+      task().put(List.of(insert("postgresql", schema, true)));
+      assertEquals(Bind.plain(true), onlyCommittedBinds().get(1)); // stored as 'true'
+    }
+  }
+
+  private static Schema bits(int length) {
+    return SchemaBuilder.bytes()
+        .name(DebeziumTypeConverter.BITS_TYPE)
+        .parameter("length", String.valueOf(length))
+        .optional()
+        .build();
+  }
+
+  @Test
+  void aBitStringIsTheNumberItsBitsMeanInAnIntegerColumn() throws Exception {
+    // Its digits were read as a decimal number: B'10101010' became 10101010.
+    items("bigint", "bigint");
+    byte[] bits = {(byte) 0xAA, 0x01}; // B'0000000110101010', the lowest byte first
+    task().put(List.of(insert("postgresql", bits(16), bits)));
+    assertEquals(Bind.plain(new BigDecimal(426)), onlyCommittedBinds().get(1));
+    dsql.committed.clear();
+    items("bigint", "text"); // a bit string everywhere else
+    task().put(List.of(insert("postgresql", bits(16), bits)));
+    assertEquals(Bind.plain("0000000110101010"), onlyCommittedBinds().get(1));
+  }
+
+  // --- PostgreSQL types that the event names --------------------------------------------------------
+
+  private static Schema typed(SchemaBuilder schema, String sourceType) {
+    return schema.optional().parameter("__debezium.source.column.type", sourceType).build();
+  }
+
+  private static Schema hstore(String sourceType) {
+    return typed(SchemaBuilder.string().name(DebeziumTypeConverter.JSON_TYPE), sourceType);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"text,HSTORE", "character varying,HSTORE", "text,\"EXT\".\"HSTORE\""})
+  void anHstoreInACharacterColumnIsPostgresText(String type, String sourceType) throws Exception {
+    items("bigint", type);
+    task().put(List.of(insert("postgresql", hstore(sourceType), "{\"b\":null,\"a\":\"1\"}")));
+    assertEquals(Bind.plain("\"a\"=>\"1\", \"b\"=>NULL"), onlyCommittedBinds().get(1));
+  }
+
+  @Test
+  void anHstoreElsewhereAndAnUnnamedOneKeepTheirJson() throws Exception {
+    String json = "{\"a\":\"1\"}";
+    for (Map.Entry<String, Schema> column :
+        Map.of(
+                "jsonb", hstore("HSTORE"),
+                "json", hstore("HSTORE"),
+                "text", SchemaBuilder.string().name(DebeziumTypeConverter.JSON_TYPE).build(),
+                "character varying", hstore("DHSTORE")) // a domain over it
+            .entrySet()) {
+      items("bigint", column.getKey());
+      task().put(List.of(insert("postgresql", column.getValue(), json)));
+      Object value = onlyCommittedBinds().get(1).value();
+      assertEquals(json, ((org.postgresql.util.PGobject) value).getValue(), column.getKey());
+      dsql.committed.clear();
+    }
+  }
+
+  @Test
+  void anHstoreThatCannotBeReadIsDeadLetteredWithNoValue() throws Exception {
+    items("bigint", "text");
+    task().put(List.of(insert("postgresql", hstore("HSTORE"), "{\"a\":\"\\u00zz secret")));
+    assertTrue(dsql.committed.isEmpty());
+    String reason = dlq.causes.get(0).getMessage();
+    assertTrue(reason.contains("column 'v' (hstore)"), reason);
+    assertTrue(!reason.contains("secret") && !reason.contains("00zz"), reason);
+  }
+
+  /** A change of a row keyed on a PostgreSQL column whose key schema does not name its type. */
+  private static SinkRecord keyedOn(Schema type, String op, Object key) {
+    Schema plain = new SchemaBuilder(type.type()).build();
+    SinkRecord typed = change("postgresql", op, type, key, Schema.OPTIONAL_STRING_SCHEMA, "x");
+    Schema schema = SchemaBuilder.struct().name("Key").field("id", plain).build();
+    return new SinkRecord(
+        typed.topic(), 0, schema, new Struct(schema).put("id", key), typed.valueSchema(),
+        typed.value(), 0L);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"text", "character varying"})
+  void aCharKeyMadeTextHasNoPadding(String type) throws Exception {
+    // Full Load reads a char(n) without its padding, so an update added a second row and a delete
+    // matched none.
+    items(type, "text");
+    Schema bpchar = typed(SchemaBuilder.string(), "BPCHAR");
+    for (String op : List.of("c", "u", "d")) {
+      task().put(List.of(keyedOn(bpchar, op, "ab c      ")));
+      assertEquals(Bind.plain("ab c"), onlyCommittedBinds().get(0), op);
+      dsql.committed.clear();
+    }
+  }
+
+  @Test
+  void aCharOrVarcharColumnKeepsItsSpaces() throws Exception {
+    items("bigint", "character");
+    task()
+        .put(List.of(insert("postgresql", typed(SchemaBuilder.string(), "BPCHAR"), "ab   ")));
+    assertEquals(Bind.plain("ab   "), onlyCommittedBinds().get(1));
+    dsql.committed.clear();
+    items("bigint", "bytea"); // its padding is bytes, which Full Load writes too
+    task().put(List.of(insert("postgresql", typed(SchemaBuilder.string(), "BPCHAR"), "ab ")));
+    assertBytes("616220", onlyCommittedBinds().get(1));
+    items("bigint", "text");
+    for (Schema other :
+        List.of(Schema.OPTIONAL_STRING_SCHEMA, typed(SchemaBuilder.string(), "VARCHAR"))) {
+      dsql.committed.clear();
+      task().put(List.of(insert("postgresql", other, "ab   ")));
+      assertEquals(Bind.plain("ab   "), onlyCommittedBinds().get(1));
+    }
+  }
+
+  @Test
+  void aBitKeyMadeTextIsItsDigit() throws Exception {
+    items("text", "text");
+    for (String op : List.of("u", "d")) {
+      task().put(List.of(keyedOn(typed(SchemaBuilder.bool(), "BIT"), op, true)));
+      Object key = onlyCommittedBinds().get(0).value();
+      assertEquals("1", String.valueOf(key), op);
+      dsql.committed.clear();
+    }
+  }
+
+  // --- MySQL's own text ----------------------------------------------------------------------------
+
+  @Test
+  void aMysqlLabelAndDocumentAreMysqlsOwnText() throws Exception {
+    items("text", "text");
+    Schema label = SchemaBuilder.string().name("io.debezium.data.Enum").build();
+    for (String op : List.of("c", "u", "d")) {
+      task().put(List.of(change("mysql", op, label, "a\\,b", label, "c\\\\d")));
+      List<Bind> binds = onlyCommittedBinds();
+      assertEquals(Bind.plain("a,b"), binds.get(0), op);
+      if (binds.size() > 1) {
+        assertEquals(Bind.plain("c\\d"), binds.get(1), op);
+      }
+      dsql.committed.clear();
+    }
+    Schema set = SchemaBuilder.string().name("io.debezium.data.EnumSet").build();
+    task().put(List.of(change("mysql", "c", label, "k", set, "a\\\\b,c")));
+    assertEquals(Bind.plain("a\\b,c"), onlyCommittedBinds().get(1));
+    dsql.committed.clear();
+    Schema json = SchemaBuilder.string().name(DebeziumTypeConverter.JSON_TYPE).build();
+    String exact = new BigDecimal(0.0005).toPlainString();
+    task().put(List.of(change("mysql", "c", label, "k", json, "{\"a\":" + exact + ",\"b\":[1,2]}")));
+    assertEquals(
+        "{\"a\": 0.0005, \"b\": [1, 2]}",
+        ((org.postgresql.util.PGobject) onlyCommittedBinds().get(1).value()).getValue());
+  }
+
+  @Test
+  void aPostgresLabelOrDocumentAndASnapshotRowAreAsTheyArrive() throws Exception {
+    items("text", "text");
+    Schema label = SchemaBuilder.string().name("io.debezium.data.Enum").build();
+    task().put(List.of(change("postgresql", "c", label, "a\\,b", label, "c\\\\d")));
+    assertEquals(List.of(Bind.plain("a\\,b"), Bind.plain("c\\\\d")), onlyCommittedBinds());
+    dsql.committed.clear();
+    // A row Debezium reads with a query holds the label itself.
+    task().put(List.of(change("mysql", "r", label, "a\\b", label, "c")));
+    assertEquals(List.of(Bind.plain("a\\b"), Bind.plain("c")), onlyCommittedBinds());
+    dsql.committed.clear();
+    Schema json = SchemaBuilder.string().name(DebeziumTypeConverter.JSON_TYPE).build();
+    task().put(List.of(change("postgresql", "c", label, "k", json, "{\"a\":0.10}")));
+    assertEquals(
+        "{\"a\":0.10}",
+        ((org.postgresql.util.PGobject) onlyCommittedBinds().get(1).value()).getValue());
   }
 }

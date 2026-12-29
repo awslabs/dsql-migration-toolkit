@@ -610,6 +610,12 @@ final class DebeziumTypeConverter {
    *     the Debezium logical-type name); {@code null} or unnamed for a plain primitive element
    */
   static PGobject pgArrayAsJsonb(Object value, Schema elementSchema) {
+    if (holdsObjectNames((Iterable<?>) value)) {
+      throw unrenderableArrayElement(
+          "a PostgreSQL array that holds only names of Java objects",
+          "the source connector sent them in place of the inner arrays of a value of more than one "
+              + "dimension, or the text only looks like such a name");
+    }
     String elementType = elementSchema == null ? null : elementSchema.name();
     StringBuilder out = new StringBuilder("[");
     boolean first = true;
@@ -621,6 +627,22 @@ final class DebeziumTypeConverter {
       appendJsonbElement(out, element, elementType);
     }
     return pgObject("jsonb", out.append("]").toString());
+  }
+
+  // Java's text of an array of objects: "[Ljava.lang.String;@23355756".
+  private static final java.util.regex.Pattern JAVA_ARRAY =
+      java.util.regex.Pattern.compile("\\[+L[\\w.$]+;@[0-9a-f]{1,8}");
+
+  /** Whether every element is such a name: an inner array is never null. */
+  private static boolean holdsObjectNames(Iterable<?> elements) {
+    boolean any = false;
+    for (Object element : elements) {
+      if (!(element instanceof String text) || !JAVA_ARRAY.matcher(text).matches()) {
+        return false;
+      }
+      any = true;
+    }
+    return any;
   }
 
   /**
@@ -888,7 +910,7 @@ final class DebeziumTypeConverter {
    * The decimal with the fewest significant digits that still rounds to {@code magnitude}
    * (finite, positive) -- strictly inside the half-ulp interval around it.
    */
-  private static BigDecimal shortestDecimal(double magnitude, boolean singlePrecision) {
+  static BigDecimal shortestDecimal(double magnitude, boolean singlePrecision) {
     BigDecimal exact = new BigDecimal(magnitude);
     BigDecimal below =
         new BigDecimal(
@@ -918,6 +940,21 @@ final class DebeziumTypeConverter {
       }
     }
     return exact;
+  }
+
+  /**
+   * The shortest decimal that reads back as the finite {@code Float} or {@code Double}
+   * {@code value}, in plain digits ({@code 123456.7}).
+   */
+  static String shortestDecimalText(Number value) {
+    double number = value.doubleValue();
+    if (number == 0.0) {
+      return "0";
+    }
+    String digits =
+        shortestDecimal(Math.abs(number), value instanceof Float).stripTrailingZeros()
+            .toPlainString();
+    return number < 0 ? "-" + digits : digits;
   }
 
   /** Escape a string the way PostgreSQL's JSON output does. */
