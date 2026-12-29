@@ -19,7 +19,12 @@ from sqlalchemy.exc import OperationalError
 
 import dsql_migrator.core.validator as validator_module
 from dsql_migrator.core.models import ForeignKeyDef, SourceType
-from dsql_migrator.core.validator import EndpointUnreachable, Validator, render_text_report
+from dsql_migrator.core.validator import (
+    EndpointUnreachable,
+    ValidationCancelled,
+    Validator,
+    render_text_report,
+)
 from dsql_migrator.ui.validation import cutover_release_state, summarize_validation
 from tests.test_validator import (
     _SOURCE_CONFIG,
@@ -329,25 +334,64 @@ def test_one_worker_opens_a_new_source_snapshot_after_a_lost_connection(monkeypa
     assert len(opened) == 2 and opened[1].executed[0].startswith("START TRANSACTION")
 
 
+class _LostAtTheEnd(_FakeSourceConnection):
+    """Its connection is lost after the last read: at the COMMIT, or after it, at the ROLLBACK
+    that closing the connection sends."""
+
+    def __init__(self, at) -> None:
+        super().__init__(counts=dict(_COUNTS))
+        self._at = at
+
+    def _step(self, name) -> None:
+        if name == self._at:
+            raise OperationalError(
+                name, {}, pymysql.err.OperationalError(2013, "Lost connection to MySQL server")
+            )
+
+    def execute(self, statement, parameters=None):
+        self._step(str(statement))
+        return super().execute(statement, parameters)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self._step("ROLLBACK")
+
+
+class _ClosingEngine(_FakeSourceEngine):
+    def connect(self):
+        return self._connection  # its own context: leaving it closes the connection
+
+
 @pytest.mark.parametrize("workers", [1, 3])
-def test_a_snapshot_that_cannot_be_closed_keeps_the_results(monkeypatch, workers) -> None:
-    class _LostAtTheEnd(_FakeSourceConnection):
-        def execute(self, statement, parameters=None):
-            if str(statement) == "COMMIT":
-                raise OperationalError(
-                    "COMMIT", {}, pymysql.err.OperationalError(2013, "Lost connection")
-                )
-            return super().execute(statement, parameters)
+@pytest.mark.parametrize("at", ["COMMIT", "ROLLBACK"])
+def test_a_snapshot_that_cannot_be_closed_keeps_the_results(monkeypatch, at, workers) -> None:
+    engines = []
+
+    def engine(_config):
+        engines.append(_ClosingEngine(_LostAtTheEnd(at)))
+        return engines[-1]
 
     report = Validator(
-        source_engine_factory=lambda _config: _Engine(
-            _Plan(), _LostAtTheEnd(counts=dict(_COUNTS))
-        ),
+        source_engine_factory=engine,
         target_connection_factory=lambda _config: _FakeTargetConnection(counts=dict(_COUNTS)),
     ).validate(
         _SOURCE_CONFIG, _TARGET_CONFIG, [_table(name) for name in _NAMES], max_workers=workers
     )
     assert report.is_match and len(report.items) == 6
+    assert all(opened.disposed for opened in engines)
+
+
+@pytest.mark.parametrize("raised", [ValidationCancelled("stopped"), RuntimeError("its own")])
+def test_an_error_of_closing_never_replaces_the_one_that_is_raised(raised) -> None:
+    """A Stop and the error of a refused START TRANSACTION are what the caller must see."""
+    from dsql_migrator.core.source_dialect import dialect_for
+
+    validator = Validator(source_engine_factory=lambda _c: _ClosingEngine(_LostAtTheEnd("ROLLBACK")))
+    with pytest.raises(type(raised), match=str(raised)):
+        with validator._source_snapshot(_SOURCE_CONFIG, dialect_for(SourceType.MYSQL)):
+            raise raised
 
 
 def test_the_error_names_the_engine_of_the_source() -> None:

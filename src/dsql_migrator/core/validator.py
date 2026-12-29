@@ -1067,6 +1067,12 @@ def _rollback_to_table_savepoint(connection) -> None:
         pass
 
 
+def _commit_snapshot(connection: _SourceConnection) -> None:
+    """End a source snapshot. A lost connection has ended its own already."""
+    if not getattr(connection, "invalidated", False):
+        connection.execute(text(COMMIT))
+
+
 class _ReconnectingTargetConnection:
     """Target-connection proxy that transparently reconnects on a transient
     (aged-out / dropped) DSQL connection and re-runs the in-flight statement.
@@ -2833,32 +2839,32 @@ class Validator:
         snapshot transaction and yields the connection. On the way out -- returned, raised or
         stopped -- it COMMITs that transaction (unless the connection was lost), closes the
         connection and disposes of the engine, in that order.
+
+        The transaction only read, so an error of any of these steps loses nothing, while
+        raising it would discard every table's result (or replace the error / the Stop that
+        is propagating): it is logged. A connection that was idle while the target was read
+        can turn out to be lost only here, and closing one that is lost fails too: SQLAlchemy
+        sends a ROLLBACK and, on MySQL, resets the session first.
         """
         source_engine = self._source_engine_factory(source)
+        closing: list[Callable[[], Any]] = [source_engine.dispose]
         try:
-            with source_engine.connect() as raw_connection:
-                source_connection = raw_connection.execution_options(
-                    isolation_level="AUTOCOMMIT"
-                )
-                source_connection.execute(text(source_dialect.snapshot_start_sql))
-                try:
-                    yield source_connection
-                finally:
-                    # The transaction only read, so a COMMIT that fails loses nothing,
-                    # while its error would discard every table's result (or replace the
-                    # error / the Stop that is propagating). A lost connection has ended its
-                    # snapshot already; one that was idle while the target was read can turn
-                    # out to be lost only here.
-                    if not getattr(source_connection, "invalidated", False):
-                        try:
-                            source_connection.execute(text(COMMIT))
-                        except Exception as exc:  # noqa: BLE001 - see above
-                            _LOGGER.info(
-                                "The source snapshot could not be closed: %s",
-                                _safe_error_message(exc),
-                            )
+            opened = source_engine.connect()
+            closing.insert(0, lambda: opened.__exit__(None, None, None))
+            source_connection = opened.__enter__().execution_options(
+                isolation_level="AUTOCOMMIT"
+            )
+            source_connection.execute(text(source_dialect.snapshot_start_sql))
+            closing.insert(0, lambda: _commit_snapshot(source_connection))
+            yield source_connection
         finally:
-            source_engine.dispose()
+            for close in closing:
+                try:
+                    close()
+                except Exception as exc:  # noqa: BLE001 - see above
+                    _LOGGER.info(
+                        "The source snapshot could not be closed: %s", _safe_error_message(exc)
+                    )
 
     def _read_source_position(
         self, source: SourceConnectionConfig
