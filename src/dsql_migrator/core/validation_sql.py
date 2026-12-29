@@ -267,7 +267,7 @@ _PG_KINDS: "dict[str, dict[str, str]]" = {
     "money": {"integer": "numeric", "numeric": "numeric", "character": "plain"},
     # A numeric stores the float's shortest decimal, an integer the number that it holds.
     "float": {"float": "float", "integer": "exact_number", "numeric": "number",
-              "boolean": "number", "character": "plain"},
+              "boolean": "number", "character": "float_text"},
     "boolean": {"boolean": "boolean", "integer": "number", "numeric": "number",
                 "float": "number", "character": "plain"},
     # number: a bit(1) only (_checksum_kind). The digits of a longer one are no decimal number.
@@ -933,6 +933,11 @@ def _pg_checksum_expr(
             text=stored, col=ident, decimal=sql.Literal(_PG_DECIMAL_PATTERN),
             number=_pg_exact_number(ident),
         )
+    if kind == "float_text":
+        # -0 is stored as 0: CDC's JSON events do not keep the sign of a zero.
+        return sql.SQL(
+            "CASE ({col})::text WHEN '-0' THEN '0' ELSE ({col})::text END"
+        ).format(col=ident)
     if kind == "bit_integer":
         return sql.SQL("({col})::bigint::text").format(col=ident)  # the number the bits mean
     if kind == "timestamp_date" and source_is_postgres:
@@ -1079,8 +1084,8 @@ def _pg_checksum_expr(
         # (measured on Aurora MySQL 8.0.42 -- DOUBLE 1e30 -> "1e30" vs "1000...0", 1e15 ->
         # "1e15" vs "1000000000000000", and FLOAT 1234567890123456.7 -> "1.23457e15", only
         # ~6 significant digits), so including it would false-MISMATCH most real float data.
-        # MySQL also cannot STORE a float special at all (CAST rejects it, ERROR 1690) and
-        # normalizes -0.0 to 0, so a MySQL source has nothing here to detect.
+        # MySQL also cannot STORE a float special at all (CAST rejects it, ERROR 1690), so a
+        # MySQL source has none here to detect.
         if not source_is_postgres:
             return None
         if _source_base(column) in _REAL_NAMES and (
@@ -1289,7 +1294,7 @@ def build_pg_pk_token_sql(
         selected: sql.Composable = sql.SQL("{}::text").format(pk)
         if source_is_postgres and column is not None and (
             _checksum_kind(column, True)
-            in ("numeric", "number", "exact_number", "double_on_real", "inet")
+            in ("numeric", "number", "exact_number", "double_on_real", "float_text", "inet")
         ):
             selected = _pg_checksum_expr(column, True) or selected
         order: sql.Composable = _pg_qualified_order(table_sql, (pk_column,))

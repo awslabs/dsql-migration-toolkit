@@ -156,7 +156,8 @@ def test_the_read_follows_the_applied_target_type_for_a_remodelled_column() -> N
             assert read(source, target) == 'CAST("v" AS double precision) AS "v"', target
     for target in ("numeric(20,8)", "decimal"):
         assert read("real", target) == '"v"', target
-    assert read("real", "text") == 'CAST("v" AS text) AS "v"'
+    # In a text column -0 is 0, as CDC writes it.
+    assert read("real", "text") == 'CAST("v" + CAST(0 AS real) AS text) AS "v"'
     price = ColumnDef(name="v", mysql_type="app.price", base_type="real", type_kind="domain")
     assert dialect.select_column_sql(price) == 'CAST("v" AS double precision) AS "v"'
     assert read("double precision", "real") == '"v"'

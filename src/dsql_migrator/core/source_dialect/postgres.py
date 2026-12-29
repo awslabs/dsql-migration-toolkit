@@ -191,7 +191,8 @@ def _pg_read_expression(
     source-driven rule). What is left to the value itself is
     :class:`~dsql_migrator.core.exporter_postgres.PostgresValueConverter`'s.
 
-    * -> a textual target: read the canonical source text.
+    * -> a textual target: read the canonical source text, a float's -0 as 0 (as in
+      :func:`~dsql_migrator.core.exporter_mysql._unsigned_zero`).
     * ``money`` -> a number: psycopg returns money as a LOCALE-FORMATTED string
       (``'$12.34'``), which a number rejects (22P02), so cast on the source instead.
     * an ARRAY or ``hstore`` -> ``jsonb`` / ``json``: neither's text (``{a,b}``, ``"a"=>"1"``)
@@ -204,7 +205,8 @@ def _pg_read_expression(
     if src == tgt:
         return None
     if tgt in _PG_TEXTUAL_TARGETS:
-        return f"CAST({quoted} AS text) AS {quoted}"
+        value = f"{quoted} + CAST(0 AS real)" if src in _PG_FLOAT_TYPES else quoted
+        return f"CAST({value} AS text) AS {quoted}"
     if src == "money" and tgt in _PG_INTEGER_PK_TYPES | _PG_NUMERIC_TYPES | _PG_FLOAT_TYPES:
         return f"CAST({quoted} AS numeric) AS {quoted}"
     if tgt in ("jsonb", "json") and (source_type.strip().endswith("[]") or _is_hstore(src)):

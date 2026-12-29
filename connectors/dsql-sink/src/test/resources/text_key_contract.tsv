@@ -4,7 +4,8 @@
 # look it up. Byte-identical copy at connectors/dsql-sink/src/test/resources/text_key_contract.tsv.
 # Tab-separated. sent_as/sent: how Debezium sends the value (a plain type or its own type name;
 # bytes in hexadecimal). driver_type/driver_value: what PyMySQL returns (bytes in hexadecimal, a
-# timedelta in microseconds). DOUBLE is not here: Full Load sends the number itself.
+# timedelta in microseconds). DOUBLE is not here: Full Load sends the number itself. The events
+# do not keep the sign of a zero.
 mysql_type	sent_as	sent	driver_type	driver_value	text
 tinyint(1)	int16	1	int	1	1
 smallint	int16	-7	int	-7	-7
@@ -16,6 +17,7 @@ decimal(10,2)	decimal	1.50	decimal	1.50	1.50
 decimal(10,2)	decimal	-20.00	decimal	-20.00	-20.00
 float	float32	0.1	float	0.10000000149011612	0.1
 float	float32	1234567	float	1234567.0	1.234567e+06
+float	float32	0.0	float	-0.0	0
 float	float32	1.0E-5	float	9.999999747378752e-06	1e-05
 bit(1)	boolean	true	bytes	01	1
 bit(1)	boolean	false	bytes	00	0

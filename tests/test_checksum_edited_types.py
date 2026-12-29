@@ -37,6 +37,7 @@ from dsql_migrator.core.validation_sql import (
     _checksum_omits_column,
     _mysql_checksum_expr,
     _pg_checksum_expr,
+    build_pg_pk_token_sql,
     checksum_target_types,
     has_numeric_checksum_column,
     stale_numeric_render_scales,
@@ -317,6 +318,21 @@ def test_a_real_on_a_double_precision_is_compared_as_the_exact_value() -> None:
     """The target stores 0.10000000149011612 for 0.1."""
     expected = 'to_jsonb(CAST("c" AS double precision))::text'
     assert _edited("real", "double precision", True) == (expected, expected)
+
+
+@pytest.mark.parametrize("target_type", ["text", "character varying(30)", "character(30)"])
+@pytest.mark.parametrize("source_type", ["real", "double precision"])
+def test_a_postgres_float_in_a_text_column_is_compared_with_no_negative_zero(
+    source_type: str, target_type: str
+) -> None:
+    """Both write paths store 0 for -0. The key of the row-diff sample is spelled the same."""
+    expected = """CASE ("c")::text WHEN '-0' THEN '0' ELSE ("c")::text END"""
+    assert _edited(source_type, target_type, True) == (expected, expected)
+    table = TableDef(
+        name="app.t", primary_key=["c"],
+        columns=[ColumnDef(name="c", mysql_type=source_type, target_type=target_type)],
+    )
+    assert expected in build_pg_pk_token_sql(table, "c", 10, True).as_string(None)
 
 
 @pytest.mark.parametrize("source_type", ["float", "float(7,2)", "double", "double unsigned"])

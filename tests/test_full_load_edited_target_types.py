@@ -18,6 +18,7 @@ Nothing here connects anywhere.
 from __future__ import annotations
 
 import struct
+import sys
 from decimal import Decimal
 
 import pytest
@@ -29,7 +30,7 @@ from dsql_migrator.core.exporter import (
     ValueConverter,
     value_fit_rule,
 )
-from dsql_migrator.core.exporter_mysql import float4_text
+from dsql_migrator.core.exporter_mysql import float4_text, shortest_decimal
 from dsql_migrator.core.exporter_postgres import PostgresValueConverter
 from dsql_migrator.core.models import ColumnDef, SourceType, TableDef
 from dsql_migrator.core.source_dialect import dialect_for
@@ -276,6 +277,47 @@ def test_a_mysql_double_is_sent_to_numeric_with_all_its_digits(ddl_type, expecte
         _table(ColumnDef(name="d", mysql_type="double")), target_types=_targets(f'"d" {ddl_type}')
     )
     assert _both_paths(converter, "d", 1234567.8901234567) == expected
+
+
+@pytest.mark.parametrize("ddl_type", ["text", "varchar(20)", "char(20)"])
+@pytest.mark.parametrize("source_type, sent", [
+    ("float", "0"), ("double", 0.0), ("double unsigned", 0.0), ("float(10,2)", 0.0),
+])
+def test_a_negative_zero_is_loaded_into_text_as_cdc_writes_it(source_type, sent, ddl_type) -> None:
+    # The events of a change have no -0, so CDC writes 0 and looks a deleted row up by it.
+    converter = ValueConverter(
+        _table(ColumnDef(name="f", mysql_type=source_type)), target_types=_targets(f'"f" {ddl_type}')
+    )
+    value = _both_paths(converter, "f", -0.0)
+    assert repr(value) == repr(sent)  # 0.0 == -0.0
+
+
+@pytest.mark.parametrize("source_type", ["real", "double precision", "float4", "float8"])
+def test_postgresql_reads_a_negative_zero_for_text_as_zero(source_type) -> None:
+    dialect = dialect_for(SourceType.POSTGRES)
+    for column in (
+        ColumnDef(name="f", mysql_type=source_type),
+        ColumnDef(name="f", mysql_type="app.a_domain", base_type=source_type, type_kind="domain"),
+    ):
+        for target in ("text", "varchar(20)", "char(20)"):
+            assert dialect.select_column_sql(column, target_type=target) == (
+                'CAST("f" + CAST(0 AS real) AS text) AS "f"'
+            )
+        for target in (None, "numeric(10,2)", "double precision"):
+            assert "CAST(0" not in dialect.select_column_sql(column, target_type=target)
+
+
+@pytest.mark.parametrize("value, digits", [
+    # A decimal halfway to the next double, which repr prints and PostgreSQL does not.
+    (1e23, "9.999999999999999e+22"), (-1e23, "-9.999999999999999e+22"),
+    (2e23, "1.9999999999999998e+23"), (2.0**54 + 4, "18014398509481988"),
+    (1e22, "1e22"), (1e300, "1e300"), (9007199254740993.0, "9007199254740992"),
+    (sys.float_info.max, "1.7976931348623157e308"), (5e-324, "5e-324"), (0.1, "0.1"),
+])
+def test_a_double_is_sent_to_numeric_with_the_digits_postgresql_prints(value, digits) -> None:
+    # The CDC sink sends the same ones, and the CHECKSUM of a PostgreSQL source reads them.
+    assert shortest_decimal(value) == Decimal(digits)
+    assert float(shortest_decimal(value)) == value
 
 
 def test_a_float_the_numeric_column_rounds_is_loaded_and_a_fraction_for_an_integer_is_not() -> None:

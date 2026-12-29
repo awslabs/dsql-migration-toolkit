@@ -20,9 +20,10 @@ from __future__ import annotations
 
 import math
 import struct
+import sys
 import uuid
 from datetime import datetime, time, timedelta, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Decimal, InvalidOperation
 from functools import partial
 from typing import Callable, Mapping, Optional, Sequence
 
@@ -238,9 +239,29 @@ def float4_text(value: float) -> str:
 
 
 def shortest_decimal(value: float) -> Decimal:
-    """The shortest decimal that reads back as the same double, for a ``numeric`` column:
-    Aurora DSQL makes a ``numeric`` of 15 digits of a double that it converts itself."""
-    return Decimal(repr(value))
+    """The digits PostgreSQL prints for a double, for a ``numeric`` column: Aurora DSQL makes a
+    ``numeric`` of 15 digits of a double that it converts itself.
+
+    ``repr`` prints the same ones, except a decimal halfway to the next double (``1e23``), which
+    PostgreSQL does not take (``9.999999999999999e+22``)."""
+    shortest = Decimal(repr(value))
+    size = abs(value)
+    # Below 2**53 a halfway decimal has more digits than repr prints.
+    if not 2.0**53 <= size < sys.float_info.max:
+        return shortest
+    # The integers that lie twice as far: a halfway decimal is one of the two.
+    low = int(size) + int(math.nextafter(size, 0.0))
+    high = int(size) + int(math.nextafter(size, math.inf))
+    if 2 * int(abs(shortest)) not in (low, high):
+        return shortest
+    exact = Decimal(size)
+    for digits in range(len(shortest.normalize().as_tuple().digits), 18):
+        unit = Decimal(1).scaleb(exact.adjusted() - digits + 1)
+        for rounding in (ROUND_HALF_EVEN, ROUND_FLOOR, ROUND_CEILING):
+            nearest = exact.quantize(unit, rounding=rounding)
+            if low < 2 * int(nearest) < high:
+                return -nearest if value < 0 else nearest
+    return shortest
 
 
 def duration_text(value: timedelta) -> str:
@@ -257,17 +278,27 @@ def duration_text(value: timedelta) -> str:
     return text + (f".{fraction:06d}".rstrip("0") if fraction else "")
 
 
+def _unsigned_zero(value: float) -> float:
+    """``value``, and 0 for -0, whose sign CDC's JSON events do not keep: a text column then
+    holds the text a change of the row is looked up by."""
+    return value + 0.0
+
+
 def _float_function(mysql_type: str, kind: str) -> Optional[Callable[[float], object]]:
     """What a FLOAT or DOUBLE goes through for a target of ``kind``, or ``None`` when the
     number itself is sent: a ``numeric`` takes its shortest decimal, and a text type the text
-    of a FLOAT as the CDC sink stores it. A ``FLOAT(M,D)`` is a DOUBLE here, because CDC reads
-    it as one."""
+    of a FLOAT as the CDC sink stores it (Aurora DSQL makes the same text of a DOUBLE). A
+    ``FLOAT(M,D)`` is a DOUBLE here, because CDC reads it as one."""
     name, _, rest = mysql_type.strip().lower().partition("(")
     base = name.split()[:1]
     single = base == ["float"] and "," not in rest
-    if kind in _NUMERIC_TARGET_KINDS and base in (["float"], ["double"]):
+    if base not in (["float"], ["double"]):
+        return None
+    if kind in _NUMERIC_TARGET_KINDS:
         return _float4_decimal if single else shortest_decimal
-    return float4_text if single and kind in _CHARACTER_TARGET_KINDS else None
+    if kind in _CHARACTER_TARGET_KINDS:
+        return (lambda value: float4_text(_unsigned_zero(value))) if single else _unsigned_zero
+    return None
 
 
 class NotAUuid(bytes):
