@@ -282,6 +282,39 @@ def test_a_boolean_keys_divergence_is_still_named_exactly() -> None:
     assert (item.reconcile.extra_on_target, item.reconcile.extra_sample) == (1, ["0"])
 
 
+class _TextKeyPg(PgDouble):
+    """Aurora DSQL with an integer key whose type was edited: it prints as ``texts`` say."""
+
+    texts = {7: "7.00", 8: "8.00", 8.5: "8.50", 10**15: "1e+15"}
+
+    def _parse(self, table: _Table, column: str, text: object) -> object:
+        return {t: k for k, t in self.texts.items()}[text] if column == "id" else (
+            super()._parse(table, column, text))
+
+    def _out(self, table: _Table, column: str, value: object, as_text: bool) -> object:
+        return self.texts[value] if column == "id" and as_text else (  # type: ignore[index]
+            super()._out(table, column, value, as_text))
+
+
+def test_an_integer_key_on_an_edited_numeric_or_float_is_reconciled_by_its_number() -> None:
+    """int('7.00') left the whole table without a comparison."""
+    item = _validator(MySqlDouble(_flags((7, 8, 10**15), kind="bigint")),
+                      _TextKeyPg(_flags((7, 8, 10**15), kind="numeric")), reconcile_page_size=1
+                      ).validate(_SOURCE, _TARGET, [_flags(kind="bigint").tabledef()],
+                                 ValidationMode.ROW_COUNT, reconcile=True).items[0]
+    assert item.error is None and item.matched is True
+    assert item.reconcile == ReconcileResult(pk_column="id", source_count=3, target_count=3)
+
+
+def test_a_fraction_in_a_key_that_was_an_integer_is_an_extra_row() -> None:
+    item = _validator(MySqlDouble(_flags((7, 8), kind="bigint")),
+                      _TextKeyPg(_flags((7, 8.5), kind="numeric")), reconcile_page_size=1
+                      ).validate(_SOURCE, _TARGET, [_flags(kind="bigint").tabledef()],
+                                 ValidationMode.ROW_COUNT, reconcile=True).items[0]
+    assert (item.reconcile.missing_on_target, item.reconcile.missing_sample) == (1, ["8"])
+    assert (item.reconcile.extra_on_target, item.reconcile.extra_sample) == (1, ["8.50"])
+
+
 # ---------------------------------------------------------------------------
 # A MySQL TIME / BIT key is paged with exact cursors; a FLOAT key keeps one statement
 # ---------------------------------------------------------------------------

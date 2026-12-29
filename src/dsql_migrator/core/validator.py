@@ -13,8 +13,8 @@ and produces a :class:`~dsql_migrator.core.models.ValidationReport`
   order-independent per-table checksum is computed on both sides and compared, so
   a reported match means the data itself is equal FOR EVERY COMPARED COLUMN. Note
   JSON columns -- and, for a MySQL source only, FLOAT/DOUBLE -- are NOT value-compared
-  (no byte-identical cross-engine form -- see the checksum note below), nor are a few columns
-  whose target type was edited (:func:`_edited_target_kind`); each table lists
+  (no byte-identical cross-engine form -- see the checksum note below), nor are some columns
+  whose target type was edited (:func:`_checksum_kind`); each table lists
   them in ``checksum_excluded_columns`` so a match is not read as "every column verified".
 - Optional orphan-record check (Requirement 6.3): Aurora DSQL now enforces foreign
   keys, and the tool re-creates them through the explicit "Apply foreign keys" action
@@ -86,6 +86,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import timedelta
+from decimal import Decimal
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Protocol, Sequence
 
 from psycopg import sql
@@ -1618,18 +1619,26 @@ def _iter_source_pks(
 _BOOLEAN_KEY_INTEGERS = {"false": 0, "true": 1}
 
 
-def _pk_integer(key_text: str) -> int:
+def _pk_integer(key_text: str) -> "int | Decimal":
     """A one-column key read as text (G141) as the integer reconciliation merges: an
-    integer key's digits, a boolean key's 'false' / 'true' as 0 / 1."""
+    integer key's digits, a boolean key's 'false' / 'true' as 0 / 1, and the number an edited
+    type prints with decimal places or an exponent ('7.00', '1e+15')."""
     integer = _BOOLEAN_KEY_INTEGERS.get(key_text)
-    return int(key_text) if integer is None else integer
+    if integer is not None:
+        return integer
+    try:
+        return int(key_text)
+    except ValueError:
+        number = Decimal(key_text)
+        # A fraction is no source key: it stays itself, so the merge reports it as extra.
+        return int(number) if number.is_finite() and number == int(number) else number
 
 
 def _iter_target_pks(
     connection: Any, table: TableDef, pk_column: str, page_size: int,
     on_page: Optional[Callable[[], None]] = None,
     proof: Optional[_NullProofAccumulator] = None,
-) -> "Iterator[int]":
+) -> "Iterator[int | Decimal]":
     """Yield every target PK in ascending order via bounded keyset pagination.
 
     Mirrors :func:`_iter_source_pks` on the psycopg target: one bounded page per
@@ -2966,8 +2975,8 @@ class Validator:
             # Columns the checksum could not value-compare (no byte-identical
             # cross-engine text form): JSON always, and FLOAT/DOUBLE only for a MySQL
             # source (a PostgreSQL source renders BOTH ends with the same to_jsonb
-            # expression, so its floats ARE compared), plus a few edited target types
-            # (validation_sql._edited_target_kind). Asked of the renderers via
+            # expression, so its floats ARE compared), plus some edited target types
+            # (validation_sql._checksum_kind). Asked of the renderers via
             # _checksum_omits_column so this list cannot drift from what they omit.
             # Recorded so a MATCH is surfaced as "every column EXCEPT these was
             # value-compared" -- a non-key value diff confined to such a column is
