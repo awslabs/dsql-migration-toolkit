@@ -2545,6 +2545,30 @@ def not_identity_detail(tables: "Sequence[str]") -> str:
     )
 
 
+# The waits before the second and the third try to open the connection of
+# sync_identity_sequences. A target that then gives none is not asked again for each table:
+# one that does not answer costs 10 seconds a try, and there can be hundreds of tables.
+_SYNC_CONNECT_WAITS = (1.0, 2.0)
+
+
+class _SyncStopped(Exception):
+    """The job that runs :func:`sync_identity_sequences` was stopped."""
+
+
+def _connect_for_sync(connect: Callable[[], Any], stop_here: Callable[[], None]) -> Any:
+    """``connect()``, tried again after any error (the credentials' too, read for each new
+    connection). ``stop_here`` raises on a stop."""
+    for wait in (*_SYNC_CONNECT_WAITS, None):
+        stop_here()
+        try:
+            return connect()
+        except Exception:  # noqa: BLE001 - the last one is raised
+            stop_here()
+            if wait is None:
+                raise
+            _time.sleep(wait)
+
+
 def sync_identity_sequences(
     table_names: "Sequence[str]",
     *,
@@ -2553,6 +2577,7 @@ def sync_identity_sequences(
     expected_identity: "Collection[str]" = (),
     generated_columns: "Optional[Mapping[str, str]]" = None,
     heartbeat: "Optional[Callable[[], None]]" = None,
+    should_stop: "Optional[Callable[[], bool]]" = None,
 ) -> dict[str, "Union[int, str, None]"]:
     """Advance each target identity sequence past the loaded rows.
 
@@ -2566,7 +2591,9 @@ def sync_identity_sequences(
     sync (:data:`NOT_AN_IDENTITY_REASON`) instead of a quiet no-op. ``heartbeat`` (a job's
     liveness reporter) is called once per table: the pass is the tail of a job, four
     statements and a DDL per table, and hundreds of tables were one silence the job
-    manager's stall watchdog reaps.
+    manager's stall watchdog reaps. ``should_stop`` (the job's stop) is asked before each table
+    and around each try to connect. After a stop, or once Aurora DSQL gives no connection,
+    every table that is left is a FAILED sync for that reason: none reads as synced.
 
     Every identity column of the table is restarted, the generated key's first. The key is the
     one ``generated_columns`` (table -> the source's generated column) names: the counters and
@@ -2625,22 +2652,29 @@ def sync_identity_sequences(
     # outage this function's own docstring calls the worst shape a migration failure can
     # take. Every other post-load pass already reconnects; this was the one that did not.
     connection = None
+
+    def stop_here() -> None:
+        if should_stop is not None and should_stop():
+            raise _SyncStopped
+
+    names = list(table_names)
     try:
-        for name in table_names:
+        for index, name in enumerate(names):
             if heartbeat is not None:
                 heartbeat()
+            try:
+                stop_here()
+                if connection is None:
+                    connection = _connect_for_sync(connection_factory, stop_here)
+            except Exception as exc:  # noqa: BLE001 - no table that is left can be synced
+                reason = (
+                    "not synced: the job was stopped"
+                    if isinstance(exc, _SyncStopped)
+                    else _first_error_line(exc)
+                )
+                out.update(dict.fromkeys(names[index:], reason))
+                break
             out[name] = None
-            if connection is None:
-                try:
-                    connection = connection_factory()
-                except Exception as exc:  # noqa: BLE001
-                    # Cannot even connect: record it for THIS table and try again for the
-                    # next one, so a transient outage does not blank the whole pass.
-                    out[name] = (
-                        f"{type(exc).__name__}: "
-                        f"{(str(exc).strip().splitlines() or [''])[0]}"
-                    )
-                    continue
             parts = name.split(".", 1)
             if len(parts) == 2:
                 schema_name, bare = parts

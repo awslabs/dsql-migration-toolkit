@@ -1164,6 +1164,95 @@ def test_sync_identity_sequences_reports_an_unreadable_catalog_as_failed() -> No
     assert failed == {"ecommerce.orders": reason}
 
 
+def _connection_timeout():
+    import psycopg
+
+    return psycopg.errors.ConnectionTimeout("connection timeout expired")
+
+
+class _DiesAtTheThirdTable(_SeqCursor):
+    def execute(self, statement: object, parameters: object = None) -> None:
+        if len(self._c.executed) == 2:
+            raise _connection_timeout()
+        super().execute(statement, parameters)
+
+
+class _DyingConnection(_SeqConnection):
+    def cursor(self) -> _SeqCursor:
+        return _DiesAtTheThirdTable(self)
+
+
+@pytest.mark.parametrize("tables", [5, 500])
+def test_the_identity_sync_does_not_wait_for_a_connection_per_table(monkeypatch, tables) -> None:
+    """A target that did not answer cost 10 s for each table: more than an hour for 500."""
+    from dsql_migrator.core import target_introspector as module
+
+    slept: list = []
+    monkeypatch.setattr(module._time, "sleep", slept.append)
+    attempts: list = []
+
+    def connect():
+        attempts.append(1)
+        if len(attempts) == 1:
+            return _DyingConnection(identity_by_table={}, max_pk=None)
+        raise _connection_timeout()
+
+    names = [f"app.t{n}" for n in range(tables)]
+    out = module.sync_identity_sequences(names, connection_factory=connect)
+    assert len(attempts) == 1 + 3 and slept == [1.0, 2.0]
+    # The tables that were synced keep their result; every other one is named as not synced.
+    assert out == {
+        **dict.fromkeys(names[:2]),
+        **dict.fromkeys(names[2:], "ConnectionTimeout: connection timeout expired"),
+    }
+
+
+@pytest.mark.parametrize("error", [
+    _connection_timeout(), RuntimeError("Unable to load credentials"),
+])
+def test_the_identity_sync_loses_no_table_to_one_failed_connection(monkeypatch, error) -> None:
+    from dsql_migrator.core import target_introspector as module
+
+    monkeypatch.setattr(module._time, "sleep", lambda _s: None)
+    conn = _SeqConnection(identity_by_table={"orders": "id"}, max_pk=742)
+    answers = iter([error, conn])
+
+    def connect():
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    assert module.sync_identity_sequences(["app.orders"], connection_factory=connect) == {
+        "app.orders": 743
+    }
+
+
+@pytest.mark.parametrize("while_it_connects", [False, True])
+def test_a_stop_ends_the_identity_sync(monkeypatch, while_it_connects) -> None:
+    from dsql_migrator.core import target_introspector as module
+
+    monkeypatch.setattr(module._time, "sleep", lambda _s: None)
+    conn = _SeqConnection(identity_by_table={"a": "id", "b": "id", "c": "id"}, max_pk=9)
+    attempts: list = []
+
+    def connect():
+        attempts.append(1)
+        if while_it_connects:
+            raise _connection_timeout()
+        return conn
+
+    out = module.sync_identity_sequences(
+        ["app.a", "app.b", "app.c"], connection_factory=connect,
+        should_stop=lambda: bool(attempts if while_it_connects else conn.restarts),
+    )
+    stopped = "not synced: the job was stopped"
+    assert out == {
+        "app.a": stopped if while_it_connects else 10, "app.b": stopped, "app.c": stopped
+    }
+    assert len(attempts) == 1 and conn.closed is not while_it_connects
+
+
 def test_partition_identity_sync_splits_int_str_none() -> None:
     from dsql_migrator.core.target_introspector import partition_identity_sync
 
