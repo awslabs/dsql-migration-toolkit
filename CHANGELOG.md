@@ -28,7 +28,6 @@ This release keeps the source password out of the browser, makes the Query Conve
 
 ### Upgrade notes
 
-- **If people who should not know the source password could open the app, change that password after you update.** Change it in AWS Secrets Manager too, if you keep it there.
 - **From v0.1.607 or earlier, update the app stack with `deploy` or the new template,** as the notes of v0.1.608 say. From v0.1.608 or later, only the image changes.
 - **If you use AWS Secrets Manager with your own DNS name or an IP address as the source host,** enter the RDS or Aurora endpoint instead, or type the user name and password.
 - **CDC: the sink plugin stays v61.** CDC infrastructure that is already deployed keeps its source host.
