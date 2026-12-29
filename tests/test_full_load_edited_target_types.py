@@ -316,10 +316,11 @@ def _pg_converter(source_type: str, ddl_type: str, **facts) -> PostgresValueConv
     ("bit(64)", "bigint", "1" * 64, 2**64 - 1),  # beyond a bigint: Aurora DSQL refuses it
     ("bit varying(9)", "integer", "", ""),
     ("bit(8)", "text", "10101010", "10101010"),
-    # A numeric made from a real or double precision has 6 or 15 digits; from text, all.
-    ("real", "numeric(20,8)", 3.1415927, "3.1415927"),
-    ("double precision", "numeric(30,10)", 1234567.8901234567, "1234567.8901234567"),
-    ("double precision", "numeric", 1e-07, "1e-07"),
+    # A numeric made from a real or double precision has 6 or 15 digits.
+    ("real", "numeric(20,8)", 3.1415927, Decimal("3.1415927")),
+    ("double precision", "numeric(30,10)", 1234567.8901234567, Decimal("1234567.8901234567")),
+    ("double precision", "numeric", 1e-07, Decimal("1e-07")),
+    ("double precision", "numeric", float("inf"), Decimal("Infinity")),
     ("double precision", "bigint", 5.0, 5.0),
     ("numeric(10,2)", "numeric(12,4)", Decimal("1.50"), Decimal("1.50")),
 ])
@@ -354,15 +355,16 @@ def test_a_postgresql_type_that_is_not_built_in_is_text_for_the_numeric_check() 
         next(stream)
 
 
-def test_a_postgresql_real_key_is_sent_as_the_number_it_holds() -> None:
-    # psycopg reads it as 0.1; as a double, that is not the key Aurora DSQL stores.
-    table = TableDef(name="app.t", columns=[ColumnDef(name="id", mysql_type="integer"),
-                                            ColumnDef(name="f", mysql_type="real"),
-                                            ColumnDef(name="g", mysql_type="real")],
-                     primary_key=["id", "f"])
-    for targets in (None, {"id": "int", "f": "real", "g": "real"}):
-        converter = PostgresValueConverter(table, target_types=targets)
-        row = converter.convert_row({"id": 1, "f": 0.1, "g": 0.1})
-        assert row == {"id": 1, "f": 0.10000000149011612, "g": 0.1}
-        assert converter.row_converter(["id", "f", "g"])([1, 0.1, 0.1]) == row
-        assert converter.convert_value("f", float("inf")) == float("inf")
+def test_only_the_columns_with_a_changed_type_are_visited() -> None:
+    columns = [ColumnDef(name=name, mysql_type="text") for name in "abc"]
+    table = _table(*columns, ColumnDef(name="f", mysql_type="boolean"))
+    converter = PostgresValueConverter(table, target_types=_targets('"a" text, "f" integer'))
+    visited = []
+    function = converter._functions["f"]
+    converter._functions["f"] = lambda name, value: visited.append(name) or function(name, value)
+    converter.convert_value = None  # type: ignore[assignment]
+    names, values = ["a", "f", "b", "c"], ("x", True, "y", None)
+    expected = [("a", "x"), ("f", 1), ("b", "y"), ("c", None)]
+    assert list(converter.row_converter(names)(values).items()) == expected
+    assert list(converter.convert_row(dict(zip(names, values))).items()) == expected
+    assert visited == ["f", "f"]

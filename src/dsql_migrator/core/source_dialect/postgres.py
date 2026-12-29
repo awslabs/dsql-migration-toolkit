@@ -194,9 +194,6 @@ def _pg_read_expression(
     * -> a textual target: read the canonical source text.
     * ``money`` -> a number: psycopg returns money as a LOCALE-FORMATTED string
       (``'$12.34'``), which a number rejects (22P02), so cast on the source instead.
-    * ``real`` -> ``double precision`` or an integer: psycopg returns the double of its
-      shortest decimal (0.1), not the number it holds (0.10000000149011612), which
-      PostgreSQL's cast gives.
     * an ARRAY or ``hstore`` -> ``jsonb`` / ``json``: neither's text (``{a,b}``, ``"a"=>"1"``)
       is JSON, so read ``to_jsonb(col)`` as text.
     """
@@ -208,11 +205,8 @@ def _pg_read_expression(
         return None
     if tgt in _PG_TEXTUAL_TARGETS:
         return f"CAST({quoted} AS text) AS {quoted}"
-    whole = tgt in _PG_INTEGER_PK_TYPES
-    if src == "money" and (whole or tgt in _PG_NUMERIC_TYPES or tgt in _PG_FLOAT_TYPES):
+    if src == "money" and tgt in _PG_INTEGER_PK_TYPES | _PG_NUMERIC_TYPES | _PG_FLOAT_TYPES:
         return f"CAST({quoted} AS numeric) AS {quoted}"
-    if src in _PG_REAL_TYPES and (whole or tgt in _PG_FLOAT_TYPES - _PG_REAL_TYPES):
-        return f"CAST({quoted} AS double precision) AS {quoted}"
     if tgt in ("jsonb", "json") and (source_type.strip().endswith("[]") or _is_hstore(src)):
         return f"CAST(to_jsonb({quoted}) AS text) AS {quoted}"
     return None
@@ -2177,6 +2171,14 @@ class PostgresSourceDialect(SourceDialect):
             return retyped
         if _reads_as_text(declared) or _reads_as_text(storage):
             return f"CAST({quoted} AS text) AS {quoted}"
+        # psycopg returns a real as the double of its shortest decimal (0.1), not the number it
+        # holds (0.10000000149011612), and sends a double: Aurora DSQL rounds that decimal a
+        # second time, for some values to the neighbouring real. A numeric takes the decimal.
+        if (
+            _base_type_name(storage) in _PG_REAL_TYPES
+            and _base_type_name(target_type) not in _PG_NUMERIC_TYPES
+        ):
+            return f"CAST({quoted} AS double precision) AS {quoted}"
         return quoted
 
     def keyset_after_sql(
@@ -2196,12 +2198,12 @@ class PostgresSourceDialect(SourceDialect):
         # every WHERE here: they are the native ones, and a text-read key's cursor text
         # binds back to its type. ``members`` is always empty: a PostgreSQL enum key
         # compares by its declared order natively. A ``real`` key's value goes back as text
-        # too (G144): psycopg reads it as the float of its shortest decimal ('0.3' for
-        # 0.300000012) and binds that float as a float8, which is not the stored float4.
-        # Below it (about half the values), the next page returned the cursor's own row and
-        # the read stopped (PostgreSQL 16 and 17: 10,000 of 20,000 rows); above it, a
-        # ``real`` followed by another key column passed the rest of that value's rows by,
-        # silently. Untyped, the server parses the text as a float4, which is the stored
+        # too (G144): for a numeric target psycopg reads it as the float of its shortest
+        # decimal ('0.3' for 0.300000012) and binds that float as a float8, which is not the
+        # stored float4. Below it (about half the values), the next page returned the
+        # cursor's own row and the read stopped (PostgreSQL 16 and 17: 10,000 of 20,000 rows);
+        # above it, a ``real`` followed by another key column passed the rest of that value's
+        # rows by, silently. Untyped, the server parses the text as a float4, which is the stored
         # value.
         primary_key = [self.text_identifier(c) for c in table.primary_key]  # type: ignore[attr-defined]
         names = keyset_param_names(len(primary_key))

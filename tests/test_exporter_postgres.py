@@ -149,11 +149,16 @@ def test_the_read_follows_the_applied_target_type_for_a_remodelled_column() -> N
     assert dialect.select_column_sql(domain, target_type="jsonb") == (
         'CAST(to_jsonb("v") AS text) AS "v"')
 
-    # A real -> double precision or an integer takes the number it holds, as the cast gives it.
-    for target in ("double precision", "float8", "float(30)", "integer", "bigint"):
-        assert read("real", target) == 'CAST("v" AS double precision) AS "v"', target
-    for target in ("real", "float4", "numeric(20,8)", "boolean"):
+    # A real is read as the number it holds: made a real again, its shortest decimal, which
+    # psycopg returns, can be the neighbouring one (7.038531e-26). A numeric takes the decimal.
+    for target in ("real", "float4", "double precision", "float(30)", "integer", "boolean", None):
+        for source in ("real", "float4"):
+            assert read(source, target) == 'CAST("v" AS double precision) AS "v"', target
+    for target in ("numeric(20,8)", "decimal"):
         assert read("real", target) == '"v"', target
+    assert read("real", "text") == 'CAST("v" AS text) AS "v"'
+    price = ColumnDef(name="v", mysql_type="app.price", base_type="real", type_kind="domain")
+    assert dialect.select_column_sql(price) == 'CAST("v" AS double precision) AS "v"'
     assert read("double precision", "real") == '"v"'
 
     # Unchanged when the target matches the source, or when no target is known.

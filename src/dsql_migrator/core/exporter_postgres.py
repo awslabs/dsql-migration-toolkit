@@ -34,11 +34,10 @@ for a number (42804), reads a bit string as a decimal number, and makes a ``nume
 
 from __future__ import annotations
 
-import struct
 from decimal import Decimal
 from typing import Callable, Mapping, Optional, Sequence
 
-from dsql_migrator.core.exporter_mysql import boolean_value
+from dsql_migrator.core.exporter_mysql import boolean_value, shortest_decimal
 from dsql_migrator.core.models import ColumnDef, TableDef
 
 _INTEGER_TARGETS = frozenset(
@@ -64,22 +63,14 @@ def _bits_number(_column_name: str, value: object) -> object:
     return int(value, 2) if isinstance(value, str) and value else value
 
 
-def _shortest_text(_column_name: str, value: object) -> object:
-    """The shortest decimal of a floating-point number: psycopg reads a ``real`` as the float
-    whose ``repr`` has the digits PostgreSQL prints for it."""
-    return repr(value) if isinstance(value, float) else value
-
-
-def _single_precision(_column_name: str, value: object) -> object:
-    """The number a ``real`` key holds, which psycopg reads as the float of its shortest
-    decimal: the importer finds the rows that are there by it."""
-    if not isinstance(value, float):
-        return value
-    return struct.unpack("<f", struct.pack("<f", value))[0]
+def _shortest_decimal(_column_name: str, value: object) -> object:
+    """A floating-point number for a ``numeric``: psycopg reads a ``real`` as the float whose
+    ``repr`` has the digits PostgreSQL prints for it."""
+    return shortest_decimal(value) if isinstance(value, float) else value
 
 
 def _value_function(
-    column: ColumnDef, target_type: Optional[str], *, key: bool = False
+    column: ColumnDef, target_type: Optional[str]
 ) -> Optional[Callable[[str, object], object]]:
     """What a value of ``column`` goes through for its applied ``target_type``, or ``None``
     for a value sent as psycopg returned it."""
@@ -92,9 +83,7 @@ def _value_function(
     if source in ("bit", "bit varying", "varbit") and target in _INTEGER_TARGETS:
         return _bits_number
     if source in _FLOAT_TARGETS and target in _NUMERIC_TARGETS:
-        return _shortest_text
-    if key and source in ("real", "float4"):
-        return _single_precision
+        return _shortest_decimal
     return None
 
 
@@ -120,9 +109,7 @@ class PostgresValueConverter:
         self._functions: dict[str, Callable[[str, object], object]] = {
             column.name: function
             for column in table.columns
-            if (function := _value_function(
-                column, targets.get(column.name), key=column.name in table.primary_key
-            )) is not None
+            if (function := _value_function(column, targets.get(column.name))) is not None
         }
 
     def convert_value(self, column_name: str, value: object) -> object:
@@ -132,9 +119,11 @@ class PostgresValueConverter:
 
     def convert_row(self, row: Mapping[str, object]) -> dict[str, object]:
         """A dict copy of ``row`` with the values :meth:`convert_value` gives."""
-        if not self._functions:
-            return dict(row)
-        return {name: self.convert_value(name, value) for name, value in row.items()}
+        converted = dict(row)
+        for name, function in self._functions.items():
+            if (value := converted.get(name)) is not None:
+                converted[name] = function(name, value)
+        return converted
 
     def row_converter(
         self, names: Sequence[str]
@@ -143,9 +132,23 @@ class PostgresValueConverter:
         order (an SQLAlchemy ``Row``): the dict of ``names`` to its values (the keyset read's
         positional path, :func:`~dsql_migrator.core.exporter._page_reader`)."""
         names = tuple(names)
-        if self._functions.keys().isdisjoint(names):
+        visits = tuple(
+            (position, name, self._functions[name])
+            for position, name in enumerate(names)
+            if name in self._functions
+        )
+        if not visits:
             return lambda values: dict(zip(names, values))
-        return lambda values: self.convert_row(dict(zip(names, values)))
+
+        def convert(values: Sequence[object]) -> dict[str, object]:
+            row = dict(zip(names, values))
+            for position, name, function in visits:
+                value = values[position]
+                if value is not None:
+                    row[name] = function(name, value)
+            return row
+
+        return convert
 
 
 __all__ = ["PostgresValueConverter"]
