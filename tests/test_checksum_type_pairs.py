@@ -146,8 +146,7 @@ def test_every_postgres_pair_is_compared_on_both_ends_or_left_out(
     ("source", "applied"),
     [
         ("geometry", "integer"), ("geometry", "jsonb"), ("time", "timetz"),
-        ("datetime", "timetz"), ("timestamp", "timetz"), ("binary(16)", "uuid"),
-        ("varbinary(16)", "uuid"), ("json", "integer"), ("json", "bytea"), ("float", "text"),
+        ("datetime", "timetz"), ("timestamp", "timetz"), ("json", "integer"), ("json", "bytea"), ("float", "text"),
         ("double", "varchar"), ("bigint", "timestamptz"), ("varchar(60)", "json"),
         ("varchar(60)", "jsonb"), ("text", "real"), ("text", "double precision"),
         ("text", "timetz"), ("text", "interval"), ("text", "macaddr8"), ("text", "app.label"),

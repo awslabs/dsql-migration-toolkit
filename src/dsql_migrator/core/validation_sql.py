@@ -6,7 +6,7 @@
 These helpers construct the MySQL and PostgreSQL/DSQL SQL the
 :class:`~dsql_migrator.core.validator.Validator` runs -- per-table checksums,
 primary-key sample / keyset-page tokens, and the orphan-count query -- plus the
-PK-classification helpers (:func:`integer_pk_column` / :func:`single_pk_column`).
+PK-classification helpers (:func:`reconcilable_pk_column` / :func:`single_pk_column`).
 
 They are pure: each takes a :class:`~dsql_migrator.core.models.TableDef` /
 :class:`~dsql_migrator.core.models.ColumnDef` (or a :class:`ForeignKeyDef`) and
@@ -249,7 +249,7 @@ _MYSQL_KINDS: "dict[str, dict[str, str]]" = {
                   "time": "parsed_time", "timestamp": "parsed_timestamp",
                   "timestamptz": "parsed_timestamptz", "inet": "parsed_inet",
                   "cidr": "parsed_inet", "macaddr": "parsed_macaddr", "bytea": "parsed_bytea"},
-    "bytea": {"bytea": "binary", "character": "text_binary"},
+    "bytea": {"bytea": "binary", "character": "text_binary", "uuid": "binary_uuid"},
     "spatial": {"bytea": "binary", "character": "text_binary"},
     # json keeps the text it was written with, and MySQL's spacing is not the CDC sink's.
     # jsonb prints one canonical text whatever wrote the row.
@@ -700,12 +700,12 @@ def _mysql_checksum_expr(column: "ColumnDef", *, key: bool = False) -> Optional[
     kind = _checksum_kind(column)
     mapping = None if key else zero_date_mapping(column)
     value = mapping.sql(ident) if mapping is not None else ident
-    if kind in ("binary", "text_binary"):
+    if kind in ("binary", "text_binary", "binary_uuid"):
         # Spatial -> ST_AsBinary (matches the loader's stored WKB); then lower-hex
         # to match PG encode(bytea,'hex'). MySQL HEX() is UPPERCASE -> LOWER().
         stored = f"ST_AsBinary({ident})" if is_spatial_mysql_type(column.mysql_type) else ident
         digits = f"LOWER(HEX({stored}))"
-        if kind == "binary":
+        if kind != "text_binary":
             return digits
         # bytea's own text: a backslash, x and the digits. CHAR(92) needs no sql_mode.
         return f"CONCAT(CHAR(92 USING utf8mb4), 'x', {digits})"
@@ -900,7 +900,7 @@ def _pg_checksum_expr(
         # ('1.2.3.4/32'), and CDC stores inet's output, which drops a full one. Both read back
         # as the same inet. cidr's output always carries the mask.
         return sql.SQL("({col})::inet::text").format(col=ident)
-    if kind == "text_uuid":
+    if kind in ("text_uuid", "binary_uuid"):
         # Replaced, not cast to uuid: a malformed value must not fail the statement.
         return sql.SQL(
             "lower(replace(replace(replace(({col})::text, '-', ''), '{{', ''), '}}', ''))"
@@ -1802,11 +1802,9 @@ _INTEGER_BASE_TYPES = frozenset(
 def integer_pk_column(table: TableDef) -> Optional[str]:
     """Return ``table``'s single integer primary-key column, or ``None``.
 
-    Reconciliation is limited to single-column, integer-like primary keys so the
-    ascending keyset order is identical and well-defined on both MySQL and DSQL
-    (text/collation ordering can differ across engines). A composite, missing, or
-    non-integer PK returns ``None`` (the table is reconciled by count/checksum
-    only, never scanned).
+    The ascending keyset order of an integer-like key is identical and well-defined on
+    both MySQL and DSQL (text/collation ordering can differ across engines). A composite,
+    missing, or non-integer PK returns ``None``.
 
     A PostgreSQL DOMAIN is judged by its base type (``base_type``, set only for a
     domain), as the Full Load reader's shard-key check is: a key on a domain over
@@ -1827,6 +1825,25 @@ def integer_pk_column(table: TableDef) -> Optional[str]:
     stored = column.base_type or column.mysql_type
     base = stored.strip().lower().split("(")[0].split()[0]
     return pk if base in _INTEGER_BASE_TYPES else None
+
+
+def is_binary_uuid_key(table: TableDef, pk_column: str) -> bool:
+    """Whether the key ``pk_column`` is a MySQL BINARY or VARBINARY that is a uuid on Aurora
+    DSQL. Both ends order it by its bytes."""
+    column = next((c for c in table.columns if c.name == pk_column), None)
+    return (
+        column is not None
+        and _type_base(column.mysql_type) in ("binary", "varbinary")
+        and _type_family(column.target_type) == "uuid"
+    )
+
+
+def reconcilable_pk_column(table: TableDef) -> Optional[str]:
+    """``table``'s single-column primary key that both ends order alike, or ``None``: an
+    integer (:func:`integer_pk_column`), or bytes held as a uuid
+    (:func:`is_binary_uuid_key`)."""
+    pk = single_pk_column(table)
+    return pk if pk and is_binary_uuid_key(table, pk) else integer_pk_column(table)
 
 
 def single_pk_column(table: TableDef) -> Optional[str]:

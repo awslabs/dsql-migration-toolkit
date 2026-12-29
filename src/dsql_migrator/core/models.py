@@ -2376,8 +2376,8 @@ class TableValidationResult(BaseModel):
     # Full PK-set reconciliation for this table (record-level missing/extra), when
     # the reconciliation pass ran and the table's PK is eligible. None otherwise.
     reconcile: Optional["ReconcileResult"] = None
-    # True when this table's primary key is a SINGLE INTEGER column, i.e. record-level
-    # reconciliation COULD run for it (see ``integer_pk_column``). Independent of
+    # True when this table's primary key is a single column that both ends order alike, i.e.
+    # record-level reconciliation COULD run for it (``reconcilable_pk_column``). Independent of
     # whether it actually ran: a fast-sweep count-verified table is still applicable.
     # Lets the report distinguish "reconciliation was requested but no table was
     # eligible" (a false-match risk: a row-count match does NOT prove the record sets

@@ -13,15 +13,31 @@ Doubles only: no database.
 from __future__ import annotations
 
 import uuid
+from typing import Optional
 
 import pytest
 
 from dsql_migrator.core.batched_import import OnConflictMode, _normalize_key_value
 from dsql_migrator.core.exporter import ValueConverter
 from dsql_migrator.core.models import ColumnDef, TableDef
+from dsql_migrator.core.validation_sql import (
+    _checksum_omits_column,
+    _mysql_checksum_expr,
+    _pg_checksum_expr,
+    is_binary_uuid_key,
+    reconcilable_pk_column,
+)
+from dsql_migrator.core.validator import _norm_pk, _source_pk_tokens, _target_pk_tokens
 from dsql_migrator.core.value_range import columns_from_reason
 from tests.test_full_load_edited_target_types import _both_paths, _table, _targets
 from tests.test_full_load_failure_reasons import _Dsql, _refused
+from tests.test_validator import (
+    _SOURCE_CONFIG,
+    _TARGET_CONFIG,
+    _FakeSourceConnection,
+    _FakeTargetConnection,
+    _reconciling_validator,
+)
 
 _BYTES = [bytes(range(16)), bytes(16), b"\xff" * 16, b"\x20" + b"a" * 14 + b"\x00", b"\x00" * 15 + b"\x20"]
 
@@ -125,3 +141,69 @@ def test_another_refusal_of_the_batch_still_splits_it() -> None:
         _converted(table, [{"id": i, "uid": _BYTES[0]} for i in (1, 2, 3)], uid="uuid"), table)
     assert sorted(db.stored) == [1, 3]
     assert [r.error_code for r in result.quarantine_records] == ["22000"]
+
+
+# --- Validation ------------------------------------------------------------------------
+
+
+def _text(value: bytes) -> str:
+    return str(uuid.UUID(bytes=value))
+
+
+def _keyed(declared: str = "binary(16)", applied: Optional[str] = "uuid") -> TableDef:
+    return TableDef(name="t", primary_key=["id"], columns=[
+        ColumnDef(name="id", mysql_type=declared, target_type=applied)])
+
+
+@pytest.mark.parametrize("declared", ["binary(16)", "VARBINARY(16)", "binary(20)", "blob"])
+def test_the_checksum_compares_the_32_digits_of_the_bytes(declared) -> None:
+    column = ColumnDef(name="uid", mysql_type=declared, target_type="uuid")
+    assert not _checksum_omits_column(column, False)
+    assert _mysql_checksum_expr(column) == "LOWER(HEX(`uid`))"
+    assert _pg_checksum_expr(column, False).as_string(None) == (
+        "lower(replace(replace(replace((\"uid\")::text, '-', ''), '{', ''), '}', ''))")
+    # A PostgreSQL source has no such pair, and a geometry's bytes are no uuid.
+    assert _checksum_omits_column(ColumnDef(name="uid", mysql_type="bytea", target_type="uuid"), True)
+    assert _checksum_omits_column(ColumnDef(name="uid", mysql_type="point", target_type="uuid"), False)
+
+
+@pytest.mark.parametrize("declared, applied, reconciled", [
+    ("binary(16)", "uuid", True), ("varbinary(16)", "uuid", True), ("BINARY(16)", "uuid", True),
+    ("binary(16)", "text", False), ("binary(16)", "bytea", False), ("binary(16)", None, False),
+    ("char(36)", "uuid", False), ("uuid", "uuid", False), ("int", "bigint", True), ("int", None, True),
+    ("int", "text", False),
+])
+def test_a_binary_key_held_as_a_uuid_is_reconciled(declared, applied, reconciled) -> None:
+    assert (reconcilable_pk_column(_keyed(declared, applied)) == "id") is reconciled
+
+
+def _reconcile(source: list, target: list):
+    table = _keyed("varbinary(16)")
+    report = _reconciling_validator(
+        _FakeSourceConnection(counts={"t": len(source)}, pk_sets={"t": source}),
+        _FakeTargetConnection(counts={"t": len(target)}, pk_sets={"t": [_text(v) for v in target]}),
+    ).validate(_SOURCE_CONFIG, _TARGET_CONFIG, [table], reconcile=True)
+    return report.items[0]
+
+
+def test_reconciliation_merges_the_keys_in_the_order_of_their_bytes() -> None:
+    item = _reconcile(_BYTES, _BYTES)
+    assert item.reconcile_applicable and item.matched
+    assert (item.reconcile.source_count, item.reconcile.target_count) == (5, 5)
+
+    short, lost, extra = b"abc", _BYTES[0], b"\x7f" * 16
+    item = _reconcile([*_BYTES, short], [v for v in _BYTES if v != lost] + [extra])
+    assert item.matched is False
+    assert (item.reconcile.missing_on_target, item.reconcile.extra_on_target) == (2, 1)
+    assert item.reconcile.missing_sample == [_text(lost), "\\x616263"]
+    assert item.reconcile.extra_sample == [_text(extra)]
+
+
+def test_the_row_sample_names_a_key_alike_on_both_ends() -> None:
+    table = _keyed()
+    source = _FakeSourceConnection(pk_tokens={"t": [(v, 7) for v in _BYTES]})
+    target = _FakeTargetConnection(pk_tokens={"t": [(uuid.UUID(bytes=v), 7) for v in _BYTES]})
+    tokens = _source_pk_tokens(source, table, "id", 10)
+    assert tokens == _target_pk_tokens(target, table, "id", 10) == {_text(v): "7" for v in _BYTES}
+    assert _norm_pk(uuid.UUID(bytes=_BYTES[0])) == _text(_BYTES[0])
+    assert is_binary_uuid_key(table, "id") and not is_binary_uuid_key(table, "other")
