@@ -3372,9 +3372,11 @@ def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
             cases.append("an array inside an array")
         else:
             cases.append("an ENUM or SET label with a comma, a backslash or a line break")
-            cases.append("a JSON number with a fraction (0.0005 is written with all its binary "
-                         "digits)")
-            cases.append("a FLOAT, DOUBLE or BIT(1) column changed to numeric")
+            cases.append("a JSON column (held as json or text, every document: the spaces are "
+                         "missing; held as jsonb, a number with a fraction below 0.001 or from "
+                         "10,000,000 up: it has all its binary digits)")
+            cases.append("a FLOAT or DOUBLE column changed to numeric")
+            cases.append("a BIT(1) column changed to numeric, real or double precision")
     if not cases:
         return ""
     text = (

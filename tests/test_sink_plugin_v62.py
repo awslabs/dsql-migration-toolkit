@@ -88,7 +88,10 @@ def test_a_mysql_stack_is_told_when_the_redeploy_matters(monkeypatch, deployed, 
     body = hit["body"]
     assert "registers v62" in body
     for case in ("an ENUM or SET label with a comma, a backslash or a line break",
-                 "a JSON number with a fraction", "a FLOAT, DOUBLE or BIT(1) column changed"):
+                 "a JSON column (held as json or text, every document: the spaces are missing",
+                 "held as jsonb, a number with a fraction below 0.001 or from 10,000,000 up",
+                 "a FLOAT or DOUBLE column changed to numeric",
+                 "a BIT(1) column changed to numeric, real or double precision"):
         assert case in body, case
     # An older sink than v61 sent the text of such a column as varchar, which Aurora DSQL refused.
     assert (_BYTEA_STOP in body) is bytea
@@ -103,7 +106,7 @@ def test_a_postgresql_stack_is_told_its_own_cases(monkeypatch) -> None:
                  "a real, double precision, bit or boolean column changed to a number type",
                  "an array inside an array", _BYTEA_STOP):
         assert case in hit["body"], case
-    for other in ("ENUM", "JSON number", "whose type you changed in Schema Conversion"):
+    for other in ("ENUM", "JSON column", "whose type you changed in Schema Conversion"):
         assert other not in hit["body"]
     assert _advisories(monkeypatch, "v62", SourceType.POSTGRES) == []
     assert _advisories(monkeypatch, "v62", SourceType.MYSQL) == []
