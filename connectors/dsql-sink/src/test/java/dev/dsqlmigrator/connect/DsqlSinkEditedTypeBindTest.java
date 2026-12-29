@@ -477,4 +477,49 @@ class DsqlSinkEditedTypeBindTest {
                     new byte[] {1, 2})));
     assertTrue(onlyCommittedBinds().get(1).value() instanceof byte[]);
   }
+
+  // --- MySQL's own text ----------------------------------------------------------------------------
+
+  @Test
+  void aMysqlLabelAndDocumentAreMysqlsOwnText() throws Exception {
+    items("text", "text");
+    Schema label = SchemaBuilder.string().name("io.debezium.data.Enum").build();
+    for (String op : List.of("c", "u", "d")) {
+      task().put(List.of(change("mysql", op, label, "a\\,b", label, "c\\\\d")));
+      List<Bind> binds = onlyCommittedBinds();
+      assertEquals(Bind.plain("a,b"), binds.get(0), op);
+      if (binds.size() > 1) {
+        assertEquals(Bind.plain("c\\d"), binds.get(1), op);
+      }
+      dsql.committed.clear();
+    }
+    Schema set = SchemaBuilder.string().name("io.debezium.data.EnumSet").build();
+    task().put(List.of(change("mysql", "c", label, "k", set, "a\\\\b,c")));
+    assertEquals(Bind.plain("a\\b,c"), onlyCommittedBinds().get(1));
+    dsql.committed.clear();
+    Schema json = SchemaBuilder.string().name(DebeziumTypeConverter.JSON_TYPE).build();
+    String exact = new BigDecimal(0.0005).toPlainString();
+    task().put(List.of(change("mysql", "c", label, "k", json, "{\"a\":" + exact + ",\"b\":[1,2]}")));
+    assertEquals(
+        "{\"a\": 0.0005, \"b\": [1, 2]}",
+        ((org.postgresql.util.PGobject) onlyCommittedBinds().get(1).value()).getValue());
+  }
+
+  @Test
+  void aPostgresLabelOrDocumentAndASnapshotRowAreAsTheyArrive() throws Exception {
+    items("text", "text");
+    Schema label = SchemaBuilder.string().name("io.debezium.data.Enum").build();
+    task().put(List.of(change("postgresql", "c", label, "a\\,b", label, "c\\\\d")));
+    assertEquals(List.of(Bind.plain("a\\,b"), Bind.plain("c\\\\d")), onlyCommittedBinds());
+    dsql.committed.clear();
+    // A row Debezium reads with a query holds the label itself.
+    task().put(List.of(change("mysql", "r", label, "a\\b", label, "c")));
+    assertEquals(List.of(Bind.plain("a\\b"), Bind.plain("c")), onlyCommittedBinds());
+    dsql.committed.clear();
+    Schema json = SchemaBuilder.string().name(DebeziumTypeConverter.JSON_TYPE).build();
+    task().put(List.of(change("postgresql", "c", label, "k", json, "{\"a\":0.10}")));
+    assertEquals(
+        "{\"a\":0.10}",
+        ((org.postgresql.util.PGobject) onlyCommittedBinds().get(1).value()).getValue());
+  }
 }

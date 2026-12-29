@@ -95,6 +95,17 @@ final class DebeziumEvents {
   // matches (on the row schema, never on the key schema).
   private static final String SOURCE_COLUMN_TYPE_PARAMETER = "__debezium.source.column.type";
 
+  // Debezium's MySQL ENUM and SET columns: a label as the column's statement spells it.
+  private static final String ENUM_TYPE = "io.debezium.data.Enum";
+  private static final String ENUM_SET_TYPE = "io.debezium.data.EnumSet";
+
+  /** The engine a change comes from, where its values are read by the engine's own rules. */
+  private enum Engine {
+    POSTGRES,
+    MYSQL,
+    OTHER
+  }
+
   private DebeziumEvents() {}
 
   static ChangeEvent parse(SinkRecord record) {
@@ -120,13 +131,14 @@ final class DebeziumEvents {
     // value handling applies to the key/before PK extraction too, not just the after-image:
     //   - the TOAST unavailable-value omission (see extractAfterImage), and
     //   - PG bit/varbit rendered as the bit-string text (see convertField / pgBitString).
-    // A MySQL -- or unknown -- source keeps byte-identical prior behavior (MySQL
-    // BIT stays an integer; the sentinel string is only ever real user data there).
-    boolean pgSource = isPostgresSource(envelope);
+    // For a MySQL source BIT stays an integer, the sentinel string is only ever real user
+    // data, and an ENUM or SET label and a JSON document are read by MySqlText.
+    Engine engine = engineOf(envelope);
+    boolean pgSource = engine == Engine.POSTGRES;
 
     List<String> pkColumns = new ArrayList<>();
     List<Object> pkValues = new ArrayList<>();
-    extractStruct(record.key(), pkColumns, pkValues, pgSource);
+    extractStruct(record.key(), pkColumns, pkValues, engine);
     if (pgSource) {
       keyWithNetmask(envelope, pkColumns, pkValues);
     }
@@ -170,7 +182,7 @@ final class DebeziumEvents {
         targetKeys.isEmpty() ? null : sourceKeyedComposite(targetKeys, table, pkColumns);
     if (composite != null) {
       return parseSourceKeyed(
-          envelope, op, table, after, composite, pkColumns, pkValues, sourceTsMs, pgSource);
+          envelope, op, table, after, composite, pkColumns, pkValues, sourceTsMs, engine);
     }
 
     if ("d".equals(op) || after == null) {
@@ -178,7 +190,7 @@ final class DebeziumEvents {
         // No message key: fall back to the before-image for the PK.
         Struct before = optStruct(envelope, "before");
         if (before != null) {
-          extractStruct(before, pkColumns, pkValues, pgSource);
+          extractStruct(before, pkColumns, pkValues, engine);
         }
       }
       return buildDelete(table, pkColumns, pkValues, sourceTsMs);
@@ -186,7 +198,7 @@ final class DebeziumEvents {
 
     List<String> columns = new ArrayList<>();
     List<Object> values = new ArrayList<>();
-    extractAfterImage(after, columns, values, pgSource);
+    extractAfterImage(after, columns, values, engine);
     if (pkColumns.isEmpty()) {
       throw new DataException(
           "Cannot build upsert for table " + table + ": record has no key (pk) fields");
@@ -213,7 +225,7 @@ final class DebeziumEvents {
       List<String> keyColumns,
       List<Object> keyValues,
       long sourceTsMs,
-      boolean pgSource) {
+      Engine engine) {
     if ("d".equals(op) || after == null) {
       Struct before = optStruct(envelope, "before");
       if (before == null) {
@@ -229,14 +241,14 @@ final class DebeziumEvents {
       // MySQL's FULL row image) the before-image carries the real leading value; below FULL
       // Debezium puts a placeholder there, which matches nothing -- DsqlSinkTask then deletes
       // by the source key once Aurora DSQL's unique index on it is valid.
-      List<Object> exact = project(before, composite, pgSource);
+      List<Object> exact = project(before, composite, engine);
       requireNoNullKeyComponent(table, composite, exact, "DELETE");
       return ChangeEvent.delete(table, composite, exact, sourceTsMs)
           .withSourceKey(keyColumns, keyValues);
     }
     List<String> columns = new ArrayList<>();
     List<Object> values = new ArrayList<>();
-    boolean complete = extractAfterImage(after, columns, values, pgSource);
+    boolean complete = extractAfterImage(after, columns, values, engine);
     List<Object> pk = new ArrayList<>(composite.size());
     for (String column : composite) {
       int i = columns.indexOf(column);
@@ -272,7 +284,7 @@ final class DebeziumEvents {
     if (before == null) {
       return complete ? event.withOldKeyUnknown() : event;
     }
-    List<Object> old = project(before, composite, pgSource);
+    List<Object> old = project(before, composite, engine);
     if (sameKey(old, pk)) {
       return event;
     }
@@ -318,11 +330,11 @@ final class DebeziumEvents {
    * {@code struct}'s values of {@code columns}, by name, converted as any value is; a column the
    * struct does not have projects to {@code null} (so the null-key guard names it).
    */
-  private static List<Object> project(Struct struct, List<String> columns, boolean pgSource) {
+  private static List<Object> project(Struct struct, List<String> columns, Engine engine) {
     List<Object> out = new ArrayList<>(columns.size());
     for (String column : columns) {
       Field field = struct.schema().field(column);
-      out.add(field == null ? null : convertField(field, rawFieldValue(struct, field), pgSource));
+      out.add(field == null ? null : convertField(field, rawFieldValue(struct, field), engine));
     }
     return out;
   }
@@ -489,7 +501,7 @@ final class DebeziumEvents {
   }
 
   private static void extractStruct(
-      Object maybeStruct, List<String> names, List<Object> values, boolean pgSource) {
+      Object maybeStruct, List<String> names, List<Object> values, Engine engine) {
     if (!(maybeStruct instanceof Struct struct)) {
       return;
     }
@@ -498,7 +510,7 @@ final class DebeziumEvents {
       // Convert the Debezium-encoded value to its canonical DSQL-target form
       // (e.g. MicroTimestamp Long -> java.time.LocalDateTime) so it matches the Full
       // Load bulk loader's encoding before it is bound.
-      values.add(convertField(field, rawFieldValue(struct, field), pgSource));
+      values.add(convertField(field, rawFieldValue(struct, field), engine));
     }
   }
 
@@ -508,11 +520,12 @@ final class DebeziumEvents {
    * {@code io.debezium.data.Bits} (bit/varbit), which PostgreSQL treats as a bit STRING and
    * the Full Load path writes as such -- so it is rendered via
    * {@link DebeziumTypeConverter#pgBitString} (using the field schema's declared length)
-   * rather than the MySQL-BIT integer mapping. MySQL Bits keeps the integer mapping.
+   * rather than the MySQL-BIT integer mapping. MySQL Bits keeps the integer mapping. A MySQL
+   * source's ENUM, SET and JSON values take MySQL's own text ({@link MySqlText}).
    */
-  private static Object convertField(Field field, Object raw, boolean pgSource) {
+  private static Object convertField(Field field, Object raw, Engine engine) {
     try {
-      return convertFieldValue(field, raw, pgSource);
+      return convertFieldValue(field, raw, engine);
     } catch (DataException e) {
       throw e;
     } catch (RuntimeException e) {
@@ -528,8 +541,21 @@ final class DebeziumEvents {
     }
   }
 
-  private static Object convertFieldValue(Field field, Object raw, boolean pgSource) {
+  private static Object convertFieldValue(Field field, Object raw, Engine engine) {
     Schema fieldSchema = field.schema();
+    if (engine == Engine.MYSQL && raw instanceof String text && fieldSchema.name() != null) {
+      switch (fieldSchema.name()) {
+        case ENUM_TYPE:
+          return MySqlText.enumLabel(text);
+        case ENUM_SET_TYPE:
+          return MySqlText.setLabels(text);
+        case DebeziumTypeConverter.JSON_TYPE:
+          return DebeziumTypeConverter.convert(fieldSchema.name(), MySqlText.json(text));
+        default:
+          break;
+      }
+    }
+    boolean pgSource = engine == Engine.POSTGRES;
     if (pgSource && DebeziumTypeConverter.BITS_TYPE.equals(fieldSchema.name())) {
       return DebeziumTypeConverter.pgBitString(raw, fieldSchema);
     }
@@ -608,11 +634,10 @@ final class DebeziumEvents {
 
   /**
    * Extract an UPSERT after-image, dropping any column whose value is the PostgreSQL TOAST
-   * unavailable-value placeholder (see {@link #TOAST_UNAVAILABLE_PLACEHOLDER}) when
-   * {@code dropToastPlaceholder} is set (i.e. a PostgreSQL source -- see {@link #parse}).
-   * For a MySQL source {@code dropToastPlaceholder} is false and every column is bound
-   * verbatim, byte-identical to the pre-Phase-D path (MySQL has no TOAST, so the sentinel
-   * there would only ever be genuine user data that must NOT be dropped).
+   * unavailable-value placeholder (see {@link #TOAST_UNAVAILABLE_PLACEHOLDER}) for a
+   * PostgreSQL source (see {@link #parse}). For a MySQL source every column is kept (MySQL has
+   * no TOAST, so the sentinel there would only ever be genuine user data that must NOT be
+   * dropped).
    *
    * <p>An omitted column is simply absent from the rendered {@code INSERT ... ON CONFLICT
    * DO UPDATE SET ...}, so its existing DSQL value is preserved (a partial upsert) instead
@@ -637,19 +662,19 @@ final class DebeziumEvents {
    * @return false when a placeholder column was omitted (the image is partial), else true
    */
   private static boolean extractAfterImage(
-      Object after, List<String> names, List<Object> values, boolean dropToastPlaceholder) {
+      Object after, List<String> names, List<Object> values, Engine engine) {
     if (!(after instanceof Struct struct)) {
       return true;
     }
     boolean complete = true;
     for (Field field : struct.schema().fields()) {
       Object raw = rawFieldValue(struct, field);
-      if (dropToastPlaceholder && isToastPlaceholder(raw)) {
+      if (engine == Engine.POSTGRES && isToastPlaceholder(raw)) {
         complete = false;
         continue; // unchanged TOAST value: omit so the existing target value is kept
       }
       names.add(field.name());
-      values.add(convertField(field, raw, dropToastPlaceholder));
+      values.add(convertField(field, raw, engine));
     }
     return complete;
   }
@@ -757,8 +782,22 @@ final class DebeziumEvents {
 
   /** Whether a change envelope comes from a PostgreSQL source (its {@code source.connector}). */
   static boolean isPostgresSource(Struct envelope) {
+    return engineOf(envelope) == Engine.POSTGRES;
+  }
+
+  /**
+   * The source engine by the envelope's {@code source.connector}. A row Debezium read with a
+   * query (op {@code r}) already has MySQL's own text, so it is {@link Engine#OTHER}.
+   */
+  private static Engine engineOf(Struct envelope) {
     Struct source = envelope != null ? optStruct(envelope, "source") : null;
-    return source != null && "postgresql".equals(optString(source, "connector"));
+    String connector = source == null ? null : optString(source, "connector");
+    if ("postgresql".equals(connector)) {
+      return Engine.POSTGRES;
+    }
+    return "mysql".equals(connector) && !"r".equals(optString(envelope, "op"))
+        ? Engine.MYSQL
+        : Engine.OTHER;
   }
 
   private static String optString(Struct struct, String field) {

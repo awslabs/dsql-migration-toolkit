@@ -888,7 +888,7 @@ final class DebeziumTypeConverter {
    * The decimal with the fewest significant digits that still rounds to {@code magnitude}
    * (finite, positive) -- strictly inside the half-ulp interval around it.
    */
-  private static BigDecimal shortestDecimal(double magnitude, boolean singlePrecision) {
+  static BigDecimal shortestDecimal(double magnitude, boolean singlePrecision) {
     BigDecimal exact = new BigDecimal(magnitude);
     BigDecimal below =
         new BigDecimal(
