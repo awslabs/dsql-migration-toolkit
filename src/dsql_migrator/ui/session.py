@@ -22,7 +22,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Optional
 
-from dsql_migrator.config import SecretValue
+from dsql_migrator.config import SecretValue, SourcePassword
 from dsql_migrator.core.models import (
     AiAssistConfig,
     AiConversation,
@@ -209,7 +209,11 @@ class SessionConnectionState:
         host, because CDC gives the pair to the connector.
         """
         self.source_config = config
-        self._source_password = password
+        self._source_password = (
+            SourcePassword(password.reveal(), (config.host, config.port))
+            if password is not None
+            else None
+        )
         self.source_password_typed = password_typed
         self.set_source_secret_id(secret_id)
         # A live source supersedes any restored-engine hint AND any pending pick (the

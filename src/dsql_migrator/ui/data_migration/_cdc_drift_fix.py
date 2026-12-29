@@ -1411,6 +1411,7 @@ async def _open_add_column_dialog(
     )
 
     source_config = getattr(session, "source_config", None)
+    source_password = getattr(session, "source_password", None)  # with its config, not later
     target_config = getattr(session, "target_config", None)
     if source_config is None or target_config is None:
         ui.notify(  # type: ignore[attr-defined]
@@ -1431,7 +1432,7 @@ async def _open_add_column_dialog(
 
     def _build_plan():
         engine = make_source_engine_factory(
-            getattr(session, "source_password", None),
+            source_password,
             read_timeout_seconds=_SOURCE_CATALOG_READ_TIMEOUT_SECONDS,
         )(source_config)
         try:

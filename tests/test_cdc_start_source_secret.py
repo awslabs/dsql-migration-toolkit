@@ -97,6 +97,36 @@ def _start(monkeypatch, client, *, deployed=TOOL_SECRET, password=PASSWORD, veri
     return run
 
 
+@pytest.mark.parametrize("status, host, refused", [
+    ("CREATE_COMPLETE", "evil.example", True),
+    ("DELETE_IN_PROGRESS", "db.example", False),  # run_cdc_start refuses it
+    ("ROLLBACK_COMPLETE", "db.example", False),
+    ("UPDATE_ROLLBACK_FAILED", "db.example", None),  # run_cdc_start repairs it
+])
+def test_start_saves_no_login_for_a_stack_that_changed_during_its_checks(
+    monkeypatch, status, host, refused
+):
+    """Another session deletes the stack and deploys its name for another host while this
+    Start prepares the target."""
+    client, changed = _Secrets(), []
+    monkeypatch.setattr(
+        _cdc_ui, "_apply_start_cdc_overlay", lambda *_a, **_k: changed.append(True))
+    real = _cdc_ui.cdc_stack_source
+    monkeypatch.setattr(
+        _cdc_ui, "cdc_stack_source",
+        lambda params: real({**(params or {}), "SourceDbHostname": host} if changed else params))
+    for judge in ("is_stable_stack_status", "stack_update_needs_undo"):
+        was = getattr(_cdc_ui, judge)
+        monkeypatch.setattr(_cdc_ui, judge, lambda _status, was=was: was(status))
+    run = _start(monkeypatch, client)
+    assert changed
+    if refused is None:
+        assert [name for name, _login in client.puts] == [TOOL_SECRET]
+        return
+    assert client.puts == [] and run["notes"] == []
+    assert (run["error"] is not None and not run["kwargs"]) is refused
+
+
 def _deploy_log(run) -> str:
     return " ".join(text for _at, text in run["state"].get_cdc_deploy_log())
 

@@ -1906,6 +1906,7 @@ class DataMigrationState:
         """Empty the deploy step log (called when a new deploy starts)."""
         with self._lock:
             self._cdc_deploy_log = []
+            self.cdc_deploy_log_ui_state.pop("chosen", None)
 
     def set_fk_apply_job(self, job_id: Optional[str]) -> None:
         """Record the FK action's job id -- deliberately NOT ``job_id`` (see that slot)."""

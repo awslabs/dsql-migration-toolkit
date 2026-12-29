@@ -251,21 +251,25 @@ def host_may_get_secret(host: str) -> bool:
         return False
 
 
+def same_server(one: tuple, other: tuple) -> bool:
+    """Whether two ``(host, port, ...)`` name one server. The names are compared, not their
+    addresses: the owner of a name chooses its address."""
+
+    def _server(host: Optional[str], port: Optional[int]) -> tuple:
+        return (host or "").strip().rstrip(".").lower(), port
+
+    return _server(*one[:2]) == _server(*other[:2])
+
+
 def login_may_go_to(
     host: str, port: Optional[int], *, entered_for: "Optional[tuple]"
 ) -> bool:
     """Whether the password that a session holds may be sent to ``host``.
 
     Only to the server it was entered for (``entered_for``: its host and port, then anything),
-    or to one that may get a secret. For the CDC paths, where the host is that of a stack. The
-    names are compared, not their addresses: the owner of a name chooses its address."""
-
-    def _server(name: Optional[str], number: Optional[int]) -> tuple:
-        return (name or "").strip().rstrip(".").lower(), number
-
+    or to one that may get a secret. For the CDC paths, where the host is that of a stack."""
     return host_may_get_secret(host) or (
-        bool(host) and entered_for is not None
-        and _server(*entered_for[:2]) == _server(host, port)
+        bool(host) and entered_for is not None and same_server(entered_for, (host, port))
     )
 
 
@@ -653,6 +657,7 @@ __all__ = [
     "SECRET_HOST_REFUSED",
     "host_may_get_secret",
     "login_may_go_to",
+    "same_server",
     "resolve_source_secret",
     "cdc_source_secret_name",
     "extract_secret_name",

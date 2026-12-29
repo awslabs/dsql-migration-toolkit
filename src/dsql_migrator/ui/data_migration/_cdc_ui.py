@@ -10758,20 +10758,26 @@ def _start_cdc_deploy(
         )
 
         _describe = getattr(deployer, "describe_stack_or_none", None)
-        _pre = _describe(stack_name) if callable(_describe) else None
-        _pre_params = getattr(_pre, "current_parameters", None)
-        _live_source = cdc_stack_source(_pre_params)
-        _source_block = cdc_source_block(
-            migration_state, stack_name, _live_source, _start_source_config
-        )
-        if _source_block is not None:
-            # The card then offers the way out from what the stack says now.
-            migration_state.set_cdc_deployed_source(_live_source)
-            raise _start_refusal(
-                migration_state,
-                ("error", "", _source_block.header, _source_block.body),
-                getattr(handle, "job_id", None),
+
+        def _stack_of_this_source():
+            """The stack as it is now and its source; refused when that is another one."""
+            stack = _describe(stack_name) if callable(_describe) else None
+            source = cdc_stack_source(getattr(stack, "current_parameters", None))
+            block = cdc_source_block(
+                migration_state, stack_name, source, _start_source_config
             )
+            if block is not None:
+                # The card then offers the way out from what the stack says now.
+                migration_state.set_cdc_deployed_source(source)
+                raise _start_refusal(
+                    migration_state,
+                    ("error", "", block.header, block.body),
+                    getattr(handle, "job_id", None),
+                )
+            return stack, source
+
+        _pre, _ = _stack_of_this_source()
+        _pre_params = getattr(_pre, "current_parameters", None)
         _unseeded = unseeded_start_refusal(seed_mode, stack_name, _pre_params)
         if _unseeded:
             raise _start_refusal(
@@ -10803,8 +10809,18 @@ def _start_cdc_deploy(
             return
         # The connector logs in with the secret Deploy wrote, not with this session's
         # credentials: bring the tool's own secret up to date before the connector reads it.
+        # Judged on the stack as it is now: another session can have deleted it during the
+        # checks above and deployed its name for another host. One that is not settled (being
+        # deleted, say) gets no login, and run_cdc_start refuses it.
+        _now, _live_source = _stack_of_this_source()
+        _status = getattr(_now, "stack_status", None)
         _secret_note = _refresh_cdc_source_secret(
-            _start_login, stack_name=stack_name, stack_source=_live_source,
+            _start_login, stack_name=stack_name,
+            stack_source=(
+                _live_source
+                if is_stable_stack_status(_status) or stack_update_needs_undo(_status)
+                else None
+            ),
             aws_profile=aws_profile, region=region,
         )
         if _secret_note is not None:
@@ -11073,8 +11089,8 @@ def _refresh_cdc_source_secret(
     ):
         return None
     keeps = (
-        f"CDC uses the user and password that the secret '{deployed_secret}' already holds. "
-        "If they changed after the CDC infrastructure was deployed, "
+        f"CDC uses what the secret '{deployed_secret}' holds. If it has no user and password, "
+        "or they changed after the CDC infrastructure was deployed, "
     )
     if not login.verified:
         return ActivityStatus.WARNING, (
@@ -11482,6 +11498,11 @@ async def _start_cdc_infra_deploy(
     source_login = None if _login.secret_id else (_login.username, _login.password)
     secret_kms_key_id = getattr(migration_state, "cdc_secret_kms_key_id", None)
 
+    def _on_log(when, message: str) -> None:
+        migration_state.append_cdc_deploy_log(when, message)
+        if message.startswith("WARNING"):
+            _log_cdc_event(_action, status=ActivityStatus.WARNING, detail=message)
+
     def work(handle) -> None:
         run_cdc_infra_deploy(
             handle,
@@ -11489,7 +11510,7 @@ async def _start_cdc_infra_deploy(
             template_body=template_body,
             params=params,
             deployer=deployer,
-            on_log=migration_state.append_cdc_deploy_log,
+            on_log=_on_log,
             region=region,
             aws_profile=aws_profile,
             source_login=source_login,
@@ -11870,7 +11891,9 @@ def _render_cdc_deploy_live(ui, migration_state, job_manager, refresh) -> None:
             ui, job, kind, on_refresh=_poll_deploy,
             has_seeder_lambda=_cdc_stack_has_seeder_lambda(migration_state),
         )
-        _render_deploy_log(ui, migration_state.get_cdc_deploy_log(), log_state)
+        log_lines = migration_state.get_cdc_deploy_log()
+        _open_deploy_log_on_trouble(log_state, job.status, log_lines)
+        _render_deploy_log(ui, log_lines, log_state)
         if job.status in ("PENDING", "RUNNING"):
             ui.timer(_CDC_POLL_INTERVAL_SECONDS, _poll_deploy, once=True)  # type: ignore[attr-defined]
             return
@@ -12065,6 +12088,15 @@ def _render_deploy_stages(
                 if hint:
                     ui.label(hint).classes("text-xs text-gray-400")  # type: ignore[attr-defined]
 
+def _open_deploy_log_on_trouble(log_state: dict, status: str, log_lines) -> None:
+    """Open the deploy log after a failure or a warning, until the user opens or closes it:
+    it says in full what the notice below it shortens."""
+    if "chosen" not in log_state:
+        log_state["open"] = status == "FAILED" or any(
+            message.startswith("WARNING") for _when, message in log_lines
+        )
+
+
 def _render_deploy_log(ui, log_lines, log_state=None) -> None:
     """Render the timestamped deploy log lines, newest last (logging style).
 
@@ -12079,7 +12111,7 @@ def _render_deploy_log(ui, log_lines, log_state=None) -> None:
         log_state = {"open": False}
 
     def _remember(e) -> None:
-        log_state["open"] = bool(e.value)
+        log_state.update(open=bool(e.value), chosen=True)
 
     with ui.expansion(  # type: ignore[attr-defined]
         f"Deploy log ({len(log_lines)} lines)",

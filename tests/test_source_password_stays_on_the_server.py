@@ -17,10 +17,15 @@ import pytest
 from test_ui_connect_ai_status import _render, _walk
 
 from dsql_migrator.config import ConnectDefaults, SecretValue
-from dsql_migrator.core import cdc_deployer, cdc_pg_slot
+from dsql_migrator.core import (
+    cdc_deployer,
+    cdc_pg_slot,
+    introspector,
+    mysql_start_point_fence,
+)
 from dsql_migrator.core import secrets as secrets_module
 from dsql_migrator.core.activity_log import ActivityStatus
-from dsql_migrator.core.introspector import SourceIntrospector
+from dsql_migrator.core.introspector import SourceIntrospector, source_url
 from dsql_migrator.core.models import ConnectionResult, SourceConnectionConfig, SourceType
 from dsql_migrator.core.secrets import (
     SECRET_HOST_REFUSED,
@@ -65,10 +70,10 @@ class _Page:
             self.on_resolve()
             return "app", _READ
 
-        self.on_resolve = self.on_test = lambda: None
+        self.on_resolve = self.on_test = self.look_up = lambda *_a: None
         self.ui, self.state = _render(
             setup, source_tester=tester, secret_resolver=resolver,
-            instance_info_fetcher=lambda *_a: None, **kwargs,
+            instance_info_fetcher=lambda *a: self.look_up(*a), **kwargs,
         )
 
     def field(self, label: str, kind: str = "input"):  # noqa: ANN201
@@ -334,6 +339,20 @@ def test_a_test_that_ends_late_says_nothing_about_the_source_connected_since() -
     assert page.state.source_verified is False
 
 
+def test_the_instance_class_of_another_source_is_not_kept() -> None:
+    page = _Page()
+
+    def look_up(*_a):  # noqa: ANN002, ANN202
+        page.state.set_source(_config(_RDS), _READ, secret_id=_ARN)
+        return SimpleNamespace(instance_class="db.r6g.large")
+
+    page.look_up = look_up
+    page.field("Host").set_value("first.example")
+    page.field("Password").set_value("anything")
+    page.test()
+    assert page.state.source_config.host == _RDS and page.state.source_instance_class is None
+
+
 def test_start_over_forgets_that_a_password_was_typed() -> None:
     state = SessionConnectionState()
     _typed(state)
@@ -417,9 +436,8 @@ _LOGIN = ("app", "Session-Password")
     # No password in the session: the one in Secrets Manager.
     (_RDS, None, None, _ARN, False, "Secret-Password"),
     (_RDS, None, None, _ARN, True, "Secret-Password"),
-    # The tool made its own secret of the password typed for this stack's host.
-    ("pg.example", None, None, _TOOL_SECRET, False, "Secret-Password"),
-    # With the stack gone, another deployment may have written that secret since.
+    # The tool's own secret too: another deployment can have written it by now.
+    ("pg.example", None, None, _TOOL_SECRET, False, None),
     ("evil.example", None, None, _TOOL_SECRET, True, None),
     ("evil.example", None, None, None, False, None),
 ])
@@ -456,7 +474,7 @@ def test_the_slot_clean_up_sends_each_password_only_where_it_belongs(
     assert bool(read) is (used == "Secret-Password")
     assert "pg_drop_replication_slot" in logs[-1] and ".." not in logs[-1]
     if not used:
-        assert SECRET_HOST_REFUSED.rstrip(".") in logs[-1]
+        assert f"no password that was entered for the source '{host}'" in logs[-1]
 
 
 @pytest.mark.parametrize("password", [_TYPED, _READ, _ENV])
@@ -506,13 +524,58 @@ def test_delete_after_a_reconnect_sends_no_password_to_the_stacks_host(
         on_log=lambda _at, line: lines.append(line),
     )
     assert logins == []
-    assert any(SECRET_HOST_REFUSED.rstrip(".") in line for line in lines)
+    assert any("no password that was entered for the source 'evil.example'" in line
+               for line in lines)
 
 
-def test_a_connection_error_never_shows_a_character_of_the_password() -> None:
-    def encode(_config):  # noqa: ANN001, ANN202
-        "pa\u20acss".encode("latin1")
-
-    result = SourceIntrospector(engine_factory=encode).test_connection(_config())
-    assert "\u20ac" not in result.detail and "position" not in result.detail
+def test_no_error_shows_a_character_of_the_password() -> None:
+    # Not only of the connection test: the session keeps the password for the later steps.
+    reader = SourceIntrospector(
+        engine_factory=connect.make_source_engine_factory(SecretValue("pa\u20acss")))
+    result = reader.test_connection(_config("127.0.0.1", port=1))
     assert "Latin-1" in result.detail
+    with pytest.raises(ValueError, match="Latin-1") as failed:
+        reader.introspect(_config("127.0.0.1", port=1))
+    for text in (result.detail, str(failed.value)):
+        assert "\u20ac" not in text and "u20ac" not in text and "position" not in text
+    assert failed.value.__suppress_context__
+    postgres = _config(source_type=SourceType.POSTGRES)
+    assert source_url(postgres, SecretValue("pa\u20acss")).password == "pa\u20acss"
+
+
+# --- One password, one server --------------------------------------------------------------------
+
+
+def _session_password(host: str = "db.example", port: int = 3306) -> SecretValue:
+    state = SessionConnectionState()
+    state.set_source(_config(host, port=port), _TYPED, password_typed=True)
+    return state.source_password
+
+
+@pytest.mark.parametrize("host, port, ok", [
+    ("db.example", 3306, True), ("DB.Example.", 3306, True),
+    ("evil.example", 3306, False), ("db.example", 3307, False), (_RDS, 3306, False),
+])
+def test_no_engine_joins_the_password_of_one_source_and_the_host_of_another(
+    host, port, ok
+) -> None:
+    # Worker threads read the session's source and its password one after the other.
+    def build(kind, builder):  # noqa: ANN001, ANN202
+        return lambda: builder(_config(host, port=port, source_type=kind), _session_password())
+
+    for connect_to in (
+        build(SourceType.MYSQL, introspector.build_source_engine),
+        build(SourceType.POSTGRES, introspector.build_source_engine),
+        build(SourceType.POSTGRES, cdc_pg_slot.build_pg_source_write_engine),
+        build(SourceType.MYSQL, mysql_start_point_fence.build_fence_engine),
+    ):
+        if ok:
+            assert connect_to().url.password == _TYPED.reveal()
+        else:
+            with pytest.raises(ValueError, match="source connection was changed"):
+                connect_to()
+
+
+def test_the_password_of_a_session_is_still_masked_and_equal() -> None:
+    password = _session_password()
+    assert password == _TYPED and password and _TYPED.reveal() not in f"{password!r} {password}"

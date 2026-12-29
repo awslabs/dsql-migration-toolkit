@@ -553,6 +553,8 @@ def _cdc_teardown_banner_copy(
             "Delete CDC infrastructure and deploy it again first.",
         )
     submitted = info.get("submitted", True)
+    # By that name: the session can be connected to the same database by another one.
+    host = f" with the host '{info['source_host']}'" if info.get("source_host") else ""
     if state == "unfinished" and submitted is False:
         lines = [
             f"The delete of '{stack}' did not start, so the stack is as it was and MSK / NAT "
@@ -562,7 +564,7 @@ def _cdc_teardown_banner_copy(
             lines.append(
                 "If you have deleted the stack in the AWS console since, "
                 + (
-                    "connect to its source again on the Connect screen, then "
+                    f"connect to its source again on the Connect screen{host}, then "
                     if info.get("connect_first")
                     else ""
                 )
@@ -590,8 +592,8 @@ def _cdc_teardown_banner_copy(
                 lines.append("If the stack still exists, delete it again.")
             else:
                 lines.append(
-                    "Connect to its source again on the Connect screen, then choose Finish "
-                    "cleanup."
+                    f"Connect to its source again on the Connect screen{host}, then choose "
+                    "Finish cleanup."
                     if info.get("connect_first")
                     else "Choose Finish cleanup."
                 )
@@ -604,8 +606,8 @@ def _cdc_teardown_banner_copy(
             lines.append("Remove it yourself:")
         elif info.get("connect_first"):
             lines.append(
-                "Connect to that source again on the Connect screen, then choose Finish "
-                "cleanup. Or remove it yourself:"
+                f"Connect to that source again on the Connect screen{host}, then choose "
+                "Finish cleanup. Or remove it yourself:"
             )
         else:
             lines.append("Choose Finish cleanup, or remove it yourself:")

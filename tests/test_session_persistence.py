@@ -1640,6 +1640,7 @@ def test_restored_session_keeps_the_source_engine_on_the_evaluation_result() -> 
     titled for the right engine, but the restore rebuilt the result without it -- so after
     any app restart a PostgreSQL migration's downloaded report read "MySQL to Aurora DSQL
     Compatibility Assessment", contradicting the journey header on the same screen."""
+    from dsql_migrator.config import SecretValue
     from dsql_migrator.core.models import SourceConnectionConfig, SourceType
 
     session, eval_state, conv_state, migration_state = _populated_states()
@@ -1651,7 +1652,7 @@ def test_restored_session_keeps_the_source_engine_on_the_evaluation_result() -> 
             database="app",
             username="mig",
         ),
-        "pw",  # never persisted (Property 7); needed only to set the config
+        SecretValue("pw"),  # never persisted (Property 7); needed only to set the config
     )
     eval_state.set_result(
         EvaluationResult(

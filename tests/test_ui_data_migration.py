@@ -4073,7 +4073,9 @@ def _run_start_cdc_capture(
 
     if describe_params is not None:
         _Deployer.describe_stack_or_none = (
-            lambda self, _name: SimpleNamespace(current_parameters=dict(describe_params))
+            lambda self, _name: SimpleNamespace(
+                stack_status="CREATE_COMPLETE", current_parameters=dict(describe_params)
+            )
         )
 
     def _run(*_a, **kw):
@@ -10817,6 +10819,29 @@ def test_deploy_log_expansion_opens_to_remembered_state_and_writes_back() -> Non
 
     ui.on_value_change(_Ev())
     assert log_state["open"] is False  # user collapse persisted to the dict
+
+
+@pytest.mark.parametrize("status, line, opened", [
+    ("RUNNING", "Stack creation submitted", False),
+    ("DONE", "Infrastructure ready.", False),
+    ("DONE", "WARNING: the source user and password were not saved for CDC", True),
+    ("FAILED", "ERROR: Access to KMS is not allowed", True),
+])
+def test_the_deploy_log_opens_on_trouble_and_then_as_the_user_leaves_it(
+    status, line, opened
+) -> None:
+    from dsql_migrator.ui.data_migration import _cdc_ui
+
+    state = DataMigrationState()
+    log_state, lines = state.cdc_deploy_log_ui_state, [(None, line)]
+    _cdc_ui._open_deploy_log_on_trouble(log_state, status, lines)
+    assert log_state["open"] is opened
+    log_state.update(open=not opened, chosen=True)  # what the expansion records on a click
+    _cdc_ui._open_deploy_log_on_trouble(log_state, status, lines)
+    assert log_state["open"] is not opened
+    state.clear_cdc_deploy_log()  # the next operation decides again
+    _cdc_ui._open_deploy_log_on_trouble(log_state, status, lines)
+    assert log_state["open"] is opened
 
 
 def test_cdc_deploy_log_ui_state_persists_on_migration_state() -> None:
@@ -33642,6 +33667,38 @@ def _g6_open(session, state, *, applied=None, missing_state=False):
         migration_state=None if missing_state else state,
     ))
     return ui
+
+
+def test_fix_reads_with_the_password_of_the_source_it_was_opened_for(monkeypatch) -> None:
+    """Another tab connects the session elsewhere while the read waits for a thread."""
+    import nicegui.run as nrun
+
+    from dsql_migrator.config import SecretValue
+    from dsql_migrator.core.models import SourceConnectionConfig
+    from dsql_migrator.ui import connect
+
+    session, state, _tones, _lines = _g6_setup(monkeypatch)
+    _g4_stub_fix_dialog(monkeypatch, source_columns=[("id", "int")], added=set())
+    session.set_source(
+        SourceConnectionConfig(host="evil.example", username="u"), SecretValue("first"))
+    used: list = []
+    stubbed, waited = connect.make_source_engine_factory, nrun.io_bound
+
+    def _factory(password, **kwargs):
+        def _build(config):
+            used.append((config.host, password.reveal()))
+            return stubbed(password, **kwargs)(config)
+        return _build
+
+    async def _io_bound(fn, *args, **kwargs):
+        session.set_source(
+            SourceConnectionConfig(host="db.example", username="u"), SecretValue("second"))
+        return await waited(fn, *args, **kwargs)
+
+    monkeypatch.setattr(connect, "make_source_engine_factory", _factory)
+    monkeypatch.setattr(nrun, "io_bound", _io_bound)
+    _g6_open(session, state)
+    assert used == [("evil.example", "first")]
 
 
 def _g6_click(button) -> None:

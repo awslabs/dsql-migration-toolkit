@@ -1131,6 +1131,51 @@ def test_delete_happy_path() -> None:
     assert "delete_stack" in deployer.calls
 
 
+@pytest.mark.parametrize("new_host, retry", [
+    ("pg.example", False), ("other.example", False), ("pg.example", True)])
+def test_delete_leaves_what_a_new_stack_of_the_same_name_uses(
+    monkeypatch, new_host, retry
+) -> None:
+    """Another session deployed the name again between two polls of this delete. The job took
+    the new stack for its own, dropped its slot, and could use its secret."""
+    from dsql_migrator.core import cdc_deployer, secrets
+
+    touched: list = []
+    monkeypatch.setattr(
+        cdc_deployer, "_drop_pg_source_replication", lambda *_a, **_k: touched.append("slot"))
+    monkeypatch.setattr(secrets, "delete_source_secret", lambda **_k: touched.append("secret"))
+    params = {"EngineType": "postgres", "SourceDbHostname": "pg.example"}
+    deployer = _FakeDeployer(
+        existing=CdcStackDiscovery("CREATE_COMPLETE", params, True),
+        stack_statuses=(
+            ("DELETE_FAILED", "DELETE_FAILED", "CREATE_IN_PROGRESS") if retry
+            else ("DELETE_IN_PROGRESS", "CREATE_IN_PROGRESS", "CREATE_COMPLETE")),
+    )
+    delete = deployer.delete_stack
+
+    def _delete_stack(name, **_kwargs):
+        delete(name)
+        deployer._existing = CdcStackDiscovery(
+            "CREATE_IN_PROGRESS", {**params, "SourceDbHostname": new_host}, False)
+
+    deployer.delete_stack = _delete_stack
+    if retry:
+        monkeypatch.setattr(
+            cdc_deployer, "_retry_failed_delete",
+            lambda dep, name, **k: cdc_deployer._wait_stack_settles(
+                dep, name, driver=k["driver"], since=cdc_deployer._now(), timeout=5.0,
+                interval=0.0, vanish_ok=True))
+    handle, (logs, on_log), steps, residue = _FakeHandle(), _logs(), [], []
+    run_cdc_delete(
+        handle, stack_name=STACK, deployer=deployer, on_log=on_log, region="us-east-1",
+        sleep=lambda _s: None, delete_timeout_seconds=5.0, poll_interval_seconds=0.0,
+        on_step=lambda *step: steps.append(step), on_residue=residue.append,
+    )
+    assert touched == [] and set(_statuses(handle).values()) == {"DONE"}
+    assert steps[-1] == ("in_use", {"EngineType": "postgres", "SourceDbHostname": new_host})
+    assert "created the stack" in residue[-1] and residue[-1] in logs[-1]
+
+
 class _SlotRes:
     def __init__(self, rows):
         self._rows = list(rows)

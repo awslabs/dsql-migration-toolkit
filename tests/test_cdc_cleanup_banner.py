@@ -606,7 +606,13 @@ def test_finish_never_sends_the_password_to_another_source(rig) -> None:
     assert rig.runs[-1]["source_credentials"] is None
 
 
-def test_a_discovered_stacks_slot_is_dropped_once_its_source_is_connected(rig) -> None:
+@pytest.mark.parametrize("change, connected", [
+    ({}, True), ({"port": 5433}, False), ({"database": "other"}, False),
+    ({"host": OLD_HOST}, False),
+])
+def test_a_discovered_stacks_slot_is_dropped_once_its_source_is_connected(
+    rig, change, connected
+) -> None:
     # Its delete had no login of this session; the banner says to connect to its source.
     rig.state.set_cdc_other_stacks([(OTHER, "UPDATE_COMPLETE")])
     rig.hooks.cdc_teardown_on_reset("delete")
@@ -615,18 +621,47 @@ def test_a_discovered_stacks_slot_is_dropped_once_its_source_is_connected(rig) -
     params = {**PG_PARAMS, "SourceDbHostname": "pg.other.example", "SourceDbPort": "5432"}
     rig.run(second, ("captured", params), ("slot", False), ("secret", False))
     assert rig.runs[-1]["source_credentials"] is None
-    assert "Connect to that source again" in _text(rig.hooks.cdc_teardown_banner())
-    config = rig.session.source_config
+    connect_first = (
+        "Connect to that source again on the Connect screen with the host 'pg.other.example'")
+    assert connect_first in _text(rig.hooks.cdc_teardown_banner())
+    fields = {
+        "host": "PG.other.example", "port": 5432, "database": params["PgDatabaseName"], **change}
     rig.session.set_source(
-        config.model_copy(update={
-            "host": "PG.other.example", "port": 5432, "database": params["PgDatabaseName"]}),
+        rig.session.source_config.model_copy(update=fields),
         SecretValue("pw-of-the-other"), password_typed=True,
     )
-    assert "Connect to that source again" not in _text(rig.hooks.cdc_teardown_banner())
+    assert (connect_first not in _text(rig.hooks.cdc_teardown_banner())) is connected
     rig.hooks.cdc_teardown_retry()
     rig.run(list(rig.jm.works)[-1])
-    assert rig.runs[-1]["source_credentials"][1] == "pw-of-the-other"
-    assert rig.runs[-1]["source_identity"][:2] == ("PG.other.example", 5432)
+    if connected:
+        assert rig.runs[-1]["source_credentials"][1] == "pw-of-the-other"
+        assert rig.runs[-1]["source_identity"][:2] == ("PG.other.example", 5432)
+    else:
+        assert rig.runs[-1]["source_credentials"] is None
+
+
+@pytest.mark.parametrize("first_login_may_go", [False, True])
+def test_a_slot_on_another_name_of_the_source_can_be_dropped(rig, first_login_may_go) -> None:
+    """The session was connected to the same database by another name at the delete."""
+    stack_host = (
+        "db.cluster-abc.us-east-1.rds.amazonaws.com" if first_login_may_go else "db.corp.example")
+    job = rig.start_delete()
+    rig.run(job, ("captured", {**PG_PARAMS, "SourceDbHostname": stack_host}), ("slot", False),
+            ("secret", True))
+    connect_first = f"on the Connect screen with the host '{stack_host}'"
+    # The password was typed for the other name, so it goes to an RDS endpoint only.
+    assert (connect_first in _text(rig.hooks.cdc_teardown_banner())) is not first_login_may_go
+    config = rig.session.source_config
+    rig.session.set_source(
+        config.model_copy(update={"host": stack_host}), SecretValue("pw-for-that-name"),
+        password_typed=True,
+    )
+    assert connect_first not in _text(rig.hooks.cdc_teardown_banner())
+    rig.hooks.cdc_teardown_retry()
+    rig.run(list(rig.jm.works)[-1], ("slot", True))
+    assert rig.runs[-1]["source_credentials"][1] == "pw-for-that-name"
+    assert rig.runs[-1]["source_identity"][0] == stack_host
+    assert rig.hooks.cdc_teardown_banner() is None
 
 
 def test_a_running_delete_is_not_called_finished_while_it_cleans_up(rig) -> None:

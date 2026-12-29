@@ -33,7 +33,7 @@ from sqlalchemy.exc import NoSuchTableError
 from sqlalchemy.engine import Engine
 from sqlalchemy.engine.url import URL
 
-from dsql_migrator.config import SecretValue
+from dsql_migrator.config import SecretValue, SourcePassword
 from dsql_migrator.core.models import (
     CheckConstraintDef,
     ColumnDef,
@@ -501,10 +501,23 @@ def install_session_setup(engine: Engine, statements: "Sequence[str]") -> None:
 
 def source_url(conn: SourceConnectionConfig, password: Optional[SecretValue]) -> URL:
     """The source URL of every engine the tool builds. ``require_tls`` travels in it, so an
-    engine built from another engine's URL (PostgreSQL's TimeZone probe) requires TLS too."""
+    engine built from another engine's URL (PostgreSQL's TimeZone probe) requires TLS too.
+    A session's password (:class:`SourcePassword`) is refused for another server than its
+    own."""
+    from dsql_migrator.core.secrets import same_server
     from dsql_migrator.core.source_dialect import dialect_for
 
     dialect = dialect_for(conn.source_type)
+    if isinstance(password, SourcePassword) and not same_server(
+        password.server, (conn.host, conn.port)
+    ):
+        raise ValueError(SOURCE_CHANGED)
+    if password is not None and conn.source_type is SourceType.MYSQL:
+        try:
+            password.reveal().encode("latin-1")  # as PyMySQL sends it
+        except UnicodeEncodeError:
+            # The driver's own error shows that character of the password.
+            raise ValueError(_NOT_LATIN_1) from None
     return URL.create(
         dialect.driver_scheme,
         username=conn.username,
@@ -525,7 +538,10 @@ SOURCE_TLS_NOT_OFFERED = (
     "the source server does not offer TLS, and Require TLS is on, so the tool did not log "
     "in. Enable TLS on the source, or turn Require TLS off to connect without encryption."
 )
-# PyMySQL sends the password as Latin-1.
+SOURCE_CHANGED = (
+    "the source connection was changed while this was starting, so the source was not read. "
+    "Try again."
+)
 _NOT_LATIN_1 = (
     "the password has a character that the MySQL driver cannot send. Use a password with "
     "Latin-1 characters only."
@@ -1464,9 +1480,6 @@ class SourceIntrospector:
                 engine_version=versions.engine_version,
                 aurora_version=versions.aurora_version,
             )
-        except UnicodeEncodeError:
-            # Its text would show that character of the password.
-            return ConnectionResult(success=False, detail=f"Connection failed: {_NOT_LATIN_1}")
         except Exception as exc:  # noqa: BLE001 - surfaced as a failure reason
             message = _sanitize_message(
                 str(exc), redact.reveal() if redact is not None else None

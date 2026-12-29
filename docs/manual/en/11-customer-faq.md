@@ -671,8 +671,8 @@ If the source user or password changes later:
 3. Choose **Start CDC**. It saves the user name and password in the secret before the connector
    starts.
 
-**Start CDC** always saves the user you are connected with, so connect as the CDC user before you
-choose it.
+**Start CDC** saves the user you are connected with. Before you choose it, connect as the CDC
+user, with the source host name that the CDC infrastructure uses.
 
 The secret is encrypted with the AWS managed key `aws/secretsmanager`. If that is enough for you,
 go to the next question.

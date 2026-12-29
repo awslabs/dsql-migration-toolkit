@@ -604,6 +604,11 @@ class _SeederEniReporter:
         self._last_count = count
 
 
+class _StackNameReused(Exception):
+    """The stack that was being deleted is gone, and another deployment created one of its
+    name since."""
+
+
 def _wait_stack_settles(
     deployer: CdcStackDeployer,
     stack_name: str,
@@ -719,6 +724,8 @@ def _wait_stack_settles(
             driver.sleep(interval)
             continue
         status_read_failures = 0  # a successful read clears the transient streak
+        if vanish_ok and status == "CREATE_IN_PROGRESS":
+            raise _StackNameReused(stack_name)
         if status is None:
             if vanish_ok:
                 return None  # stack is gone — delete succeeded
@@ -2045,7 +2052,6 @@ def _drop_pg_source_replication(
     try:
         from dsql_migrator.core.models import SourceConnectionConfig, SourceType
         from dsql_migrator.core.secrets import (
-            SECRET_HOST_REFUSED,
             SecretResolutionError,
             cdc_source_secret_name,
             host_may_get_secret,
@@ -2058,26 +2064,25 @@ def _drop_pg_source_replication(
         # secretsmanager:GetSecretValue, which the app's identity is not granted for the
         # tool-managed CDC secret -- so a teardown that had only that path failed with
         # "Access denied reading the secret" and left the slot pinning WAL.
-        tool_secret = cdc_source_secret_name(stack_name)
         if (
             source_credentials
             and (source_credentials[1] or "").strip()
             and login_may_go_to(host, port, entered_for=source_identity)
         ):
             username, password = source_credentials
-        elif not host_may_get_secret(host) and (
-            leftover or stack_params.get("SourceSecretName") != tool_secret
-        ):
-            # Not for a live stack with the tool's own secret: that one was made of the
-            # password typed for this very host.
-            raise SecretResolutionError(SECRET_HOST_REFUSED)
+        elif not host_may_get_secret(host):
+            # Not the tool's own secret either: the stack is gone, so another deployment can
+            # have written its login there since.
+            raise SecretResolutionError(
+                f"this session has no password that was entered for the source '{host}'"
+            )
         else:
             # The tool-managed secret is only created for a username/password source. For a
             # Secrets-Manager-auth source it was never created, so fall back to the stack's
             # own source secret (SourceSecretArn/Name) -- the exact creds the connector used.
             try:
                 username, password = resolve_source_secret(
-                    tool_secret, aws_profile, region=region
+                    cdc_source_secret_name(stack_name), aws_profile, region=region
                 )
             except SecretResolutionError as _exc:
                 fallback = (
@@ -2368,11 +2373,24 @@ def run_cdc_delete(
             # the stack is gone, to drop the replication slot + publication on the source.
             stack_params = dict(existing.current_parameters or {})
             _step("captured", _cleanup_params(existing))
-            retained = _delete_existing_stack(
-                driver, deployer, existing, stack_name=stack_name,
-                timeout=delete_timeout_seconds, interval=poll_interval_seconds,
-                on_submitted=lambda accepted: _step("submitted", accepted),
-            )
+            try:
+                retained = _delete_existing_stack(
+                    driver, deployer, existing, stack_name=stack_name,
+                    timeout=delete_timeout_seconds, interval=poll_interval_seconds,
+                    on_submitted=lambda accepted: _step("submitted", accepted),
+                )
+            except _StackNameReused:
+                # The slot and the secret have the name of the stack: they are the new one's.
+                now = deployer.describe_stack_or_none(stack_name)
+                _step("in_use", _cleanup_params(now) if now is not None else {})
+                _note = (
+                    f"another deployment created the stack '{stack_name}' again during this "
+                    "delete, so its replication slot and secret were not changed"
+                )
+                driver.log(f"The stack is deleted, and {_note}.")
+                _residue(_note)
+                driver.all_done()
+                return
             if driver.cancelled:
                 return
         driver.stage("stack_delete", "DONE")

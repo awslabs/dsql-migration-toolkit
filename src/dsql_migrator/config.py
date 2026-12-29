@@ -70,6 +70,20 @@ class SecretValue:
         return bool(self._value)
 
 
+class SourcePassword(SecretValue):
+    """The password of a session's source, with the ``(host, port)`` it belongs to.
+
+    A session can be connected to another source while a read starts with the config it had
+    before. ``core.introspector.source_url``, where every source engine gets its password,
+    refuses such a pair."""
+
+    __slots__ = ("server",)
+
+    def __init__(self, value: str, server: "tuple[str, Optional[int]]") -> None:
+        super().__init__(value)
+        self.server = server
+
+
 class AppConfig(BaseModel):
     """Top-level application configuration.
 

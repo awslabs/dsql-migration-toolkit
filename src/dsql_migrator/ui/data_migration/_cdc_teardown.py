@@ -395,6 +395,7 @@ def build_cdc_teardown_hooks(
             cleanup_is_open,
             cleanup_left,
             cleanup_slot_names,
+            cleanup_source,
             slot_is_left,
         )
         from dsql_migrator.ui.data_migration._cdc_status import (
@@ -428,6 +429,7 @@ def build_cdc_teardown_hooks(
                     "can_finish": cleanup_can_finish(record),
                     "connect_first": slot_is_left(record)
                     and not _session_holds(record),
+                    "source_host": getattr(cleanup_source(record), "host", ""),
                     "error": error,
                 }
             migration_state.forget_cdc_cleanup(stack)
@@ -443,8 +445,9 @@ def build_cdc_teardown_hooks(
         return running
 
     def _session_holds(record: dict) -> bool:
-        """Whether this session has the password of the source a record was made for: the one
-        the session had then, or (a discovered stack) the one the stack read."""
+        """Whether this session has a password for the slot's host that may go there: it is
+        connected as when the record was made, or to the source that the stack read."""
+        from dsql_migrator.core.secrets import login_may_go_to
         from dsql_migrator.ui.data_migration._cdc_cleanup import cleanup_source
         from dsql_migrator.ui.data_migration._cdc_source_check import same_host
         from dsql_migrator.ui.data_migration._cdc_ui import (
@@ -456,10 +459,14 @@ def build_cdc_teardown_hooks(
         identity = _session_source_identity(session)
         if identity is None or _session_source_credentials(session) is None:
             return False
-        if record.get("source") is not None:
-            return identity == tuple(record["source"])
         stack = cleanup_source(record)
-        return stack is not None and same_host(stack.host, identity[0]) and (
+        if stack is None or not login_may_go_to(
+            stack.host, stack.port, entered_for=identity
+        ):
+            return False
+        if record.get("source") is not None and identity == tuple(record["source"]):
+            return True
+        return same_host(stack.host, identity[0]) and (
             stack.port, stack.database
         ) == (identity[1], identity[2] or "")
 

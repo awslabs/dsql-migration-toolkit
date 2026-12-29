@@ -12,7 +12,7 @@ This release keeps the source password out of the browser, makes the Query Conve
 ### Security
 
 - **The Connect page no longer sends the source password back to the browser.** Before, a reload put it in the Password field: the one that you typed, the one read from AWS Secrets Manager, or `DB_PASSWORD`. The field now starts empty. Leave it empty to use the password that you typed, or `DB_PASSWORD`, again for the same host, port and user name.
-- **A password goes only to the server that it was entered for, and one from AWS Secrets Manager only to an RDS or Aurora endpoint, or to a tunnel on `localhost`.** Before, anyone who could use the app could send it to a server of their own. **Deploy CDC infrastructure** and the clean-up of CDC follow the same rule.
+- **A password that is already set goes only to the server that it was entered for, and one from AWS Secrets Manager only to an RDS or Aurora endpoint, or to a tunnel on `localhost`.** Before, anyone who could use the app could send it to a server of their own. The CDC steps follow the same rule.
 
 ### Fixed
 
@@ -22,6 +22,8 @@ This release keeps the source password out of the browser, makes the Query Conve
 - **After you change a table's primary key in Schema Conversion, the views that read it are judged by the new key.**
 - **A multiplied `MOD()` keeps its parentheses.** `100 * MOD(a, 7)` became `100 * a % 7`, which returns another value, without a note. Convert such queries and views again.
 - **A `CONCAT` inside a `CONCAT` keeps its parentheses,** so a `GROUP BY` on the inner one still matches.
+- **Delete CDC infrastructure leaves a new deployment alone.** If another session deployed a stack with the same name during the delete, its replication slot could be dropped.
+- **The deploy log of CDC opens by itself after a failure or a warning.**
 - **A starting app no longer writes the saved jobs back to Amazon S3.** With two apps in one account and Region, the start of one could mark a Full Load that the other was running as interrupted.
 
 ### Upgrade notes
