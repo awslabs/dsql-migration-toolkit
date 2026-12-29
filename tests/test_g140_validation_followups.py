@@ -13,8 +13,8 @@
 - A failed orphan check is kept apart from the comparison's error: the table is not
   matched, but its counts and data verdicts stay visible, Orphan records lists the failed
   foreign key, and the dead-letter "could not finish comparing" exit leaves it out.
-- The Full Load reader refuses a single-precision FLOAT key column only where another key
-  column follows it.
+- The Full Load reader pages a single-precision FLOAT key column, wherever it stands in the
+  key.
 
 The MySQL double below answers the pagers' statements the way MySQL reads what PyMySQL
 sends: each bound parameter is rendered with PyMySQL's own escaping, then read back with
@@ -260,22 +260,18 @@ def test_the_drivers_own_binding_read_rows_again(make, monkeypatch) -> None:
 
 
 # ---------------------------------------------------------------------------
-# A single-precision FLOAT key column: refused only where another key column follows
+# A single-precision FLOAT key column: bound as the exact value the source returned
 # ---------------------------------------------------------------------------
 
 
-def test_a_float_key_column_is_refused_only_when_another_key_column_follows() -> None:
-    with pytest.raises(ExportError, match="single-precision FLOAT followed by another key"):
-        _MY.keyset_after_sql(_key_table(("f", "float"), ("n", "int")), (0.7, 3), {})
+def test_a_float_key_columns_cursor_is_the_value_itself() -> None:
     for table, last, bound in (
+        (_key_table(("f", "float"), ("n", "int")), (0.7, 3), {"last_0": 0.7, "last_1": 3}),
         (_key_table(("n", "int"), ("f", "float")), (3, 0.7), {"last_0": 3, "last_1": 0.7}),
-        (_key_table(("f", "float unsigned")), (0.7,), {"last": 0.7}),  # the only key column
+        (_key_table(("f", "float unsigned")), (0.7,), {"last": 0.7}),
     ):
-        assert _MY.keyset_after_sql(table, last, {})[1] == bound  # bound as before
+        assert _MY.keyset_after_sql(table, last, {})[1] == bound
     members = {"s": ("enum", ("", "a", "b"))}
-    walked = _key_table(("s", "enum('a','b')"), ("f", "float"), ("n", "int"))
-    with pytest.raises(ExportError, match="FLOAT followed by another key"):
-        _MY.keyset_after_sql(walked, ("a", 0.7, 1), members)
     last_after_walk = _key_table(("s", "enum('a','b')"), ("f", "float"))
     assert _MY.keyset_after_sql(last_after_walk, ("a", 0.7), members)[0] == (
         "`s` = :last_0 AND ((`f` > :last_1))")
@@ -284,8 +280,9 @@ def test_a_float_key_column_is_refused_only_when_another_key_column_follows() ->
 @pytest.mark.parametrize("key, rows", [
     (("f",), [{"f": k / 4, "v": k} for k in range(1, 21)]),
     (("n", "f"), [{"n": k // 3, "f": (1.0, 2.0, 2.5)[k % 3], "v": k} for k in range(30)]),
+    (("f", "n"), [{"f": k // 3 / 4, "n": k % 3, "v": k} for k in range(30)]),
 ])
-def test_a_last_or_only_float_key_column_loads_again(key, rows) -> None:
+def test_a_float_key_column_loads(key, rows) -> None:
     table = _Table("app.fl", key, rows, types={"f": "float", "n": "int", "v": "int"})
     read = _bounded(keyset_stream(MySqlDouble(table), table.tabledef(), batch_size=4,
                                   dialect=_MY), table)

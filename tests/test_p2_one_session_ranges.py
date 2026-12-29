@@ -293,8 +293,8 @@ def test_keyset_stream_is_keyset_pages_flattened(shape, batch_size, caplog) -> N
 
 
 @pytest.mark.parametrize("batch", [3, 7, 10, 50])
-@pytest.mark.parametrize("key", [("f",), ("n", "f")])
-def test_a_float_key_rereads_the_same_way_page_by_page(key, batch) -> None:
+@pytest.mark.parametrize("key", [("f",), ("n", "f"), ("f", "n")])
+def test_a_float_key_reads_the_same_way_page_by_page(key, batch) -> None:
     from dsql_migrator.core.source_dialect import MySQLSourceDialect
 
     table = _tabledef("mysql", key)

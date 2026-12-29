@@ -1309,35 +1309,18 @@ def test_a_stop_takes_effect_within_one_page_of_a_large_table(make) -> None:
 
 
 # ---------------------------------------------------------------------------
-# A single-precision FLOAT key column: the Full Load reader refuses it
+# A single-precision FLOAT key column that leads a composite key: the reader pages it
 # ---------------------------------------------------------------------------
 
 
-def test_the_reader_refuses_a_single_precision_float_key_column() -> None:
-    table = TableDef(
-        name="app.fl",
-        columns=[ColumnDef(name="f", mysql_type="float"), ColumnDef(name="n", mysql_type="int")],
-        primary_key=["f", "n"],
-    )
-    with pytest.raises(ExportError, match="key column 'f' is a single-precision FLOAT"):
-        _MY.keyset_after_sql(table, (0.7, 3), {})
-    for spelling in ("double", "double precision", "real", "decimal(9,3)", "int"):
-        same = table.model_copy(update={"columns": [
-            ColumnDef(name="f", mysql_type=spelling), ColumnDef(name="n", mysql_type="int")]})
-        _MY.keyset_after_sql(same, (0.7, 3), {})  # no refusal
+def test_the_reader_pages_a_single_precision_float_key_column() -> None:
     for spelling in ("float", "FLOAT(7,4)", "float unsigned"):
         assert v.is_single_precision_float(spelling)
-
-
-def test_a_float_keyed_table_stops_its_load_at_the_second_page() -> None:
+    # The source returns the exact value (select_column_sql), so the cursor names it.
     rows = [{"f": x / 10, "n": n} for x in (7, 9) for n in range(10)]
     table = _Table("app.fl", ("f", "n"), rows, types={"f": "float", "n": "int"})
-    reader = MySqlDouble(table)
-    stream = keyset_stream(reader, table.tabledef(), batch_size=5, dialect=_MY)
-    read = [next(stream) for _ in range(5)]  # the first page reads
-    assert len(read) == 5
-    with pytest.raises(ExportError, match="single-precision FLOAT"):
-        next(stream)
+    read = list(keyset_stream(MySqlDouble(table), table.tabledef(), batch_size=5, dialect=_MY))
+    assert [(row["f"], row["n"]) for row in read] == [(row["f"], row["n"]) for row in rows]
 
 
 # ---------------------------------------------------------------------------

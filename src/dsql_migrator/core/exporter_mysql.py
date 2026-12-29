@@ -19,6 +19,7 @@ at its top level); :mod:`dsql_migrator.core.exporter` re-exports every name.
 from __future__ import annotations
 
 import math
+import struct
 from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from functools import partial
@@ -191,6 +192,56 @@ _CHARACTER_TARGET_KINDS = frozenset(
 _DURATION_TARGET_KINDS = _CHARACTER_TARGET_KINDS | {"interval"}
 
 
+_NUMERIC_TARGET_KINDS = frozenset({"numeric", "decimal"})
+
+
+def _single_bits(value: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", value))[0]
+
+
+def _single(bits: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", bits))[0]
+
+
+def _float4_decimal(value: float) -> Decimal:
+    """The shortest decimal that reads back as the same ``real``, of a finite single-precision
+    number (a Python float that holds it exactly). ``repr`` gives the digits of the double
+    (``0.10000000149011612`` for ``0.1``)."""
+    if value == 0:
+        return Decimal(value)
+    size = abs(value)
+    bits = _single_bits(size)
+    # What reads back as ``size`` lies between the midpoints to its two neighbours, which a
+    # double holds exactly. PostgreSQL takes neither midpoint.
+    below, above = _single(bits - 1), _single(bits + 1) if bits < 0x7F7FFFFF else 2.0**128
+    low, high = (size + below) / 2, (size + above) / 2
+    # Six digits always tell a normal number apart; a subnormal one can need fewer.
+    for digits in range(6 if bits >= 0x00800000 else 1, 10):
+        nearest = Decimal(f"{size:.{digits - 1}e}")
+        if nearest <= low:  # a power of two: its lower neighbour is nearer than its upper one
+            nearest += Decimal(1).scaleb(nearest.adjusted() - digits + 1)
+        if low < nearest < high:
+            break
+    shortest = nearest.normalize()
+    return -shortest if value < 0 else shortest
+
+
+def float4_text(value: float) -> str:
+    """The text PostgreSQL prints for ``value``, a finite single-precision number (a Python
+    float that holds it exactly): ``0.1`` or ``1.234567e+06``. Pure."""
+    shortest = _float4_decimal(value)
+    exponent = shortest.adjusted()
+    if -4 <= exponent < 6:
+        return f"{shortest:f}"
+    return f"{shortest.scaleb(-exponent)}e{'-' if exponent < 0 else '+'}{abs(exponent):02d}"
+
+
+def shortest_decimal(value: float) -> Decimal:
+    """The shortest decimal that reads back as the same double, for a ``numeric`` column:
+    Aurora DSQL makes a ``numeric`` of 15 digits of a double that it converts itself."""
+    return Decimal(repr(value))
+
+
 def duration_text(value: timedelta) -> str:
     """``[-]HH:MM:SS[.f]`` of a MySQL TIME duration: hours not capped at 24, the fraction
     without trailing zeros -- the text PostgreSQL prints for the interval the CDC sink binds
@@ -205,6 +256,19 @@ def duration_text(value: timedelta) -> str:
     return text + (f".{fraction:06d}".rstrip("0") if fraction else "")
 
 
+def _float_function(mysql_type: str, kind: str) -> Optional[Callable[[float], object]]:
+    """What a FLOAT or DOUBLE goes through for a target of ``kind``, or ``None`` when the
+    number itself is sent: a ``numeric`` takes its shortest decimal, and a text type the text
+    of a FLOAT as the CDC sink stores it. A ``FLOAT(M,D)`` is a DOUBLE here, because CDC reads
+    it as one."""
+    name, _, rest = mysql_type.strip().lower().partition("(")
+    base = name.split()[:1]
+    single = base == ["float"] and "," not in rest
+    if kind in _NUMERIC_TARGET_KINDS and base in (["float"], ["double"]):
+        return _float4_decimal if single else shortest_decimal
+    return float4_text if single and kind in _CHARACTER_TARGET_KINDS else None
+
+
 class ValueConverter:
     """Converts MySQL cell values to canonical values for the DSQL target type.
 
@@ -214,6 +278,8 @@ class ValueConverter:
     - ``boolean``: Python ``bool`` (``TINYINT(1)`` ``0/1`` -> ``False/True``),
     - ``bytea``: Python ``bytes`` (MySQL ``BLOB`` payload preserved),
     - ``timestamp``: tz-aware UTC :class:`datetime` (``DATETIME`` normalized),
+    - ``numeric`` from a ``FLOAT`` or ``DOUBLE``, text from a ``FLOAT``: the shortest decimal
+      of the number,
     - everything else: the value unchanged.
     """
 
@@ -264,6 +330,11 @@ class ValueConverter:
                 or (self._kinds.get(column.name) or "").startswith("interval")
             )
         )
+        self._float_columns: dict[str, Callable[[float], object]] = {
+            column.name: function
+            for column in table.columns
+            if (function := _float_function(column.mysql_type, self._kinds[column.name]))
+        }
         # Source MySQL DATE / DATETIME / TIMESTAMP columns (G150): PyMySQL returns a zero
         # date ('0000-00-00', '2020-00-15'), a day the month does not have ('2020-02-31')
         # and the zero TIMESTAMP as a str, which Aurora DSQL rejects (22008). Each is
@@ -290,6 +361,7 @@ class ValueConverter:
             if kind not in _NEEDS_CONVERSION_KINDS
             and name not in self._bit_columns
             and name not in self._duration_columns
+            and name not in self._float_columns
             and name not in self._zero_dates
         )
         # Every other column's conversion, resolved once for the table: what convert_value
@@ -326,6 +398,8 @@ class ValueConverter:
                 return slow(value)
 
             return duration
+        if column_name in self._float_columns:
+            return slow
         kind = self._kinds.get(column_name)
         if kind == "boolean":
             def boolean(value: object) -> object:
@@ -395,6 +469,8 @@ class ValueConverter:
             return value
         if column_name in self._duration_columns and isinstance(value, timedelta):
             return duration_text(value)
+        if column_name in self._float_columns and isinstance(value, float):
+            return self._float_columns[column_name](value)
         kind = self._kinds.get(column_name)
         if kind == "boolean":
             return boolean_value(column_name, value)
@@ -508,5 +584,7 @@ __all__ = [
     "ValueConverter",
     "boolean_value",
     "duration_text",
+    "float4_text",
+    "shortest_decimal",
     "value_fit_rule",
 ]

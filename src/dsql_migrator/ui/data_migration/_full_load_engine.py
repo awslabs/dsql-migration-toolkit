@@ -23,6 +23,7 @@ import re
 import threading
 import time as _time
 from concurrent.futures import (
+    Future,
     ProcessPoolExecutor,
     ThreadPoolExecutor,
     TimeoutError as FuturesTimeoutError,
@@ -73,6 +74,7 @@ from dsql_migrator.core.batched_import import (
     first_refused_rows,
     is_unconfirmed_index_failure,
     safe_error_message,
+    same_key_error,
 )
 from dsql_migrator.core.target_connection import (
     DsqlConnector,
@@ -94,6 +96,7 @@ from dsql_migrator.core.converter import (
     key_references,
     relation_clash_names,
     parse_target_column_types,
+    parse_target_declared_types,
     parse_target_value_specs,
     parse_target_generated_columns,
     pg_preserved_generated_columns,
@@ -1448,6 +1451,45 @@ class _TableWorkerResult:
     # the parent's index pass after every unit has returned. Tool-generated DDL text, no
     # row value.
     index_ddls: tuple = ()
+
+
+def _in_background(function: "Callable[..., Any]", *args: Any) -> Future:
+    """``function(*args)`` on a daemon thread, so neither the caller nor the exit of the app
+    waits for a statement that does not answer."""
+    future: Future = Future()
+    future.set_running_or_notify_cancel()
+
+    def _run() -> None:
+        try:
+            future.set_result(function(*args))
+        except BaseException as exc:  # noqa: BLE001 - raised where the result is read
+            future.set_exception(exc)
+
+    threading.Thread(target=_run, name="fullload-count", daemon=True).start()
+    return future
+
+
+def _count_split_table(
+    migrator: "BatchedTableMigrator",
+    table: TableDef,
+    edited_keys: "Mapping[str, tuple[str, str]]",
+    found: int,
+    quarantined: tuple,
+) -> _TableWorkerResult:
+    """The outcome of a split table whose shards are all DONE, once its rows are counted:
+    FAILED when Aurora DSQL has fewer than ``found`` (``_same_key_shortfall``). A row that one
+    shard passed over can be another shard's, so no shard can tell."""
+    error = migrator._same_key_shortfall(
+        table, edited_keys, migrator._target_counter(table), found
+    )
+    if error is None:
+        return _TableWorkerResult(table_name=table.name, status="DONE")
+    return _TableWorkerResult(
+        table_name=table.name,
+        status="FAILED",
+        error_message=_worker_error_message(error, migrator._inputs),
+        refused_rows=quarantined,
+    )
 
 
 def _slim_worker_inputs(
@@ -5466,7 +5508,8 @@ def _migrate_tables_in_parallel(
                 initializer=_init_worker,
                 initargs=(progress_queue, cancel_event),
             ) as pool:
-                futures: dict = {}  # future -> ("table", name) or ("shard", name, idx)
+                # future -> ("table", name), ("shard", name, idx) or ("count", name)
+                futures: dict = {}
                 submission_idx = 0
                 for wu in start_order:
                     if handle.cancelled:
@@ -5635,9 +5678,12 @@ def _migrate_tables_in_parallel(
                                     len(_pending),
                                 )
 
-                    if tag[0] == "shard":
+                    # ``count``: a split table's rows were counted after its last shard. One
+                    # that has too few fails below, as a whole-table unit does.
+                    if tag[0] == "shard" or (tag[0] == "count" and result.status == "DONE"):
                         # Accumulate shard results; finalize when all shards done.
-                        shard_results[name].append(result)
+                        if tag[0] == "shard":
+                            shard_results[name].append(result)
                         expected_shards = sum(
                             1 for wu in work_units
                             if wu[0] == "shard" and wu[1].name == name
@@ -5653,6 +5699,22 @@ def _migrate_tables_in_parallel(
                         ]
                         any_failed = any(r.status == "FAILED" for r in shard_results[name])
                         any_stopped = any(r.status == "STOPPED" for r in shard_results[name])
+                        if (
+                            tag[0] == "shard" and total_skipped
+                            and not (any_failed or any_stopped or _coexisting)
+                        ):
+                            _table = next(t for t in tables if t.name == name)
+                            _edited_keys = migrator._edited_key_types(_table)
+                            if _edited_keys is not None:
+                                # Not here: this loop keeps the other tables' snapshot alive
+                                # and serves a Stop, and a large table counts for minutes.
+                                counting = _in_background(
+                                    _count_split_table, migrator, _table, _edited_keys,
+                                    total_loaded + total_skipped, tuple(all_quarantine),
+                                )
+                                futures[counting] = ("count", name)
+                                _pending.add(counting)
+                                continue
                         # Record every shard's PER-ROW evidence BEFORE branching on the
                         # sibling outcomes. These loops used to live in the all-clean branch
                         # only, so one FAILED or STOPPED shard discarded the quarantine
@@ -10181,16 +10243,27 @@ class BatchedTableMigrator:
         # loaded. A shortfall means rows were silently lost on the target (the
         # importer/loader reported success but the rows did not persist) -- raise
         # so the table is marked FAILED and retried, never falsely reported DONE.
-        if is_replace:
+        # An append whose key Schema Conversion's edit changed is counted too, once it found
+        # rows there (_same_key_shortfall).
+        edited_keys = (
+            self._edited_key_types(original_table)
+            if result.conflicts and not self._inputs.cdc_coexisting
+            else None
+        )
+        if is_replace or edited_keys is not None:
             _count_started = _time.perf_counter()
             try:
                 target_count = self._target_counter(table)
             finally:
                 stats.add_phase("count", _time.perf_counter() - _count_started)
-            if target_count is not None and target_count < result.rows_loaded:
+            found = result.rows_loaded + result.conflicts
+            same_key = self._same_key_shortfall(original_table, edited_keys, target_count, found)
+            if same_key is not None:
+                raise same_key
+            if target_count is not None and target_count < found:
                 raise RuntimeError(
                     f"Full Load incomplete for '{table.name}': target has "
-                    f"{target_count} row(s) but {result.rows_loaded} were loaded "
+                    f"{target_count} row(s) but {found} were loaded "
                     "-- silent row loss detected on the target"
                 )
         # ``conflicts`` are source rows that already existed on the target and
@@ -10210,6 +10283,50 @@ class BatchedTableMigrator:
             # was stopped or whose replace COUNT(*) fell short raised above, so it owes none.
             deferred_index_ddls=tuple(index_ddls or ()) if defer_indexes else (),
         )
+
+    def _same_key_shortfall(
+        self,
+        table: TableDef,
+        edited_keys: "Optional[Mapping[str, tuple[str, str]]]",
+        target_count: Optional[int],
+        found: int,
+    ) -> Optional[RuntimeError]:
+        """The error of a table that has fewer rows than the ``found`` its load stored or passed
+        over as there already, when an edit changed its key (:meth:`_edited_key_types`): a row
+        was passed over whose key there is another source row's. ``None`` when none is missing,
+        or when that cannot be told."""
+        if edited_keys is None or target_count is None or target_count >= found:
+            return None
+        return RuntimeError(
+            same_key_error(
+                table.name, self._applied_key(table), edited_keys, tuple(edited_keys), proven=True
+            )
+            + f". Aurora DSQL has {target_count} row(s) for {found} source rows"
+        )
+
+    def _applied_key(self, table: TableDef) -> list[str]:
+        applied = self._inputs.table_conversions.get(table.name)
+        key = parse_target_primary_key(applied.target_ddl) if applied is not None else []
+        return list(key or table.primary_key)
+
+    def _edited_key_types(self, table: TableDef) -> "Optional[dict[str, tuple[str, str]]]":
+        """``{key column: (source type, applied type)}`` of the key columns whose type an edit
+        changed, empty when only the key's columns differ from the source's, or ``None``
+        when neither does: no two source rows can then have one key on the target."""
+        applied = self._inputs.table_conversions.get(table.name)
+        if applied is None:
+            return None
+        key = self._applied_key(table)
+        types = parse_target_declared_types(applied.target_ddl)
+        converted = parse_target_declared_types(
+            _derived_table_conversion(self._inputs, table).target_ddl
+        )
+        edited = {
+            column.name: (column.mysql_type, types.get(column.name, ""))
+            for column in table.columns
+            if column.name in key and types.get(column.name) != converted.get(column.name)
+        }
+        return edited if edited or key != list(table.primary_key) else None
 
     def _default_count_target_rows(self, table: TableDef) -> Optional[int]:
         """Return the target row count for ``table`` (None if it cannot be read).

@@ -8,12 +8,16 @@
   column (42804), so no row loaded.
 * A text column changed to ``numeric(p,s)``: the text is sent untyped, so Aurora DSQL parses it
   and rounds the digits beyond the scale without an error. A number is refused there.
+* A floating-point column changed to ``numeric``, or a MySQL ``FLOAT`` changed to a text type:
+  Aurora DSQL makes 15 digits of a double, and the text of the double, so the number is sent as
+  its shortest decimal.
 
 Nothing here connects anywhere.
 """
 
 from __future__ import annotations
 
+import struct
 from decimal import Decimal
 
 import pytest
@@ -25,6 +29,7 @@ from dsql_migrator.core.exporter import (
     ValueConverter,
     value_fit_rule,
 )
+from dsql_migrator.core.exporter_mysql import float4_text
 from dsql_migrator.core.exporter_postgres import PostgresValueConverter
 from dsql_migrator.core.models import ColumnDef, SourceType, TableDef
 from dsql_migrator.core.source_dialect import dialect_for
@@ -209,3 +214,157 @@ def test_a_text_column_into_text_or_an_integer_is_not_checked() -> None:
         guard = ValueFitGuard({"amount": _spec("integer")}, dialect_for(source_type), "t")
         guard.arm(description)
         assert not guard.armed, source_type
+
+
+# --- Floating point into numeric and text -----------------------------------------------
+
+
+@pytest.mark.parametrize("bits, text", [  # as PostgreSQL 16 prints the real of these bits
+    (0x3DCCCCCD, "0.1"), (0x3F800001, "1.0000001"), (0x40490FDB, "3.1415927"),
+    (0xC0490FDB, "-3.1415927"), (0x497423F8, "999999.5"), (0x47F12065, "123456.79"),
+    (0x461C4000, "10000"), (0x3F800000, "1"), (0x00000000, "0"), (0x80000000, "-0"),
+    (0x4996B438, "1.234567e+06"), (0x4B7FFFFF, "1.6777215e+07"), (0x4B189680, "1e+07"),
+    (0x38D1B717, "0.0001"), (0x3727C5AC, "1e-05"), (0x58635FA9, "1e+15"), (0x7149F2CA, "1e+30"),
+    # Powers of two, whose lower neighbour is nearer than the upper one.
+    (0x4B800000, "1.6777216e+07"), (0x0C000000, "9.8607613e-32"), (0x5D800000, "1.1529215e+18"),
+    (0x7F000000, "1.7014118e+38"), (0x7F7FFFFF, "3.4028235e+38"),
+    (0x00800000, "1.1754944e-38"), (0x007FFFFF, "1.1754942e-38"),
+    (0x00000001, "1e-45"), (0x00000002, "3e-45"), (0x00000003, "4e-45"),
+])
+def test_a_single_precision_number_is_spelled_as_postgresql_spells_it(bits, text) -> None:
+    value = struct.unpack("<f", struct.pack("<I", bits))[0]
+    assert float4_text(value) == text
+    assert struct.pack("<f", float(text)) == struct.pack("<I", bits)
+
+
+_F = 1234567.875  # what a FLOAT holds for 1234567.89: 1234567.9 is its shortest decimal
+
+
+@pytest.mark.parametrize("source_type, text, number", [
+    *[(name, "1.2345679e+06", Decimal("1234567.9"))
+      for name in ("float", "FLOAT", "float unsigned", "float(10)")],
+    # CDC reads a FLOAT(M,D) as a double.
+    *[(name, _F, Decimal("1234567.875"))
+      for name in ("float(10,2)", "FLOAT(10,2)", "float(10,2) unsigned",
+                   "float(10,2) unsigned zerofill")],
+])
+def test_a_mysql_float_is_sent_as_the_number_or_as_its_shortest_decimal(
+    source_type, text, number
+) -> None:
+    table = _table(ColumnDef(name="f", mysql_type=source_type))
+    sent = {
+        ddl_type: ValueConverter(table, target_types=_targets(f'"f" {ddl_type}'))
+        for ddl_type in ("real", "double precision", "bigint", "text", "varchar(20)", "char(20)",
+                         "numeric(12,2)", "numeric")
+    }
+    for ddl_type, converter in sent.items():
+        expected = (number if ddl_type.startswith("numeric")
+                    else text if ddl_type.startswith(("text", "varchar", "char")) else _F)
+        value = _both_paths(converter, "f", _F)
+        assert value == expected and type(value) is type(expected), ddl_type
+        assert _both_paths(converter, "f", None) is None
+    assert _both_paths(ValueConverter(table), "f", _F) == _F  # the type it converts to
+    assert _both_paths(sent["numeric"], "f", 0.0) == 0
+
+
+@pytest.mark.parametrize("ddl_type, expected", [
+    ("double precision", 1234567.8901234567), ("text", 1234567.8901234567),
+    ("numeric(30,10)", Decimal("1234567.8901234567")),
+])
+def test_a_mysql_double_is_sent_to_numeric_with_all_its_digits(ddl_type, expected) -> None:
+    converter = ValueConverter(
+        _table(ColumnDef(name="d", mysql_type="double")), target_types=_targets(f'"d" {ddl_type}')
+    )
+    assert _both_paths(converter, "d", 1234567.8901234567) == expected
+
+
+def test_a_float_the_numeric_column_rounds_is_loaded_and_a_fraction_for_an_integer_is_not() -> None:
+    from dsql_migrator.core.exporter import ValueFitGuard
+
+    described = [_MYSQL_ID, ("f", 5, None, 23, 23, 31, True)]  # a DOUBLE expression
+    table = _table(ColumnDef(name="f", mysql_type="float"))
+    rounded = ValueFitGuard({"f": _spec("numeric(10,2)")}, dialect_for(SourceType.MYSQL), "t")
+    rounded.arm(described)
+    assert not rounded.armed
+    whole = ValueFitGuard({"f": _spec("bigint")}, dialect_for(SourceType.MYSQL), "t")
+    whole.arm(described)
+    converter = ValueConverter(table, target_types=_targets('"f" bigint'))
+    whole.check(converter.convert_row({"id": 1, "f": 16777216.0}))
+    with pytest.raises(ValueConversionError, match="column 'f'.*floating point"):
+        whole.check(converter.convert_row({"id": 2, "f": 0.5}))
+
+
+# --- PostgreSQL columns whose value does not suit the applied type -----------------------
+
+
+def _pg_converter(source_type: str, ddl_type: str, **facts) -> PostgresValueConverter:
+    return PostgresValueConverter(
+        _table(ColumnDef(name="c", mysql_type=source_type, **facts)),
+        target_types=_targets(f'"c" {ddl_type}'),
+    )
+
+
+@pytest.mark.parametrize("source_type, ddl_type, value, expected", [
+    # Aurora DSQL refuses a boolean for a number.
+    *[("boolean", ddl_type, value, number)
+      for ddl_type in ("smallint", "integer", "bigint", "numeric(5,2)", "real", "double precision")
+      for value, number in ((True, 1), (False, 0))],
+    ("boolean", "text", True, True),
+    # The digits of a bit string are not a decimal number.
+    ("bit(8)", "integer", "10101010", 170), ("bit(8)", "bigint", "00000001", 1),
+    ("bit(1)", "smallint", "1", 1), ("bit varying(9)", "integer", "101", 5),
+    ("bit(64)", "bigint", "1" * 64, 2**64 - 1),  # beyond a bigint: Aurora DSQL refuses it
+    ("bit varying(9)", "integer", "", ""),
+    ("bit(8)", "text", "10101010", "10101010"),
+    # A numeric made from a real or double precision has 6 or 15 digits.
+    ("real", "numeric(20,8)", 3.1415927, Decimal("3.1415927")),
+    ("double precision", "numeric(30,10)", 1234567.8901234567, Decimal("1234567.8901234567")),
+    ("double precision", "numeric", 1e-07, Decimal("1e-07")),
+    ("double precision", "numeric", float("inf"), Decimal("Infinity")),
+    ("double precision", "bigint", 5.0, 5.0),
+    ("numeric(10,2)", "numeric(12,4)", Decimal("1.50"), Decimal("1.50")),
+])
+def test_a_postgresql_value_is_sent_as_the_applied_type_takes_it(
+    source_type, ddl_type, value, expected
+) -> None:
+    for converter in (
+        _pg_converter(source_type, ddl_type),
+        _pg_converter("app.a_domain", ddl_type, base_type=source_type, type_kind="domain"),
+    ):
+        sent = _both_paths(converter, "c", value)
+        assert sent == expected and type(sent) is type(expected)
+        assert _both_paths(converter, "c", None) is None
+
+
+def test_a_postgresql_type_that_is_not_built_in_is_text_for_the_numeric_check() -> None:
+    # citext: psycopg describes it by its own oid, which each database assigns.
+    dialect = dialect_for(SourceType.POSTGRES)
+    assert dialect.live_number_shape(("c", 47380, None, None, None, None, None)) == ("text", None)
+    assert dialect.live_number_shape(("c", 16, None, 1, None, None, None)) is None
+    connection = _DescribedConnection(
+        [{"id": 1, "c": "12.30"}, {"id": 2, "c": "12.345"}],
+        [_PG_ID, ("c", 47380, None, None, None, None, True)],
+    )
+    stream = TableExporter(engine_factory=lambda _cfg: _FakeEngine(connection)).stream_converted_rows(
+        _pg_source_config(),
+        _table(ColumnDef(name="c", mysql_type="citext")).model_copy(update={"name": "t"}),
+        target_specs={"c": _spec("numeric(10,2)")},
+    )
+    assert next(stream)["c"] == "12.30"
+    with pytest.raises(ValueConversionError, match="column 'c'.*is text"):
+        next(stream)
+
+
+def test_only_the_columns_with_a_changed_type_are_visited() -> None:
+    columns = [ColumnDef(name=name, mysql_type="text") for name in "abc"]
+    table = _table(*columns, ColumnDef(name="f", mysql_type="boolean"))
+    converter = PostgresValueConverter(table, target_types=_targets('"a" text, "f" integer'))
+    visited = []
+    function = converter._functions["f"]
+    converter._functions["f"] = lambda name, value: visited.append(name) or function(name, value)
+    converter.convert_value = None  # type: ignore[assignment]
+    names, values = ["a", "f", "b", "c"], ("x", True, "y", None)
+    expected = [("a", "x"), ("f", 1), ("b", "y"), ("c", None)]
+    assert list(converter.row_converter(names)(values).items()) == expected
+    assert list(converter.convert_row(dict(zip(names, values))).items()) == expected
+    assert visited == ["f", "f"]

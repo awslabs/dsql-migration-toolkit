@@ -133,9 +133,33 @@ def test_the_read_follows_the_applied_target_type_for_a_remodelled_column() -> N
     assert read("money", "numeric") == 'CAST("v" AS numeric) AS "v"'
     assert read("money", "numeric(12,2)") == 'CAST("v" AS numeric) AS "v"'
 
+    for target in ("integer", "bigint", "real", "double precision"):
+        assert read("money", target) == 'CAST("v" AS numeric) AS "v"', target
+
     # An array -> jsonb needs real JSON, not the array's own '{a,b}' text.
     assert read("text[]", "jsonb") == 'CAST(to_jsonb("v") AS text) AS "v"'
     assert read("integer[]", "jsonb") == 'CAST(to_jsonb("v") AS text) AS "v"'
+
+    # So does hstore, which psycopg reads as a dict or as '"a"=>"1"'.
+    for source in ("hstore", "ext.hstore", '"My ext".hstore'):
+        for target in ("jsonb", "json"):
+            assert read(source, target) == 'CAST(to_jsonb("v") AS text) AS "v"', (source, target)
+        assert read(source, "text") == 'CAST("v" AS text) AS "v"'
+    domain = ColumnDef(name="v", mysql_type="attributes", base_type="ext.hstore", type_kind="domain")
+    assert dialect.select_column_sql(domain, target_type="jsonb") == (
+        'CAST(to_jsonb("v") AS text) AS "v"')
+
+    # A real is read as the number it holds: made a real again, its shortest decimal, which
+    # psycopg returns, can be the neighbouring one (7.038531e-26). A numeric takes the decimal.
+    for target in ("real", "float4", "double precision", "float(30)", "integer", "boolean", None):
+        for source in ("real", "float4"):
+            assert read(source, target) == 'CAST("v" AS double precision) AS "v"', target
+    for target in ("numeric(20,8)", "decimal"):
+        assert read("real", target) == '"v"', target
+    assert read("real", "text") == 'CAST("v" AS text) AS "v"'
+    price = ColumnDef(name="v", mysql_type="app.price", base_type="real", type_kind="domain")
+    assert dialect.select_column_sql(price) == 'CAST("v" AS double precision) AS "v"'
+    assert read("double precision", "real") == '"v"'
 
     # Unchanged when the target matches the source, or when no target is known.
     assert read("text", "text") == '"v"'

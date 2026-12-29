@@ -84,6 +84,7 @@ class _Table:
         self.rows: dict[str, dict] = {}
         self.selects = 0
         self.inserted: list[dict] = []
+        self.lost_replies = 0  # INSERTs whose rows are stored, and whose reply never comes
 
 
 class _Cursor:
@@ -116,6 +117,9 @@ class _Cursor:
                 self._table.rows[key] = row
                 self._table.inserted.append(row)
                 added += 1
+        if self._table.lost_replies:
+            self._table.lost_replies -= 1
+            raise psycopg.OperationalError("server closed the connection unexpectedly")
         self.rowcount = added
 
     def fetchall(self) -> list[tuple]:
@@ -235,13 +239,12 @@ def test_a_retried_clean_load_batch_finds_its_committed_rows() -> None:
     rows, and must recognise them instead of failing on 23505."""
     table = _Table(_TIMESTAMPTZ_OID)
     rows = _rows(_PG_SOURCE_KEYS[_TIMESTAMPTZ_OID])
-    for row in rows:
-        table.rows[_server_text(row["k"], _TIMESTAMPTZ_OID)] = dict(row)
+    table.lost_replies = 1
 
     result = _append(rows, table, OnConflictMode.NONE)
 
-    assert result.failures == 0, result
-    assert table.inserted == []
+    assert result.failures == 0 and result.conflicts == len(rows), result
+    assert table.inserted == rows
 
 
 _UTC = timezone.utc

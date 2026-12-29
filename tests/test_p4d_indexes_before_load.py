@@ -1074,7 +1074,8 @@ class _Users:
     UNIQUE (``users_email_key``). The rows, the catalog's answer for the primary key's index
     (``catalog``: a name, None, or an Exception the read raises), every statement's kind.
     ``secondary_first``: a row whose key AND email exist is reported on the email index.
-    ``race``: called before each INSERT (a concurrent writer)."""
+    ``race``: called before each INSERT (a concurrent writer). ``lost_replies``: that many
+    INSERTs store their rows and then lose the connection."""
 
     def __init__(self, rows=(), *, catalog="users_pkey", named=True,
                  secondary_first=False) -> None:
@@ -1083,6 +1084,7 @@ class _Users:
         self.named = named
         self.secondary_first = secondary_first
         self.race = None
+        self.lost_replies = 0
         self.kinds: list = []
         self.catalog_reads = 0
         self.lock = threading.Lock()
@@ -1145,6 +1147,9 @@ class _UsersCursor:
                 seen.add(email)
             for key, email in batch:
                 store.rows[key] = email
+            if store.lost_replies:
+                store.lost_replies -= 1
+                raise psycopg.OperationalError("server closed the connection unexpectedly")
             self.rowcount = len(batch)
 
     def fetchall(self):
@@ -1194,11 +1199,10 @@ def test_a_row_a_secondary_unique_index_rejects_is_quarantined(mode) -> None:
     assert store.catalog_reads == 1  # the primary key's index, read once and kept
 
 
-@pytest.mark.parametrize("mode", [OnConflictMode.NONE, OnConflictMode.SKIP_EXISTING])
-def test_a_primary_key_race_keeps_the_recovery(mode) -> None:
+def test_a_primary_key_race_keeps_the_recovery() -> None:
     # A concurrent writer takes key 4 between the SELECT of the present keys and the INSERT
     # of the rest: a duplicate of the KEY, so the rows are re-derived and the rest loaded.
-    store = _Users(rows={2: "bob@example.com"} if mode is OnConflictMode.SKIP_EXISTING else {})
+    store = _Users(rows={2: "bob@example.com"})
     taken = {"done": False}
 
     def _race(s):
@@ -1209,20 +1213,29 @@ def test_a_primary_key_race_keeps_the_recovery(mode) -> None:
     store.race = _race
     rows = _users((1, "a@example.com"), (2, "bob@example.com"), (3, "c@example.com"),
                   (4, "carol@example.com"))
-    if mode is OnConflictMode.NONE:
-        # NONE meets 23505 only on a retry of a batch whose first attempt landed: seed it.
-        store.rows[2] = "bob@example.com"
-    result = _load(store, rows, mode)
+    result = _load(store, rows, OnConflictMode.SKIP_EXISTING)
     assert (result.failures, result.quarantined) == (0, 0)
     assert result.rows_loaded + result.conflicts == 4 and sorted(store.rows) == [1, 2, 3, 4]
     assert store.catalog_reads == 1  # it named the primary key: told apart, then retried
+
+
+def test_a_key_already_in_an_emptied_table_stops_the_load() -> None:
+    # A Drop & reload table has no row of an earlier load: a row passed over would be lost.
+    store = _Users(rows={2: "someone@example.com"})
+    rows = _users((1, "a@example.com"), (2, "bob@example.com"))
+    result = _load(store, rows, OnConflictMode.NONE)
+    assert result.failures == 1 and (result.conflicts, result.quarantined) == (0, 0)
+    assert "already has the primary key of a source row of 'app.users'" in result.first_error
+    assert "although the table was empty when the load began" in result.first_error
+    assert store.rows == {2: "someone@example.com"}
 
 
 def test_a_landed_batch_run_again_is_skipped_whichever_index_is_named() -> None:
     # NONE's retry of a batch that had landed: every key is there, and the server names the
     # email index -- the select-filter still finds every key present and skips them all.
     pairs = ((1, "a@example.com"), (2, "b@example.com"))
-    store = _Users(rows=dict(pairs), secondary_first=True)
+    store = _Users(secondary_first=True)
+    store.lost_replies = 1
     result = _load(store, _users(*pairs), OnConflictMode.NONE)
     assert (result.rows_loaded, result.conflicts, result.quarantined, result.failures) == (
         0, 2, 0, 0)
