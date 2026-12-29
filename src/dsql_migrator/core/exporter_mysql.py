@@ -203,14 +203,12 @@ def _single(bits: int) -> float:
     return struct.unpack("<f", struct.pack("<I", bits))[0]
 
 
-def float4_text(value: float) -> str:
-    """The text PostgreSQL prints for ``value``, a finite single-precision number (a Python
-    float that holds it exactly): the shortest decimal that reads back as the same ``real``,
-    ``0.1`` or ``1.234567e+06``. Pure.
-
-    ``repr`` gives the digits of the double (``0.10000000149011612``)."""
+def _float4_decimal(value: float) -> Decimal:
+    """The shortest decimal that reads back as the same ``real``, of a finite single-precision
+    number (a Python float that holds it exactly). ``repr`` gives the digits of the double
+    (``0.10000000149011612`` for ``0.1``)."""
     if value == 0:
-        return "-0" if math.copysign(1, value) < 0 else "0"
+        return Decimal(value)
     size = abs(value)
     bits = _single_bits(size)
     # What reads back as ``size`` lies between the midpoints to its two neighbours, which a
@@ -225,12 +223,23 @@ def float4_text(value: float) -> str:
         if low < nearest < high:
             break
     shortest = nearest.normalize()
+    return -shortest if value < 0 else shortest
+
+
+def float4_text(value: float) -> str:
+    """The text PostgreSQL prints for ``value``, a finite single-precision number (a Python
+    float that holds it exactly): ``0.1`` or ``1.234567e+06``. Pure."""
+    shortest = _float4_decimal(value)
     exponent = shortest.adjusted()
-    sign = "-" if value < 0 else ""
     if -4 <= exponent < 6:
-        return f"{sign}{shortest:f}"
-    mantissa = str(shortest.scaleb(-exponent))
-    return f"{sign}{mantissa}e{'-' if exponent < 0 else '+'}{abs(exponent):02d}"
+        return f"{shortest:f}"
+    return f"{shortest.scaleb(-exponent)}e{'-' if exponent < 0 else '+'}{abs(exponent):02d}"
+
+
+def shortest_decimal(value: float) -> Decimal:
+    """The shortest decimal that reads back as the same double, for a ``numeric`` column:
+    Aurora DSQL makes a ``numeric`` of 15 digits of a double that it converts itself."""
+    return Decimal(repr(value))
 
 
 def duration_text(value: timedelta) -> str:
@@ -247,20 +256,17 @@ def duration_text(value: timedelta) -> str:
     return text + (f".{fraction:06d}".rstrip("0") if fraction else "")
 
 
-def _float_text(mysql_type: str, kind: str) -> Optional[Callable[[float], str]]:
-    """How a FLOAT or DOUBLE is written for a target of ``kind`` as text, or ``None`` when the
-    number itself is sent.
-
-    The driver sends a Python float as a double, from which Aurora DSQL makes a ``numeric`` of
-    15 digits and, for a FLOAT, the text of the double. As text, a FLOAT is what the CDC sink
-    stores for it."""
-    base = mysql_type.strip().lower().split("(", 1)[0].split()[:1]
-    numeric = kind in _NUMERIC_TARGET_KINDS
-    if base == ["float"] and (numeric or kind in _CHARACTER_TARGET_KINDS):
-        return float4_text
-    if base == ["double"] and numeric:
-        return repr
-    return None
+def _float_function(mysql_type: str, kind: str) -> Optional[Callable[[float], object]]:
+    """What a FLOAT or DOUBLE goes through for a target of ``kind``, or ``None`` when the
+    number itself is sent: a ``numeric`` takes its shortest decimal, and a text type the text
+    of a FLOAT as the CDC sink stores it. A ``FLOAT(M,D)`` is a DOUBLE here, because CDC reads
+    it as one."""
+    name, _, rest = mysql_type.strip().lower().partition("(")
+    base = name.split()[:1]
+    single = base == ["float"] and "," not in rest
+    if kind in _NUMERIC_TARGET_KINDS and base in (["float"], ["double"]):
+        return _float4_decimal if single else shortest_decimal
+    return float4_text if single and kind in _CHARACTER_TARGET_KINDS else None
 
 
 class ValueConverter:
@@ -272,7 +278,7 @@ class ValueConverter:
     - ``boolean``: Python ``bool`` (``TINYINT(1)`` ``0/1`` -> ``False/True``),
     - ``bytea``: Python ``bytes`` (MySQL ``BLOB`` payload preserved),
     - ``timestamp``: tz-aware UTC :class:`datetime` (``DATETIME`` normalized),
-    - ``numeric`` or text from a ``FLOAT``, ``numeric`` from a ``DOUBLE``: the shortest text
+    - ``numeric`` from a ``FLOAT`` or ``DOUBLE``, text from a ``FLOAT``: the shortest decimal
       of the number,
     - everything else: the value unchanged.
     """
@@ -324,10 +330,10 @@ class ValueConverter:
                 or (self._kinds.get(column.name) or "").startswith("interval")
             )
         )
-        self._float_texts: dict[str, Callable[[float], str]] = {
-            column.name: text
+        self._float_columns: dict[str, Callable[[float], object]] = {
+            column.name: function
             for column in table.columns
-            if (text := _float_text(column.mysql_type, self._kinds[column.name])) is not None
+            if (function := _float_function(column.mysql_type, self._kinds[column.name]))
         }
         # Source MySQL DATE / DATETIME / TIMESTAMP columns (G150): PyMySQL returns a zero
         # date ('0000-00-00', '2020-00-15'), a day the month does not have ('2020-02-31')
@@ -355,7 +361,7 @@ class ValueConverter:
             if kind not in _NEEDS_CONVERSION_KINDS
             and name not in self._bit_columns
             and name not in self._duration_columns
-            and name not in self._float_texts
+            and name not in self._float_columns
             and name not in self._zero_dates
         )
         # Every other column's conversion, resolved once for the table: what convert_value
@@ -392,7 +398,7 @@ class ValueConverter:
                 return slow(value)
 
             return duration
-        if column_name in self._float_texts:
+        if column_name in self._float_columns:
             return slow
         kind = self._kinds.get(column_name)
         if kind == "boolean":
@@ -463,8 +469,8 @@ class ValueConverter:
             return value
         if column_name in self._duration_columns and isinstance(value, timedelta):
             return duration_text(value)
-        if column_name in self._float_texts and isinstance(value, float):
-            return self._float_texts[column_name](value)
+        if column_name in self._float_columns and isinstance(value, float):
+            return self._float_columns[column_name](value)
         kind = self._kinds.get(column_name)
         if kind == "boolean":
             return boolean_value(column_name, value)
@@ -579,5 +585,6 @@ __all__ = [
     "boolean_value",
     "duration_text",
     "float4_text",
+    "shortest_decimal",
     "value_fit_rule",
 ]

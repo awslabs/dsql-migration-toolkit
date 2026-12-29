@@ -10,7 +10,7 @@
   and rounds the digits beyond the scale without an error. A number is refused there.
 * A floating-point column changed to ``numeric``, or a MySQL ``FLOAT`` changed to a text type:
   Aurora DSQL makes 15 digits of a double, and the text of the double, so the number is sent as
-  its shortest text.
+  its shortest decimal.
 
 Nothing here connects anywhere.
 """
@@ -237,28 +237,39 @@ def test_a_single_precision_number_is_spelled_as_postgresql_spells_it(bits, text
     assert struct.pack("<f", float(text)) == struct.pack("<I", bits)
 
 
-_PI = struct.unpack("<f", struct.pack("<f", 3.1415927))[0]  # what a FLOAT holds: 3.14159274...
+_F = 1234567.875  # what a FLOAT holds for 1234567.89: 1234567.9 is its shortest decimal
 
 
-@pytest.mark.parametrize("source_type", ["float", "FLOAT(9,4)", "float unsigned"])
-@pytest.mark.parametrize("ddl_type, expected", [
-    ("real", _PI), ("double precision", _PI), ("bigint", _PI),
-    ("text", "3.1415927"), ("varchar(20)", "3.1415927"), ("char(12)", "3.1415927"),
-    ("numeric(20,10)", "3.1415927"), ("numeric", "3.1415927"),
+@pytest.mark.parametrize("source_type, text, number", [
+    *[(name, "1.2345679e+06", Decimal("1234567.9"))
+      for name in ("float", "FLOAT", "float unsigned", "float(10)")],
+    # CDC reads a FLOAT(M,D) as a double.
+    *[(name, _F, Decimal("1234567.875"))
+      for name in ("float(10,2)", "FLOAT(10,2)", "float(10,2) unsigned",
+                   "float(10,2) unsigned zerofill")],
 ])
-def test_a_mysql_float_is_sent_as_the_number_or_as_its_shortest_text(
-    source_type, ddl_type, expected
+def test_a_mysql_float_is_sent_as_the_number_or_as_its_shortest_decimal(
+    source_type, text, number
 ) -> None:
     table = _table(ColumnDef(name="f", mysql_type=source_type))
-    converter = ValueConverter(table, target_types=_targets(f'"f" {ddl_type}'))
-    assert _both_paths(converter, "f", _PI) == expected
-    assert _both_paths(converter, "f", None) is None
-    assert _both_paths(ValueConverter(table), "f", _PI) == _PI  # the type it converts to
+    sent = {
+        ddl_type: ValueConverter(table, target_types=_targets(f'"f" {ddl_type}'))
+        for ddl_type in ("real", "double precision", "bigint", "text", "varchar(20)", "char(20)",
+                         "numeric(12,2)", "numeric")
+    }
+    for ddl_type, converter in sent.items():
+        expected = (number if ddl_type.startswith("numeric")
+                    else text if ddl_type.startswith(("text", "varchar", "char")) else _F)
+        value = _both_paths(converter, "f", _F)
+        assert value == expected and type(value) is type(expected), ddl_type
+        assert _both_paths(converter, "f", None) is None
+    assert _both_paths(ValueConverter(table), "f", _F) == _F  # the type it converts to
+    assert _both_paths(sent["numeric"], "f", 0.0) == 0
 
 
 @pytest.mark.parametrize("ddl_type, expected", [
     ("double precision", 1234567.8901234567), ("text", 1234567.8901234567),
-    ("numeric(30,10)", "1234567.8901234567"),
+    ("numeric(30,10)", Decimal("1234567.8901234567")),
 ])
 def test_a_mysql_double_is_sent_to_numeric_with_all_its_digits(ddl_type, expected) -> None:
     converter = ValueConverter(
