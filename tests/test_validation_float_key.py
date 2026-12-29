@@ -73,6 +73,15 @@ def test_any_other_key_is_selected_as_itself(key_type) -> None:
     assert sql.endswith("FROM `app`.`t` ORDER BY `f` LIMIT :sample_size")
 
 
+@pytest.mark.parametrize("key_type, target, as_text", [
+    ("char(9)", None, True), ("varchar(9)", "char(9)", True), ("char(9)", "varchar(9)", False),
+    ("varchar(9)", None, False), ("int", None, False),
+])
+def test_the_target_reads_a_char_key_without_its_padding(key_type, target, as_text) -> None:
+    sql = build_pg_pk_token_sql(_table_of(key_type, target), "f", 10).as_string(None)
+    assert sql.startswith('SELECT "f"::text AS pk, ' if as_text else 'SELECT "f" AS pk, ')
+
+
 @pytest.mark.parametrize("key_type, target, widened", [
     ("float", None, True), ("float", "real", True), ("float", "double precision", False),
     ("float", "numeric(20,6)", False), ("float", "text", False), ("double", "real", False),

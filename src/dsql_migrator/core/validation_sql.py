@@ -1273,14 +1273,15 @@ def build_pg_pk_token_sql(
     ``numeric`` as numeric(18,6), so its ``1.000000`` never equalled the source's ``1``. It is
     still sorted as itself, on the column qualified by its table. For a MySQL source only a
     time key is read as text (a MySQL TIME of 24:00:00 is written as one), and
-    ``validator._norm_pk`` spells the MySQL driver's value the same way; any other key is
+    ``validator._norm_pk`` spells the MySQL driver's value the same way, and a char(n) key,
+    without its padding; any other key is
     compared with the MySQL driver's value, as before. A MySQL FLOAT's ``real`` is read as the
     number that it holds, as the source's is: psycopg returns its shortest decimal.
     """
     table_sql = _pg_table_identifier(table.name)
     pk = sql.Identifier(pk_column)
     column = next((c for c in table.columns if c.name == pk_column), None)
-    if source_is_postgres or _is_time_of_day_key(table, pk_column):
+    if source_is_postgres or _is_text_read_key(column):
         selected: sql.Composable = sql.SQL("{}::text").format(pk)
         if source_is_postgres and column is not None and (
             _checksum_kind(column, True)
@@ -1315,10 +1316,14 @@ def _mysql_key_value(table: TableDef, column_name: str) -> str:
     return ident
 
 
-def _is_time_of_day_key(table: TableDef, pk_column: str) -> bool:
-    """Whether a MySQL source's ``pk_column`` is stored as a ``time`` on the target."""
-    column = next((c for c in table.columns if c.name == pk_column), None)
-    return column is not None and _checksum_kind(column) in ("time", "parsed_time")
+def _is_text_read_key(column: Optional[ColumnDef]) -> bool:
+    """Whether a MySQL source's key is stored as a ``time``, or as a ``char(n)``, which psycopg
+    returns padded and MySQL does not."""
+    if column is None:
+        return False
+    stored = _type_base(column.target_type or column.mysql_type)
+    return stored in ("char", "character", "bpchar") or _checksum_kind(column) in (
+        "time", "parsed_time")
 
 
 # ---------------------------------------------------------------------------
