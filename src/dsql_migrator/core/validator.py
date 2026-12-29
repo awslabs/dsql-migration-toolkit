@@ -1920,8 +1920,8 @@ def reconcile_pk_streams(
     """Merge two ascending PK streams into a :class:`ReconcileResult` (pure).
 
     Both inputs MUST yield primary keys of one type (integers, or bytes) in ascending order
-    (the keyset streams do); ``spell`` is a key's text in the samples. A classic sorted-merge walks both at once with O(1) extra memory
-    beyond the bounded sample lists: a PK on the source but not the target is
+    (the keyset streams do); ``spell`` is a key's text in the samples. A classic sorted-merge
+    walks both at once with O(1) extra memory beyond the bounded sample lists: a PK on the source but not the target is
     ``missing_on_target`` (a lost / not-yet-replicated row); a PK on the target
     but not the source is ``extra_on_target`` (a delete CDC has not applied). The
     divergence COUNTS are exact and unbounded-safe; only the example PK lists are

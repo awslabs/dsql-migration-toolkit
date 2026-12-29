@@ -2312,7 +2312,8 @@ class ReconcileResult(BaseModel):
     sample PK lists are bounded (``*_sample``) so a large divergence never bloats
     the report, and ``sample_truncated`` flags that more PKs diverge than are
     listed. Only primary-key VALUES are carried, never row column values
-    (Property 7); reconciliation is limited to single-column, integer-like PKs so
+    (Property 7); reconciliation is limited to a single-column PK that is an integer, or
+    16 bytes held as a uuid (``validation_sql.reconcilable_pk_column``), so
     the merge order is well-defined cross-engine and never scans a large table.
     """
 
