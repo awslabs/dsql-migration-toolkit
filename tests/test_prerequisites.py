@@ -1702,23 +1702,16 @@ def test_classify_uncarryable_cdc_column_taxonomy() -> None:
     # only their ARRAY forms that do not.
     for elem in ("timetz", "interval", "money", "xml", "point", "bytea"):
         assert _c(elem, array=False) is None, elem
-    # bit / varbit are NOT in that list -- this assertion used to PIN THE BUG. Live-measured
-    # on Aurora PostgreSQL 17.7 against the shipped sink, three of the four width bands lose
-    # data and none is fixable in the sink at any plugin version:
-    #   unbounded (atttypmod -1, Debezium reports 2147483647 bits) or wider than 65535
-    #     -> the sink REFUSES it, so the whole row dead-letters;
-    #   width <= 1 -> Debezium maps it to a Connect BOOLEAN, so it lands as 'true'/'false'
-    #     where the source and Full Load render '1'/'0';
-    #   bit varying(n), 2..65535 -> a value SHORTER than n gains leading zeros, because the
-    #     Bits payload carries no per-value length;
-    #   bit(n), 2..65535 -> exact, because fixed width means the padding IS the value.
+    # bit / varbit depend on the width: unbounded (atttypmod -1, Debezium reports 2147483647
+    # bits) or wider than 65535, the sink REFUSES it, so the whole row dead-letters. Any other
+    # width arrives. What CDC then stores depends on the column's type on Aurora DSQL and on
+    # the sink plugin, so altered_columns_of judges it (tests/test_sink_plugin_v62.py): this
+    # classifier graded bit(1) and bit varying(n) as arriving with another value on every sink.
     for base in ("bit", "varbit"):
         assert _c(base, array=False, typmod=-1) == UNCARRYABLE_ROW_DEAD_LETTERS, base
         assert _c(base, array=False, typmod=70000) == UNCARRYABLE_ROW_DEAD_LETTERS, base
-        assert _c(base, array=False, typmod=1) == UNCARRYABLE_COLUMN_ARRIVES_WRONG, base
-    assert _c("varbit", array=False, typmod=8) == UNCARRYABLE_COLUMN_ARRIVES_WRONG
-    assert _c("bit", array=False, typmod=8) is None
-    assert _c("bit", array=False, typmod=65535) is None
+        for width in (1, 8, 65535):
+            assert _c(base, array=False, typmod=width) is None, (base, width)
     # The bound MUST equal the sink's own MAX_STORABLE_BIT_LENGTH or the two drift apart and
     # the prerequisite starts disagreeing with what the sink actually does.
     from dsql_migrator.core.prerequisites_postgres import _MAX_STORABLE_BIT_LENGTH

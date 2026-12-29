@@ -3,19 +3,44 @@
 
 """Sink plugin v62: CDC writes a value the way Full Load does, and a driver failure costs one row.
 
-The Java tests cover what the sink writes. Here: the bump, its history note, and what a stack on an
-older plugin is told.
+The Java tests cover what the sink writes. Here:
+
+- the bump, its history note, and what a stack on an older plugin is told;
+- the column check, which names a column that CDC still stores in another form than Full Load
+  because of its type on Aurora DSQL, or that only an older plugin does.
+
+Doubles only: no AWS, no source, no Aurora DSQL.
 """
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 import pytest
 
 from dsql_migrator.core import cdc, s3_provision
-from dsql_migrator.core.models import SourceType
+from dsql_migrator.core.models import (
+    ColumnDef,
+    MigrationMode,
+    PrerequisiteCheckId,
+    PrerequisiteReport,
+    PrerequisiteStatus,
+    SourceType,
+    TableDef,
+)
+from dsql_migrator.core.prerequisites_postgres import (
+    UNCARRYABLE_COLUMN_ARRIVES_WRONG as WRONG,
+    UNCARRYABLE_ROW_DEAD_LETTERS as REFUSED,
+    PostgresCdcFacts,
+    altered_columns_of,
+    check_columns_replicable,
+    check_postgres_cdc_prerequisites,
+    uncarryable_columns_of,
+)
 from tests.test_sink_plugin_v60 import _advisories
+
+_NOTHING_FOUND = PostgresCdcFacts(cdc_uncarryable_columns={})
 
 
 # ---------------------------------------------------------------------------
@@ -86,3 +111,240 @@ def test_the_stack_sends_the_source_types_the_sink_reads() -> None:
         assert name in line, name
     readme = (root / "connectors/dsql-sink/README.md").read_text("utf-8")
     assert "also of `hstore`, `bit` and `char(n)` columns" in " ".join(readme.split())
+
+
+# ---------------------------------------------------------------------------
+# 2. The columns CDC stores in another form than Full Load
+# ---------------------------------------------------------------------------
+
+
+def _table(declared: str, *, key: bool = False, **column) -> TableDef:
+    return TableDef(
+        name="app.items",
+        columns=[
+            ColumnDef(name="id", mysql_type="integer", nullable=False),
+            ColumnDef(name="v", mysql_type=declared, nullable=not key, **column),
+        ],
+        primary_key=["v"] if key else ["id"],
+    )
+
+
+def _ddl(target: str) -> str:
+    return f'CREATE TABLE "app"."items" ("id" INTEGER NOT NULL, "v" {target})'
+
+
+def _domain(base: str) -> dict:
+    return {"type_kind": "domain", "base_type": base}
+
+
+def _verdicts(table: TableDef, ddl: str) -> tuple:
+    """(what this version's sink does, what an older one does) to column ``v``."""
+    out = []
+    for older in (False, True):
+        found = altered_columns_of(table, ddl, older_sink=older)
+        out.append(found[0].reason if found else None)
+    return tuple(out)
+
+
+# source type, type on Aurora DSQL, this version's sink, an older one
+_FORMS = [
+    # Written as Full Load does since v62.
+    ("hstore", "TEXT", None, WRONG),
+    ("ext.hstore", "VARCHAR(50)", None, WRONG),
+    ("hstore", "JSONB", None, None),
+    ("bit(1)", "TEXT", None, WRONG),
+    ("bit", "CHAR(3)", None, WRONG),
+    ("bit(1)", "SMALLINT", None, None),
+    ("bit(1)", "NUMERIC(3,0)", None, REFUSED),
+    ("boolean", "DOUBLE PRECISION", None, REFUSED),
+    ("boolean", "TEXT", None, None),
+    ("character(5)", "TEXT", None, WRONG),
+    ("character(5)", "VARCHAR(9)", None, WRONG),
+    ("character(5)", "CHAR(5)", None, None),
+    ("bit(8)", "INTEGER", None, WRONG),
+    ("bit(8)", "TEXT", None, None),
+    ("bit varying(8)", "BIGINT", None, WRONG),
+    ("real", "NUMERIC(12,4)", None, WRONG),
+    ("double precision", "NUMERIC", None, WRONG),
+    ("double precision", "TEXT", None, None),
+    # Another value than Full Load's, or refused, on every version.
+    ("bit varying(8)", "TEXT", WRONG, WRONG),
+    ("bit varying(1)", "TEXT", WRONG, WRONG),
+    ("numeric", "TEXT", WRONG, WRONG),
+    ("numeric(10,2)", "TEXT", None, None),
+    ("numeric", "NUMERIC(20,4)", None, None),
+    ("integer[]", "TEXT", WRONG, WRONG),
+    ("text[]", "VARCHAR(100)", WRONG, WRONG),
+    ("text[]", "JSONB", None, None),
+    ("money", "TEXT", WRONG, WRONG),
+    ("money", "NUMERIC(20,2)", None, None),
+    ("time with time zone", "TEXT", WRONG, WRONG),
+    ("time(3) with time zone", "TIME", WRONG, WRONG),
+    ("interval", "TIME", REFUSED, REFUSED),
+    ("interval(3)", "INTERVAL", None, None),
+]
+
+
+@pytest.mark.parametrize("source, target, now, older", _FORMS)
+def test_each_source_and_target_type(source, target, now, older) -> None:
+    assert _verdicts(_table(source), _ddl(target)) == (now, older)
+
+
+@pytest.mark.parametrize("base, target, now", [
+    # The event of a domain's value names the domain, not the type it is built on.
+    ("hstore", "TEXT", WRONG),
+    ("bit(1)", "TEXT", WRONG),
+    ("character(5)", "TEXT", WRONG),
+    # These need no source type.
+    ("real", "NUMERIC(12,4)", None),
+    ("bit(8)", "INTEGER", None),
+    ("numeric", "TEXT", WRONG),
+])
+def test_a_domain_is_judged_by_its_base_type(base, target, now) -> None:
+    table = _table("app.d1", **_domain(base))
+    assert _verdicts(table, _ddl(target))[0] == now
+
+
+def test_what_is_not_judged() -> None:
+    assert _verdicts(_table("integer"), _ddl("TEXT")) == (None, None)
+    assert _verdicts(_table("app.money", type_kind="enum"), _ddl("TEXT")) == (None, None)
+    # Never sent, so CDC writes nothing for it.
+    assert _verdicts(_table("numeric", generated=True), _ddl("TEXT")) == (None, None)
+    # An unedited column with no applied DDL is judged by the default conversion.
+    assert _verdicts(_table("numeric"), "") == (None, None)
+    assert _verdicts(_table("bit(1)"), "") == (None, WRONG)
+    assert _verdicts(_table("bit varying(8)"), "") == (WRONG, WRONG)
+
+
+def test_evaluation_names_only_what_this_version_changes() -> None:
+    assert uncarryable_columns_of(_table("hstore")) == []
+    assert uncarryable_columns_of(_table("bit(1)")) == []
+    (column,) = uncarryable_columns_of(_table("app.flag", **_domain("bit(1)")))
+    assert (column.column, column.reason) == ("v", WRONG)
+    # One column is named once, by the reason that weighs more.
+    (column,) = uncarryable_columns_of(_table("bit varying"))
+    assert column.reason == REFUSED
+
+
+_REDEPLOY = "delete the CDC infrastructure and deploy it again with this version of the tool"
+
+
+def test_the_check_names_the_column_both_types_and_a_way_out() -> None:
+    result = check_columns_replicable(_table("money"), _NOTHING_FOUND, applied_ddl=_ddl("TEXT"))
+    assert (result.status, result.required) == (PrerequisiteStatus.WARN, False)
+    assert "`v` (money, text on Aurora DSQL)" in result.detail
+    assert "arrives with a different value than Full Load" in result.detail
+    assert "that is the same on both paths (`v` numeric)" in result.remediation
+    assert _REDEPLOY not in result.remediation
+
+    fits = check_columns_replicable(
+        _table("money"), _NOTHING_FOUND, applied_ddl=_ddl("NUMERIC(20,2)"))
+    assert fits is None or fits.status is PrerequisiteStatus.PASS
+
+
+def test_an_older_stack_is_told_to_redeploy() -> None:
+    table, ddl = _table("hstore"), _ddl("TEXT")
+    now = check_columns_replicable(table, _NOTHING_FOUND, applied_ddl=ddl)
+    assert now is None or now.status is PrerequisiteStatus.PASS
+    older = check_columns_replicable(table, _NOTHING_FOUND, applied_ddl=ddl, older_sink=True)
+    assert older.status is PrerequisiteStatus.WARN
+    assert _REDEPLOY in older.remediation and "writes `v` as Full Load does" in older.remediation
+
+
+@pytest.mark.parametrize("source, target, older_sink, redeploy", [
+    ("bit(1)", "TEXT", True, True),
+    ("character(5)", "TEXT", True, True),
+    ("numeric", "TEXT", False, False),
+])
+def test_such_a_key_column_holds_the_table(source, target, older_sink, redeploy) -> None:
+    result = check_columns_replicable(
+        _table(source, key=True), _NOTHING_FOUND, applied_ddl=_ddl(target), older_sink=older_sink)
+    assert (result.status, result.required) == (PrerequisiteStatus.FAIL, True)
+    assert "is part of the primary key" in result.detail
+    assert (_REDEPLOY in result.remediation) is redeploy
+    assert "that is the same on both paths (`v` " in result.remediation
+
+
+def test_a_char_key_is_not_held_by_this_versions_sink() -> None:
+    for source in ("character(5)", "bit(1)", "hstore"):
+        result = check_columns_replicable(
+            _table(source, key=True), _NOTHING_FOUND, applied_ddl=_ddl("TEXT"))
+        assert result is None or result.status is PrerequisiteStatus.PASS, source
+
+
+def test_an_excluded_column_is_not_named() -> None:
+    result = check_columns_replicable(
+        _table("money"), _NOTHING_FOUND, applied_ddl=_ddl("TEXT"), excluded=["v"])
+    assert result is None or result.status is PrerequisiteStatus.PASS
+
+
+def test_the_applied_type_is_judged_when_the_catalog_cannot_be_read() -> None:
+    unread = PostgresCdcFacts()
+    result = check_columns_replicable(_table("money"), unread, applied_ddl=_ddl("TEXT"))
+    assert result.status is PrerequisiteStatus.WARN
+    assert "`v` (money, text on Aurora DSQL)" in result.detail
+    assert "could not be read, so no other type was checked" in result.detail
+
+
+def test_the_postgresql_checks_pass_the_older_sink_on() -> None:
+    def status(older_sink: bool) -> "set[PrerequisiteStatus]":
+        return {
+            r.status for r in check_postgres_cdc_prerequisites(
+                _NOTHING_FOUND, [_table("hstore")], applied_ddls={"app.items": _ddl("TEXT")},
+                older_sink=older_sink)
+            if r.check_id is PrerequisiteCheckId.COLUMN_REPLICABLE
+        }
+
+    assert PrerequisiteStatus.WARN in status(True)
+    assert PrerequisiteStatus.WARN not in status(False)
+
+
+# ---------------------------------------------------------------------------
+# 3. The Data Migration step says which sink the stack runs
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("phase, deployed, older_sink", [
+    ("infra", "v61", True),
+    ("infra", "v62", False),
+    ("infra", None, True),    # deployed, and its version is not known
+    ("none", None, False),    # the next deploy registers this version's plugin
+])
+def test_run_checks_says_whether_the_deployed_sink_is_older(
+    monkeypatch, phase, deployed, older_sink
+) -> None:
+    from types import SimpleNamespace
+
+    from dsql_migrator.ui import data_migration as dm
+    from tests.test_g12_table_set_after_load import _loaded
+    from tests.test_g16_full_load_and_cdc_narrowing import _fc_screen
+    from tests.test_g25_fl_r6 import NEVER_STARTED, _probe
+
+    s = _fc_screen(monkeypatch, job=_loaded(), selected=["app.a"], pg=True, render=False)
+    s.session.set_source_verified(True)
+    s.session.set_target_verified(True)
+    _probe(monkeypatch, s.state, NEVER_STARTED)
+    s.state.set_cdc_stack_phase(phase, status="CREATE_COMPLETE" if phase == "infra" else "")
+    s.state.set_cdc_deployed_plugin_version(deployed)
+    applied = {"app.a": SimpleNamespace(target_ddl='CREATE TABLE "app"."a" ("id" BIGINT)')}
+    monkeypatch.setattr(s.state, "applied_conversions", lambda: (applied, True))
+    captured: dict = {}
+    real_panel = dm._render_prerequisites_panel
+
+    def _spy(ui_, state, run_checks, *a, **k):
+        captured["run_checks"] = run_checks
+        return real_panel(ui_, state, run_checks, *a, **k)
+
+    calls: list = []
+
+    class _Checker:
+        def check(self, request, **kwargs):
+            calls.append(kwargs)
+            return PrerequisiteReport.build(request.mode, [])
+
+    monkeypatch.setattr(dm, "_render_prerequisites_panel", _spy)
+    monkeypatch.setattr(dm, "build_prerequisite_checker", lambda **k: _Checker())
+    s.content(lambda: None)
+    asyncio.run(captured["run_checks"](MigrationMode.CDC))
+    (kwargs,) = calls
+    assert kwargs["older_sink"] is older_sink

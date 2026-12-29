@@ -30,7 +30,6 @@ import pytest
 from dsql_migrator.core.models import ColumnDef, TableDef
 from dsql_migrator.core.prerequisites_postgres import (
     UNCARRYABLE_COLUMN_ARRIVES_NULL,
-    UNCARRYABLE_COLUMN_ARRIVES_WRONG,
     UNCARRYABLE_ROW_DEAD_LETTERS,
     classify_uncarryable_cdc_column,
     uncarryable_columns_of,
@@ -106,7 +105,8 @@ _CHAIN_BASES = [
     ("tsvector", (False, "tsvector", -1), UNCARRYABLE_COLUMN_ARRIVES_NULL),
     ("numeric[]", (True, "numeric", -1), UNCARRYABLE_ROW_DEAD_LETTERS),
     ("numeric(10,2)[]", (True, "numeric", 655366), None),
-    ("bit varying(5)", (False, "varbit", 5), UNCARRYABLE_COLUMN_ARRIVES_WRONG),
+    # (bit varying(5) is altered_columns_of's in both steps: the test below.)
+    ("bit varying", (False, "varbit", -1), UNCARRYABLE_ROW_DEAD_LETTERS),
     ("interval[]", (True, "interval", -1), UNCARRYABLE_COLUMN_ARRIVES_NULL),
     ("text", (False, "text", -1), None),
 ]

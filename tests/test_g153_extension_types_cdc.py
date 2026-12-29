@@ -50,9 +50,7 @@ from dsql_migrator.core.models import (
 )
 from dsql_migrator.core.prerequisites_postgres import (
     CDC_CARRIED_EXTENSION_TYPES,
-    CDC_UNALTERED_EXTENSION_TYPES,
     UNCARRYABLE_COLUMN_ARRIVES_NULL,
-    UNCARRYABLE_COLUMN_ARRIVES_WRONG,
     PostgresCdcFacts,
     _CDC_CARRIED_EXTENSION_TYPES,
     _CDC_DROPPED_EXTENSION_TYPES,
@@ -121,10 +119,6 @@ def test_the_carried_extension_types_are_the_bundled_connectors_own() -> None:
         for pgvector in (b"vector", b"halfvec", b"sparsevec"):
             assert not _utf8_constants(blob, pgvector), pgvector
     assert CDC_CARRIED_EXTENSION_TYPES == tuple(sorted(_CDC_CARRIED_EXTENSION_TYPES))
-    # The probe leaves out the same set but hstore, which CDC writes in another form than Full
-    # Load does: it returns that one to be named.
-    assert CDC_UNALTERED_EXTENSION_TYPES == tuple(
-        sorted(_CDC_CARRIED_EXTENSION_TYPES - {"hstore"}))
     # The Evaluation list never names a type the connector carries.
     assert not _CDC_DROPPED_EXTENSION_TYPES & _CDC_CARRIED_EXTENSION_TYPES
 
@@ -186,28 +180,22 @@ def test_an_extension_type_the_connector_does_not_know_arrives_null(name: str) -
     assert _c(name, typmod=3) == UNCARRYABLE_COLUMN_ARRIVES_NULL
 
 
-@pytest.mark.parametrize("name", CDC_UNALTERED_EXTENSION_TYPES)
+@pytest.mark.parametrize("name", CDC_CARRIED_EXTENSION_TYPES)
 def test_an_extension_type_the_connector_knows_is_not_flagged(name: str) -> None:
     assert _c(name) is None
     assert _c(name, array=True) is None
 
 
-def test_an_hstore_arrives_altered() -> None:
-    """Full Load writes hstore's own text ("a"=>"1") and the change event holds JSON
-    ({"a": "1"}), so a text column ends up with both forms and nothing is dead-lettered."""
-    assert _c("hstore") == UNCARRYABLE_COLUMN_ARRIVES_WRONG
-    assert _c("hstore", array=True) is None
-    _conn, facts = _probe([
-        ("app.items", "attrs", "hstore", False, "hstore", -1, False, True),
-        ("app.items", "attr_list", "hstore[]", True, "hstore", -1, False, True),
-    ])
-    ((column,),) = facts.cdc_uncarryable_columns.values()
-    assert (column.column, column.reason) == ("attrs", UNCARRYABLE_COLUMN_ARRIVES_WRONG)
-    # Evaluation judges it by name, as Step 3 does by the catalog.
-    concern = _concerns(_table(_col("attrs", "ext.hstore"), _col("list", "hstore[]")))[
-        "CDC_UNCARRYABLE_COLUMN"]
-    assert "`attrs` (ext.hstore) arrives with a different value than Full Load" in concern.risk
-    assert "`list`" not in concern.risk
+def test_an_hstore_is_carried_and_a_domain_over_one_arrives_altered() -> None:
+    """From sink plugin v62 on CDC writes hstore's own text ("a"=>"1"), as Full Load does, by
+    the source type its event names. A domain's event names the domain, so its value stays the
+    JSON Debezium sends. (On every hstore before v62; tests/test_sink_plugin_v62.py.)"""
+    own = _table(_col("attrs", "ext.hstore"), _col("list", "hstore[]"))
+    assert "CDC_UNCARRYABLE_COLUMN" not in _concerns(own)
+    domain = _table(_col("attrs", "app.tags", type_kind="domain", base_type="ext.hstore"))
+    risk = _concerns(domain)["CDC_UNCARRYABLE_COLUMN"].risk
+    assert ("`attrs` (app.tags, text on Aurora DSQL) arrives with a different value than "
+            "Full Load") in risk
     enum = _table(_col("mood", "hstore", type_kind="enum", enum_labels=("a", "b")))
     assert "CDC_UNCARRYABLE_COLUMN" not in _concerns(enum)
 
@@ -298,7 +286,7 @@ def test_the_probe_asks_for_every_base_type_outside_pg_catalog_but_the_carried_o
     assert " FROM pg_catalog.pg_attribute a " in sql
     conn, _facts = _probe([])
     (params,) = conn.params
-    assert params["carried_extension_types"] == list(CDC_UNALTERED_EXTENSION_TYPES)
+    assert params["carried_extension_types"] == list(CDC_CARRIED_EXTENSION_TYPES)
     assert params["names"] == ["app.items"]
 
 

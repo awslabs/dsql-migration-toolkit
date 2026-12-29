@@ -1490,7 +1490,8 @@ def build_data_migration_screen(
                     if table.name in _prereq_lob_columns
                 }
                 # Each table's applied DDL: whether Aurora DSQL refuses a column CDC leaves out
-                # of its change events is the target's NULL rule (PostgreSQL CDC).
+                # of its change events is the target's NULL rule, and a column's type decides
+                # whether CDC stores there what Full Load stores.
                 _prereq_applied_ddls = {
                     name: getattr(conversion, "target_ddl", None)
                     for name, conversion in _applied_now.items()
@@ -1502,6 +1503,16 @@ def build_data_migration_screen(
                 from dsql_migrator.ui.data_migration._cdc_status import cdc_stack_has_streamed
 
                 _stack_started = bool(cdc_stack_has_streamed(migration_state))
+                # A deployed stack keeps its sink plugin; with none (or one being deleted), the
+                # next deploy registers this version's.
+                from dsql_migrator.core.cdc import plugin_writes_full_load_forms
+
+                _deployed = cdc_infra_prep_state(
+                    migration_state, job_manager
+                ) == "ready" and not cdc_stack_being_deleted(migration_state, job_manager)
+                _older_sink = not plugin_writes_full_load_forms(
+                    _judged_sink_plugin(migration_state, deploy=not _deployed)
+                )
                 report = await run.io_bound(
                     lambda: checker.check(
                         request,
@@ -1512,6 +1523,7 @@ def build_data_migration_screen(
                         lob_limit_types=_prereq_limit_types,
                         cdc_stack_started=_stack_started,
                         applied_ddls=_prereq_applied_ddls,
+                        older_sink=_older_sink,
                         foreign_keys=foreign_key_columns(
                             _applied_now, [table.name for table in tables]
                         ),

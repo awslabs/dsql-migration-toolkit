@@ -1610,6 +1610,7 @@ class PrerequisiteChecker:
         lob_limit_types: Optional[Mapping[str, Mapping[str, str]]] = None,
         cdc_stack_started: bool = False,
         applied_ddls: Optional[Mapping[str, str]] = None,
+        older_sink: bool = False,
         foreign_keys: "Sequence[ForeignKeyColumns]" = (),
     ) -> PrerequisiteReport:
         """Run all checks for ``request.mode`` over the resolved ``tables``.
@@ -1618,7 +1619,11 @@ class PrerequisiteChecker:
         column's type in the applied DDL (:func:`check_foreign_key_types`).
 
         ``applied_ddls`` (optional, table name -> its applied target DDL, PostgreSQL CDC only):
-        what the column-replicable row judges each column's NULL rule on the target by.
+        what the column-replicable row judges each column's NULL rule and type on the target by.
+
+        ``older_sink`` (PostgreSQL CDC only): the CDC infrastructure is deployed, with a sink
+        plugin that does not write every value as Full Load does (core.cdc
+        ``plugin_writes_full_load_forms``).
 
         ``cdc_stack_started`` (G25, PostgreSQL CDC only): the CDC stack's connectors were
         started before, as the caller's stack-phase cache reads it. Its publication/slot row
@@ -1894,6 +1899,7 @@ class PrerequisiteChecker:
                             excluded_columns=exclusions,
                             cdc_stack_started=cdc_stack_started,
                             applied_ddls=applied_ddls,
+                            older_sink=older_sink,
                         )
                     )
             # MySQL's binlog/GTID rows are NOT listed for a PostgreSQL source, in either
