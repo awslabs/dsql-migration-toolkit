@@ -169,6 +169,10 @@ handling DSQL's constraints directly:
 - **Text for a `bytea` column (plugin v62)** — the task decodes the text by `bytea`'s input
   rules (`\x` and pairs of hexadecimal digits, or the escape form) and sends bytes
   (`ByteaText`). Text that is not valid there is dead-lettered, naming the column.
+- **A MySQL binary value for a `uuid` column (plugin v62)** — a `BINARY`, `VARBINARY` or `BLOB`
+  value of 16 bytes is written as the `uuid` that holds those bytes in that order, for a key and
+  a delete too. A value of another length is dead-lettered, naming the column. Before v62 every
+  such value was sent as `bytea` and refused (`42804`).
 - **MySQL labels (plugin v62)** — Debezium sends an `ENUM` or `SET` label as the column's
   statement spells it, with a comma, a backslash and a line break escaped (`a\,b`). The task
   writes the label itself (`MySqlText`). An escape that MySQL keeps in a label (`\%`, `\_`) is not

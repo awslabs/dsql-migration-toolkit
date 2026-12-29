@@ -174,7 +174,8 @@ _DRIFT_LABELS: dict[str, tuple[str, str]] = {
         "MySQL TINYINT(1) can hold up to 127 with no source change at all), and a fraction, or "
         "more decimal places than an integer or numeric column keeps, would be rounded "
         "(usually after the source type was widened, or a narrower type was chosen in Schema "
-        "Conversion). Values that fit keep flowing",
+        "Conversion); a uuid column holds a BINARY or VARBINARY value of 16 bytes only. Values "
+        "that fit keep flowing",
     ),
     # 42P10: every insert and update for the table is lost (deletes, keyed by WHERE, still
     # apply), so the banner is `error` -- but NOT target-side: the table exists, and the

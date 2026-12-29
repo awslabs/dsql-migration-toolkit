@@ -138,6 +138,10 @@ final class ValueFit {
       return "bytea".equals(sqlName);
     }
 
+    boolean isUuid() {
+      return "uuid".equals(sqlName);
+    }
+
     /** Whether the column is numeric, real or double precision. */
     boolean isDecimal() {
       return kind == Kind.NUMERIC || "real".equals(sqlName) || "double precision".equals(sqlName);
@@ -191,6 +195,7 @@ final class ValueFit {
     NOT_BYTEA(
         "text that is not valid bytea input (\\x and pairs of hexadecimal digits, or text with"
             + " each backslash doubled) cannot be stored"),
+    NOT_A_UUID("a uuid holds exactly 16 bytes, and the source value has another length"),
     DURATION(
         "a MySQL TIME outside 00:00:00..24:00:00 is a duration, which a time-of-day column"
             + " cannot hold (remap the column to interval at Schema Conversion, as for Full"
@@ -206,6 +211,8 @@ final class ValueFit {
       return this == SCALE ? String.format(java.util.Locale.ROOT, phrase, target.scale()) : phrase;
     }
   }
+
+  static final int UUID_BYTES = 16;
 
   /** True when {@code n} is exactly 0 or 1. An unknown {@link Number} subclass is not. */
   static boolean isZeroOrOne(Number n) {
@@ -263,6 +270,9 @@ final class ValueFit {
       }
       BigDecimal number = ValueRange.decimalText(text);
       return number != null && digitsBeyond(number, target.scale()) ? Rule.SCALE : null;
+    }
+    if (v instanceof byte[] bytes) {
+      return target.isUuid() && bytes.length != UUID_BYTES ? Rule.NOT_A_UUID : null;
     }
     if (!(v instanceof Number)) {
       return null;
@@ -347,7 +357,7 @@ final class ValueFit {
         }
         continue;
       }
-      if (!(v instanceof Number) && !(v instanceof String)) {
+      if (!(v instanceof Number) && !(v instanceof String) && !(v instanceof byte[])) {
         continue;
       }
       String column = columns.get(i);

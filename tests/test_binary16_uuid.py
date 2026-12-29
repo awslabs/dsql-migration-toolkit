@@ -479,6 +479,16 @@ def test_the_runbook_offers_the_redeploy_only_where_it_helps(_uid_state) -> None
         assert "Delete CDC infrastructure" not in _text(**kwargs)
 
 
+def test_the_sink_refuses_another_length_in_the_words_of_full_load() -> None:
+    from pathlib import Path
+
+    from dsql_migrator.core.batched_import import _NOT_A_UUID_REASON
+
+    rule = (Path(__file__).resolve().parents[1] / "connectors/dsql-sink/src/main/java/dev"
+            / "dsqlmigrator/connect/ValueFit.java").read_text("utf-8")
+    assert f'NOT_A_UUID("{_NOT_A_UUID_REASON}")' in rule
+
+
 def test_the_plugin_history_says_which_sink_writes_it() -> None:
     from pathlib import Path
 
