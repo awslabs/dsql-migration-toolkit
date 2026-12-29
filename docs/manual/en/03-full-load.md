@@ -163,13 +163,12 @@ but this tool needs it to read the table and to apply changes. If a table's key 
 increases, consider a composite key
 ([§7.1](07-performance-and-tuning.md#primary-key-strategy--avoid-hot-partitions)).
 
-A few MySQL key columns cannot be read in a safe order. The load stops such a table instead
-of losing rows:
+Some MySQL `ENUM` and `SET` key columns cannot be read in a safe order. The load stops such a
+table instead of losing rows:
 
 | MySQL key column | When the table stops | What to do |
 |---|---|---|
 | `ENUM`, `SET` | The members cannot be read exactly, or the source compares two members as equal, for example under a case-insensitive collation. | Follow the fix in the message, then retry the table. |
-| `FLOAT` (single precision) | It is followed by another key column, and the table needs more than one page. | Change the column to `DOUBLE` or `DECIMAL` on the source, or use another primary key. Then retry the table. |
 
 `TIME` and `BIT` key columns work like any other. If you add an `ENUM` or `SET` member on the
 source, run Evaluation and Schema Conversion again, so that the target's `CHECK` lists it.
@@ -202,6 +201,7 @@ Conversion, before the load.
 | `DATETIME` | `timestamp` | The date and time are copied as stored, with no time zone shift. See `SOURCE_TIME_ZONE` in [Chapter 2](02-evaluation-and-schema-conversion.md). |
 | `TIMESTAMP` | `timestamptz` | The same instant is kept. |
 | `BLOB`, `BINARY`, `VARBINARY` | `bytea` | The bytes are kept. |
+| `BINARY(16)`, `VARBINARY(16)` | `uuid`, if you chose it | The bytes are kept. A row whose value is not 16 bytes long is quarantined. |
 
 ### Zero and invalid MySQL dates
 
@@ -450,8 +450,8 @@ narrower type in Schema Conversion.
 
 > [!IMPORTANT]
 > Two kinds of number are still rounded without an error: a `FLOAT` or `DOUBLE` value in a
-> `numeric` column, and a PostgreSQL `numeric` without a precision in a default `numeric(18,6)`
-> column.
+> `numeric` column that keeps fewer decimal places, and a PostgreSQL `numeric` without a precision
+> in a default `numeric(18,6)` column.
 
 ### The run-level verdict
 
@@ -469,6 +469,7 @@ You have two ways to complete it:
 | *N dropped* on a table | Aurora DSQL rejected those rows. | See [Fix quarantined rows](#fix-quarantined-rows). |
 | A table is *Failed* after its retries | A temporary Aurora DSQL error lasted too long. | Choose **Retry unfinished tables**. |
 | *Failed*: the column "cannot be loaded without changing its values", or it maps to `boolean` or `time` | A value does not fit the column type. | See [Fix a column that does not fit](#fix-a-column-that-does-not-fit). |
+| *Failed*: "two source rows … have the same primary key", or "Aurora DSQL already has the primary key of a source row" | Two source keys are one value in the type that you chose for a key column. Or another program wrote to the table. | Follow the fix in the message. Usually, you give the key column a type that keeps the values apart, apply the table again with **Replace**, and choose **Retry unfinished tables**. |
 | *Failed*: "quarantine cap … reached" | Too many rows were rejected, usually for one common reason. The message gives the reason for the first row. | Fix that reason, or exclude the column. Then choose **Retry unfinished tables**. |
 | "a load worker process ended unexpectedly" | Usually, the task ran out of memory. | Lower *Tables in parallel* or *Batches per table*, or [give the task more memory](07-performance-and-tuning.md#size-the-task-ecs-fargate). Then choose **Retry unfinished tables**. |
 | "apply this view again in Schema Conversion", "these views", or "3 views again (see the activity log)" | The load ended early. It had dropped the views that read the tables, and not all of their tables were loaded. | If the message also says what to fix, fix it first. Choose **Retry unfinished tables**. Then choose **Apply to target** for each view in Schema Conversion. In a Full load + CDC migration, do this before you start CDC: Schema Conversion applies nothing while CDC runs. The activity log names each view. |

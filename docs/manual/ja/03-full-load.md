@@ -131,12 +131,11 @@ Full Load は、次の順に進みます。
 
 **すべてのテーブルに主キーが必要です。** 列は 1 つでも複数でもかまいません。主キーのないテーブルは拒否され、Evaluation では **Unsupported** と表示されます。Aurora DSQL には主キーのないテーブルも作成できます。しかし、このツールはテーブルの読み取りと変更の適用に主キーを使います。キーの値が常に増加するテーブルでは、複合キーを検討してください ([§7.1](07-performance-and-tuning.md#主キー戦略--ホットパーティションの回避))。
 
-MySQL の一部のキー列は、安全な順序で読み取れません。その場合、ロードは行が欠落しないように、そのテーブルを停止します。
+MySQL の一部の `ENUM` と `SET` のキー列は、安全な順序で読み取れません。その場合、ロードは行が欠落しないように、そのテーブルを停止します。
 
 | MySQL のキー列 | テーブルが停止する条件 | 対処 |
 |---|---|---|
 | `ENUM`、`SET` | メンバーを正確に読み取れない場合。または、大文字と小文字を区別しない照合順序などのために、ソースが 2 つのメンバーを等しいとみなす場合。 | メッセージに示された方法で修正し、テーブルを再試行します。 |
-| `FLOAT` (単精度) | 後ろに別のキー列が続き、テーブルが 1 ページに収まらない場合。 | ソースの列を `DOUBLE` か `DECIMAL` に変更するか、別の主キーを使います。その後、テーブルを再試行します。 |
 
 `TIME` と `BIT` のキー列は、ほかの型と同じように使えます。ソースで `ENUM` や `SET` にメンバーを追加した場合は、Evaluation と Schema Conversion をもう一度実行してください。ターゲットの `CHECK` に、そのメンバーが反映されます。
 
@@ -161,6 +160,7 @@ MySQL の一部のキー列は、安全な順序で読み取れません。そ�
 | `DATETIME` | `timestamp` | 格納された日付と時刻をそのままコピーします。タイムゾーンによる変換は行いません。[第 2 章](02-evaluation-and-schema-conversion.md) の `SOURCE_TIME_ZONE` を参照してください。 |
 | `TIMESTAMP` | `timestamptz` | 同じ時点を表します。 |
 | `BLOB`、`BINARY`、`VARBINARY` | `bytea` | バイト列は変わりません。 |
+| `BINARY(16)`、`VARBINARY(16)` | `uuid` (自分で選んだ場合) | バイト列は変わりません。値が 16 バイトではない行は隔離されます。 |
 
 ### MySQL のゼロの日付と無効な日付
 
@@ -333,7 +333,7 @@ Aurora DSQL が行を拒否すると、ロードはその行を飛ばし、残�
 このうち数値の 2 つは、Evaluation の後でソースの型が変わった場合か、Schema Conversion でより狭い型を選んだ場合に起こります。
 
 > [!IMPORTANT]
-> 次の 2 種類の数値は、今でもエラーなしで丸められます。`numeric` 列に入る `FLOAT` や `DOUBLE` の値と、既定の `numeric(18,6)` 列に入る、精度を指定していない PostgreSQL の `numeric` の値です。
+> 次の 2 種類の数値は、今でもエラーなしで丸められます。小数点以下の桁数がより少ない `numeric` 列に入る `FLOAT` や `DOUBLE` の値と、既定の `numeric(18,6)` 列に入る、精度を指定していない PostgreSQL の `numeric` の値です。
 
 ### 実行レベルの判定
 
@@ -349,6 +349,7 @@ Aurora DSQL が行を拒否すると、ロードはその行を飛ばし、残�
 | テーブルに *N dropped* と表示される | Aurora DSQL がその行を拒否しました。 | [隔離された行を修正する](#隔離された行を修正する) を参照してください。 |
 | 再試行の後にテーブルが *Failed* になる | Aurora DSQL の一時的なエラーが長く続きました。 | **Retry unfinished tables** を選択します。 |
 | *Failed* で、列が "cannot be loaded without changing its values" と表示される。または、列が `boolean` か `time` に対応付けられていると表示される | 列の型に合わない値があります。 | [型が合わない列を修正する](#型が合わない列を修正する) を参照してください。 |
+| *Failed* で、"two source rows … have the same primary key" または "Aurora DSQL already has the primary key of a source row" と表示される | キー列に選んだ型では、ソースの 2 つのキーが同じ値になります。または、別のプログラムがテーブルに書き込みました。 | メッセージに示された方法で修正します。通常は、値を区別できる型をキー列に指定し、**Replace** でテーブルを適用し直して、**Retry unfinished tables** を選択します。 |
 | *Failed* で、"quarantine cap … reached" と表示される | 拒否された行が多すぎます。通常は共通の原因が 1 つあります。メッセージには最初の行の理由が示されます。 | その原因を修正するか、列を除外します。その後、**Retry unfinished tables** を選択します。 |
 | "a load worker process ended unexpectedly" と表示される | 通常は、タスクのメモリが不足しました。 | *Tables in parallel* または *Batches per table* を下げるか、[タスクのメモリを増やします](07-performance-and-tuning.md#タスクのサイズを決める-ecs-fargate)。その後、**Retry unfinished tables** を選択します。 |
 | "apply this view again in Schema Conversion"、"these views"、または "3 views again (see the activity log)" と表示される | ロードが途中で終了しました。テーブルを参照するビューはロードの前に削除されましたが、そのビューが参照するテーブルがすべてロードされたわけではありません。 | メッセージに修正すべき内容がある場合は、先に修正します。**Retry unfinished tables** を選択します。その後、Schema Conversion で各ビューの **Apply to target** を選択します。Full load + CDC の移行では、CDC を開始する前に行います。CDC の実行中は、Schema Conversion で何も適用できません。ビューの名前はアクティビティログで確認できます。 |

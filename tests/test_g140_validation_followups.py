@@ -564,17 +564,19 @@ def test_a_recheck_replaces_a_tables_failed_orphan_check() -> None:
 _ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.parametrize("lang, float_rule, stale", [
-    ("en", "followed by another key column", "shortest decimal"),
-    ("ko", "뒤에 다른 키 컬럼이 있고", "가장 짧은 10진수"),
-    ("ja", "後ろに別のキー列が続き", "最短の"),
+@pytest.mark.parametrize("lang, ordered_rule, float_rule, stale", [
+    ("en", "Some MySQL `ENUM` and `SET` key columns", "followed by another key column",
+     "shortest decimal"),
+    ("ko", "MySQL의 일부 `ENUM`과 `SET` 키 컬럼", "뒤에 다른 키 컬럼이 있고", "가장 짧은 10진수"),
+    ("ja", "MySQLの一部の`ENUM`と`SET`のキー列", "後ろに別のキー列が続き", "最短の"),
 ])
-def test_the_manual_says_what_g140_changed(lang, float_rule, stale) -> None:
+def test_the_manual_says_what_g140_changed(lang, ordered_rule, float_rule, stale) -> None:
     full_load = (_ROOT / f"docs/manual/{lang}/03-full-load.md").read_text(encoding="utf-8")
     # Whitespace-flattened, so a hard-wrapped line break inside a phrase does not hide it
     # (the stale ko phrase is the full "shortest decimal", not the "가장 짧은 경로" label).
     full_load = "".join(full_load.split()) if lang == "ja" else " ".join(full_load.split())
-    assert float_rule in full_load and stale not in full_load
+    # A FLOAT key is read exactly, so it no longer stops a table.
+    assert ordered_rule in full_load and float_rule not in full_load and stale not in full_load
     assert "`TIME`" in full_load and "`BIT`" in full_load
     validation = (_ROOT / f"docs/manual/{lang}/05-validation.md").read_text(encoding="utf-8")
     validation = "".join(validation.split()) if lang == "ja" else " ".join(validation.split())

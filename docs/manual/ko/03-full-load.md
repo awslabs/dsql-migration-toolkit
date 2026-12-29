@@ -160,13 +160,12 @@ Full Load는 각 테이블을 기본 키 순서로 한 페이지씩 읽고, 읽�
 테이블이라면 복합 키를 고려하세요
 ([§7.1](07-performance-and-tuning.md#기본-키-전략--핫-파티션-회피)).
 
-MySQL의 일부 키 컬럼은 안전한 순서로 읽을 수 없습니다. 이때 도구는 행을 빠뜨리는 대신 그 테이블의 적재를
-멈춥니다.
+MySQL의 일부 `ENUM`과 `SET` 키 컬럼은 안전한 순서로 읽을 수 없습니다. 이때 도구는 행을 빠뜨리는 대신 그
+테이블의 적재를 멈춥니다.
 
 | MySQL 키 컬럼 | 테이블이 멈추는 경우 | 할 일 |
 |---|---|---|
 | `ENUM`, `SET` | 멤버를 정확히 읽을 수 없습니다. 또는 소스가 두 멤버를 같다고 비교합니다. 대소문자를 구분하지 않는 collation이 그 예입니다. | 메시지에 나온 대로 고친 뒤 테이블을 다시 시도합니다. |
-| `FLOAT`(단정밀도) | 뒤에 다른 키 컬럼이 있고, 테이블이 한 페이지를 넘습니다. | 소스에서 컬럼을 `DOUBLE`이나 `DECIMAL`로 바꾸거나 다른 기본 키를 씁니다. 그런 다음 테이블을 다시 시도합니다. |
 
 `TIME`과 `BIT` 키 컬럼은 다른 컬럼과 똑같이 동작합니다. 소스에 `ENUM`이나 `SET` 멤버를 추가했다면
 Evaluation과 Schema Conversion을 다시 실행하세요. 그래야 타깃의 `CHECK`에 새 멤버가 들어갑니다.
@@ -197,6 +196,7 @@ Full Load는 각 값을 Schema Conversion에서 적용한 컬럼 타입으로 �
 | `DATETIME` | `timestamp` | 저장된 날짜와 시각을 그대로 복사하며, 시간대를 옮기지 않습니다. [2장](02-evaluation-and-schema-conversion.md)의 `SOURCE_TIME_ZONE`을 참고하세요. |
 | `TIMESTAMP` | `timestamptz` | 같은 시점이 유지됩니다. |
 | `BLOB`, `BINARY`, `VARBINARY` | `bytea` | 바이트가 그대로 유지됩니다. |
+| `BINARY(16)`, `VARBINARY(16)` | `uuid`(직접 고른 경우) | 바이트가 그대로 유지됩니다. 값이 16바이트가 아닌 행은 격리됩니다. |
 
 ### MySQL의 0 날짜와 잘못된 날짜
 
@@ -430,8 +430,8 @@ Aurora DSQL이 어떤 행을 거부하면, 도구는 그 행을 건너뛰고 나
 타입을 골랐을 때 생깁니다.
 
 > [!IMPORTANT]
-> 두 종류의 숫자는 여전히 오류 없이 반올림됩니다. 하나는 `numeric` 컬럼에 적재하는 `FLOAT`나 `DOUBLE` 값입니다.
-> 다른 하나는 정밀도 없이 선언한 PostgreSQL `numeric` 값으로, 기본 타입인 `numeric(18,6)` 컬럼에 적재할 때
+> 두 종류의 숫자는 여전히 오류 없이 반올림됩니다. 하나는 소수 자릿수가 더 적은 `numeric` 컬럼에 적재하는
+> `FLOAT`나 `DOUBLE` 값입니다. 다른 하나는 정밀도 없이 선언한 PostgreSQL `numeric` 값으로, 기본 타입인 `numeric(18,6)` 컬럼에 적재할 때
 > 반올림됩니다.
 
 ### 실행 수준 판정
@@ -450,6 +450,7 @@ Aurora DSQL이 어떤 행을 거부하면, 도구는 그 행을 건너뛰고 나
 | 테이블에 *N dropped* | Aurora DSQL이 그 행을 거부했습니다. | [격리된 행 해결하기](#격리된-행-해결하기)를 봅니다. |
 | 재시도 후에도 테이블이 *Failed* | Aurora DSQL의 일시적인 오류가 너무 오래 이어졌습니다. | **Retry unfinished tables**를 선택합니다. |
 | *Failed*: 컬럼 "cannot be loaded without changing its values", 또는 컬럼이 `boolean`이나 `time`에 매핑됨 | 값이 컬럼 타입에 맞지 않습니다. | [맞지 않는 컬럼 해결하기](#맞지-않는-컬럼-해결하기)를 봅니다. |
+| *Failed*: "two source rows … have the same primary key" 또는 "Aurora DSQL already has the primary key of a source row" | 키 컬럼에 고른 타입에서는 소스의 키 두 개가 같은 값이 됩니다. 또는 다른 프로그램이 테이블에 썼습니다. | 메시지에 나온 대로 고칩니다. 보통은 키 컬럼에 값이 서로 구별되는 타입을 지정하고 **Replace**로 테이블을 다시 적용한 뒤, **Retry unfinished tables**를 선택합니다. |
 | *Failed*: "quarantine cap … reached" | 거부된 행이 너무 많습니다. 보통 공통된 이유가 하나 있습니다. 메시지에 첫 번째 행의 이유가 나옵니다. | 그 이유를 해결하거나 컬럼을 제외한 뒤 **Retry unfinished tables**를 선택합니다. |
 | "a load worker process ended unexpectedly" | 대개 태스크의 메모리가 부족했습니다. | *Tables in parallel*이나 *Batches per table*을 낮추거나, [태스크 메모리를 늘립니다](07-performance-and-tuning.md#태스크-크기-정하기ecs-fargate). 그런 다음 **Retry unfinished tables**를 선택합니다. |
 | "apply this view again in Schema Conversion", "these views" 또는 "3 views again (see the activity log)" | 적재가 도중에 끝났습니다. 테이블을 읽는 뷰는 적재 전에 삭제했는데, 그 뷰가 읽는 테이블이 모두 적재되지는 않았습니다. | 메시지에 고칠 내용이 있으면 먼저 고칩니다. **Retry unfinished tables**를 선택합니다. 그런 다음 Schema Conversion에서 각 뷰의 **Apply to target**을 선택합니다. Full load + CDC 마이그레이션에서는 CDC를 시작하기 전에 하세요. CDC가 실행되는 동안에는 Schema Conversion에서 아무것도 적용할 수 없습니다. 뷰 이름은 활동 로그에 있습니다. |
