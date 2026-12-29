@@ -487,3 +487,23 @@ def test_the_plugin_history_says_which_sink_writes_it() -> None:
     source = Path(s3_provision.__file__).read_text("utf-8")
     note = source.split("\n# v62 (", 1)[1].split('PLUGIN_VERSION = "v62"', 1)[0]
     assert "BINARY or VARBINARY value of 16 bytes for a uuid column" in note
+
+
+# --- Foreign keys that reference it ----------------------------------------------------
+
+def test_the_child_column_needs_the_same_change() -> None:
+    from dsql_migrator.core.prerequisites import (
+        ForeignKeyColumns,
+        PrerequisiteStatus,
+        check_foreign_key_types,
+    )
+
+    def _key(child: str) -> ForeignKeyColumns:
+        return ForeignKeyColumns(
+            table="shop.orders", column="cust", column_type=child,
+            referenced_table="shop.cust", referenced_column="id", referenced_type="uuid")
+
+    assert check_foreign_key_types([_key("uuid")], {}) == []
+    (row,) = check_foreign_key_types([_key("bytea")], {})
+    assert row.status is PrerequisiteStatus.FAIL
+    assert "bytea" in row.detail and "uuid" in row.remediation
