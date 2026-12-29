@@ -390,6 +390,14 @@ def is_single_precision_float(column_type: Optional[str]) -> bool:
     return mysql_base_type(column_type) == "float"
 
 
+def is_printed_inexactly(column_type: Optional[str]) -> bool:
+    """Does MySQL print a number of ``column_type`` that is not the one it holds? A ``FLOAT`` is
+    printed with 6 digits. A ``DOUBLE(M,D)`` is printed with D decimals, and the stored number
+    can miss them by its last bit (-0.05 is held as -0.050000000000000044)."""
+    return is_single_precision_float(column_type) or (
+        mysql_base_type(column_type) == "double" and "," in str(column_type))
+
+
 def _cursor_value(column_type: Optional[str], value: object) -> object:
     """A key value as the cursor binds it, so MySQL compares it with the stored one exactly.
 
@@ -509,9 +517,9 @@ class MySQLSourceDialect(SourceDialect):
         quoted = self.text_identifier(column.name)  # type: ignore[attr-defined]
         if is_spatial_mysql_type(column.mysql_type):  # type: ignore[attr-defined]
             return f"ST_AsBinary({quoted}) AS {quoted}"
-        if is_single_precision_float(column.mysql_type):  # type: ignore[attr-defined]
-            # MySQL prints a FLOAT with 6 digits (1234567 as 1234570). As a DOUBLE expression
-            # it is printed exactly, on 5.7, 8.0 and 8.4; ``+ 0e0`` would turn -0 into 0.
+        if is_printed_inexactly(column.mysql_type):  # type: ignore[attr-defined]
+            # A DOUBLE expression is printed exactly, on 5.7, 8.0 and 8.4; ``+ 0e0`` would turn
+            # -0 into 0.
             return f"{quoted} * 1e0 AS {quoted}"
         return quoted
 
@@ -868,6 +876,7 @@ __all__ = [
     "MySQLSourceDialect",
     "evaluate_sql_mode",
     "init_connect_settings",
+    "is_printed_inexactly",
     "is_single_precision_float",
     "mysql_base_type",
 ]

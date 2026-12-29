@@ -54,7 +54,10 @@ from dsql_migrator.core.mysql_zero_dates import (
 )
 from dsql_migrator.core.source_dialect import dialect_for
 from dsql_migrator.core.source_dialect.base import text_safe
-from dsql_migrator.core.source_dialect.mysql import is_single_precision_float
+from dsql_migrator.core.source_dialect.mysql import (
+    is_printed_inexactly,
+    is_single_precision_float,
+)
 
 # A length/precision/scale modifier "(N)" / "(p,s)" anywhere in a type string, used to
 # reduce a format_type spelling to its base for a timetz classification (e.g.
@@ -1240,8 +1243,9 @@ def build_mysql_pk_token_sql(table: TableDef, pk_column: str) -> str:
 
     A DATE / DATETIME / TIMESTAMP key is selected as stored, the key Full Load wrote: a key
     column's zero or invalid date is not mapped (G154,
-    :func:`~dsql_migrator.core.mysql_zero_dates.zero_date_mappings`). A FLOAT key is ordered
-    by its qualified column, which the alias of a key named ``pk`` does not replace.
+    :func:`~dsql_migrator.core.mysql_zero_dates.zero_date_mappings`). A FLOAT or
+    DOUBLE(M,D) key is ordered by its qualified column, which the alias of a key named ``pk``
+    does not replace.
     """
     table_sql = _text_mysql_table(table.name)
     pk_sql = _text_mysql_identifier(pk_column)
@@ -1307,11 +1311,11 @@ def build_pg_pk_token_sql(
 
 
 def _mysql_key_value(table: TableDef, column_name: str) -> str:
-    """A key column as MySQL returns its value exactly: the column itself, and a FLOAT as a
-    DOUBLE expression, because MySQL prints 6 digits of a FLOAT (1234570 for 1234567)."""
+    """A key column as MySQL returns its value exactly: the column itself, or a DOUBLE expression
+    of it (:func:`~dsql_migrator.core.source_dialect.mysql.is_printed_inexactly`)."""
     ident = _text_mysql_identifier(column_name)
     column = next((c for c in table.columns if c.name == column_name), None)
-    if column is not None and is_single_precision_float(column.mysql_type):
+    if column is not None and is_printed_inexactly(column.mysql_type):
         return f"{ident} * 1e0"
     return ident
 
@@ -1501,7 +1505,7 @@ def _mysql_keyset_key(table: TableDef, pk_column: str) -> str:
 
 def _mysql_page_boundary(table: TableDef, pk_column: str) -> str:
     """The page's last key as a MySQL page checksum selects it: ``MAX(page_pk)``, for a
-    FLOAT key ``MAX(page_pk * 1e0)`` (see :func:`_mysql_key_value`), or for a
+    FLOAT or DOUBLE(M,D) key ``MAX(page_pk * 1e0)`` (see :func:`_mysql_key_value`), or for a
     DATE / DATETIME / TIMESTAMP key ``MAX(CAST(page_pk AS CHAR))`` (G155).
 
     MAX() of a date holding a day the month does not have ('2020-02-31', which MySQL stores
@@ -1516,7 +1520,7 @@ def _mysql_page_boundary(table: TableDef, pk_column: str) -> str:
     column = next((c for c in table.columns if c.name == pk_column), None)
     if temporal_base(column) is not None:
         return "MAX(CAST(page_pk AS CHAR))"
-    if column is not None and is_single_precision_float(column.mysql_type):
+    if column is not None and is_printed_inexactly(column.mysql_type):
         return "MAX(page_pk * 1e0)"
     return "MAX(page_pk)"
 

@@ -215,10 +215,12 @@ def test_a_postgresql_real_key_cursor_goes_back_as_text() -> None:
     ("float", "`f` * 1e0 AS `f`"),
     ("float unsigned", "`f` * 1e0 AS `f`"),
     ("FLOAT(7,3)", "`f` * 1e0 AS `f`"),
+    ("double(12,4)", "`f` * 1e0 AS `f`"),  # printed with 4 decimals, held with all its digits
+    ("double(12,4) unsigned", "`f` * 1e0 AS `f`"),
     ("double", "`f`"),
     ("decimal(7,3)", "`f`"),
 ])
-def test_only_a_single_precision_float_is_selected_as_a_double(column_type, selected) -> None:
+def test_only_a_float_that_mysql_prints_inexactly_is_selected_as_a_double(column_type, selected) -> None:
     assert _MY.select_column_sql(ColumnDef(name="f", mysql_type=column_type)) == selected
 
 

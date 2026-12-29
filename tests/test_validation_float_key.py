@@ -5,7 +5,8 @@
 
 MySQL prints 6 digits of a FLOAT, so 1234567 and 1234568 both read as 1234570: a page that
 starts after that number misses or repeats rows, and the row-diff sample takes the two rows
-for one. ``f * 1e0`` is the number itself. The doubles below return what the servers return;
+for one. A DOUBLE(M,D) is printed with D decimals and can miss its number by the last bit.
+``f * 1e0`` is the number itself. The doubles below return what the servers return;
 no database is reached.
 """
 
@@ -46,7 +47,7 @@ def _table_of(key_type: str = "float", target: "str | None" = None, name: str = 
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("key_type", ["float", "FLOAT unsigned", "float(7,4)"])
+@pytest.mark.parametrize("key_type", ["float", "FLOAT unsigned", "float(7,4)", "double(12,4)"])
 def test_the_key_is_selected_as_a_double_and_compared_and_sorted_as_itself(key_type) -> None:
     table = _table_of(key_type)
     page = build_mysql_page_checksum_next_sql(table, "f")
@@ -63,7 +64,7 @@ def test_a_float_key_named_like_the_alias_is_sorted_by_the_column() -> None:
     assert sql.endswith("FROM `app`.`t` ORDER BY `app`.`t`.`pk` LIMIT :sample_size")
 
 
-@pytest.mark.parametrize("key_type", ["int", "double", "decimal(10,2)", "varchar(9)"])
+@pytest.mark.parametrize("key_type", ["int", "double", "double unsigned", "decimal(10,2)"])
 def test_any_other_key_is_selected_as_itself(key_type) -> None:
     table = _table_of(key_type)
     assert "1e0" not in build_mysql_page_checksum_next_sql(table, "f")
