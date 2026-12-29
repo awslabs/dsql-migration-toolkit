@@ -10184,11 +10184,10 @@ class BatchedTableMigrator:
         # importer/loader reported success but the rows did not persist) -- raise
         # so the table is marked FAILED and retried, never falsely reported DONE.
         # An append whose key Schema Conversion's edit changed is counted too, once it found
-        # rows there: a source row whose key there is another source row's was passed over as
-        # one loaded before, so the target has fewer rows than were loaded and found.
+        # rows there (_same_key_shortfall).
         edited_keys = (
-            self._edited_key_types(original_table, applied, target_key_columns)
-            if result.conflicts and not is_replace and not self._inputs.cdc_coexisting
+            self._edited_key_types(original_table)
+            if result.conflicts and not self._inputs.cdc_coexisting
             else None
         )
         if is_replace or edited_keys is not None:
@@ -10198,18 +10197,13 @@ class BatchedTableMigrator:
             finally:
                 stats.add_phase("count", _time.perf_counter() - _count_started)
             found = result.rows_loaded + result.conflicts
-            if edited_keys is not None and target_count is not None and target_count < found:
-                raise RuntimeError(
-                    same_key_error(
-                        table.name, target_key_columns or table.primary_key, edited_keys,
-                        tuple(edited_keys), proven=True,
-                    )
-                    + f". Aurora DSQL has {target_count} row(s) for {found} source rows"
-                )
-            if target_count is not None and target_count < result.rows_loaded:
+            same_key = self._same_key_shortfall(original_table, edited_keys, target_count, found)
+            if same_key is not None:
+                raise same_key
+            if target_count is not None and target_count < found:
                 raise RuntimeError(
                     f"Full Load incomplete for '{table.name}': target has "
-                    f"{target_count} row(s) but {result.rows_loaded} were loaded "
+                    f"{target_count} row(s) but {found} were loaded "
                     "-- silent row loss detected on the target"
                 )
         # ``conflicts`` are source rows that already existed on the target and
@@ -10230,18 +10224,39 @@ class BatchedTableMigrator:
             deferred_index_ddls=tuple(index_ddls or ()) if defer_indexes else (),
         )
 
-    def _edited_key_types(
+    def _same_key_shortfall(
         self,
         table: TableDef,
-        applied: "Optional[TableConversion]",
-        target_key: "Optional[Sequence[str]]",
-    ) -> "Optional[dict[str, tuple[str, str]]]":
+        edited_keys: "Optional[Mapping[str, tuple[str, str]]]",
+        target_count: Optional[int],
+        found: int,
+    ) -> Optional[RuntimeError]:
+        """The error of a table that has fewer rows than the ``found`` its load stored or passed
+        over as there already, when an edit changed its key (:meth:`_edited_key_types`): a row
+        was passed over whose key there is another source row's. ``None`` when none is missing,
+        or when that cannot be told."""
+        if edited_keys is None or target_count is None or target_count >= found:
+            return None
+        return RuntimeError(
+            same_key_error(
+                table.name, self._applied_key(table), edited_keys, tuple(edited_keys), proven=True
+            )
+            + f". Aurora DSQL has {target_count} row(s) for {found} source rows"
+        )
+
+    def _applied_key(self, table: TableDef) -> list[str]:
+        applied = self._inputs.table_conversions.get(table.name)
+        key = parse_target_primary_key(applied.target_ddl) if applied is not None else []
+        return list(key or table.primary_key)
+
+    def _edited_key_types(self, table: TableDef) -> "Optional[dict[str, tuple[str, str]]]":
         """``{key column: (source type, applied type)}`` of the key columns whose type an edit
         changed, empty when only the key's columns differ from the source's, or ``None``
         when neither does: no two source rows can then have one key on the target."""
+        applied = self._inputs.table_conversions.get(table.name)
         if applied is None:
             return None
-        key = list(target_key or table.primary_key)
+        key = self._applied_key(table)
         types = parse_target_declared_types(applied.target_ddl)
         converted = parse_target_declared_types(
             _derived_table_conversion(self._inputs, table).target_ddl

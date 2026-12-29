@@ -101,9 +101,16 @@ class _Target:
         self.statements: list[str] = []
         self.before_insert: Optional[Callable[[], None]] = None
         self.lost_replies = 0  # INSERTs that store their rows and then lose the connection
+        # The connection drops once, before it does what is named here (nothing is stored).
+        self.drop_at = ""
 
     def _stored(self, row: tuple) -> tuple:
         return tuple(key.store(value) for key, value in zip(self.keys, row))
+
+    def drop(self, step: str) -> None:
+        if self.drop_at == step:
+            self.drop_at = ""
+            raise psycopg.OperationalError("connection reset by peer")
 
     def answer(self, text: str, values: list) -> tuple:
         """``(rows, rowcount)`` of one statement."""
@@ -134,6 +141,7 @@ class _Target:
             assert text.count("CAST(") == len(values)
             self.statements.append("stored")
             return [(len(self.rows.keys() & {self._stored(row) for row in asked}),)], -1
+        self.drop("select")
         self.statements.append("select")
         seen = {tuple(k.compare(v) for k, v in zip(self.keys, row)) for row in asked}
         return [key for key in self.rows if key in seen], -1
@@ -162,6 +170,7 @@ class _Connection:
     autocommit, closed = True, False
 
     def __init__(self, target: _Target) -> None:
+        target.drop("connect")
         self._target = target
 
     def cursor(self) -> _Cursor:
@@ -169,6 +178,14 @@ class _Connection:
 
     def close(self) -> None:
         self.closed = True
+
+
+def _importer(target: _Target, batch: int, parallelism: int = 1) -> BatchedImporter:
+    return BatchedImporter(
+        BatchedImportOptions(batch_size=batch, parallelism=parallelism),
+        connection_factory=lambda: _Connection(target), occ_max_attempts=5, occ_base_delay=0.0,
+        sleep=lambda _s: None, jitter=lambda: 0.0,
+    )
 
 
 def _load(target: _Target, keys, mode: OnConflictMode, *, batch: int = 100, parallelism: int = 1):
@@ -179,13 +196,8 @@ def _load(target: _Target, keys, mode: OnConflictMode, *, batch: int = 100, para
                  ColumnDef(name="v", mysql_type="int")],
         primary_key=names,
     )
-    importer = BatchedImporter(
-        BatchedImportOptions(batch_size=batch, parallelism=parallelism),
-        connection_factory=lambda: _Connection(target), occ_max_attempts=5, occ_base_delay=0.0,
-        sleep=lambda _s: None, jitter=lambda: 0.0,
-    )
     rows = ({**dict(zip(names, key)), "v": i} for i, key in enumerate(keys))
-    return importer.import_rows(rows, table, on_conflict=mode)
+    return _importer(target, batch, parallelism).import_rows(rows, table, on_conflict=mode)
 
 
 def _failed(result, target: _Target) -> str:
@@ -289,6 +301,16 @@ def test_a_conflict_that_stored_nothing_does_not_make_the_row_the_batchs_own() -
     target.before_insert = refuse
     result = _load(target, [(1,)], _NONE)
     assert result.failures == 1 and result.conflicts == 0
+    assert "although the table was empty" in str(result.first_error)
+
+
+@pytest.mark.parametrize("step", ["connect", "select"])
+def test_a_connection_lost_before_an_insert_does_not_make_the_row_the_batchs_own(step) -> None:
+    target = _Target(_INT)
+    target.rows[1,] = {}
+    target.drop_at = step
+    result = _load(target, [(1,)], _NONE)
+    assert result.failures == 1 and result.conflicts == 0 and not target.drop_at
     assert "although the table was empty" in str(result.first_error)
 
 
@@ -459,7 +481,7 @@ def test_a_date_kept_apart_loads() -> None:
 
 
 def _append(edit: tuple = ("", ""), *, primary_key=("u",), found: int = 2, stored: int = 3,
-            **inputs: Any) -> list:
+            recreator: Any = None, **inputs: Any) -> list:
     """One table's append: 2 rows loaded, ``found`` passed over, ``stored`` on Aurora DSQL.
     ``edit``: the text of the converted DDL to replace, and with what. Returns the counts
     that were read."""
@@ -482,7 +504,7 @@ def _append(edit: tuple = ("", ""), *, primary_key=("u",), found: int = 2, store
         exporter=_FakeExporter({"app.t": [{"u": "a", "v": "b"}]}),
         watermark_capturer=_FakeWatermarkCapturer(_watermark()),
         importer_factory=lambda _inputs: _Importer(),
-        target_counter=lambda t: counts.append(t.name) or stored,
+        target_counter=lambda t: counts.append(t.name) or stored, table_recreator=recreator,
         target_pk_reader=lambda _t: list(primary_key), target_generated_reader=lambda _t: set(),
         target_unique_keys_reader=lambda _t: [list(primary_key)],
     ).migrate_table(table)
@@ -505,6 +527,15 @@ def test_an_append_that_passed_over_a_second_source_row_fails() -> None:
 def test_an_append_onto_another_key_fails_when_that_key_repeats() -> None:
     with pytest.raises(RuntimeError, match="the source repeats the values of key column 'v'"):
         _append(('PRIMARY KEY ("u")', 'PRIMARY KEY ("v")'), primary_key=("v",))
+
+
+def test_a_replaced_table_counts_the_rows_that_were_found_stored_too() -> None:
+    replaced = {"replace_tables": frozenset({"app.t"}), "recreator": lambda _t: []}
+    with pytest.raises(RuntimeError, match="two source rows of 'app.t'"):
+        _append(_EDIT, **replaced)
+    with pytest.raises(RuntimeError, match=r"target has 3 row\(s\) but 4 were loaded"):
+        _append(**replaced)
+    assert _append(_EDIT, stored=4, **replaced) == _append(stored=4, **replaced) == ["app.t"]
 
 
 def test_an_append_reads_a_count_only_when_a_row_can_be_lost() -> None:

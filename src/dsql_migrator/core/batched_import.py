@@ -2343,8 +2343,9 @@ class BatchedImporter:
         # Count OCC attempts so the trace can report retries. The wrapper runs once
         # per attempt (each ``40001`` retry re-invokes it), so attempts-1 == retries.
         attempts = 0
-        # An attempt ended with no confirmed outcome, so it may have stored the batch: any
-        # failure but a 40001, which stored nothing.
+        # An attempt's INSERT ended with no confirmed outcome, so it may have stored the batch.
+        # Not one that a 40001 refused, and not an attempt that failed before it sent one (a
+        # connection that could not be opened): those stored nothing.
         unconfirmed = False
 
         def _count_failure(exc: BaseException) -> None:
@@ -2417,7 +2418,9 @@ class BatchedImporter:
                 return _attempt(pool_)
             except Exception as exc:  # noqa: BLE001 - counted, then re-raised
                 _count_failure(exc)
-                unconfirmed = unconfirmed or not is_occ_conflict(exc)
+                unconfirmed = unconfirmed or (
+                    getattr(exc, "insert_sent", False) and not is_occ_conflict(exc)
+                )
                 raise
 
         retried = with_occ_retry(
@@ -2446,10 +2449,14 @@ class BatchedImporter:
 
     def _timed_execute(self, cursor: Any, statement: Any, params: Any) -> None:
         """``cursor.execute`` of a data INSERT, its wall time counted as one write round
-        trip (the driver's adaptation of the values included), failed or not."""
+        trip (the driver's adaptation of the values included), failed or not. Its failure is
+        marked ``insert_sent`` (:meth:`_execute_for_mode`)."""
         started = time.perf_counter()
         try:
             cursor.execute(statement, params)
+        except Exception as exc:  # noqa: BLE001 - marked, then re-raised
+            exc.insert_sent = True  # type: ignore[attr-defined]
+            raise
         finally:
             self.load_stats.record_execute(time.perf_counter() - started)
 
@@ -2592,7 +2599,8 @@ class BatchedImporter:
         there is this batch's own, from an attempt with no confirmed outcome (``sent_before``),
         or another row's: another source row's, or another writer's. An INSERT stores a whole
         batch or none of it, so it is the batch's own only when every key is there. Else the
-        table stops, because skipping the row would lose it.
+        table stops, because skipping the row would lose it. Every key of a small batch can be
+        another row's too: Full Load finds that by counting the table's rows after the load.
         """
         unique_violation_sqlstate = "23505"
         key_columns = list(work.key_columns)
