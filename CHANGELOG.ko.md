@@ -16,6 +16,8 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 - **CDC가 쉼표, 백슬래시, 줄바꿈이 있는 MySQL `ENUM`과 `SET` 멤버를 그대로 저장합니다**(v62). 지금까지는 백슬래시가 더 붙거나 dead letter가 되었습니다.
 - **CDC가 MySQL `JSON` 문서를 MySQL처럼 공백을 넣어 쓰고, 12345678.9 같은 수의 자릿수를 그대로 씁니다**(v62). 지금까지는 12345678.90000000037252902984619140625로 썼습니다.
 - **CDC가 PostgreSQL `bit(1)`을 Full Load처럼 `0`이나 `1`로 씁니다**(v62). 지금까지는 `false`나 `true`로 썼습니다.
+- **CDC가 이름에 ASCII가 아닌 문자가 있는 PostgreSQL 컬럼을 씁니다**(v62). 지금까지는 테이블의 모든 insert와 update가 dead letter가 되었습니다.
+- **CDC가 `text`로 바꾼 MySQL `FLOAT`이나 PostgreSQL `real` 키로 행을 삭제합니다**(v62).
 - **PostgreSQL의 배열 안에 있는 텍스트 배열은 dead letter가 됩니다**(v62). 지금까지는 CDC가 그 자리에 Java 객체 이름을 저장했습니다.
 - **Full Load가 PostgreSQL `real`을 정확히 복사합니다.** 지금까지는 일부 값의 마지막 자리가 바뀌었습니다.
 - **키 컬럼의 새 타입 때문에 소스의 키 두 개가 하나가 되면 Full Load가 테이블을 멈춥니다.** `bigint`로 바꾼 `7`과 `007`이 그 예입니다. 지금까지는 행이 오류 없이 없어질 수 있었습니다.
@@ -23,11 +25,13 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 - **`bytea`로 바꾼 텍스트 컬럼에 잘못된 값이 하나 있어도 CDC가 멈추지 않습니다**(v62). 그 행만 dead letter가 됩니다.
 - **체크섬이 타입을 바꾼 컬럼을 새 타입이 저장하는 값으로 비교합니다.** 텍스트 `007`은 숫자 7과 일치하고, 없어진 소수 자릿수는 차이로 표시됩니다. v0.1.607의 알려진 문제였습니다.
 - **일부 바꾼 타입에서 Validation이 오류로 끝나지 않습니다.** 비교할 수 없는 컬럼은 이름을 알려 줍니다.
+- **Full Load가 소스 연결을 잃어도 로그에 행의 키 값이 남지 않습니다.**
 
 ### 추가
 
 - **MySQL `BINARY(16)`이나 `VARBINARY(16)` 컬럼을 `uuid`로 바꿀 수 있습니다. 키도 됩니다.** Schema Conversion, Full Load, CDC(v62), Validation, Query Converter가 모두 지원합니다.
 - **새 타입 때문에 CDC가 Full Load와 다른 값을 저장하는 PostgreSQL 컬럼을 CDC 사전 점검이 알려 줍니다.** 이를 피할 수 있는 타입도 나옵니다. `date`로 바꾼 날짜·시각 키도 경고합니다. 이런 키로는 CDC가 삭제된 행을 대부분 찾지 못합니다.
+- **CDC가 읽지 못하는 PostgreSQL 컬럼 이름과, CDC가 잃을 수 있는 큰 `bytea`, `uuid[]` 값도 점검이 알려 줍니다.** 대소문자만 다른 두 이름은 모든 테이블의 CDC를 멈추게 했습니다.
 
 ### 알려진 문제
 
@@ -37,6 +41,8 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 ### 업그레이드 참고
 
 - **이전 버전으로 적재한, `FLOAT` 컬럼이 있는 MySQL 테이블을 확인하세요.** 체크섬은 `FLOAT`를 비교하지 않습니다. MySQL 8.0.17 이상에서는 `SELECT COUNT(*) FROM t WHERE CAST(CAST(f AS CHAR) AS FLOAT) <> f`로 자릿수를 잃은 값을 셀 수 있습니다. 그 이전 버전에서는 MySQL의 `f * 1e0`과 Aurora DSQL의 `f::double precision`을 비교하세요. **Drop & reload**로 테이블을 바로잡습니다.
+- **`FLOAT`가 기본 키의 일부라면 테이블을 Drop & reload로 다시 적재하세요.** Retry unfinished tables와 Append는 자릿수가 줄어든 키의 행을 그대로 두고 같은 행을 한 번 더 추가합니다.
+- **PostgreSQL `real` 컬럼을 `double precision`으로 바꾼 테이블도 다시 적재하세요.** 이 버전과 CDC가 0.10000000149011612를 저장하는 자리에 0.1이 들어 있습니다.
 - **v0.1.608부터는 이미지만 바뀝니다.** v0.1.607이나 그 이전 버전에서는 v0.1.608의 참고대로 앱 스택을 `deploy`나 새 템플릿으로 업데이트하세요.
 - **CDC: 싱크 플러그인 v62를 쓰려면 Delete CDC infrastructure를 선택하고 다시 배포하세요.** 이전 플러그인도 계속 동작하지만, v62로 표시한 문제가 남습니다. 영향을 받은 테이블은 다시 적재하세요.
 
