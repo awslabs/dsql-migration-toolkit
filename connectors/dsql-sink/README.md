@@ -159,7 +159,14 @@ handling DSQL's constraints directly:
   place. Such a column is left out of the upsert, so Aurora DSQL keeps its value: text, JSON
   and `bytea`; `text[]`, `varchar[]`, `json[]`, `jsonb[]`, `uuid[]`, `integer[]`, `bigint[]`
   and `date[]`; and `hstore`. For any other array and for PostGIS values Debezium sends NULL,
-  which the sink cannot tell from an `UPDATE` to NULL.
+  which the sink cannot tell from an `UPDATE` to NULL. An `UPDATE` of the primary key inserts a
+  new row, where a column that is left out is NULL; the source connector looks up all of these
+  again first, except `bytea` and `uuid[]`.
+- **PostgreSQL column names outside ASCII (plugin v62)** — Debezium 2.7.4 makes one character of
+  each UTF-8 byte of a column name in a change (`é` arrives as `U+FFC3 U+FFA9`). The task puts
+  the name together again. Before v62 every insert and update of such a table was refused
+  (`42703`). A key column with such a name is missing from the record key, which the sink cannot
+  repair, so the prerequisite check blocks that table.
 - **A failure of the PostgreSQL driver (plugin v62)** — an unchecked exception of the driver
   (while a statement runs, in a rollback, or in `Connection.isValid`) says that the
   connection's state is unknown, so the task drops the connection and runs the work once more

@@ -1095,6 +1095,9 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #     text: a BINARY or BIT value, a date or time whose fraction ends in a zero, a whole double,
 #     a double from 10,000,000 up with fewer than 16 decimals, the case of an escaped control
 #     character.
+#   * PostgreSQL: a column whose name has a character outside ASCII is written (v61 sent the name
+#     as Debezium misreads it: 42703 for every insert and update). Not one of the primary key,
+#     which the record key then does not have (core.prerequisites_postgres check_column_names).
 #   * a real, double precision, FLOAT or DOUBLE for a numeric column is its shortest decimal (v61
 #     let Aurora DSQL cut it to 6 or 15 digits), and a boolean or BIT(1) for a numeric, real or
 #     double precision column is 1 or 0 (v61: 42804).
