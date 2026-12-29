@@ -828,6 +828,8 @@ specifics](06-limitations.md#postgresql-specifics) gives the full steps.
 - **Bit arrays with CDC.** For a `bit(n)[]` or `bit varying(n)[]` column, or a domain over one, both an
   insert and an update write NULL. The column's default is not used. On a `NOT NULL` column, every
   such change fails.
+- **An array inside an array with CDC.** CDC dead-letters the row if the array holds text, `uuid` or
+  `inet` values. For other types, such as numbers and dates, the inner arrays arrive as null.
 
 #### System and extension types
 

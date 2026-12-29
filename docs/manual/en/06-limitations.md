@@ -743,9 +743,45 @@ type in Schema Conversion.
 reload the table. Or correct the source data.
 
 > [!NOTE]
-> Two cases are rounded without an error: a `FLOAT` or `DOUBLE` value in a
-> `numeric` column, and a PostgreSQL `numeric` declared without precision. The second is
-> stored as `numeric(18,6)` unless you change its type.
+> Two cases are rounded without an error: a `FLOAT` or `DOUBLE` value in a `numeric` column
+> that keeps fewer decimal places, and a PostgreSQL `numeric` declared without precision. The
+> second is stored as `numeric(18,6)` unless you change its type.
+
+### Columns that CDC writes differently from Full Load
+
+For the following columns, a row that arrives through CDC can hold another value than a row that Full
+Load copied. Most such changes are not dead-lettered.
+
+**PostgreSQL columns whose type you changed.** The CDC prerequisite check *Every column's type can be
+carried by CDC* names these columns. If one is part of the primary key, the check holds the table.
+
+| Source column | Type on Aurora DSQL | What to choose instead |
+|---|---|---|
+| `numeric` without a precision, `money` | `text`, `varchar` or `char` | `numeric` |
+| An array | `text`, `varchar` or `char` | `jsonb` |
+| `time with time zone` | `text`, `varchar`, `char` or `time` | `time with time zone` |
+| `bit varying(n)` | `text`, the default | None. See [bit strings](02-evaluation-and-schema-conversion.md#network-addresses-bit-strings-and-text-search). |
+| A domain over `hstore`, `bit(1)` or `char(n)` | `text`, `varchar` or `char` | `jsonb` for `hstore`, `smallint` for `bit(1)`, `char(n)` for `char(n)` |
+| `interval` | `time` | `interval`. CDC dead-letters the row. |
+
+**PostgreSQL `time with time zone` values.** CDC writes them in UTC: `12:00:00+09` becomes `03:00:00+00`.
+Validation reads the two as equal.
+
+**MySQL `JSON` values.** CDC writes these values in another form than MySQL prints. The checksum does
+not compare `json` columns.
+
+- **`BINARY` and `BIT` values:** `"AQI="`, not `"base64:type15:AQI="`.
+- **Dates and times:** without the zeros at the end of the seconds, such as `"03:04:05"` for
+  `"03:04:05.000000"`.
+- **Whole `DOUBLE` numbers:** `10000000`, not `10000000.0`.
+- **Some large numbers with a fraction:** `99999999999.899993896484375`, not `99999999999.9`.
+
+**MySQL `ENUM` and `SET` labels with a backslash.** While CDC runs, do not alter such a column in a
+session that uses `NO_BACKSLASH_ESCAPES`. CDC would store its labels changed, or dead-letter the rows.
+
+**A date and time key that you changed to `date`.** CDC finds a deleted row only when its time is
+`00:00:00`. Any other deleted row stays on Aurora DSQL, and nothing is dead-lettered. Keep the
+converted type, or look for **Extra** rows in Validation before you cut over.
 
 ### Zero and invalid MySQL dates
 
@@ -805,9 +841,7 @@ Converter reports the statements.
 #### Extension types CDC does not carry
 
 CDC carries only these extension types, and arrays of them: `citext`, `hstore`, `ltree`,
-`isbn`, and PostGIS `geometry` and `geography`. It writes an `hstore` value as JSON
-(`{"color":"red"}`), and Full Load writes its text form (`"color"=>"red"`). The column then holds
-both forms, nothing is dead-lettered, and only CHECKSUM shows it.
+`isbn`, and PostGIS `geometry` and `geography`.
 
 It leaves out a column of any other one. Examples are pgvector's `vector`, `halfvec` and
 `sparsevec`, `cube`, `seg`, `lquery`, and another `isn` type. Full Load does carry the
@@ -1024,6 +1058,7 @@ unless the last column says that you do not need one.
 | Before sink plugin v53 | A unique conflict is dead-lettered at once, without the 5-minute wait. | Reload a dead-lettered table. |
 | Before sink plugin v54 | Old dates are stored changed. See [below](#dates-before-sink-plugin-v54). | Reload the affected tables and validate them with CHECKSUM. |
 | Before sink plugin v61 | Changes to a column whose type you changed in Schema Conversion can be dead-lettered. | See [the columns this affects](04-cdc-and-dsql-constraints.md#columns-whose-type-you-changed). |
+| Before sink plugin v62 | Some values are written in another form than Full Load writes, or are dead-lettered. | See the last note below. |
 
 - **0.1.566 or earlier.** The stack has no record of the `gtid_mode` it last ran with. Start
   points recorded by 0.1.565 or earlier have none either.
@@ -1035,6 +1070,15 @@ unless the last column says that you do not need one.
   Full Load writes: a MySQL `TIMESTAMP` (`2024-01-02 03:04:05+00`), a MySQL `BIT(1)` (`true`) and
   a PostGIS value (`\x0101…`). An `UPDATE` that leaves a large `uuid[]` value unchanged writes a
   UUID that is not in the source over it. Reload the affected tables.
+- **Before sink plugin v62.** The following can hold other values than Full Load writes, or be
+  dead-lettered. Reload the affected tables.
+  - **MySQL:** `ENUM` and `SET` labels with a comma, a backslash or a line break; `JSON` values;
+    `FLOAT`, `DOUBLE` and `BIT(1)` columns that you changed to `numeric`.
+  - **PostgreSQL:** `bit(1)` columns; an array of text inside an array; `hstore` and `char(n)`
+    columns that you changed to `text`; `real`, `double precision`, `bit` and `boolean` columns that
+    you changed to a number type.
+  - **A text column that you changed to `bytea`:** on v61, one invalid value stops CDC for every table
+    that the same task writes.
 
 #### `gtid_mode=ON` and 0.1.565 or earlier
 

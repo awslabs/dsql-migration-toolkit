@@ -794,6 +794,8 @@ primary key is stored as text on Aurora DSQL*).
   배열입니다. Evaluation은 도메인의 배열을 보고하지 않지만, Data Migration의 CDC 검사는 보고합니다.
 - **CDC와 비트 배열.** `bit(n)[]`나 `bit varying(n)[]` 컬럼, 또는 그 도메인 컬럼에는 insert와 update 모두
   NULL을 씁니다. 컬럼의 기본값은 쓰지 않습니다. 컬럼이 `NOT NULL`이면 이런 변경은 모두 실패합니다.
+- **CDC와 배열 안의 배열.** 텍스트, `uuid`, `inet` 값의 배열이면 CDC가 그 행을 dead letter로 보냅니다. 숫자나
+  날짜 같은 다른 타입이면 안쪽 배열이 null로 도착합니다.
 
 #### 시스템 타입과 확장 타입
 

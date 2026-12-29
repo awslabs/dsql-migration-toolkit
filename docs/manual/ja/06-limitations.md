@@ -559,7 +559,35 @@ PostgreSQL ソースには影響しません。
 **解決するには、** 値を保持できる型を列に指定し、**Replace** で適用して、テーブルをロードし直します。または、ソースのデータを修正します。
 
 > [!NOTE]
-> 次の 2 つは、エラーにならずに丸められます。`numeric` 列に入る `FLOAT` または `DOUBLE` の値と、精度の指定がない PostgreSQL の `numeric` です。後者は、型を変更しない限り `numeric(18,6)` として格納されます。
+> 次の 2 つは、エラーにならずに丸められます。小数点以下の桁数がより少ない `numeric` 列に入る `FLOAT` または `DOUBLE` の値と、精度の指定がない PostgreSQL の `numeric` です。後者は、型を変更しない限り `numeric(18,6)` として格納されます。
+
+### CDC が Full Load と異なる形で書き込む列
+
+次の列では、CDC で届いた行の値が、Full Load がコピーした行の値と異なることがあります。このような変更のほとんどは、dead letter になりません。
+
+**型を変更した PostgreSQL の列。** 該当する列は、CDC の前提条件チェック *Every column's type can be carried by CDC* に表示されます。列が主キーの一部である場合、チェックはそのテーブルの移行を止めます。
+
+| ソースの列 | Aurora DSQL の型 | 代わりに選ぶ型 |
+|---|---|---|
+| 精度の指定がない `numeric`、`money` | `text`、`varchar`、`char` | `numeric` |
+| 配列 | `text`、`varchar`、`char` | `jsonb` |
+| `time with time zone` | `text`、`varchar`、`char`、`time` | `time with time zone` |
+| `bit varying(n)` | 既定の `text` | なし。[ビット列](02-evaluation-and-schema-conversion.md#ネットワークアドレスビット列全文検索) を参照してください。 |
+| `hstore`、`bit(1)`、`char(n)` に基づくドメイン | `text`、`varchar`、`char` | `hstore` は `jsonb`、`bit(1)` は `smallint`、`char(n)` は `char(n)` |
+| `interval` | `time` | `interval`。CDC はその行を dead letter にします。 |
+
+**PostgreSQL の `time with time zone` の値。** CDC は、この値を UTC で書き込みます。`12:00:00+09` は `03:00:00+00` になります。Validation は 2 つの値を等しいとみなします。
+
+**MySQL の `JSON` の値。** CDC は、次の値を MySQL の出力と異なる形で書き込みます。チェックサムは `json` 列を比較しません。
+
+- **`BINARY` と `BIT` の値:** `"base64:type15:AQI="` ではなく `"AQI="` になります。
+- **日付と時刻:** 秒の末尾のゼロがなくなります。たとえば、`"03:04:05.000000"` は `"03:04:05"` になります。
+- **整数の値を持つ `DOUBLE`:** `10000000.0` ではなく `10000000` になります。
+- **小数部を持つ一部の大きな数:** `99999999999.9` ではなく `99999999999.899993896484375` になります。
+
+**バックスラッシュを含む MySQL の `ENUM` と `SET` のメンバー。** CDC の実行中は、`NO_BACKSLASH_ESCAPES` を使うセッションで、このような列を変更しないでください。CDC がメンバーを変わった値で格納するか、その行を dead letter にします。
+
+**`date` に変更した日付と時刻のキー。** CDC が見つけて削除できるのは、時刻が `00:00:00` の行だけです。ほかの削除された行は Aurora DSQL に残り、dead letter も発生しません。変換後の型のままにするか、切り替えの前に Validation で **Extra** の行を確認してください。
 
 ### MySQL のゼロの日付と無効な日付
 
@@ -605,7 +633,7 @@ Aurora DSQL は、`INSERT`、`UPDATE`、`WHERE` にあるこのような日付�
 
 #### CDC が対応していない拡張機能の型
 
-CDC が対応している拡張機能の型は、`citext`、`hstore`、`ltree`、`isbn`、PostGIS の `geometry` と `geography`、およびこれらの配列だけです。`hstore` の値は、CDC では JSON (`{"color":"red"}`) で、Full Load ではテキスト形式 (`"color"=>"red"`) で書き込まれます。そのため、列に 2 つの形式が混在します。dead letter は発生せず、CHECKSUM でしか確認できません。
+CDC が対応している拡張機能の型は、`citext`、`hstore`、`ltree`、`isbn`、PostGIS の `geometry` と `geography`、およびこれらの配列だけです。
 
 それ以外の拡張機能の型の列は、CDC では送られません。例として、pgvector の `vector`、`halfvec`、`sparsevec` のほか、`cube`、`seg`、`lquery`、`isbn` 以外の `isn` の型があります。Full Load では、これらの列も移行されます。
 
@@ -762,11 +790,16 @@ PostgreSQL 13 から 18 までをサポートしています。17 と 18 には�
 | sink プラグイン v53 より前 | 一意の値の競合が、5 分間の待機なしで即座に dead letter になります。 | dead letter になったテーブルをロードし直します。 |
 | sink プラグイン v54 より前 | 古い日付が、変わった値で格納されます。[後述の説明](#sink-プラグイン-v54-より前の日付) を参照してください。 | 影響を受けたテーブルをロードし直し、CHECKSUM で検証します。 |
 | sink プラグイン v61 より前 | Schema Conversion で型を変更した列への変更が、dead letter になることがあります。 | [該当する列](04-cdc-and-dsql-constraints.md#型を変更した列) を参照してください。 |
+| sink プラグイン v62 より前 | 一部の値が、Full Load と異なる形式で書き込まれるか、dead letter になります。 | 後述の最後の説明を参照してください。 |
 
 - **0.1.566 以前。** スタックには、最後に実行したときの `gtid_mode` の記録がありません。0.1.565 以前が記録した開始位置にも、この記録がありません。
 - **sink プラグイン v51 より前。** リキーされたテーブルで先頭のキー列の値が変わると、行が失われることがあります。挿入が dead letter になり、その後に削除が適用されるためです。
 - **sink プラグイン v54 より前。** PostgreSQL の無限の日付またはタイムスタンプが、誤った値で格納されるか、sink を停止させることがあります。
 - **sink プラグイン v61 より前。** `text` の列の一部の値を、Full Load と異なる形式で書き込みます。MySQL の `TIMESTAMP` (`2024-01-02 03:04:05+00`)、MySQL の `BIT(1)` (`true`)、PostGIS の値 (`\x0101…`) です。大きな `uuid[]` の値を変更しない `UPDATE` は、その値を、ソースにない UUID で上書きします。影響を受けたテーブルをロードし直してください。
+- **sink プラグイン v62 より前。** 次のものは、Full Load と異なる値になるか、dead letter になることがあります。影響を受けたテーブルをロードし直してください。
+  - **MySQL:** カンマ、バックスラッシュ、改行を含む `ENUM` と `SET` のメンバー。`JSON` の値。`numeric` に変更した `FLOAT`、`DOUBLE`、`BIT(1)` の列。
+  - **PostgreSQL:** `bit(1)` の列。配列の中にあるテキストの配列。`text` に変更した `hstore` と `char(n)` の列。数値型に変更した `real`、`double precision`、`bit`、`boolean` の列。
+  - **`bytea` に変更したテキストの列:** v61 では、無効な値が 1 つあると、同じタスクが書き込むすべてのテーブルで CDC が停止します。
 
 #### `gtid_mode=ON` と 0.1.565 以前
 

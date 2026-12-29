@@ -232,7 +232,7 @@ CDC が複製できない列は、Evaluation が事前に `CDC_UNCARRYABLE_COLUM
 > [!NOTE]
 > 次の 2 つの場合は、dead letter にならずに丸められます。
 >
-> - `numeric` の列に入る `FLOAT` または `DOUBLE` の値。
+> - 小数点以下の桁数がより少ない `numeric` の列に入る `FLOAT` または `DOUBLE` の値。
 > - 精度を指定せずに宣言した PostgreSQL の `numeric`。`numeric(18,6)` として格納されます。
 
 バナーの行には、該当する列が最大 6 つ表示されます。バージョン 0.1.600 より前 (sink プラグイン v59 より前) にデプロイした CDC インフラでは、`22001` と `22003` の列名は表示されません。
@@ -281,7 +281,7 @@ CDC が複製できない列は、Evaluation が事前に `CDC_UNCARRYABLE_COLUM
 |---|---|
 | 列の削除 (ターゲットの列が NULL を許容するか、DEFAULT を持つ場合) | 新しい行には NULL または DEFAULT が入ります。更新された行には古い値が残ります。 |
 | より広い `VARCHAR` や整数型への変更 (ターゲットが引き続き受け入れる場合) | 値はそのまま保たれます。 |
-| `FLOAT` または `DOUBLE` への変更 (ターゲットが `numeric(p,s)` の場合) | 値が丸められます。 |
+| `FLOAT` または `DOUBLE` への変更 (ターゲットが `numeric(p,s)` の場合) | 小数点以下の桁数がより多い値は丸められます。 |
 | テーブルの削除、名前変更、別のスキーマへの移動 | ターゲットのテーブルが更新されなくなります。 |
 | PostgreSQL: 生成列、または `interval[]` のように CDC が変換できない型の列 | その列の値は届きません。 |
 | NULL の可否、または主キーの変更 | まだ行が拒否されていなくても、定義が異なっています。 |
@@ -588,17 +588,20 @@ Aurora DSQL で `inet`、`cidr`、`macaddr`、`macaddr8` のいずれかにな�
 
 #### 型を変更した列
 
-v61 より前の sink プラグインの CDC インフラは、次の列に書き込めません。
+古い sink プラグインの CDC インフラは、次の列に書き込めません。
 
-| 列 | dead letter になる変更 |
-|---|---|
-| Schema Conversion で型を `uuid`、`jsonb`、`date`、`numeric` などに変更したテキストの列 | テーブルのすべての挿入と更新 |
-| `TIME` や `INT` などの別の型から `text` に変更した主キーの列 | すべての削除 |
+| 列 | sink プラグイン | dead letter になる変更 |
+|---|---|---|
+| Schema Conversion で型を `uuid`、`jsonb`、`date`、`numeric` などに変更したテキストの列 | v61 より前 | テーブルのすべての挿入と更新 |
+| `TIME` や `INT` などの別の型から `text` に変更した主キーの列 | v61 より前 | すべての削除 |
+| `uuid` に変更した MySQL の `BINARY` または `VARBINARY` の列 | v62 より前 | その列に値があるすべての変更 |
 
 CDC ステップに、該当する列が表示されます (*This CDC infrastructure cannot write a column whose type was changed*)。Full load + CDC では、ロードの前に Full Load ステップにも表示されます。Start CDC は選択できるままなので、先に次のいずれかを行ってください。
 
 - **Delete CDC infrastructure** を選択し、もう一度デプロイします。
 - Schema Conversion で列を変換後の型に戻し、**Drop & reload** でテーブルをロードし直します。
+
+どのプラグインでも、変更した型の一部は、CDC が Full Load と異なる形で書き込みます。[§6.2](06-limitations.md#cdc-が-full-load-と異なる形で書き込む列) を参照してください。
 
 ## 4.5 値ごとの 1 MiB 上限、および DLQ
 

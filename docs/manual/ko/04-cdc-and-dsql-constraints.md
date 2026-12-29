@@ -281,7 +281,7 @@ letter로 보내고, **Rows set aside: a value does not fit its Aurora DSQL colu
 > [!NOTE]
 > 다음 두 경우에는 dead letter 없이 반올림됩니다.
 >
-> - `numeric` 컬럼에 들어가는 `FLOAT`나 `DOUBLE` 값
+> - 소수 자릿수가 더 적은 `numeric` 컬럼에 들어가는 `FLOAT`나 `DOUBLE` 값
 > - 정밀도 없이 선언된 PostgreSQL `numeric`. `numeric(18,6)`으로 저장됩니다.
 
 배너 행에는 이런 컬럼이 최대 여섯 개까지 나옵니다. 0.1.600(싱크 플러그인 v59) 이전 버전이 배포한 CDC
@@ -339,7 +339,7 @@ letter로 보내고, **Rows set aside: a value does not fit its Aurora DSQL colu
 |---|---|
 | 타깃에서 NULL을 허용하거나 DEFAULT가 있는 컬럼의 삭제 | 새 행에는 NULL이나 DEFAULT가 들어갑니다. 갱신된 행은 이전 값을 유지합니다. |
 | 타깃이 여전히 받아들이는 더 넓은 `VARCHAR`나 정수 | 값이 그대로 유지됩니다. |
-| 타깃이 `numeric(p,s)`인 컬럼을 `FLOAT`나 `DOUBLE`로 변경 | 값이 반올림됩니다. |
+| 타깃이 `numeric(p,s)`인 컬럼을 `FLOAT`나 `DOUBLE`로 변경 | 소수 자릿수가 더 많은 값은 반올림됩니다. |
 | 테이블의 삭제, 이름 변경, 다른 스키마로의 이동 | 타깃 테이블이 더 이상 바뀌지 않습니다. |
 | PostgreSQL: 생성 컬럼, 또는 `interval[]`처럼 CDC가 변환할 수 없는 타입의 컬럼 | 그 컬럼의 값이 도착하지 않습니다. |
 | NULL 규칙이나 기본 키의 변경 | 아직 거부된 행이 없어도 정의가 서로 다릅니다. |
@@ -728,12 +728,13 @@ stream network-address columns*). Full load + CDC라면 Full Load 단계가 적�
 
 #### 타입을 바꾼 컬럼
 
-v61 이전 싱크 플러그인을 쓰는 CDC 인프라는 다음 컬럼에 쓰지 못합니다.
+오래된 싱크 플러그인을 쓰는 CDC 인프라는 다음 컬럼에 쓰지 못합니다.
 
-| 컬럼 | Dead letter가 되는 변경 |
-|---|---|
-| Schema Conversion에서 타입을 `uuid`, `jsonb`, `date`, `numeric` 등으로 바꾼 텍스트 컬럼 | 테이블의 모든 insert와 update |
-| `TIME`이나 `INT` 같은 다른 타입을 `text`로 바꾼 기본 키 컬럼 | 모든 delete |
+| 컬럼 | 싱크 플러그인 | Dead letter가 되는 변경 |
+|---|---|---|
+| Schema Conversion에서 타입을 `uuid`, `jsonb`, `date`, `numeric` 등으로 바꾼 텍스트 컬럼 | v61 이전 | 테이블의 모든 insert와 update |
+| `TIME`이나 `INT` 같은 다른 타입을 `text`로 바꾼 기본 키 컬럼 | v61 이전 | 모든 delete |
+| `uuid`로 바꾼 MySQL `BINARY`나 `VARBINARY` 컬럼 | v62 이전 | 그 컬럼에 값이 있는 모든 변경 |
 
 CDC 단계가 이런 컬럼을 알려 줍니다(*This CDC infrastructure cannot write a column whose type was
 changed*). Full load + CDC라면 Full Load 단계가 적재 전에 알려 줍니다. Start CDC는 그대로 선택할 수 있으니,
@@ -741,6 +742,9 @@ changed*). Full load + CDC라면 Full Load 단계가 적재 전에 알려 줍니
 
 - **Delete CDC infrastructure**를 선택하고 다시 배포합니다.
 - Schema Conversion에서 컬럼을 변환된 타입으로 되돌린 뒤, **Drop & reload**로 테이블을 다시 적재합니다.
+
+플러그인 버전과 관계없이, 바꾼 타입 중 일부는 CDC가 Full Load와 다르게 씁니다.
+[§6.2](06-limitations.md#cdc가-full-load와-다르게-쓰는-컬럼)를 참고하세요.
 
 ## 4.5 1 MiB 값당 한도, 그리고 DLQ
 

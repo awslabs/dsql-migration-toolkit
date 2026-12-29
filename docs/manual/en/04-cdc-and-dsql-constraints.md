@@ -297,7 +297,7 @@ For example, use `smallint` for a `TINYINT(1)`.
 > [!NOTE]
 > Two cases are still rounded, with no dead letter:
 >
-> - a `FLOAT` or `DOUBLE` value for a `numeric` column;
+> - a `FLOAT` or `DOUBLE` value for a `numeric` column that keeps fewer decimal places;
 > - a PostgreSQL `numeric` declared without precision, which is stored as `numeric(18,6)`.
 
 The banner row names up to six such columns. CDC infrastructure deployed before version
@@ -358,7 +358,7 @@ Some source changes cause no rejection, so no dead letter or banner shows them:
 |---|---|
 | A dropped column that is nullable or has a DEFAULT on the target | New rows get NULL or the DEFAULT. Updated rows keep the old value. |
 | A wider `VARCHAR` or integer that the target still accepts | Values stay intact. |
-| A column changed to `FLOAT` or `DOUBLE`, on a `numeric(p,s)` target | Values are rounded. |
+| A column changed to `FLOAT` or `DOUBLE`, on a `numeric(p,s)` target | Values with more decimal places are rounded. |
 | A table dropped, renamed or moved to another schema | The target table stops changing. |
 | PostgreSQL: a generated column, or a column of a type CDC cannot convert, such as `interval[]` | The column's values never arrive. |
 | A NULL-rule or primary-key change | The definitions differ, even if no row is rejected yet. |
@@ -781,12 +781,13 @@ These columns are not affected:
 
 #### Columns whose type you changed
 
-CDC infrastructure with a sink plugin before v61 cannot write these columns:
+CDC infrastructure with an older sink plugin cannot write these columns:
 
-| Column | What goes to the dead-letter queue |
-|---|---|
-| A text column whose type you changed in Schema Conversion, for example to `uuid`, `jsonb`, `date` or `numeric` | Every insert and update of the table |
-| A primary-key column of another type, such as `TIME` or `INT`, that you changed to `text` | Every delete |
+| Column | Sink plugin | What goes to the dead-letter queue |
+|---|---|---|
+| A text column whose type you changed in Schema Conversion, for example to `uuid`, `jsonb`, `date` or `numeric` | Before v61 | Every insert and update of the table |
+| A primary-key column of another type, such as `TIME` or `INT`, that you changed to `text` | Before v61 | Every delete |
+| A MySQL `BINARY` or `VARBINARY` column that you changed to `uuid` | Before v62 | Every change that holds a value for the column |
 
 The CDC step names these columns (*This CDC infrastructure cannot write a column whose type was
 changed*). With Full load + CDC, the Full Load step names them before the load. Start CDC stays
@@ -795,6 +796,9 @@ available, so do one of the following first:
 - Choose **Delete CDC infrastructure** and deploy it again.
 - Set the column back to its converted type in Schema Conversion, then reload the table with
   **Drop & reload**.
+
+With any plugin, CDC writes a few changed types differently from Full Load. See
+[§6.2](06-limitations.md#columns-that-cdc-writes-differently-from-full-load).
 
 ## 4.5 The 1 MiB per-value limit, and the DLQ
 

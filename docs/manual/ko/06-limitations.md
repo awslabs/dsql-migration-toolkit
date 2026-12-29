@@ -699,9 +699,44 @@ DSQL에서 주문만 삭제하고, 주문 상세 행은 그대로 남습니다.
 적재하세요. 또는 소스 데이터를 바로잡으세요.
 
 > [!NOTE]
-> 다음 두 경우에는 오류 없이 반올림합니다. `numeric` 컬럼에 들어가는 `FLOAT`나 `DOUBLE` 값, 그리고
-> 정밀도 없이 선언한 PostgreSQL `numeric`입니다. 뒤의 것은 타입을 바꾸지 않으면 `numeric(18,6)`으로
-> 저장됩니다.
+> 다음 두 경우에는 오류 없이 반올림합니다. 소수 자릿수가 더 적은 `numeric` 컬럼에 들어가는 `FLOAT`나
+> `DOUBLE` 값, 그리고 정밀도 없이 선언한 PostgreSQL `numeric`입니다. 뒤의 것은 타입을 바꾸지 않으면
+> `numeric(18,6)`으로 저장됩니다.
+
+### CDC가 Full Load와 다르게 쓰는 컬럼
+
+다음 컬럼에서는 CDC로 도착한 행의 값이 Full Load가 복사한 행의 값과 다를 수 있습니다. 이런 변경은 대부분 dead
+letter가 되지 않습니다.
+
+**타입을 바꾼 PostgreSQL 컬럼.** CDC 사전 점검 *Every column's type can be carried by CDC*가 이런 컬럼을 알려
+줍니다. 컬럼이 기본 키의 일부라면 그 테이블을 막습니다.
+
+| 소스 컬럼 | Aurora DSQL 타입 | 대신 고를 타입 |
+|---|---|---|
+| 정밀도 없는 `numeric`, `money` | `text`, `varchar`, `char` | `numeric` |
+| 배열 | `text`, `varchar`, `char` | `jsonb` |
+| `time with time zone` | `text`, `varchar`, `char`, `time` | `time with time zone` |
+| `bit varying(n)` | 기본값인 `text` | 없습니다. [비트 문자열](02-evaluation-and-schema-conversion.md#네트워크-주소-비트-문자열-전문-검색)을 참고하세요. |
+| `hstore`, `bit(1)`, `char(n)`의 도메인 | `text`, `varchar`, `char` | `hstore`는 `jsonb`, `bit(1)`은 `smallint`, `char(n)`은 `char(n)` |
+| `interval` | `time` | `interval`. CDC는 이 행을 dead letter로 보냅니다. |
+
+**PostgreSQL `time with time zone` 값.** CDC는 이 값을 UTC로 씁니다. `12:00:00+09`는 `03:00:00+00`이 됩니다.
+Validation은 두 값을 같다고 봅니다.
+
+**MySQL `JSON` 값.** CDC는 다음 값을 MySQL의 출력과 다른 형태로 씁니다. 체크섬은 `json` 컬럼을 비교하지
+않습니다.
+
+- **`BINARY`와 `BIT` 값:** `"base64:type15:AQI="`가 아니라 `"AQI="`로 씁니다.
+- **날짜와 시각:** 초의 끝에 있는 0을 뺍니다. 예를 들어 `"03:04:05.000000"`은 `"03:04:05"`가 됩니다.
+- **정수 값을 가진 `DOUBLE`:** `10000000.0`이 아니라 `10000000`으로 씁니다.
+- **소수가 있는 일부 큰 수:** `99999999999.9`가 아니라 `99999999999.899993896484375`로 씁니다.
+
+**백슬래시가 있는 MySQL `ENUM`과 `SET` 멤버.** CDC가 실행되는 동안에는 `NO_BACKSLASH_ESCAPES`를 쓰는 세션에서
+이런 컬럼을 변경하지 마세요. CDC가 멤버를 바뀐 값으로 저장하거나 그 행을 dead letter로 보내게 됩니다.
+
+**`date`로 바꾼 날짜·시각 키.** CDC는 시각이 `00:00:00`인 행만 찾아서 삭제합니다. 삭제된 다른 행은 Aurora
+DSQL에 남으며, dead letter도 생기지 않습니다. 변환된 타입을 유지하거나, cut over 전에 Validation에서 **Extra**
+행을 확인하세요.
 
 ### MySQL의 0 날짜와 잘못된 날짜
 
@@ -756,9 +791,7 @@ Aurora DSQL은 `INSERT`, `UPDATE`, `WHERE`에 있는 이런 날짜를 거부합�
 #### CDC가 옮기지 못하는 확장 타입
 
 CDC가 옮기는 확장 타입은 `citext`, `hstore`, `ltree`, `isbn`, PostGIS의 `geometry`와 `geography`, 그리고
-이들의 배열뿐입니다. `hstore` 값은 CDC가 JSON(`{"color":"red"}`)으로, Full Load가 텍스트
-형태(`"color"=>"red"`)로 씁니다. 그래서 컬럼에 두 형태가 섞입니다. Dead letter가 생기지 않으므로
-CHECKSUM에서만 드러납니다.
+이들의 배열뿐입니다.
 
 그 밖의 확장 타입 컬럼은 빠집니다. pgvector의 `vector`, `halfvec`, `sparsevec`과 `cube`, `seg`,
 `lquery`, 그리고 `isbn`이 아닌 `isn` 타입이 그 예입니다. Full Load는 이런 컬럼도 옮깁니다.
@@ -962,6 +995,7 @@ PostgreSQL 13부터 18까지 지원합니다. 17과 18에서는 네 가지를 �
 | 싱크 플러그인 v53 이전 | 고유 값 충돌이 5분 대기 없이 바로 dead letter가 됩니다. | Dead letter가 생긴 테이블을 다시 적재하세요. |
 | 싱크 플러그인 v54 이전 | 오래된 날짜가 바뀐 값으로 저장됩니다. [아래](#싱크-플러그인-v54-이전의-날짜)를 보세요. | 해당하는 테이블을 다시 적재하고 CHECKSUM으로 검증하세요. |
 | 싱크 플러그인 v61 이전 | Schema Conversion에서 타입을 바꾼 컬럼의 변경이 dead letter가 될 수 있습니다. | [해당하는 컬럼](04-cdc-and-dsql-constraints.md#타입을-바꾼-컬럼)을 참고하세요. |
+| 싱크 플러그인 v62 이전 | 일부 값을 Full Load와 다른 형태로 쓰거나 dead letter로 보냅니다. | 아래의 마지막 설명을 보세요. |
 
 - **0.1.566 이하.** 스택에 마지막으로 실행했을 때의 `gtid_mode` 기록이 없습니다. 0.1.565 이하가 기록한
   시작 지점에도 없습니다.
@@ -973,6 +1007,14 @@ PostgreSQL 13부터 18까지 지원합니다. 17과 18에서는 네 가지를 �
   `TIMESTAMP`(`2024-01-02 03:04:05+00`), MySQL `BIT(1)`(`true`), PostGIS 값(`\x0101…`)이 그렇습니다. 큰
   `uuid[]` 값을 바꾸지 않은 `UPDATE`는 그 값을 소스에 없는 UUID로 덮어씁니다. 해당하는 테이블을 다시
   적재하세요.
+- **싱크 플러그인 v62 이전.** 다음은 Full Load와 다른 값이 되거나 dead letter가 될 수 있습니다. 해당하는
+  테이블을 다시 적재하세요.
+  - **MySQL:** 쉼표, 백슬래시, 줄바꿈이 있는 `ENUM`과 `SET` 멤버. `JSON` 값. `numeric`으로 바꾼 `FLOAT`,
+    `DOUBLE`, `BIT(1)` 컬럼.
+  - **PostgreSQL:** `bit(1)` 컬럼. 배열 안의 텍스트 배열. `text`로 바꾼 `hstore`와 `char(n)` 컬럼. 숫자
+    타입으로 바꾼 `real`, `double precision`, `bit`, `boolean` 컬럼.
+  - **`bytea`로 바꾼 텍스트 컬럼:** v61에서는 잘못된 값 하나 때문에, 같은 태스크가 쓰는 모든 테이블의 CDC가
+    멈춥니다.
 
 #### `gtid_mode=ON`과 0.1.565 이하
 
