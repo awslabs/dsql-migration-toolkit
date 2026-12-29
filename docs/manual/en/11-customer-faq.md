@@ -345,7 +345,7 @@ and CDC use the same mapping.
 | `DECIMAL(p,s)` | `numeric(p,s)` | Precision and scale are kept. |
 | `DATETIME` | `timestamp` | The value is copied as it is, with no time zone shift. |
 | `ENUM` | `text` with a `CHECK` | Aurora DSQL has no `ENUM`. |
-| `BLOB`, `BINARY` | `bytea` | The bytes are kept. |
+| `BLOB`, `BINARY` | `bytea` | The bytes are kept. You can change a `BINARY(16)` column to `uuid`. |
 | `JSON` | `json` | The checksum in Validation leaves it out (Q22). |
 
 If your source does not run in UTC and a `DATETIME` default reads the clock, such as
@@ -454,7 +454,7 @@ Two limits to know:
 
 - **A checksum does not compare every column.** The report names the columns it leaves out:
   `FLOAT`, `DOUBLE` and `JSON` for a MySQL source, and `json` for a PostgreSQL source. It also
-  leaves out a few columns whose target type you changed
+  leaves out some columns whose target type you changed
   ([§5.1](05-validation.md#columns-the-checksum-leaves-out)).
 - **Fast sweep** saves time by running the deeper checks only on tables whose row counts differ.
   The report says which tables it verified by row count only, and lets you check them later.
@@ -519,7 +519,7 @@ A load that did not finish is shown as failed, never as a success.
 
 **The exception.** Two kinds of number are still rounded without an error:
 
-- A `FLOAT` or `DOUBLE` value in a `numeric` column.
+- A `FLOAT` or `DOUBLE` value in a `numeric` column that keeps fewer decimal places.
 - A PostgreSQL `numeric` without a precision. By default it is stored as `numeric(18,6)`.
 
 See

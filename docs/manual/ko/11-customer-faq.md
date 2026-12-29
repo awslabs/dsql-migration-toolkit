@@ -325,7 +325,7 @@ infrastructure**를 선택하면 됩니다. 가격은
 | `DECIMAL(p,s)` | `numeric(p,s)` | 정밀도와 스케일을 유지합니다. |
 | `DATETIME` | `timestamp` | 시간대를 변환하지 않고 값을 그대로 복사합니다. |
 | `ENUM` | `CHECK`가 있는 `text` | Aurora DSQL에는 `ENUM`이 없습니다. |
-| `BLOB`, `BINARY` | `bytea` | 바이트를 그대로 유지합니다. |
+| `BLOB`, `BINARY` | `bytea` | 바이트를 그대로 유지합니다. `BINARY(16)` 컬럼은 `uuid`로 바꿀 수 있습니다. |
 | `JSON` | `json` | Validation의 체크섬에서 빠집니다(Q22). |
 
 소스가 UTC로 동작하지 않고 `DATETIME` 컬럼의 기본값이 `CURRENT_TIMESTAMP`처럼 시계를 읽는다면,
@@ -491,7 +491,7 @@ Cut over 전 마지막 확인에는 **Row count + checksum**을 쓰세요. 행 �
 
 **예외.** 다음 두 가지 숫자는 오류 없이 반올림됩니다.
 
-- `numeric` 컬럼에 들어가는 `FLOAT`나 `DOUBLE` 값.
+- 소수 자릿수가 더 적은 `numeric` 컬럼에 들어가는 `FLOAT`나 `DOUBLE` 값.
 - 정밀도 없이 선언한 PostgreSQL `numeric`. 기본적으로 `numeric(18,6)`으로 저장됩니다.
 
 [§3.6](03-full-load.md#36-실패를-격리하는-방식과-한-가지-예외)을 참고하세요.

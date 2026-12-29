@@ -53,8 +53,8 @@ _언어: [English](../en/08-testing-and-verification.md) | **한국어** | [日�
 - **`0000-00-00` 같은 MySQL 날짜.** Full Load와 CDC는 NULL, 컬럼의 기본값, `1970-01-01` 중 하나를 씁니다. 활동
   로그에 테이블마다 경고가 남습니다. 반면 `2024-02-31`처럼 달력에 없는 날짜를 만나면 CDC가
   멈춥니다([§6.2](06-limitations.md#mysql의-0-날짜와-잘못된-날짜)).
-- **오류 없이 반올림되는 두 가지 숫자.** 하나는 `numeric` 컬럼에 들어가는 `FLOAT`나 `DOUBLE` 값입니다. 다른
-  하나는 기본값인 `numeric(18,6)` 컬럼에 들어가는, 정밀도를 지정하지 않은 PostgreSQL `numeric`
+- **오류 없이 반올림되는 두 가지 숫자.** 하나는 소수 자릿수가 더 적은 `numeric` 컬럼에 들어가는 `FLOAT`나
+  `DOUBLE` 값입니다. 다른 하나는 기본값인 `numeric(18,6)` 컬럼에 들어가는, 정밀도를 지정하지 않은 PostgreSQL `numeric`
   값입니다([§6.2](06-limitations.md#aurora-dsql이-담을-수-없는-값)).
 
 ### 적재와 쓰기

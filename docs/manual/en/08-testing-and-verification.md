@@ -53,7 +53,8 @@ The tool stores these values in a changed form and continues:
   activity log has a warning for each table. CDC stops at a day that does not exist, such as `2024-02-31`
   ([§6.2](06-limitations.md#zero-and-invalid-mysql-dates)).
 - **Two kinds of number are rounded without an error.** One is a `FLOAT` or `DOUBLE` value in a `numeric`
-  column. The other is a PostgreSQL `numeric` without a precision, in a default `numeric(18,6)` column
+  column that keeps fewer decimal places. The other is a PostgreSQL `numeric` without a precision, in a
+  default `numeric(18,6)` column
   ([§6.2](06-limitations.md#values-aurora-dsql-cannot-hold)).
 
 ### Load and write behavior

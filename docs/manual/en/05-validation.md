@@ -125,18 +125,32 @@ columns under **Some columns were not value-compared**.
 | Source | Types left out |
 |---|---|
 | MySQL | `FLOAT`, `DOUBLE`, `JSON` |
-| MySQL, when you changed the target type | A text column that you changed to `jsonb` |
+| MySQL, when you changed the target type | A text, `ENUM` or `SET` column that you changed to `json`, `jsonb`, `interval` or a floating-point type. A number that you changed to a floating-point type. A `FLOAT` or `DOUBLE` column, unless you changed it to an integer type or `boolean`. A `JSON` column, unless you changed it to `jsonb` or `text` |
 | PostgreSQL | `json` (`jsonb` and floating-point types are compared) |
-| PostgreSQL, when you changed the target type | A `real` column that you changed to a `numeric` with a precision over 6. A `double precision` column that you changed to a `numeric` with a precision over 15, or with none |
+| PostgreSQL, when you changed the target type | A column that you changed to `json`. A `money` column that you changed to a floating-point type. A `bit(n)` column that you changed to `numeric`, `boolean` or a floating-point type. A `bit varying(n)` column that you changed to a number type |
+
+The report also lists other changes between types that have no common text form, such as `uuid` to
+`bytea`.
 
 No check finds a different value in such a column. If the values matter, compare them
 another way.
+
+### Columns whose type you changed
+
+The checksum compares the value that the new type stores. For example, the text `007` matches the
+number `7`. The following cases show as a difference:
+
+- **The new type shortens the value.** For example, a number loses decimal places, or a `date` column
+  loses the time of day.
+- **A MySQL text column holds a date, time or address in an unusual form**, such as `Jan 2, 2024`. The
+  stored value can still be right.
 
 ### Tables that are not reconciled
 
 **Reconcile applies to single-column integer PKs** (a PostgreSQL domain over an integer type
 counts). A MySQL `TINYINT(1)` key counts too, although it is a boolean on Aurora DSQL. An integer
-key that you changed to `text`, `varchar` or `char` does not count.
+key that you changed to `text`, `varchar` or `char` does not count. A single-column MySQL `BINARY(16)`
+key that you changed to `uuid` is reconciled too.
 
 A table with a composite or non-integer key shows *n/a* under **Missing** and **Extra**. Its
 row count is still compared, and so is its checksum if you chose that mode.

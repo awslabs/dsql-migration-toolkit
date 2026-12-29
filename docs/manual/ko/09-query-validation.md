@@ -72,6 +72,8 @@ Aurora DSQL에 맞게 고쳐 씁니다.
 | Evaluation 실행 후: `BLOB`, `BINARY`, `VARBINARY` 컬럼에 쓴 `LEFT`, `RIGHT`, `REPLACE`, `REGEXP` 같은 문자열 함수나 패턴 비교 | 검토 대상입니다. Aurora DSQL의 이 함수는 문자열만 받습니다(`42883`). | 앞의 n바이트가 필요하면 `SUBSTRING(x FROM 1 FOR n)`으로 쓰세요. 바이트가 문자열이면 먼저 `CONVERT_FROM(x, 'UTF8')`로 디코딩하세요. |
 | Evaluation 실행 후: `BLOB`, `BINARY`, `VARBINARY` 컬럼의 `MIN`이나 `MAX`, 또는 이런 컬럼을 숫자로 쓴 식(`SUM(b)`, `b + 1`, `CAST(b AS SIGNED)`) | 검토 대상입니다. Aurora DSQL이 거부합니다(`42883`, `42846`). | `MAX(b)`는 `MAX(ENCODE(b, 'hex'))`로 쓰세요. 바이트가 숫자를 적은 문자열이면 `CAST(CONVERT_FROM(b, 'UTF8') AS NUMERIC)`으로 쓰세요. |
 | Evaluation 실행 후: `BLOB`, `BINARY`, `VARBINARY` 컬럼을 문자열로 잇는 `CONCAT`이나 `GROUP_CONCAT` | `CONVERT_FROM`으로 바이트를 UTF-8 문자열로 디코딩하고, 검토 대상으로 표시합니다. | 컬럼에 문자열만 들어 있는지 확인하세요. 다른 바이트가 있으면 문장이 실패합니다. |
+| Evaluation 실행 후: `uuid`로 바꾼 `BINARY(16)` 컬럼의 `BIN_TO_UUID(uid)`, `UUID_TO_BIN(?)`, `UUID_TO_BIN(UUID())` | `CAST(uid AS TEXT)`, `CAST(? AS UUID)`, `GEN_RANDOM_UUID()` | 이 컬럼의 값은 16바이트가 아니라 UUID 텍스트로 바인딩하세요. |
+| Evaluation 실행 후: 이런 컬럼의 `HEX(uid)`, `UNHEX(?)`, 또는 `BIN_TO_UUID(uid, 1)`처럼 두 번째 인수가 1인 호출 | 검토 대상입니다. | UUID를 36자 텍스트로 쓰세요. 방법은 노트에 나옵니다. |
 | Evaluation 실행 후: 날짜 컬럼에 쓰는 `'0000-00-00'`이나 달력에 없는 날짜 | 검토 대상입니다. Aurora DSQL이 거부합니다(`22008`). | `NULL`이나 실제 날짜를 쓰세요. [MySQL의 0 날짜와 잘못된 날짜](06-limitations.md#mysql의-0-날짜와-잘못된-날짜)를 참고하세요. |
 | `MATCH ... AGAINST` | 검토 대상입니다. Aurora DSQL에는 전문 검색이 없습니다. | 검색을 데이터베이스 밖으로 옮기세요. 예를 들어 Amazon OpenSearch Service를 쓸 수 있습니다. |
 | `CREATE PROCEDURE`, `CREATE FUNCTION`, `CREATE TRIGGER`, `CREATE EVENT` | 검토 대상입니다. | 루틴과 트리거는 PL/pgSQL로 다시 작성하세요. 본문에 있는 SQL 문은 여기서 하나씩 변환할 수 있습니다. |

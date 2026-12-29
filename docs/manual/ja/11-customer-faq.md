@@ -257,7 +257,7 @@ CDC を停止して、後で再開できます。ただし、停止中も費用�
 | `DECIMAL(p,s)` | `numeric(p,s)` | 精度とスケールは変わりません。 |
 | `DATETIME` | `timestamp` | 値はそのままコピーされます。タイムゾーンによるずれはありません。 |
 | `ENUM` | `text` と `CHECK` | Aurora DSQL には `ENUM` がありません。 |
-| `BLOB`、`BINARY` | `bytea` | バイト列は変わりません。 |
+| `BLOB`、`BINARY` | `bytea` | バイト列は変わりません。`BINARY(16)` の列は `uuid` に変更できます。 |
 | `JSON` | `json` | Validation のチェックサムの対象外です (Q22)。 |
 
 ソースのタイムゾーンが UTC ではなく、`DATETIME` の既定値が `CURRENT_TIMESTAMP` のように現在時刻を使う場合は、Evaluation の検出結果 `SOURCE_TIME_ZONE` を確認してください。
@@ -396,7 +396,7 @@ PostgreSQL ソースでは、まれに次のような場合もあります。
 
 **例外。** 次の 2 種類の数値は、エラーなしで丸められます。
 
-- `numeric` の列に入れる `FLOAT` または `DOUBLE` の値。
+- 小数点以下の桁数がより少ない `numeric` の列に入れる `FLOAT` または `DOUBLE` の値。
 - 精度を指定していない PostgreSQL の `numeric`。既定では `numeric(18,6)` として格納されます。
 
 [§3.6](03-full-load.md#36-隔離される行と停止するテーブル) を参照してください。
