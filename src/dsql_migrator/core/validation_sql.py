@@ -561,7 +561,7 @@ def _checksum_kind(column: "ColumnDef", source_is_postgres: bool = False) -> str
         _source_base(column) not in _REAL_NAMES
         and _type_base(column.target_type) not in ("", "double precision", "float8")
     ):
-        return "exact_number"  # a real: it prints fewer digits than it holds
+        return "double_on_real"
     if source == "bit" and source_is_postgres:
         longest = {"bit_integer": 64, "number": 1}.get(kind)
         if longest is not None and _bit_length(column) > longest:
@@ -843,6 +843,22 @@ def _pg_exact_number(value: "sql.Composable") -> "sql.Composed":
     ).format(col=value)
 
 
+def _pg_double_on_real(value: "sql.Composable") -> "sql.Composed":
+    """The number of a double precision, or of the real that stores it.
+
+    The two print one number with different digits, 0.10000000149011612 and 0.1: a value that a
+    real holds exactly is printed as that real, and any other as itself, so a lost digit shows.
+    The inner CASE keeps the cast from a value out of a real's range, which would fail the
+    statement; 1e-45 rounds up to the smallest real."""
+    return sql.SQL(
+        "CASE WHEN {col} = CASE WHEN abs({col}) BETWEEN 1e-45 AND 3.4028234663852886e38 "
+        "THEN ({col})::real END THEN {as_real} ELSE {as_is} END"
+    ).format(
+        col=value, as_real=_pg_exact_number(sql.SQL("({})::real").format(value)),
+        as_is=_pg_exact_number(value),
+    )
+
+
 def _pg_checksum_expr(
     column: "ColumnDef", source_is_postgres: bool = False
 ) -> "Optional[sql.Composed]":
@@ -901,6 +917,8 @@ def _pg_checksum_expr(
         ).format(col=ident)
     if kind == "exact_number":
         return _pg_exact_number(ident)
+    if kind == "double_on_real":
+        return _pg_double_on_real(ident)
     if kind == "text_float":
         # The text's own number, so a digit that the float lost shows. What is spelled as the
         # float prints itself (every value of the target) is the number that the float holds.
@@ -1260,7 +1278,8 @@ def build_pg_pk_token_sql(
         selected: sql.Composable = sql.SQL("{}::text").format(pk)
         column = next((c for c in table.columns if c.name == pk_column), None)
         if source_is_postgres and column is not None and (
-            _checksum_kind(column, True) in ("numeric", "number", "exact_number", "inet")
+            _checksum_kind(column, True)
+            in ("numeric", "number", "exact_number", "double_on_real", "inet")
         ):
             selected = _pg_checksum_expr(column, True) or selected
         order: sql.Composable = _pg_qualified_order(table_sql, (pk_column,))

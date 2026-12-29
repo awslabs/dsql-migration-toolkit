@@ -15,7 +15,9 @@ an infinite timestamp).
 
 from __future__ import annotations
 
+import re
 import sqlite3
+import struct
 from pathlib import Path
 from typing import Optional
 
@@ -270,7 +272,6 @@ def _exact(value: str) -> str:
         ("bigint", "double precision"),
         ("numeric(12,2)", "real"),
         ("numeric", "double precision"),
-        ("double precision", "real"),
     ],
 )
 def test_a_whole_postgres_float_is_compared_as_the_integer_it_holds(
@@ -283,6 +284,33 @@ def test_a_whole_postgres_float_is_compared_as_the_integer_it_holds(
     assert _edited(source_type, target_type, True) == (expected, expected)
     domain = _edited("app.ratio", target_type, True, base_type=source_type)
     assert domain == (expected, expected)
+
+
+@pytest.mark.parametrize("source_type", ["double precision", "float8"])
+@pytest.mark.parametrize("target_type", ["real", "float4"])
+def test_a_double_precision_that_a_real_holds_exactly_is_compared_as_that_real(
+    source_type: str, target_type: str
+) -> None:
+    """0.10000000149011612, a single-precision 0.1 in a double precision column, is the value
+    that the real stores and prints as 0.1: it was a difference in nearly every row of such a
+    column. 0.123456789, of which the real keeps 0.12345679, still is one."""
+    expected = (
+        'CASE WHEN "c" = CASE WHEN abs("c") BETWEEN 1e-45 AND 3.4028234663852886e38 '
+        f"""THEN ("c")::real END THEN {_exact('("c")::real')} ELSE {_exact('"c"')} END"""
+    )
+    assert _edited(source_type, target_type, True) == (expected, expected)
+    domain = _edited("app.ratio", target_type, True, base_type=source_type)
+    assert domain == (expected, expected)
+
+
+def test_a_double_precision_is_cast_to_a_real_only_within_the_range_of_one() -> None:
+    """The server refuses the cast of 1e300 or 1e-300, which fails the statement."""
+    rendered, _ = _edited("double precision", "real", True)
+    low, high = (float(n) for n in re.search(r"BETWEEN (\S+) AND (\S+) THEN", rendered).groups())
+    smallest = struct.unpack("<f", bytes.fromhex("01000000"))[0]
+    largest = struct.unpack("<f", bytes.fromhex("ffff7f7f"))[0]
+    assert low <= smallest and high == largest
+    assert struct.unpack("<f", struct.pack("<f", low))[0] == smallest  # it does not become 0
 
 
 def test_a_real_on_a_double_precision_is_compared_as_the_exact_value() -> None:

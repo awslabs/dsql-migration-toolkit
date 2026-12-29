@@ -84,6 +84,8 @@ _TAKES = {
     r'\("c"\)::numeric': {"integer", "numeric", "float", "money", "character"},
     r'\("c"\)::bigint': {"integer", "numeric", "float", "bit"},
     r'trunc\("c"\)': {"integer", "numeric", "float"},
+    r'abs\("c"\)': {"integer", "numeric", "float"},
+    r'\("c"\)::real': {"integer", "numeric", "float"},
     r'\("c"\)::inet': {"inet", "cidr", "character"},
     r'\("c"\)::interval': {"interval", "character"},
     r'CAST\("c" AS timestamp\)': {"date", "timestamp", "timestamptz", "character"},
@@ -251,6 +253,10 @@ def test_a_float_key_on_a_numeric_is_read_as_the_token_renders_it() -> None:
     table = TableDef(name="app.t", columns=[_column("real", "bigint")], primary_key=["c"])
     statement = build_pg_pk_token_sql(table, "c", 5, True).as_string(None)
     assert statement.startswith('SELECT CASE WHEN ("c")::text IN ')
+    # 0.10000000149011612 on the source is the key that the real prints as 0.1.
+    table = TableDef(name="app.t", columns=[_column("double precision", "real")], primary_key=["c"])
+    statement = build_pg_pk_token_sql(table, "c", 5, True).as_string(None)
+    assert statement.startswith('SELECT CASE WHEN "c" = CASE WHEN abs("c") ')
 
 
 def test_the_days_of_an_interval_that_a_time_does_not_hold_show() -> None:
