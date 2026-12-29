@@ -239,15 +239,9 @@ _NUMBER = (
         ("double precision", "numeric"),
         ("real", "numeric(7,2)"),
         ("real", "numeric"),
-        ("real", "integer"),
-        ("double precision", "bigint"),
-        ("integer", "real"),
-        ("bigint", "double precision"),
-        ("numeric(12,2)", "real"),
-        ("numeric", "double precision"),
     ],
 )
-def test_a_postgres_float_on_either_end_is_compared_by_its_own_digits(
+def test_a_postgres_float_on_a_numeric_is_compared_by_its_own_digits(
     source_type: str, target_type: str
 ) -> None:
     """A float cast to numeric keeps 6 or 15 significant digits, so a wider numeric was left
@@ -257,12 +251,44 @@ def test_a_postgres_float_on_either_end_is_compared_by_its_own_digits(
     assert domain == (_NUMBER, _NUMBER)
 
 
+def _exact(value: str) -> str:
+    return (
+        f"CASE WHEN ({value})::text IN ('NaN', 'Infinity', '-Infinity') THEN ({value})::text "
+        f"WHEN {value} = trunc({value}) AND {value} >= -9223372036854775808 "
+        f"AND {value} < 9223372036854775808 THEN ({value})::bigint::text "
+        f"ELSE trim_scale((({value})::text)::numeric)::text END"
+    )
+
+
+@pytest.mark.parametrize(
+    ("source_type", "target_type"),
+    [
+        ("real", "integer"),
+        ("real", "bigint"),
+        ("double precision", "bigint"),
+        ("integer", "real"),
+        ("bigint", "double precision"),
+        ("numeric(12,2)", "real"),
+        ("numeric", "double precision"),
+        ("double precision", "real"),
+    ],
+)
+def test_a_whole_postgres_float_is_compared_as_the_integer_it_holds(
+    source_type: str, target_type: str
+) -> None:
+    """A real that holds 1234567936 prints 1.2345679e+09, and a double precision that holds
+    1234567890123456768 prints 1.2345678901234568e+18: by that text a right integer was a
+    difference, and 1234567900 in the real a match."""
+    expected = _exact('"c"')
+    assert _edited(source_type, target_type, True) == (expected, expected)
+    domain = _edited("app.ratio", target_type, True, base_type=source_type)
+    assert domain == (expected, expected)
+
+
 def test_a_real_on_a_double_precision_is_compared_as_the_exact_value() -> None:
     """The target stores 0.10000000149011612 for 0.1."""
     expected = 'to_jsonb(CAST("c" AS double precision))::text'
     assert _edited("real", "double precision", True) == (expected, expected)
-    # The other way a digit is lost, and has to show.
-    assert _edited("double precision", "real", True) == ('to_jsonb("c")::text',) * 2
 
 
 @pytest.mark.parametrize("source_type", ["float", "float(7,2)", "double", "double unsigned"])
@@ -309,10 +335,13 @@ def test_a_mysql_number_is_compared_at_the_larger_scale(
 
 
 @pytest.mark.parametrize("source_type", ["float", "float unsigned", "double"])
-def test_a_mysql_float_on_an_integer_is_compared_as_a_decimal(source_type: str) -> None:
-    """+ 0e0: MySQL prints a FLOAT of 16777216 as 16777200."""
+def test_a_whole_mysql_float_is_compared_as_the_integer_it_holds(source_type: str) -> None:
+    """MySQL prints a FLOAT of 16777216 as 16777200, and casts a DOUBLE of 1234567890123456768
+    to the DECIMAL 1234567890123456800."""
     assert _edited(source_type, "bigint", False) == (
-        "CAST(`c` + 0e0 AS DECIMAL(65, 30))", 'round(("c")::numeric, 30)::text'
+        "IF(`c` = CAST(`c` AS SIGNED), CAST(CAST(`c` AS SIGNED) AS CHAR), "
+        "CAST(`c` + 0e0 AS CHAR))",
+        _TEXT,
     )
 
 

@@ -80,7 +80,8 @@ _TAKES = {
     r'round\("c",': {"integer", "numeric"},
     r'"c" AT TIME ZONE': {"date", "time", "timetz", "timestamp", "timestamptz"},
     r'\("c"\)::numeric': {"integer", "numeric", "float", "money", "character"},
-    r'\("c"\)::bigint': {"integer", "bit"},
+    r'\("c"\)::bigint': {"integer", "numeric", "float", "bit"},
+    r'trunc\("c"\)': {"integer", "numeric", "float"},
     r'\("c"\)::inet': {"inet", "cidr", "character"},
     r'\("c"\)::interval': {"interval", "character"},
     r'CAST\("c" AS timestamp\)': {"date", "timestamp", "timestamptz", "character"},
@@ -245,6 +246,9 @@ def test_a_float_key_on_a_numeric_is_read_as_the_token_renders_it() -> None:
         name="app.t", columns=[_column("double precision", "numeric(12,2)")], primary_key=["c"])
     statement = build_pg_pk_token_sql(table, "c", 5, True).as_string(None)
     assert statement.startswith('SELECT CASE ("c")::text WHEN ')
+    table = TableDef(name="app.t", columns=[_column("real", "bigint")], primary_key=["c"])
+    statement = build_pg_pk_token_sql(table, "c", 5, True).as_string(None)
+    assert statement.startswith('SELECT CASE WHEN ("c")::text IN ')
 
 
 # ---------------------------------------------------------------------------

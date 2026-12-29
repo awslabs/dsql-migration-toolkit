@@ -217,6 +217,8 @@ _TYPE_FAMILIES: "dict[str, str]" = {
     for name in names
 }
 
+_REAL_NAMES = frozenset({"real", "float4"})
+
 # Extension types, whose name PostgreSQL may qualify with the extension's schema.
 _EXTENSION_TYPES = frozenset({"citext", "hstore", "vector", "halfvec"})
 
@@ -254,13 +256,14 @@ _MYSQL_KINDS: "dict[str, dict[str, str]]" = {
     "json": {"json": "json", "jsonb": "plain", "character": "plain"},
 }
 _PG_KINDS: "dict[str, dict[str, str]]" = {
-    "integer": {"integer": "plain", "numeric": "numeric", "float": "number",
+    "integer": {"integer": "plain", "numeric": "numeric", "float": "exact_number",
                 "boolean": "number", "character": "plain"},
-    "numeric": {"integer": "numeric", "numeric": "numeric", "float": "number",
+    "numeric": {"integer": "numeric", "numeric": "numeric", "float": "exact_number",
                 "boolean": "number", "character": "plain"},
     "money": {"integer": "numeric", "numeric": "numeric", "character": "plain"},
-    "float": {"float": "float", "integer": "number", "numeric": "number", "boolean": "number",
-              "character": "plain"},
+    # A numeric stores the float's shortest decimal, an integer the number that it holds.
+    "float": {"float": "float", "integer": "exact_number", "numeric": "number",
+              "boolean": "number", "character": "plain"},
     "boolean": {"boolean": "boolean", "integer": "number", "numeric": "number",
                 "float": "number", "character": "plain"},
     # number: a bit(1) only (_checksum_kind). The digits of a longer one are no decimal number.
@@ -545,6 +548,11 @@ def _checksum_kind(column: "ColumnDef", source_is_postgres: bool = False) -> str
     kind = kinds.get(applied or "", "omitted")
     if kind == "inet" and _type_base(column.target_type) in ("char", "character", "bpchar"):
         return "plain"  # inet does not read the padding
+    if source == kind == "float" and source_is_postgres and (
+        _source_base(column) not in _REAL_NAMES
+        and _type_base(column.target_type) not in ("", "double precision", "float8")
+    ):
+        return "exact_number"  # a real: it prints fewer digits than it holds
     if source == "bit" and source_is_postgres:
         longest = {"bit_integer": 64, "number": 1}.get(kind)
         if longest is not None and _bit_length(column) > longest:
@@ -765,8 +773,11 @@ def _mysql_checksum_expr(column: "ColumnDef", *, key: bool = False) -> Optional[
             f"THEN CAST(CAST({text} AS DECIMAL(65, {scale})) AS CHAR) ELSE {text} END"
         )
     if kind == "float_integer":
-        # + 0e0 reads a FLOAT's own value: MySQL prints 6 digits of it only.
-        return f"CAST({ident} + 0e0 AS DECIMAL(65, {_MYSQL_MAX_DECIMAL_SCALE}))"
+        # A whole number as the integer it is: MySQL prints, and casts to DECIMAL, only the
+        # shortest decimal that names the float. Any other keeps its point or its exponent,
+        # which no integer has (+ 0e0: of a FLOAT, MySQL prints 6 digits only).
+        whole = f"CAST({ident} AS SIGNED)"
+        return f"IF({ident} = {whole}, CAST({whole} AS CHAR), CAST({ident} + 0e0 AS CHAR))"
     if kind == "text_uuid":
         return (
             f"LOWER(REPLACE(REPLACE(REPLACE(CAST({ident} AS CHAR), '-', ''), '{{', ''), "
@@ -799,6 +810,20 @@ def _pg_era_timestamp(
         "CASE WHEN isfinite({col}) THEN to_char({clock}, 'YYYY-MM-DD HH24:MI:SS.US BC') "
         "ELSE {col}::text END"
     ).format(col=column, clock=wall_clock)
+
+
+def _pg_exact_number(value: "sql.Composable") -> "sql.Composed":
+    """The number that ``value``, of any number type, holds, without zeros at the end.
+
+    A float prints the shortest decimal that names it, 1.2345679e+09 for 1234567936, so a whole
+    one is printed as the integer it is. NaN and Infinity have no integer, and Infinity no
+    numeric before PostgreSQL 14."""
+    return sql.SQL(
+        "CASE WHEN ({col})::text IN ('NaN', 'Infinity', '-Infinity') THEN ({col})::text "
+        "WHEN {col} = trunc({col}) AND {col} >= -9223372036854775808 "
+        "AND {col} < 9223372036854775808 THEN ({col})::bigint::text "
+        "ELSE trim_scale((({col})::text)::numeric)::text END"
+    ).format(col=value)
 
 
 def _pg_checksum_expr(
@@ -854,6 +879,8 @@ def _pg_checksum_expr(
             "WHEN '-Infinity' THEN '-Infinity' "
             "ELSE trim_scale((({col})::text)::numeric)::text END"
         ).format(col=ident)
+    if kind == "exact_number":
+        return _pg_exact_number(ident)
     if kind == "bit_integer":
         return sql.SQL("({col})::bigint::text").format(col=ident)  # the number the bits mean
     if kind == "timestamp_date" and source_is_postgres:
@@ -904,10 +931,6 @@ def _pg_checksum_expr(
         # offset first (timetz AT TIME ZONE 'UTC' stays a timetz, re-expressed at +00), so an
         # equal instant renders identically regardless of which write path produced it.
         return sql.SQL("({col} AT TIME ZONE 'UTC')::text").format(col=ident)
-    if kind == "float_integer":
-        return sql.SQL("round(({col})::numeric, {scale})::text").format(
-            col=ident, scale=sql.Literal(_MYSQL_MAX_DECIMAL_SCALE),
-        )
     if kind == "numeric":
         # Pin the render scale on both engines. A DECLARED scale (numeric(p,s), incl.
         # numeric(p) == scale 0, and every MySQL DECIMAL(p,s)) keeps that exact scale; a
@@ -1006,8 +1029,8 @@ def _pg_checksum_expr(
         # normalizes -0.0 to 0, so a MySQL source has nothing here to detect.
         if not source_is_postgres:
             return None
-        if _source_base(column) in ("real", "float4") and (
-            _type_base(column.target_type) not in ("", "real", "float4")
+        if _source_base(column) in _REAL_NAMES and (
+            _type_base(column.target_type) not in ("", *_REAL_NAMES)
         ):
             # A double precision target stores the exact value, 0.10000000149011612 for 0.1.
             ident = sql.SQL("CAST({col} AS double precision)").format(col=ident)
@@ -1205,7 +1228,7 @@ def build_pg_pk_token_sql(
         selected: sql.Composable = sql.SQL("{}::text").format(pk)
         column = next((c for c in table.columns if c.name == pk_column), None)
         if source_is_postgres and column is not None and (
-            _checksum_kind(column, True) in ("numeric", "number", "inet")
+            _checksum_kind(column, True) in ("numeric", "number", "exact_number", "inet")
         ):
             selected = _pg_checksum_expr(column, True) or selected
         order: sql.Composable = _pg_qualified_order(table_sql, (pk_column,))
