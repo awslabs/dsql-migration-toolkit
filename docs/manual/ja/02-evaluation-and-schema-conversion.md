@@ -428,7 +428,7 @@ MySQL の表示幅 (`INT(11)`) と `ZEROFILL` は、数値の表示方法を変�
 | `FLOAT`, `FLOAT(M,D)`, `FLOAT UNSIGNED` | `real` | AUTO | 値は正確にコピーされます。`(M,D)` と `UNSIGNED` は削除されます。そのため、新しい値は小数点以下 `D` 桁に丸められず、負の値も受け付けられます。 |
 | `DOUBLE`, `DOUBLE(M,D)`, `DOUBLE UNSIGNED` (`REAL`, `DOUBLE PRECISION`) | `double precision` | AUTO | `FLOAT` と同じです。 |
 
-**`numeric` に変更した `FLOAT`。** 9 桁以上の数は、末尾の桁が変わることがあります。たとえば、`123456792` は `123456790` として格納されます。正確な数を保つには、代わりに `double precision` に変更してください。
+**`numeric` に変更した `FLOAT`。** 8 桁以上の数は、末尾の桁が変わることがあります。たとえば、`123456792` は `123456790` として格納されます。正確な数を保つには、代わりに `double precision` に変更してください。
 
 #### 日付と時刻
 

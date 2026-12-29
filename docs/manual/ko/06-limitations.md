@@ -713,7 +713,8 @@ letter가 되지 않습니다.
 
 | 소스 컬럼 | Aurora DSQL 타입 | 대신 고를 타입 |
 |---|---|---|
-| 정밀도 없는 `numeric`, `money` | `text`, `varchar`, `char` | `numeric` |
+| 정밀도 없는 `numeric` | `text`, `varchar`, `char` | 소수 자릿수가 충분한 `numeric(p,s)`. 정밀도 없는 `numeric`은 소수점 아래 6자리까지만 저장합니다. |
+| `money` | `text`, `varchar`, `char` | `numeric(23,4)` |
 | 배열 | `text`, `varchar`, `char` | `jsonb` |
 | `time with time zone` | `text`, `varchar`, `char`, `time` | `time with time zone` |
 | `bit varying(n)` | 기본값인 `text` | 없습니다. [비트 문자열](02-evaluation-and-schema-conversion.md#네트워크-주소-비트-문자열-전문-검색)을 참고하세요. |
@@ -735,8 +736,8 @@ Validation은 두 값을 같다고 봅니다.
 이런 컬럼을 변경하지 마세요. CDC가 멤버를 바뀐 값으로 저장하거나 그 행을 dead letter로 보내게 됩니다.
 
 **`date`로 바꾼 날짜·시각 키.** CDC는 시각이 `00:00:00`인 행만 찾아서 삭제합니다. 삭제된 다른 행은 Aurora
-DSQL에 남으며, dead letter도 생기지 않습니다. 변환된 타입을 유지하거나, cut over 전에 Validation에서 **Extra**
-행을 확인하세요.
+DSQL에 남으며, dead letter도 생기지 않습니다. 변환된 타입을 유지하거나, cut over 전에 Validation에서 행 수를
+비교하세요. 삭제된 행이 남아 있으면 Aurora DSQL의 행 수가 소스보다 많습니다.
 
 ### MySQL의 0 날짜와 잘못된 날짜
 
@@ -820,6 +821,19 @@ Evaluation(`CDC_UNCARRYABLE_COLUMN`)과 사전 점검 *Every column's type can b
 키 컬럼이라면 처음 두 방법만 쓸 수 있습니다. 또는 Schema Conversion에서 그 컬럼을 뺀 타깃 키를
 지정하세요. 그러면 그 컬럼은 같은 타입의 다른 컬럼과 똑같이 취급됩니다.
 
+#### CDC가 읽지 못하는 컬럼 이름
+
+PostgreSQL CDC는 일부 컬럼 이름을 읽지 못합니다. ASCII가 아닌 문자란 `é`나 한글, 일본어 같은 문자를 말합니다.
+
+| 컬럼 | 영향 | 할 일 |
+|---|---|---|
+| `"Name"`과 `"name"`처럼 대소문자만 다른 두 컬럼 | 테이블의 첫 변경에서 소스 커넥터가 멈추고 **모든 테이블의 CDC가 중단됩니다**. | 소스에서 둘 중 하나의 이름을 바꾸거나, 테이블을 Full load only로 마이그레이션합니다. |
+| 이름에 ASCII가 아닌 문자가 있는 기본 키 컬럼 | CDC가 키의 그 부분을 보지 못합니다. `DELETE`가 다른 행까지 지울 수 있고, 다른 변경은 dead letter가 됩니다. | 소스에서 이름을 바꾸거나, 테이블을 Full load only로 마이그레이션합니다. |
+| 이름에 ASCII가 아닌 문자가 있는 그 밖의 컬럼 | 싱크 플러그인 v62 이상인 CDC 인프라에서는 영향이 없습니다. 이전 플러그인은 테이블의 모든 insert와 update를 dead letter로 보냅니다. | **Delete CDC infrastructure**를 실행하고 다시 배포합니다. |
+
+사전 점검 *CDC can read every column name*이 이런 컬럼을 알려 주고, 처음 두 경우에는 그 테이블을 막습니다. 컬럼을
+제외해도 CDC가 그 컬럼을 계속 받으므로 해결되지 않습니다.
+
 #### `UPDATE`가 바꾸지 않은 큰 값
 
 PostgreSQL은 큰 값(약 2 KB 이상)을 행 바깥에 저장합니다. 그 값을 바꾸지 않는 `UPDATE`는 값을 CDC로
@@ -828,18 +842,23 @@ PostgreSQL은 큰 값(약 2 KB 이상)을 행 바깥에 저장합니다. 그 값
 | 컬럼 | 이런 `UPDATE`의 영향 |
 |---|---|
 | `real[]`, `double precision[]`, `numeric(p,s)[]`, `smallint[]`, `boolean[]`, `timestamp[]` 등 그 밖의 배열, 배열에 대한 도메인, PostGIS `geometry`와 `geography` | CDC가 Aurora DSQL의 값을 NULL로 덮어씁니다. |
-| `NOT NULL`인 `uuid[]` | Aurora DSQL이 그 `UPDATE`를 거부하고(`23502`), CDC가 이를 dead letter로 보냅니다. |
+| `bytea`, `uuid[]` | Aurora DSQL이 값을 그대로 유지합니다. `UPDATE`가 기본 키를 바꾸면 그 행의 값은 NULL이 됩니다. |
+| `NOT NULL`인 `bytea`나 `uuid[]` | Aurora DSQL이 그 `UPDATE`를 거부하고(`23502`), CDC가 이를 dead letter로 보냅니다. |
 | 첫 번째 행의 컬럼이 `NOT NULL`인 경우 | 소스 커넥터가 멈추고 **모든 테이블의 CDC가 중단됩니다**. |
 
-`integer[]`, `bigint[]`, `text[]`, `varchar[]`, `date[]`, `json[]`, `jsonb[]` 컬럼과 NULL을 허용하는
-`uuid[]` 컬럼은 영향을 받지 않습니다. Full Load는 모든 값을 옮깁니다. 값이 덮어써져도 dead letter는
-생기지 않으며, CHECKSUM에서 차이가 드러납니다.
+`text`, `varchar`, `json`, `jsonb`, `integer[]`, `bigint[]`, `text[]`, `varchar[]`, `date[]`, `json[]`,
+`jsonb[]` 컬럼은 영향을 받지 않습니다. 다만 큰 값을 담을 수 있는 컬럼의 [이름에 ASCII가 아닌
+문자](#cdc가-읽지-못하는-컬럼-이름)가 있으면, 같은 테이블의 이런 컬럼도 `bytea`처럼 동작합니다.
+
+Full Load는 모든 값을 옮깁니다. 값이 NULL이 되어도 dead letter는 생기지 않으며, CHECKSUM에서 차이가
+드러납니다.
 
 테이블에 이미 큰 값이 저장되어 있으면 사전 점검 *Every column's type can be carried by CDC*가 이런
-컬럼을 알려 줍니다. `NOT NULL` 컬럼에서 큰 값을 찾았을 때만 마이그레이션을 막습니다.
+컬럼을 알려 줍니다. 첫 번째 행의 `NOT NULL` 컬럼에서 큰 값을 찾았을 때만 마이그레이션을 막습니다.
 
 **이 값을 지키려면** Full Load 전에(CDC only는 **Start CDC** 전에) 소스에서 다음 문을 실행하세요. 툴이 대신
-실행하지 않습니다.
+실행하지 않습니다. NULL을 허용하는 `bytea`나 `uuid[]` 컬럼이라면, `UPDATE`가 이런 행의 기본 키를 바꿀 때만
+필요합니다.
 
 ```sql
 ALTER TABLE items REPLICA IDENTITY FULL;
@@ -852,7 +871,7 @@ ALTER TABLE items REPLICA IDENTITY FULL;
   `DELETE`가 실패합니다. [컬럼을 제외](13-excluding-tables-and-columns.md)하거나, 테이블을 Full load only로
   마이그레이션하세요.
 
-**값이 이미 덮어써졌다면** 지금 이 문을 실행하세요. Cut over에서 CDC를 멈춘 뒤 **Drop & reload**로 테이블을
+**값이 이미 없어졌다면** 지금 이 문을 실행하세요. Cut over에서 CDC를 멈춘 뒤 **Drop & reload**로 테이블을
 다시 적재합니다.
 
 **소스 커넥터가 멈췄다면**(*a change arrived without the value of a NOT NULL column*) 다음 순서로
@@ -1010,9 +1029,10 @@ PostgreSQL 13부터 18까지 지원합니다. 17과 18에서는 네 가지를 �
 - **싱크 플러그인 v62 이전.** 다음은 Full Load와 다른 값이 되거나 dead letter가 될 수 있습니다. 해당하는
   테이블을 다시 적재하세요.
   - **MySQL:** 쉼표, 백슬래시, 줄바꿈이 있는 `ENUM`과 `SET` 멤버. `JSON` 값. `numeric`으로 바꾼 `FLOAT`,
-    `DOUBLE`, `BIT(1)` 컬럼.
+    `DOUBLE`, `BIT(1)` 컬럼. `text`로 바꾼 `FLOAT` 키로 찾는 delete.
   - **PostgreSQL:** `bit(1)` 컬럼. 배열 안의 텍스트 배열. `text`로 바꾼 `hstore`와 `char(n)` 컬럼. 숫자
-    타입으로 바꾼 `real`, `double precision`, `bit`, `boolean` 컬럼.
+    타입으로 바꾼 `real`, `double precision`, `bit`, `boolean` 컬럼. `text`로 바꾼 `real` 키로 찾는 delete.
+    [컬럼 이름에 ASCII가 아닌 문자](#cdc가-읽지-못하는-컬럼-이름)가 있는 테이블.
   - **`bytea`로 바꾼 텍스트 컬럼:** v61에서는 잘못된 값 하나 때문에, 같은 태스크가 쓰는 모든 테이블의 CDC가
     멈춥니다.
 

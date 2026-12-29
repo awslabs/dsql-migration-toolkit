@@ -734,6 +734,7 @@ stream network-address columns*). Full load + CDC라면 Full Load 단계가 적�
 |---|---|---|
 | Schema Conversion에서 타입을 `uuid`, `jsonb`, `date`, `numeric` 등으로 바꾼 텍스트 컬럼 | v61 이전 | 테이블의 모든 insert와 update |
 | `TIME`이나 `INT` 같은 다른 타입을 `text`로 바꾼 기본 키 컬럼 | v61 이전 | 모든 delete |
+| `text`로 바꾼 MySQL `FLOAT`이나 PostgreSQL `real` 기본 키 컬럼 | v62 이전 | 모든 delete |
 | `uuid`로 바꾼 MySQL `BINARY`나 `VARBINARY` 컬럼 | v62 이전 | 그 컬럼에 값이 있는 모든 변경 |
 
 CDC 단계가 이런 컬럼을 알려 줍니다(*This CDC infrastructure cannot write a column whose type was

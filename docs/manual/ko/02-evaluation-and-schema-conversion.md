@@ -552,7 +552,7 @@ MySQL의 표시 폭(`INT(11)`)과 `ZEROFILL`은 MySQL이 숫자를 출력하는 
 | `FLOAT`, `FLOAT(M,D)`, `FLOAT UNSIGNED` | `real` | AUTO | 값은 정확히 복사됩니다. `(M,D)`와 `UNSIGNED`는 제거됩니다. 그래서 새 값은 소수 `D`자리로 반올림되지 않으며, 음수도 받아들입니다. |
 | `DOUBLE`, `DOUBLE(M,D)`, `DOUBLE UNSIGNED` (`REAL`, `DOUBLE PRECISION`) | `double precision` | AUTO | `FLOAT`과 같습니다. |
 
-**`numeric`으로 바꾼 `FLOAT`.** 아홉 자리 이상인 수는 끝자리가 바뀔 수 있습니다. 예를 들어 `123456792`는
+**`numeric`으로 바꾼 `FLOAT`.** 여덟 자리 이상인 수는 끝자리가 바뀔 수 있습니다. 예를 들어 `123456792`는
 `123456790`으로 저장됩니다. 정확한 수를 유지하려면 컬럼을 `double precision`으로 바꾸세요.
 
 #### 날짜와 시간

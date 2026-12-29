@@ -573,7 +573,7 @@ See [Choose the primary-key strategy](#choose-the-primary-key-strategy).
 | `FLOAT`, `FLOAT(M,D)`, `FLOAT UNSIGNED` | `real` | AUTO | Values are copied exactly. `(M,D)` and `UNSIGNED` are dropped: new values are not rounded to `D` decimals, and negative ones are accepted. |
 | `DOUBLE`, `DOUBLE(M,D)`, `DOUBLE UNSIGNED` (`REAL`, `DOUBLE PRECISION`) | `double precision` | AUTO | As for `FLOAT`. |
 
-**`FLOAT` changed to `numeric`.** A number of nine digits or more can change in its last digits:
+**`FLOAT` changed to `numeric`.** A number of eight digits or more can change in its last digits:
 `123456792` is stored as `123456790`. To keep the exact number, change the column to `double precision`
 instead.
 

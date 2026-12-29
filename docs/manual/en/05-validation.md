@@ -127,7 +127,7 @@ columns under **Some columns were not value-compared**.
 | MySQL | `FLOAT`, `DOUBLE`, `JSON` |
 | MySQL, when you changed the target type | A text, `ENUM` or `SET` column that you changed to `json`, `jsonb`, `interval` or a floating-point type. A number that you changed to a floating-point type. A `FLOAT` or `DOUBLE` column, unless you changed it to an integer type or `boolean`. A `JSON` column, unless you changed it to `jsonb` or `text` |
 | PostgreSQL | `json` (`jsonb` and floating-point types are compared) |
-| PostgreSQL, when you changed the target type | A column that you changed to `json`. A `money` column that you changed to a floating-point type. A `bit(n)` column that you changed to `numeric`, `boolean` or a floating-point type. A `bit varying(n)` column that you changed to a number type |
+| PostgreSQL, when you changed the target type | A column that you changed to `json`. A `money` column that you changed to a floating-point type. A `bit(n)` column, with n of 2 or more, that you changed to `numeric`, `boolean` or a floating-point type. A `bit varying(n)` column that you changed to a number type |
 
 The report also lists other changes between types that have no common text form, such as `uuid` to
 `bytea`.

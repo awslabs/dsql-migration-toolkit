@@ -569,7 +569,8 @@ PostgreSQL ソースには影響しません。
 
 | ソースの列 | Aurora DSQL の型 | 代わりに選ぶ型 |
 |---|---|---|
-| 精度の指定がない `numeric`、`money` | `text`、`varchar`、`char` | `numeric` |
+| 精度の指定がない `numeric` | `text`、`varchar`、`char` | 小数の桁数が十分な `numeric(p,s)`。精度の指定がない `numeric` は、小数点以下 6 桁までしか格納しません。 |
+| `money` | `text`、`varchar`、`char` | `numeric(23,4)` |
 | 配列 | `text`、`varchar`、`char` | `jsonb` |
 | `time with time zone` | `text`、`varchar`、`char`、`time` | `time with time zone` |
 | `bit varying(n)` | 既定の `text` | なし。[ビット列](02-evaluation-and-schema-conversion.md#ネットワークアドレスビット列全文検索) を参照してください。 |
@@ -587,7 +588,7 @@ PostgreSQL ソースには影響しません。
 
 **バックスラッシュを含む MySQL の `ENUM` と `SET` のメンバー。** CDC の実行中は、`NO_BACKSLASH_ESCAPES` を使うセッションで、このような列を変更しないでください。CDC がメンバーを変わった値で格納するか、その行を dead letter にします。
 
-**`date` に変更した日付と時刻のキー。** CDC が見つけて削除できるのは、時刻が `00:00:00` の行だけです。ほかの削除された行は Aurora DSQL に残り、dead letter も発生しません。変換後の型のままにするか、切り替えの前に Validation で **Extra** の行を確認してください。
+**`date` に変更した日付と時刻のキー。** CDC が見つけて削除できるのは、時刻が `00:00:00` の行だけです。ほかの削除された行は Aurora DSQL に残り、dead letter も発生しません。変換後の型のままにするか、切り替えの前に Validation で行数を比較してください。削除された行が残っていると、Aurora DSQL の行数がソースより多くなります。
 
 ### MySQL のゼロの日付と無効な日付
 
@@ -656,6 +657,18 @@ CDC が対応している拡張機能の型は、`citext`、`hstore`、`ltree`�
 
 キー列の場合に有効なのは、最初の 2 つだけです。または、Schema Conversion で、その列を含まないターゲットのキーを選びます。この場合、その列は、同じ型のほかの列と同じように扱われます。
 
+#### CDC が読み取れない列名
+
+PostgreSQL の CDC は、一部の列名を読み取れません。ASCII 以外の文字とは、`é` や日本語、韓国語などの文字のことです。
+
+| 列 | 影響 | 対処 |
+|---|---|---|
+| `"Name"` と `"name"` のように、大文字と小文字だけが異なる 2 つの列 | テーブルの最初の変更でソースコネクタが停止し、**すべてのテーブルの CDC が止まります**。 | ソースでどちらかの名前を変更するか、テーブルを Full load only で移行します。 |
+| 名前に ASCII 以外の文字を含む主キーの列 | CDC は、キーのその部分を認識できません。`DELETE` がほかの行も削除することがあり、ほかの変更は dead letter になります。 | ソースで名前を変更するか、テーブルを Full load only で移行します。 |
+| 名前に ASCII 以外の文字を含む、そのほかの列 | sink プラグイン v62 以降の CDC インフラでは、影響はありません。それより古いプラグインは、テーブルのすべての挿入と更新を dead letter にします。 | **Delete CDC infrastructure** を実行し、もう一度デプロイします。 |
+
+該当する列は、前提条件チェックの *CDC can read every column name* に表示されます。最初の 2 つの場合、チェックはそのテーブルの移行を止めます。列を除外しても、CDC がその列を受け取り続けるため、解決しません。
+
 #### `UPDATE` が変更しない大きな値
 
 PostgreSQL は、大きな値 (約 2 KB 以上) を行の外に格納します。その値を変更しない `UPDATE` は、値を CDC に送りません。ほとんどの型では、CDC がソースから値を読み直しますが、次の列では読み直せません。
@@ -663,14 +676,17 @@ PostgreSQL は、大きな値 (約 2 KB 以上) を行の外に格納します�
 | 列 | このような `UPDATE` の影響 |
 |---|---|
 | `real[]`、`double precision[]`、`numeric(p,s)[]`、`smallint[]`、`boolean[]`、`timestamp[]` などのその他の配列、配列に対するドメイン、PostGIS の `geometry` と `geography` | CDC が、Aurora DSQL の値を NULL で上書きします。 |
-| `NOT NULL` の `uuid[]` | Aurora DSQL がその `UPDATE` を拒否し (`23502`)、CDC は dead letter にします。 |
+| `bytea`、`uuid[]` | Aurora DSQL は値をそのまま保持します。`UPDATE` が主キーを変更すると、その行の値は NULL になります。 |
+| `NOT NULL` の `bytea` または `uuid[]` | Aurora DSQL がその `UPDATE` を拒否し (`23502`)、CDC は dead letter にします。 |
 | 最初の行の列が `NOT NULL` の場合 | ソースコネクタが停止し、**すべてのテーブルの CDC が止まります**。 |
 
-`integer[]`、`bigint[]`、`text[]`、`varchar[]`、`date[]`、`json[]`、`jsonb[]` の列と、NULL を許容する `uuid[]` の列は影響を受けません。Full Load は、すべての値を移行します。値が上書きされても dead letter は発生せず、違いは CHECKSUM で確認できます。
+`text`、`varchar`、`json`、`jsonb`、`integer[]`、`bigint[]`、`text[]`、`varchar[]`、`date[]`、`json[]`、`jsonb[]` の列は影響を受けません。ただし、大きな値を格納できる列の[名前に ASCII 以外の文字](#cdc-が読み取れない列名)が含まれる場合、同じテーブルのこれらの列は `bytea` と同じ動作になります。
 
-テーブルに大きな値がすでに格納されている場合、前提条件チェックの *Every column's type can be carried by CDC* に、該当する列が表示されます。移行が止まるのは、`NOT NULL` の列に大きな値が見つかった場合だけです。
+Full Load は、すべての値を移行します。値が NULL になっても dead letter は発生せず、違いは CHECKSUM で確認できます。
 
-**これらの値を保つには、** Full Load の前 (CDC only の場合は **Start CDC** の前) に、ソースで次の文を実行します。ツールは実行しません。
+テーブルに大きな値がすでに格納されている場合、前提条件チェックの *Every column's type can be carried by CDC* に、該当する列が表示されます。移行が止まるのは、最初の行の `NOT NULL` の列に大きな値が見つかった場合だけです。
+
+**これらの値を保つには、** Full Load の前 (CDC only の場合は **Start CDC** の前) に、ソースで次の文を実行します。ツールは実行しません。NULL を許容する `bytea` または `uuid[]` の列では、`UPDATE` がそのような行の主キーを変更する場合にだけ必要です。
 
 ```sql
 ALTER TABLE items REPLICA IDENTITY FULL;
@@ -680,7 +696,7 @@ ALTER TABLE items REPLICA IDENTITY FULL;
 - ソースが書き込む WAL が増えます。`UPDATE` は変更前と変更後の行を両方運び、どちらも[変更イベントの 4 MiB の上限](04-cdc-and-dsql-constraints.md#45-値ごとの-1-mib-上限および-dlq)に含まれます。
 - PostgreSQL 18 以降では、生成列を持つテーブルに実行しないでください。そのテーブルに対する `UPDATE` と `DELETE` が、すべて失敗します。[列を除外](13-excluding-tables-and-columns.md)するか、テーブルを Full load only で移行してください。
 
-**値がすでに上書きされている場合は、** この文をすぐに実行してください。Cut over で CDC を停止した後、**Drop & reload** でテーブルをロードし直します。
+**値がすでに失われている場合は、** この文をすぐに実行してください。Cut over で CDC を停止した後、**Drop & reload** でテーブルをロードし直します。
 
 **ソースコネクタが停止した場合** (*a change arrived without the value of a NOT NULL column*) は、次の手順に従ってください。
 
@@ -797,8 +813,8 @@ PostgreSQL 13 から 18 までをサポートしています。17 と 18 には�
 - **sink プラグイン v54 より前。** PostgreSQL の無限の日付またはタイムスタンプが、誤った値で格納されるか、sink を停止させることがあります。
 - **sink プラグイン v61 より前。** `text` の列の一部の値を、Full Load と異なる形式で書き込みます。MySQL の `TIMESTAMP` (`2024-01-02 03:04:05+00`)、MySQL の `BIT(1)` (`true`)、PostGIS の値 (`\x0101…`) です。大きな `uuid[]` の値を変更しない `UPDATE` は、その値を、ソースにない UUID で上書きします。影響を受けたテーブルをロードし直してください。
 - **sink プラグイン v62 より前。** 次のものは、Full Load と異なる値になるか、dead letter になることがあります。影響を受けたテーブルをロードし直してください。
-  - **MySQL:** カンマ、バックスラッシュ、改行を含む `ENUM` と `SET` のメンバー。`JSON` の値。`numeric` に変更した `FLOAT`、`DOUBLE`、`BIT(1)` の列。
-  - **PostgreSQL:** `bit(1)` の列。配列の中にあるテキストの配列。`text` に変更した `hstore` と `char(n)` の列。数値型に変更した `real`、`double precision`、`bit`、`boolean` の列。
+  - **MySQL:** カンマ、バックスラッシュ、改行を含む `ENUM` と `SET` のメンバー。`JSON` の値。`numeric` に変更した `FLOAT`、`DOUBLE`、`BIT(1)` の列。`text` に変更した `FLOAT` のキーによる削除。
+  - **PostgreSQL:** `bit(1)` の列。配列の中にあるテキストの配列。`text` に変更した `hstore` と `char(n)` の列。数値型に変更した `real`、`double precision`、`bit`、`boolean` の列。`text` に変更した `real` のキーによる削除。[列名に ASCII 以外の文字](#cdc-が読み取れない列名)を含むテーブル。
   - **`bytea` に変更したテキストの列:** v61 では、無効な値が 1 つあると、同じタスクが書き込むすべてのテーブルで CDC が停止します。
 
 #### `gtid_mode=ON` と 0.1.565 以前

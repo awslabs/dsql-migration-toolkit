@@ -787,6 +787,7 @@ CDC infrastructure with an older sink plugin cannot write these columns:
 |---|---|---|
 | A text column whose type you changed in Schema Conversion, for example to `uuid`, `jsonb`, `date` or `numeric` | Before v61 | Every insert and update of the table |
 | A primary-key column of another type, such as `TIME` or `INT`, that you changed to `text` | Before v61 | Every delete |
+| A MySQL `FLOAT` or PostgreSQL `real` primary-key column that you changed to `text` | Before v62 | Every delete |
 | A MySQL `BINARY` or `VARBINARY` column that you changed to `uuid` | Before v62 | Every change that holds a value for the column |
 
 The CDC step names these columns (*This CDC infrastructure cannot write a column whose type was

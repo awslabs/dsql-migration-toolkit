@@ -594,6 +594,7 @@ Aurora DSQL で `inet`、`cidr`、`macaddr`、`macaddr8` のいずれかにな�
 |---|---|---|
 | Schema Conversion で型を `uuid`、`jsonb`、`date`、`numeric` などに変更したテキストの列 | v61 より前 | テーブルのすべての挿入と更新 |
 | `TIME` や `INT` などの別の型から `text` に変更した主キーの列 | v61 より前 | すべての削除 |
+| `text` に変更した MySQL の `FLOAT` または PostgreSQL の `real` の主キーの列 | v62 より前 | すべての削除 |
 | `uuid` に変更した MySQL の `BINARY` または `VARBINARY` の列 | v62 より前 | その列に値があるすべての変更 |
 
 CDC ステップに、該当する列が表示されます (*This CDC infrastructure cannot write a column whose type was changed*)。Full load + CDC では、ロードの前に Full Load ステップにも表示されます。Start CDC は選択できるままなので、先に次のいずれかを行ってください。

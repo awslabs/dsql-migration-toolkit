@@ -757,7 +757,8 @@ carried by CDC* names these columns. If one is part of the primary key, the chec
 
 | Source column | Type on Aurora DSQL | What to choose instead |
 |---|---|---|
-| `numeric` without a precision, `money` | `text`, `varchar` or `char` | `numeric` |
+| `numeric` without a precision | `text`, `varchar` or `char` | `numeric(p,s)` with enough decimals. Without a precision, `numeric` keeps 6 decimals. |
+| `money` | `text`, `varchar` or `char` | `numeric(23,4)` |
 | An array | `text`, `varchar` or `char` | `jsonb` |
 | `time with time zone` | `text`, `varchar`, `char` or `time` | `time with time zone` |
 | `bit varying(n)` | `text`, the default | None. See [bit strings](02-evaluation-and-schema-conversion.md#network-addresses-bit-strings-and-text-search). |
@@ -781,7 +782,8 @@ session that uses `NO_BACKSLASH_ESCAPES`. CDC would store its labels changed, or
 
 **A date and time key that you changed to `date`.** CDC finds a deleted row only when its time is
 `00:00:00`. Any other deleted row stays on Aurora DSQL, and nothing is dead-lettered. Keep the
-converted type, or look for **Extra** rows in Validation before you cut over.
+converted type, or compare the row counts in Validation before you cut over: Aurora DSQL has more
+rows than the source when a deleted row stayed.
 
 ### Zero and invalid MySQL dates
 
@@ -872,6 +874,20 @@ be carried by CDC* name these columns. They also name the built-in types CDC can
 For a key column, only the first two options work, or a target key in Schema Conversion
 that leaves the column out. The column is then treated like any other column of its type.
 
+#### Column names CDC cannot read
+
+PostgreSQL CDC cannot read some column names. A character outside ASCII is, for example, `é` or a
+Korean or Japanese letter.
+
+| Column | Effect | What to do |
+|---|---|---|
+| Two columns whose names differ only in letter case, such as `"Name"` and `"name"` | The source connector stops at the first change of the table, and **CDC stops for every table**. | Rename one of them on the source, or migrate the table with Full load only. |
+| A primary-key column whose name has a character outside ASCII | CDC does not see that part of the key. A `DELETE` can remove other rows, and other changes are dead-lettered. | Rename it on the source, or migrate the table with Full load only. |
+| Any other column whose name has a character outside ASCII | None on CDC infrastructure with sink plugin v62 or later. An older one dead-letters every insert and update of the table. | **Delete CDC infrastructure** and deploy it again. |
+
+The prerequisite check *CDC can read every column name* names these columns. In the first two rows it
+holds the table. Excluding such a column does not help, because CDC still receives it.
+
 #### Large values an `UPDATE` leaves unchanged
 
 PostgreSQL stores a large value (about 2 KB or more) outside its row. An `UPDATE` that does
@@ -881,19 +897,24 @@ the source again. For the following columns it cannot:
 | Column | Effect of such an `UPDATE` |
 |---|---|
 | `real[]`, `double precision[]`, `numeric(p,s)[]`, `smallint[]`, `boolean[]`, `timestamp[]` and other arrays, a domain over an array, PostGIS `geometry` and `geography` | CDC writes NULL over the value on Aurora DSQL. |
-| `uuid[]` that is `NOT NULL` | Aurora DSQL refuses the `UPDATE` (`23502`), and CDC sends it to the dead-letter queue. |
+| `bytea` or `uuid[]` | Aurora DSQL keeps the value. If the `UPDATE` changes the primary key, the row has NULL there instead. |
+| `bytea` or `uuid[]` that is `NOT NULL` | Aurora DSQL refuses the `UPDATE` (`23502`), and CDC sends it to the dead-letter queue. |
 | A column of the first row that is `NOT NULL` | The source connector stops, and **CDC stops for every table**. |
 
-`integer[]`, `bigint[]`, `text[]`, `varchar[]`, `date[]`, `json[]` and `jsonb[]` columns, and
-`uuid[]` columns that allow NULL, are not affected. Full Load carries every value. Nothing is
-dead-lettered when a value is overwritten; CHECKSUM finds the difference.
+`text`, `varchar`, `json`, `jsonb`, `integer[]`, `bigint[]`, `text[]`, `varchar[]`, `date[]`, `json[]`
+and `jsonb[]` columns are not affected. But if a column that can hold a large value has a [name
+outside ASCII](#column-names-cdc-cannot-read), these columns of the same table behave like `bytea`.
+
+Full Load carries every value. Nothing is dead-lettered when a value becomes NULL; CHECKSUM finds the
+difference.
 
 The prerequisite check *Every column's type can be carried by CDC* names these columns when
 the table already stores large values. It holds the migration only if it finds such a value
-in a `NOT NULL` column.
+in a `NOT NULL` column of the first row.
 
 **To keep these values,** run this statement on the source before the Full Load (for CDC
-only, before **Start CDC**). The tool does not run it for you.
+only, before **Start CDC**). The tool does not run it for you. A `bytea` or `uuid[]` column that
+allows NULL needs it only if an `UPDATE` changes the primary key of such a row.
 
 ```sql
 ALTER TABLE items REPLICA IDENTITY FULL;
@@ -907,7 +928,7 @@ ALTER TABLE items REPLICA IDENTITY FULL;
   and `DELETE` on the table would fail. [Exclude the
   column](13-excluding-tables-and-columns.md), or migrate the table with Full load only.
 
-**If values were already overwritten,** run the statement now. At Cut over, after you stop
+**If values were already lost,** run the statement now. At Cut over, after you stop
 CDC, reload the table with **Drop & reload**.
 
 **If the source connector stopped** (*a change arrived without the value of a NOT NULL
@@ -1073,10 +1094,12 @@ unless the last column says that you do not need one.
 - **Before sink plugin v62.** The following can hold other values than Full Load writes, or be
   dead-lettered. Reload the affected tables.
   - **MySQL:** `ENUM` and `SET` labels with a comma, a backslash or a line break; `JSON` values;
-    `FLOAT`, `DOUBLE` and `BIT(1)` columns that you changed to `numeric`.
+    `FLOAT`, `DOUBLE` and `BIT(1)` columns that you changed to `numeric`; deletes by a `FLOAT` key
+    that you changed to `text`.
   - **PostgreSQL:** `bit(1)` columns; an array of text inside an array; `hstore` and `char(n)`
     columns that you changed to `text`; `real`, `double precision`, `bit` and `boolean` columns that
-    you changed to a number type.
+    you changed to a number type; deletes by a `real` key that you changed to `text`; tables with a
+    [column name outside ASCII](#column-names-cdc-cannot-read).
   - **A text column that you changed to `bytea`:** on v61, one invalid value stops CDC for every table
     that the same task writes.
 
