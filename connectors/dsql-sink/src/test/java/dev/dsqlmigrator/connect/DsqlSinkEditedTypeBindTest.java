@@ -159,7 +159,6 @@ class DsqlSinkEditedTypeBindTest {
         "double precision|1.5",
         "integer|7",
         "boolean|1",
-        "bytea|\\x00ff",
       })
   void aStringForAColumnOfAnotherTypeIsBoundUntyped(String type, String value) throws Exception {
     // FAILS WITHOUT THE FIX (plugin v60): bound as varchar, refused with 42804.
@@ -476,6 +475,74 @@ class DsqlSinkEditedTypeBindTest {
                     "postgresql", "c", Schema.INT64_SCHEMA, 1L, Schema.OPTIONAL_BYTES_SCHEMA,
                     new byte[] {1, 2})));
     assertTrue(onlyCommittedBinds().get(1).value() instanceof byte[]);
+  }
+
+  // --- Text into a bytea column --------------------------------------------------------------------
+
+  private static void assertBytes(String hex, Bind bind) {
+    assertNull(bind.sqlType());
+    assertEquals(hex, HexFormat.of().formatHex((byte[]) bind.value()));
+  }
+
+  @ParameterizedTest
+  @CsvSource({"\\x00ff,00ff", "\\x41 0a,410a", "a\\\\b,615c62", "\\001,01", "abc,616263"})
+  void textForAByteaColumnIsSentAsTheBytesItMeans(String text, String hex) throws Exception {
+    // Sent as text, pgjdbc throws an unchecked exception when Aurora DSQL refuses the row for any
+    // reason, and the task died.
+    items("bigint", "bytea");
+    task().put(List.of(insertText(text)));
+    assertBytes(hex, onlyCommittedBinds().get(1));
+    dsql.committed.clear();
+    items("bytea", "text");
+    task()
+        .put(
+            List.of(
+                change(
+                    "postgresql", "d", Schema.STRING_SCHEMA, text, Schema.OPTIONAL_STRING_SCHEMA,
+                    "x")));
+    assertBytes(hex, onlyCommittedBinds().get(0));
+  }
+
+  @Test
+  void twoChangesOfOneByteaKeyAreOneRowOfABatch() throws Exception {
+    // Two rows with one key in the statement pgjdbc makes of a batch: Aurora DSQL refuses it.
+    items("bytea", "text");
+    List<SinkRecord> changes = new ArrayList<>();
+    for (String text : List.of("old", "new")) {
+      changes.add(
+          change("mysql", "c", Schema.STRING_SCHEMA, "k", Schema.OPTIONAL_STRING_SCHEMA, text));
+    }
+    task().put(changes);
+    assertEquals(Bind.plain("new"), onlyCommittedBinds().get(1));
+  }
+
+  @Test
+  void textThatIsNoByteaIsDeadLetteredByNameAndTheOthersAreWritten() throws Exception {
+    items("bigint", "bytea");
+    SinkRecord bad = insertText("\\xsecret");
+    task().put(List.of(insertText("a"), bad, insertText("b")));
+    assertEquals(1, dlq.causes.size());
+    String reason = dlq.causes.get(0).getMessage();
+    assertTrue(reason.startsWith(ValueFit.REASON_PREFIX + "v' of type bytea: "), reason);
+    assertTrue(!reason.contains("secret"), reason);
+    assertEquals(1, dsql.committed.size()); // both have key 1: the later one is written
+    assertBytes("62", dsql.committed.get(0).binds().get(1));
+  }
+
+  @Test
+  void aDeleteByAKeyThatIsNoByteaIsDeadLetteredAndNeverSent() throws Exception {
+    items("bytea", "text");
+    task()
+        .put(
+            List.of(
+                change(
+                    "mysql", "d", Schema.STRING_SCHEMA, "\\xsecret", Schema.OPTIONAL_STRING_SCHEMA,
+                    "x")));
+    assertTrue(dsql.committed.isEmpty(), dsql.committed::toString);
+    SQLException cause = (SQLException) dlq.causes.get(0);
+    assertEquals("22P02", cause.getSQLState());
+    assertTrue(cause.getMessage().startsWith("Column id: "), cause::getMessage);
+    assertTrue(!cause.getMessage().contains("secret"), cause::getMessage);
   }
 
   // --- MySQL's own text ----------------------------------------------------------------------------

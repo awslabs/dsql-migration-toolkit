@@ -678,6 +678,9 @@ public class DsqlSinkTask extends SinkTask {
       ChangeEvent event;
       try {
         event = DebeziumEvents.parse(record, targetKeys);
+        if (!event.isDelete() || config.deleteEnabled()) {
+          event = asFullLoadSends(record, event, now);
+        }
       } catch (DataException e) {
         // Unparseable/poison envelope: quarantine the record, keep going.
         reportOrThrow(record, e);
@@ -687,7 +690,6 @@ public class DsqlSinkTask extends SinkTask {
       if (event.isDelete() && !config.deleteEnabled()) {
         continue;
       }
-      event = asFullLoadSends(record, event, now);
       // Size guard: a bytea value over DSQL's 1 MiB limit can never be applied, so quarantine
       // it here (before any DSQL write) rather than send it. Text and JSON are limited by their
       // stored, compressed size, so they are sent and Aurora DSQL decides.
@@ -2115,43 +2117,66 @@ public class DsqlSinkTask extends SinkTask {
   }
 
   /**
-   * {@code event} with each value for a text, varchar or char column in the form Full Load sends
-   * it there, where Debezium's is another: the two then store one text, and a key finds the row
-   * the other wrote.
+   * {@code event} with each value in the form Full Load sends to its column, where Debezium's is
+   * another: the two then store one value, and a key finds the row the other wrote.
    *
    * <ul>
-   *   <li>A MySQL TIMESTAMP is its date and time in UTC, with no offset (else Aurora DSQL stores
-   *       {@code ...+00}), and a MySQL BIT(1) is 0 or 1 (else {@code false} or {@code true}).
-   *   <li>A PostGIS value of a PostgreSQL source is PostGIS's own text, its bytes (EWKB) in
-   *       upper-case hex (else {@code \x0101...}).
+   *   <li>Text for a bytea column is the bytes it means ({@link ByteaText}); text that means none
+   *       stays text and is refused ({@link ValueFit}).
+   *   <li>For a text, varchar or char column a MySQL TIMESTAMP is its date and time in UTC, with
+   *       no offset (else Aurora DSQL stores {@code ...+00}), a MySQL BIT(1) is 0 or 1 (else
+   *       {@code false} or {@code true}), and a PostGIS value is PostGIS's own text, its bytes
+   *       (EWKB) in upper-case hex (else {@code \x0101...}).
    * </ul>
    *
-   * Into a column of any other type the value is unchanged. The table's column types are looked up
-   * only for a value of one of these classes.
+   * Any other value is unchanged, and so is each value of a table whose column types are unknown.
    */
   private ChangeEvent asFullLoadSends(SinkRecord record, ChangeEvent event, long nowNanos) {
+    Map<String, ValueFit.TargetType> types = targetTypes.get(event.table(), nowNanos);
+    if (types.isEmpty()) {
+      return event;
+    }
+    boolean postgres = DebeziumEvents.isPostgresSource((Struct) record.value());
     return event.mapValues(
         (column, value) -> {
-          if (!(value instanceof OffsetDateTime
+          if (!(value instanceof String
               || value instanceof Boolean
+              || value instanceof OffsetDateTime
               || value instanceof byte[])) {
             return value;
           }
-          ValueFit.TargetType type =
-              targetTypes.get(event.table(), nowNanos).get(ValueRange.storedName(column));
-          if (type == null || type.kind() != ValueFit.Kind.CHARACTER) {
+          ValueFit.TargetType type = types.get(ValueRange.storedName(column));
+          if (type == null) {
             return value;
           }
-          if (DebeziumEvents.isPostgresSource((Struct) record.value())) {
-            return value instanceof byte[] wkb && isPostgis(record, column)
-                ? java.util.HexFormat.of().withUpperCase().formatHex(wkb)
-                : value;
+          Object sent = postgres ? fromPostgres(record, column, value, type) : fromMySql(value, type);
+          if (sent instanceof String text && type.isBytea()) {
+            byte[] bytes = ByteaText.decode(text);
+            return bytes == null ? text : bytes;
           }
-          if (value instanceof OffsetDateTime at) {
-            return at.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime();
-          }
-          return Boolean.TRUE.equals(value) ? 1 : Boolean.FALSE.equals(value) ? 0 : value;
+          return sent;
         });
+  }
+
+  /** {@link #asFullLoadSends} for the types of a MySQL source. */
+  private static Object fromMySql(Object value, ValueFit.TargetType type) {
+    if (type.kind() != ValueFit.Kind.CHARACTER) {
+      return value;
+    }
+    if (value instanceof OffsetDateTime at) {
+      return at.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime();
+    }
+    return value instanceof Boolean bit ? (Object) (bit ? 1 : 0) : value;
+  }
+
+  /** {@link #asFullLoadSends} for the types of a PostgreSQL source. */
+  private static Object fromPostgres(
+      SinkRecord record, String column, Object value, ValueFit.TargetType type) {
+    return type.kind() == ValueFit.Kind.CHARACTER
+            && value instanceof byte[] wkb
+            && isPostgis(record, column)
+        ? java.util.HexFormat.of().withUpperCase().formatHex(wkb)
+        : value;
   }
 
   /** True when {@code column}'s value is a PostGIS geometry or geography. */
@@ -2380,9 +2405,21 @@ public class DsqlSinkTask extends SinkTask {
     java.util.LinkedHashMap<List<Object>, Applicable> byPk = new java.util.LinkedHashMap<>();
     for (int j = start; j < end; j++) {
       Applicable a = chunk.get(j);
-      byPk.put(a.event().pkValues(), a);
+      byPk.put(byContent(a.event().pkValues()), a);
     }
     return new ArrayList<>(byPk.values());
+  }
+
+  /** {@code key} with each {@code byte[]} compared by its bytes, which a list does not do. */
+  private static List<Object> byContent(List<Object> key) {
+    List<Object> out = key;
+    for (int i = 0; i < key.size(); i++) {
+      if (key.get(i) instanceof byte[] bytes) {
+        out = out == key ? new ArrayList<>(key) : out;
+        out.set(i, java.nio.ByteBuffer.wrap(bytes));
+      }
+    }
+    return out;
   }
 
   /**
@@ -2928,6 +2965,11 @@ public class DsqlSinkTask extends SinkTask {
               ? types.get(ValueRange.storedName(bindColumn(event, i)))
               : null;
       if (type != null && value instanceof String text && type.bindsStringUntyped()) {
+        if (type.isBytea()) {
+          throw new SQLException( // a delete's key: an insert or update was refused before
+              "Column " + bindColumn(event, i) + ": " + ValueFit.Rule.NOT_BYTEA.phrase(type),
+              "22P02");
+        }
         ps.setObject(i + 1, text, java.sql.Types.OTHER); // untyped: Aurora DSQL parses it
         continue;
       }

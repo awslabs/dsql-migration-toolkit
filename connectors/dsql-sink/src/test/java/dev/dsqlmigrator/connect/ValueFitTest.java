@@ -359,17 +359,20 @@ class ValueFitTest {
       assertEquals(!character, target.bindsStringUntyped(), type);
       assertEquals(type, target.sqlName());
       assertEquals(target, ValueFit.TargetType.fromCatalog(" " + type.toUpperCase() + " ", null, null));
-      // Never refused, whatever reaches it: a string, a number, an interval.
+      // Never refused, whatever reaches it: a number, an interval, a string.
       assertNull(rule(5L, target), type);
       assertNull(rule(new BigDecimal("1.5"), target), type);
-      assertNull(rule("1.5", target), type);
+      // Text for a bytea column is bytes by then, unless it means none.
+      assertEquals(
+          "bytea".equals(type) ? ValueFit.Rule.NOT_BYTEA : null, rule("1.5", target), type);
       org.postgresql.util.PGobject interval = new org.postgresql.util.PGobject();
       interval.setType("interval");
       interval.setValue("PT30H");
+      Object text = "bytea".equals(type) ? new byte[] {1} : "10.0.0.1/8";
       ChangeEvent event =
           ChangeEvent.upsert(
               "net.hosts", List.of("id", "a", "b", "c"),
-              List.of(1L, "10.0.0.1/8", 7L, interval), List.of("id"), List.of(1L), 0L);
+              List.of(1L, text, 7L, interval), List.of("id"), List.of(1L), 0L);
       assertNull(
           ValueFit.refusal(event, Map.of("a", target, "b", target, "c", target), c -> false),
           type);
@@ -456,6 +459,8 @@ class ValueFitTest {
                   case SCALE -> "scale";
                   // Never from a number: only an interval bound for a time column.
                   case DURATION -> "duration";
+                  // Not in the contract: Full Load leaves such text to Aurora DSQL.
+                  case NOT_BYTEA -> "not-bytea";
                 };
         assertEquals(f[7], verdict, line);
         rows++;
