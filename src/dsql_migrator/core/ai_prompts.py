@@ -881,6 +881,14 @@ def _cdc_recovery_context(source_engine: str = "MySQL") -> str:
         if source_engine == "PostgreSQL"
         else ""
     )
+    binary_as_uuid = (
+        ("", "")
+        if source_engine == "PostgreSQL"
+        else (
+            " (v62 for a BINARY or VARBINARY changed to uuid)",
+            " (not a binary key: Aurora DSQL refuses bytea there)",
+        )
+    )
     return (
     "How this tool's CDC works and how to recover a dead-lettered / drifted stream:\n"
     f"- CDC is Debezium ({capture}) -> Amazon MSK (Kafka) -> a CUSTOM DSQL Sink "
@@ -897,9 +905,9 @@ def _cdc_recovery_context(source_engine: str = "MySQL") -> str:
     "COLUMN before any 'Drop & reload' (which refuses while the column exists); 42804 / "
     "42883 = a column's type changed at the source (recreate, see below), or its type was "
     "chosen in Schema Conversion (text to uuid, JSON, a date or a number; a key to text) and "
-    "the deployed sink plugin is older than v61 (v62 for a MySQL BINARY or VARBINARY changed "
-    "to uuid): set it back to its converted type (not a binary key: Aurora DSQL refuses bytea "
-    "there), or Delete CDC infrastructure and deploy it again; 42P10 = the records' key no "
+    f"the deployed sink plugin is older than v61{binary_as_uuid[0]}: set it back to its "
+    f"converted type{binary_as_uuid[1]}, or Delete CDC infrastructure and deploy it again; "
+    "42P10 = the records' key no "
     "longer matches the Aurora DSQL primary key, so EVERY insert and update for the table "
     "is lost -- restore the key on the source, or recreate (re-run Step 1, re-apply with "
     "Replace, 'Drop & reload'; a Composite-key table also needs Delete CDC infrastructure "

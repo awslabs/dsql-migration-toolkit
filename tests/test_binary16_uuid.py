@@ -517,3 +517,13 @@ def test_the_child_column_needs_the_same_change() -> None:
     (row,) = check_foreign_key_types([_key("bytea")], {})
     assert row.status is PrerequisiteStatus.FAIL
     assert "bytea" in row.detail and "uuid" in row.remediation
+
+
+def test_the_cdc_chat_names_the_sink_version_for_a_binary_uuid_on_a_mysql_source_only():
+    from dsql_migrator.core.ai_prompts import _cdc_recovery_context
+
+    mysql, postgres = _cdc_recovery_context("MySQL"), _cdc_recovery_context("PostgreSQL")
+    assert "v62 for a BINARY or VARBINARY changed to uuid" in mysql
+    assert "not a binary key: Aurora DSQL refuses bytea there" in mysql
+    assert "older than v61: set it back to its converted type, or Delete" in postgres
+    assert "BINARY" not in postgres
