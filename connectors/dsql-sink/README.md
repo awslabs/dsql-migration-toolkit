@@ -119,8 +119,9 @@ handling DSQL's constraints directly:
   a `text` column with PostgreSQL's cast, which spells a host with its netmask
   (`192.0.2.1/32`); Debezium sends it without one, so with such a primary key an
   update inserted a second row and a delete removed none. The CDC stack's PostgreSQL
-  source sends the source type of `inet` columns alone (`datatype.propagate.source.type`,
-  a parameter of the row schema; the key's columns are looked up there), and the
+  source sends the source type of `inet` columns (`datatype.propagate.source.type`,
+  a parameter of the row schema; the key's columns are looked up there; since plugin v62
+  also of `hstore`, `bit` and `char(n)` columns), and the
   sink adds the `/32` or `/128`. An `inet` column stores the same value either way.
   A domain over `inet` is not matched, and an event without the parameter
   (infrastructure deployed before v60) binds exactly as before.
@@ -159,6 +160,29 @@ handling DSQL's constraints directly:
   and `bytea`; `text[]`, `varchar[]`, `json[]`, `jsonb[]`, `uuid[]`, `integer[]`, `bigint[]`
   and `date[]`; and `hstore`. For any other array and for PostGIS values Debezium sends NULL,
   which the sink cannot tell from an `UPDATE` to NULL.
+- **A failure of the PostgreSQL driver (plugin v62)** — an unchecked exception of the driver
+  (while a statement runs, in a rollback, or in `Connection.isValid`) says that the
+  connection's state is unknown, so the task drops the connection and runs the work once more
+  on a new one. A chunk that fails again is applied row by row, and a row that fails again is
+  dead-lettered with SQLSTATE `HY000` and the exception's class. Before v62 such an exception
+  ended the task, and the task ended again after a restart.
+- **Text for a `bytea` column (plugin v62)** — the task decodes the text by `bytea`'s input
+  rules (`\x` and pairs of hexadecimal digits, or the escape form) and sends bytes
+  (`ByteaText`). Text that is not valid there is dead-lettered, naming the column.
+- **MySQL labels and JSON (plugin v62)** — Debezium sends an `ENUM` or `SET` label as the
+  column's statement spells it, with a comma, a backslash and a line break escaped
+  (`a\,b`), and a JSON number with all the digits of its double. The task writes the label and
+  the document as MySQL prints them (`MySqlText`). An escape that MySQL itself keeps in a label
+  (`\%`, `\_`) is not changed, a number is rewritten only when its digits are exactly those of a
+  double, and strings and the order of keys never change.
+- **Other values in Full Load's form (plugin v62)** — a float for a `numeric` column is its
+  shortest decimal (`123456.7`), and a boolean or a one-bit value for a `numeric`, `real` or
+  `double precision` column is `1` or `0`. From PostgreSQL, a `bit(n)` for an integer column is
+  the number its bits mean; and in a `text`, `varchar` or `char` column an `hstore` is its own
+  text (`"a"=>"1"`, `HstoreText`), a `bit(1)` is `0` or `1`, and a `char(n)` has no padding in
+  `text` and `varchar`. The last three need the source type that the CDC stack sends since v62:
+  without it, and for a domain, they are written as Debezium sends them. An array inside an
+  array of text is dead-lettered, because Debezium sends the name of a Java object for it.
 - **Verified TLS (plugin v61)** — the connection to Aurora DSQL verifies the cluster's
   certificate and host name (`sslmode=verify-full`) against the Java runtime's trust store.
 - **The column a `22001` / `22003` refused (plugin v59)** — Aurora DSQL's

@@ -49,10 +49,17 @@ _SLOT_ENTRY = '"shop"."slots" (key column "starts", text)'
 # ---------------------------------------------------------------------------
 
 
-def test_the_bundled_sink_plugin_is_v61_with_its_history_note() -> None:
-    assert s3_provision.PLUGIN_VERSION == "v61"
+@pytest.fixture
+def _bundled_v61(monkeypatch):
+    """This tool as it bundled v61 (v62: tests/test_sink_plugin_v62.py)."""
+    monkeypatch.setattr(s3_provision, "PLUGIN_VERSION", "v61")
+    monkeypatch.setattr(cdc, "SINK_PLUGIN_BUMPS", cdc.SINK_PLUGIN_BUMPS[:4])
+    monkeypatch.setattr(cdc, "BUNDLED_WRITES_MIN_PLUGIN_VERSION", "v61")
+
+
+def test_the_v61_history_note() -> None:
     source = Path(s3_provision.__file__).read_text("utf-8")
-    note = source.split("\n# v61 (", 1)[1].split('PLUGIN_VERSION = "v61"', 1)[0]
+    note = source.split("\n# v61 (", 1)[1].split("\n# v62 (", 1)[0]
     note = " ".join(line.lstrip("# ") for line in note.splitlines())
     for fact in ("is bound untyped", "42804 on every insert and update", "42883",
                  "VALUE_DOES_NOT_FIT", "a TIMESTAMP or a BIT(1) held as text",
@@ -62,7 +69,7 @@ def test_the_bundled_sink_plugin_is_v61_with_its_history_note() -> None:
         assert fact in note, fact
 
 
-def test_an_older_plugin_does_not_write_as_v61_does() -> None:
+def test_an_older_plugin_does_not_write_as_v61_does(_bundled_v61) -> None:
     assert cdc.SINK_PLUGIN_BUMPS[-1] == ("v61", None)
     assert cdc.BUNDLED_WRITES_MIN_PLUGIN_VERSION == "v61"
     for deployed in ("v58", "v60", None, "", "latest"):
@@ -73,7 +80,9 @@ def test_an_older_plugin_does_not_write_as_v61_does() -> None:
 
 
 @pytest.mark.parametrize("deployed", ["v58", "v59", "v60"])
-def test_a_mysql_stack_is_told_when_the_redeploy_matters(monkeypatch, deployed) -> None:
+def test_a_mysql_stack_is_told_when_the_redeploy_matters(
+    monkeypatch, _bundled_v61, deployed
+) -> None:
     (hit,) = _advisories(monkeypatch, deployed, SourceType.MYSQL)
     assert hit["tone"] == "warning"
     body = hit["body"]
@@ -88,7 +97,9 @@ def test_a_mysql_stack_is_told_when_the_redeploy_matters(monkeypatch, deployed) 
 
 
 @pytest.mark.parametrize("deployed, inet", [("v59", True), ("v60", False)])
-def test_a_postgresql_stack_is_told_its_own_cases(monkeypatch, deployed, inet) -> None:
+def test_a_postgresql_stack_is_told_its_own_cases(
+    monkeypatch, _bundled_v61, deployed, inet
+) -> None:
     (hit,) = _advisories(monkeypatch, deployed, SourceType.POSTGRES)
     assert hit["tone"] == "warning"
     for case in ("whose type you changed in Schema Conversion", "geometry or geography",

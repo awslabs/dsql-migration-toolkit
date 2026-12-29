@@ -1078,10 +1078,37 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #   never a hold. Bumped because the ZIP changed; picking up v61 needs Delete + Deploy CDC
 #   infrastructure (Start CDC does not re-register the plugin), which also restarts the stream
 #   from its start point (MySQL re-reads from the watermark; the PostgreSQL slot is recreated).
+# v62 (a value written as Full Load writes it, and a driver failure survived): the sink ZIP's
+#   CONTENT changed --
+#   * an unchecked exception of the PostgreSQL driver, from a statement, a rollback or the
+#     liveness check, drops the connection and dead-letters at most the row that causes it (v61
+#     let it end the task: a refused row with text for a bytea column made pgjdbc fail in
+#     Connection.isValid, and every table of the task stopped with no dead letter).
+#   * text for a bytea column is decoded by the sink and sent as bytes; text that is not valid
+#     bytea input is dead-lettered with the column and the reason.
+#   * MySQL: an ENUM or SET label with a comma, a backslash or a line break is the label itself
+#     (v61 wrote Debezium's escaped spelling: an ENUM row failed its CHECK), and a JSON
+#     document is MySQL's own text (v61 wrote a double's binary digits, and no spaces).
+#   * a real, double precision, FLOAT or DOUBLE for a numeric column is its shortest decimal (v61
+#     let Aurora DSQL cut it to 6 or 15 digits), and a boolean or BIT(1) for a numeric, real or
+#     double precision column is 1 or 0 (v61: 42804).
+#   * PostgreSQL: an hstore in a character column is hstore's own text, a bit(1) in one is 0 or 1,
+#     and a char(n) in a text or varchar column has no padding, for keys too. The stack's
+#     PostgreSQL source sends the source type of these columns as it does for inet
+#     (datatype.propagate.source.type); without it they are written as before. A bit(n) in an
+#     integer column is the number its bits mean, and an array inside an array of text is
+#     dead-lettered (v61 wrote the name of a Java object).
+#   No config key or Start CDC change; the worker configuration, Debezium ZIPs, seeder Lambda and
+#   the sink's version() string are unchanged. A v61 sink ignores the source types it does not
+#   know. The Data Migration step's column check names what a stack on an older plugin writes
+#   differently (core.prerequisites_postgres altered_columns_of). Bumped because the ZIP
+#   changed; picking up v62 needs Delete + Deploy CDC infrastructure (Start CDC does not
+#   re-register the plugin), which also restarts the stream from its start point (MySQL re-reads
+#   from the watermark; the PostgreSQL slot is recreated).
 # Every bump also adds its row to core.cdc SINK_PLUGIN_BUMPS: whether a stack deployed with the
 # version before writes every change the same (only dead-letter text changed, and in which
 # words), which decides the CDC step's older-plugin notice. A test fails until it does.
-PLUGIN_VERSION = "v61"
+PLUGIN_VERSION = "v62"
 
 
 class S3ProvisionError(RuntimeError):

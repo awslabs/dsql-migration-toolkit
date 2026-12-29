@@ -3343,6 +3343,7 @@ def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
     core.cdc knows of nothing. Pure."""
     from dsql_migrator.core.cdc import (
         plugin_writes_by_column_type,
+        plugin_writes_full_load_forms,
         plugin_writes_inet_netmask,
     )
 
@@ -3362,12 +3363,28 @@ def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
         cases.append(
             "an inet column stored as text (it writes 1.2.3.4, and Full Load 1.2.3.4/32)"
         )
+    if not plugin_writes_full_load_forms(deployed):
+        if postgres:
+            cases.append("a bit(1) column, or an hstore or char(n) column stored as text")
+            cases.append("a real, double precision, bit or boolean column changed to a number "
+                         "type")
+            cases.append("an array inside an array")
+        else:
+            cases.append("an ENUM or SET label with a comma, a backslash or a line break")
+            cases.append("a JSON number with a fraction (0.0005 is written with all its binary "
+                         "digits)")
+            cases.append("a FLOAT, DOUBLE or BIT(1) column changed to numeric")
     if not cases:
         return ""
     text = (
         f" It matters if a table has {'; '.join(cases)}: {deployed} sets such a change aside or "
         "writes another value. It writes every other change the same way."
     )
+    if plugin_writes_by_column_type(deployed) and not plugin_writes_full_load_forms(deployed):
+        text += (
+            " And if you changed a text column to bytea, one value that is not valid there stops "
+            f"CDC for every table written by the same task on {deployed}."
+        )
     if not plugin_writes_by_column_type(deployed):
         text += (
             " The new plugin also verifies the certificate of the Aurora DSQL endpoint; "

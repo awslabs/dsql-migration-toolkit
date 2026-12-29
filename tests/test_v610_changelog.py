@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from dsql_migrator.core import s3_provision
+from dsql_migrator.core import cdc
 
 _ROOT = Path(__file__).resolve().parents[1]
 _CHANGELOG = {"en": "CHANGELOG.md", "ko": "CHANGELOG.ko.md", "ja": "CHANGELOG.ja.md"}
@@ -40,6 +40,7 @@ def test_the_entry_is_on_top_and_the_languages_match(language: str) -> None:
 def test_the_entry_is_pyprojects_version_and_says_that_the_sink_plugin_stays() -> None:
     pyproject = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["version"] == "0.1.610"
-    assert s3_provision.PLUGIN_VERSION == "v61"
+    # It bundled v61; v62 is a later release's.
+    assert ("v61", None) in cdc.SINK_PLUGIN_BUMPS
     for language in _CHANGELOG:
         assert "v61" in _entry(language)
