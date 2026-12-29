@@ -982,18 +982,21 @@ def _open_retrying(
 
 def _target_unanswered(exc: BaseException) -> bool:
     """A target error that a new attempt can clear: a lost connection or Aurora DSQL's XX000.
-    Not an :class:`EndpointUnreachable`, although its text names the lost connection."""
-    return not isinstance(exc, EndpointUnreachable) and (
+    Not an :class:`EndpointUnreachable`, although its text names the lost connection, and not
+    a stop."""
+    return not isinstance(exc, (EndpointUnreachable, ValidationCancelled)) and (
         _is_dropped_connection(exc) or is_server_unavailable(exc)
     )
 
 
 class _Endpoint:
     """One end of a run, shared by its tables: the attempts to connect to it, and whether it
-    still answers any (see :data:`_OUTAGE_SECONDS`)."""
+    still answers any (see :data:`_OUTAGE_SECONDS`). Every attempt, a reconnect's too, looks at
+    the run's stop first, and again when it failed: a stop waits for one attempt at most."""
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, cancel: CancelCheck = lambda: False) -> None:
         self.name = name
+        self._cancel = cancel
         self._lock = threading.Lock()
         self._failures = 0  # since the last connection that opened
         self._first_failure = self._last_failure = 0.0
@@ -1003,6 +1006,7 @@ class _Endpoint:
         """``connect()`` once; during an outage, :class:`EndpointUnreachable` without a try
         when the last one failed less than :data:`_OUTAGE_RETRY_SECONDS` ago. ``in_use``: the
         connection replaces one that a table was compared on, and is always tried."""
+        self._stop_here()
         began = time.monotonic()
         with self._lock:
             if (
@@ -1021,17 +1025,22 @@ class _Endpoint:
                 self._failures += 1
                 self._last_failure = time.monotonic()
                 self._cause = _safe_error_message(exc)
+            self._stop_here()
             raise
         with self._lock:
             self._failures = 0
         return opened
 
+    def _stop_here(self) -> None:
+        if self._cancel():
+            raise ValidationCancelled("Validation cancelled while it connected to a database.")
+
     @contextmanager
     def opening(self) -> Iterator[None]:
-        """Any error of the block is this end's :class:`EndpointUnreachable`."""
+        """Any error of the block but a stop is this end's :class:`EndpointUnreachable`."""
         try:
             yield
-        except EndpointUnreachable:
+        except (EndpointUnreachable, ValidationCancelled):
             raise
         except Exception as exc:  # noqa: BLE001 - whatever stopped the connection
             raise EndpointUnreachable(self.name, _safe_error_message(exc)) from exc
@@ -2465,9 +2474,9 @@ class Validator:
         every other table and the bad table is shown as a failed check ("table
         errors") instead of crashing Validation.
 
-        ``should_cancel`` (when given) is polled BEFORE each table and once per page of
-        each table's scans (G138); once it returns ``True`` the run stops there -- within
-        one page of a large table -- and raises
+        ``should_cancel`` (when given) is polled BEFORE each table, once per page of
+        each table's scans (G138) and around each attempt to connect; once it returns ``True``
+        the run stops there -- within one page of a large table -- and raises
         :class:`ValidationCancelled` (the consistent-snapshot transaction and
         connections are still closed cleanly via ``finally``), so a cancelled run
         never returns a partial report mistaken for a completed comparison.
@@ -2517,7 +2526,7 @@ class Validator:
                 pass
 
         source_dialect = dialect_for(source.source_type)
-        source_end, target_end = self._ends(source_dialect)
+        source_end, target_end = self._ends(source_dialect, cancel)
         items: list[TableValidationResult] = []
         orphan_findings: list[OrphanFinding] = []
         orphan_unchecked: list[UncheckedForeignKey] = []
@@ -2657,7 +2666,7 @@ class Validator:
         from concurrent.futures import ThreadPoolExecutor
 
         source_dialect = dialect_for(source.source_type)
-        ends = self._ends(source_dialect)
+        ends = self._ends(source_dialect, cancel)
         with ExitStack() as opened:
             self._open_source(opened, source, source_dialect, ends[0])
             opened.callback(_safe_close, self._open_target(target, ends[1]))
@@ -2781,17 +2790,20 @@ class Validator:
         return item, orphans, unchecked
 
     @staticmethod
-    def _ends(source_dialect: SourceDialect) -> "tuple[_Endpoint, _Endpoint]":
+    def _ends(
+        source_dialect: SourceDialect, cancel: CancelCheck
+    ) -> "tuple[_Endpoint, _Endpoint]":
         """The source and the target of one run."""
         return (
-            _Endpoint(f"the source {source_dialect.engine_display_name}"),
-            _Endpoint("Aurora DSQL"),
+            _Endpoint(f"the source {source_dialect.engine_display_name}", cancel),
+            _Endpoint("Aurora DSQL", cancel),
         )
 
     def _open_target(
         self, target: TargetConnectionConfig, end: _Endpoint
     ) -> _ReconnectingTargetConnection:
-        """A target connection, or :class:`EndpointUnreachable`."""
+        """A target connection, or :class:`EndpointUnreachable` (a stop:
+        :class:`ValidationCancelled`)."""
 
         def connect(in_use: bool = False) -> Any:
             return end.attempt(lambda: self._target_connection_factory(target), in_use=in_use)
@@ -2807,13 +2819,13 @@ class Validator:
         end: _Endpoint,
     ) -> Any:
         """The connection of a :meth:`_source_snapshot` that ``opened`` closes, opened with
-        the retries of a target connection, or :class:`EndpointUnreachable`."""
+        the retries of a target connection, or the errors of :meth:`_open_target`."""
         with end.opening():
             return _open_retrying(
                 lambda: end.attempt(
                     lambda: opened.enter_context(self._source_snapshot(source, source_dialect))
                 ),
-                lambda exc: not isinstance(exc, EndpointUnreachable)
+                lambda exc: not isinstance(exc, (EndpointUnreachable, ValidationCancelled))
                 and source_dialect.is_transient_error(exc),
             )
 

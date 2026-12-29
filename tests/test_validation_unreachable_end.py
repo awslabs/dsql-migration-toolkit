@@ -289,6 +289,66 @@ def test_an_outage_never_stops_the_reconnect_of_a_table_that_is_compared(monkeyp
     assert len(target.sessions) == 3
 
 
+@pytest.mark.parametrize("workers", [1, 3])
+@pytest.mark.parametrize("end", ["source", "target"])
+def test_a_stop_ends_the_first_connection_after_one_attempt(monkeypatch, end, workers) -> None:
+    """The run ended "could not be reached" after all its attempts, so the screen said that
+    Validation failed and not that it was stopped."""
+    stopped = []
+
+    def fail():
+        stopped.append(True)  # Stop is pressed while the first attempt waits
+        return _refused() if end == "source" else _timeout()
+
+    plans = {name: _Plan() for name in ("source", "target")}
+    plans[end] = _Plan(fails=range(1, 10_000), error=fail)
+    with pytest.raises(ValidationCancelled):
+        _run(monkeypatch, workers=workers, should_cancel=lambda: bool(stopped), **plans)
+    assert plans[end].calls == 1
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_a_stop_after_the_source_answered_does_not_try_the_target(monkeypatch, workers) -> None:
+    source, target = _Plan(), _Plan()
+    with pytest.raises(ValidationCancelled):
+        _run(
+            monkeypatch, source=source, target=target, workers=workers,
+            should_cancel=lambda: source.calls > 0,
+        )
+    assert (source.calls, target.calls) == (1, 0)
+
+
+@pytest.mark.parametrize("workers", [1, 3])
+def test_a_stop_ends_the_reconnect_of_a_table_that_is_compared(monkeypatch, workers) -> None:
+    monkeypatch.setattr(validator_module.time, "sleep", lambda _s: None)
+    stopped, refused = threading.Event(), []
+
+    class _Dropped(_FakeTargetConnection):
+        def cursor(self):
+            stopped.wait(0 if workers == 1 else 0.01)  # every worker is in its table
+            raise psycopg.OperationalError("server closed the connection unexpectedly")
+
+    plan = _Plan()
+
+    def connect_target(_config):
+        plan()
+        if plan.calls <= workers + (workers > 1):  # the run's first connection, the workers'
+            return _Dropped()
+        refused.append(True)
+        stopped.set()
+        raise _timeout()
+
+    with pytest.raises(ValidationCancelled):
+        Validator(
+            source_engine_factory=lambda _config: _Engine(_Plan()),
+            target_connection_factory=connect_target,
+        ).validate(
+            _SOURCE_CONFIG, _TARGET_CONFIG, [_table(name) for name in _NAMES],
+            max_workers=workers, should_cancel=stopped.is_set,
+        )
+    assert 1 <= len(refused) <= workers  # the attempts in progress, and no other
+
+
 def test_a_foreign_key_of_a_table_without_a_connection_is_not_called_checked(monkeypatch) -> None:
     foreign_key = ForeignKeyDef(
         name="fk", columns=["a"], referenced_table="t9", referenced_columns=["id"]
@@ -397,7 +457,7 @@ def test_an_error_of_closing_never_replaces_the_one_that_is_raised(raised) -> No
 def test_the_error_names_the_engine_of_the_source() -> None:
     from dsql_migrator.core.source_dialect import dialect_for
 
-    source, target = Validator._ends(dialect_for(SourceType.POSTGRES))
+    source, target = Validator._ends(dialect_for(SourceType.POSTGRES), lambda: False)
     assert (source.name, target.name) == ("the source PostgreSQL", "Aurora DSQL")
     lost_end, dialect = validator_module._lost_end, dialect_for(SourceType.POSTGRES)
     dropped = psycopg.OperationalError("server closed the connection unexpectedly")

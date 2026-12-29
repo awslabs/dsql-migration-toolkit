@@ -2582,7 +2582,7 @@ def test_table_error_is_isolated_not_fatal() -> None:
 
 
 def test_validate_raises_cancelled_before_any_table() -> None:
-    # should_cancel True from the start -> stops before comparing any table and
+    # should_cancel True once the snapshot is open -> stops before comparing any table and
     # raises ValidationCancelled (no partial report).
     source = _FakeSourceConnection(counts={"orders": 5, "customers": 3})
     target = _FakeTargetConnection(counts={"orders": 5, "customers": 3})
@@ -2591,7 +2591,7 @@ def test_validate_raises_cancelled_before_any_table() -> None:
             _SOURCE_CONFIG,
             _TARGET_CONFIG,
             [_table("orders"), _table("customers")],
-            should_cancel=lambda: True,
+            should_cancel=lambda: bool(source.executed),
         )
     # The consistent-snapshot transaction was still closed cleanly (COMMIT) and
     # the engine disposed, even though we cancelled.
