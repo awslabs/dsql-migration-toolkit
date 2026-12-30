@@ -5395,9 +5395,10 @@ def _one_partition_tables(migration_state, tables, live_types=None) -> "list[str
 
 
 def _deploy_one_partition_tables(migration_state, session, tables) -> "list[str]":
-    """:func:`_one_partition_tables` as Deploy CDC infrastructure plans the topics: by the types
-    on Aurora DSQL, which Start CDC judges the same topics by. BLOCKING. The applied DDL decides
-    when they cannot be read, and Start CDC reads them again."""
+    """:func:`_one_partition_tables` as Deploy CDC infrastructure plans the topics: a table that
+    needs one partition by the applied DDL or by its types on Aurora DSQL now. Start CDC judges
+    the topics by the types after the load, which may still create the table again from the DDL.
+    BLOCKING. The applied DDL alone decides when the types cannot be read."""
     try:
         live_types = _live_decided_types(migration_state, session, tables)
     except Exception as exc:  # noqa: BLE001 - a deploy needs no target; say so
@@ -5407,10 +5408,13 @@ def _deploy_one_partition_tables(migration_state, session, tables) -> "list[str]
             status=ActivityStatus.WARNING,
             detail=(
                 f"could not read the target's column types ({type(exc).__name__}), so the "
-                "applied DDL decided which tables get a Kafka topic with one partition"
+                "applied DDL alone decided which tables get a Kafka topic with one partition"
             ),
         )
-    return _one_partition_tables(migration_state, tables, live_types)
+    return sorted({
+        *_one_partition_tables(migration_state, tables),
+        *_one_partition_tables(migration_state, tables, live_types),
+    })
 
 
 def _deploy_partition_map_warning(migration_state, job_manager, inventory):

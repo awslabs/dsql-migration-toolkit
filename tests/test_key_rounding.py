@@ -368,7 +368,9 @@ def test_start_cdc_does_not_guess_the_key_types(monkeypatch) -> None:
     ("DATE", None, ["app.items"], False),  # not on Aurora DSQL yet
     # A session that does not know the type: the topics that Start CDC then asks for.
     ("TIMESTAMP", "date(0)", ["app.items"], False),
-    ("DATE", "timestamp without time zone(6)", [], False),
+    # A table of an earlier run, which a load with Drop & reload creates again as DATE.
+    ("DATE", "timestamp without time zone(6)", ["app.items"], False),
+    ("TIMESTAMP(6)", "timestamp without time zone(6)", [], False),
     ("DATE", RuntimeError("gone"), ["app.items"], True),
 ])
 def test_deploy_gives_the_table_one_partition(monkeypatch, target, live, one, warned) -> None:
