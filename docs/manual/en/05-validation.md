@@ -145,8 +145,9 @@ The following cases show as a difference:
 
 - **The new type shortens the value.** For example, a number loses decimal places, or a `date` column
   loses the time of day.
-- **A MySQL `JSON` column that you changed to `jsonb` holds a number of 1e15 or more.** `jsonb` prints it
-  in another form. The stored value can still be right.
+- **A MySQL `JSON` column that you changed to `jsonb` holds `-0.0`, or a number that MySQL prints with an
+  exponent,** such as `1e15` or `1e-20`. `jsonb` prints it in another form. The stored value can still be
+  right.
 
 **If the report says that MySQL did not return the texts of some rows,** the table is not compared. Raise
 `max_allowed_packet` on the source, for example to 64 MB, then choose **Re-check**. The default of

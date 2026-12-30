@@ -209,7 +209,9 @@ then resumes for that table.
   `text` without its `CHECK`. The dialog's warning gives the statement that adds it.
 - **A renamed column** is renamed and keeps its values, when the change looks like a
   rename. For example, the Step 1 inventory has the old name at the same position with the
-  same type.
+  same type. If it is a PostgreSQL `bit varying`, or a `numeric` without a precision, that Aurora
+  DSQL holds as `text`, re-run Step 1, then choose **Stop CDC** and **Start CDC**. Until then, CDC
+  dead-letters its new values or writes them in another form.
 - **A rename that the tool does not recognize** is offered as a new column, with a warning
   about the old one. If the dialog guessed wrong, cancel it and make the change by hand.
 
@@ -682,7 +684,7 @@ These messages stop Start CDC before it changes anything:
 | *A table needs a Kafka topic with one partition* | The table has a [primary key whose new type keeps less](06-limitations.md#primary-keys-whose-new-type-keeps-less), and its topic has more partitions. You changed the type, or added the table, after you deployed the CDC infrastructure. Choose **Delete CDC infrastructure** and deploy it again. Or set the column back to its converted type in Schema Conversion, apply it, and reload the table with **Drop & reload**. |
 | *The column types on Aurora DSQL could not be read* | Choose **Start CDC** again. If it fails again, test the target connection on the Connect step. |
 | *The MySQL version of the source could not be read* | Test the source connection on the Connect step, then choose **Start CDC** again. |
-| *Too many key columns to send as text* (PostgreSQL) | The names of the `bit varying` and `numeric` primary-key columns that Aurora DSQL holds as `text` do not fit in the CDC configuration. Select fewer of these tables, or change the type of some of these columns in Schema Conversion and create the tables again. |
+| *Too many key columns to send as text* (PostgreSQL) | The names of the `bit varying` and `numeric` primary-key columns that Aurora DSQL holds as `text` do not fit in the CDC configuration. Change the type of some of these columns in Schema Conversion and create the tables again. Or use **Start over** with fewer of these tables. |
 
 ## 4.4 How the sink handles DSQL's constraints in the data path
 

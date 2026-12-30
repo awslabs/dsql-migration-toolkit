@@ -727,16 +727,19 @@ letter가 되지 않습니다. 이전 버전이 배포한 CDC 인프라에는 [�
 **PostgreSQL `time with time zone` 값.** CDC는 이 값을 UTC로 씁니다. `12:00:00+09`는 `03:00:00+00`이 됩니다.
 Validation은 두 값을 같다고 봅니다.
 
-**PostgreSQL `numeric` 컬럼의 `NaN`과 `Infinity`.** CDC는 이 값 대신 NULL을 씁니다. 컬럼이 `NOT NULL`이면 소스
-커넥터가 멈추고 **모든 테이블의 CDC가 중단됩니다**. 마이그레이션하기 전에 소스에서 이 값을 다른 값으로 바꾸세요.
-정밀도 없는 `numeric`을 `text`로 바꾼 컬럼에서는 이 값이 유지됩니다.
+**PostgreSQL의 `NaN`과 `Infinity`.** 마이그레이션하기 전에 소스에서 이 값을 다른 값으로 바꾸세요.
+
+- **`real`과 `double precision` 컬럼:** CDC가 이 값 대신 0을 씁니다. dead letter가 되지 않지만, CHECKSUM이 그
+  행을 차이로 표시합니다.
+- **`numeric` 컬럼:** CDC가 이 값 대신 NULL을 씁니다. 컬럼이 `NOT NULL`이면 소스 커넥터가 멈추고 **모든
+  테이블의 CDC가 중단됩니다**. 정밀도 없는 `numeric`을 `text`로 바꾼 컬럼에서는 이 값이 유지됩니다.
 
 **`text`로 저장되는 PostgreSQL 컬럼이 아주 많을 때.** Start CDC는 Aurora DSQL에 `text`로 저장되는 `bit
 varying` 컬럼과 정밀도 없는 `numeric` 컬럼의 이름을 CDC에 넘깁니다. 이 목록에는 4,096바이트까지만 들어갑니다.
 목록이 가득 차면 Start CDC는 일부 컬럼을 빼고, 뺀 컬럼을 활동 로그(*columns sent as text*)에 남깁니다.
 
-- **길이 없는 `bit varying`:** 이 컬럼에 값이 있는 insert와 update가 모두 dead letter가 됩니다. CDC를 멈춘
-  뒤 [컬럼을 제외](13-excluding-tables-and-columns.md)하거나 캡처하는 테이블을 줄이세요.
+- **길이 없는 `bit varying`:** 이 컬럼에 값이 있는 insert와 update가 모두 dead letter가 됩니다. CDC 인프라를
+  삭제하고 [컬럼을 제외](13-excluding-tables-and-columns.md)한 뒤, 다시 배포하고 CDC를 시작하세요.
 - **나머지 컬럼:** CDC가 값을 다른 형태로 쓰며, CHECKSUM이 이를 차이로 표시합니다.
 
 **백슬래시가 있는 MySQL `ENUM`과 `SET` 멤버.** CDC가 실행되는 동안에는 `NO_BACKSLASH_ESCAPES`를 쓰는 세션에서

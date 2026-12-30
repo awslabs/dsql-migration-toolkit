@@ -162,7 +162,7 @@ ALTER TABLE orders ADD CONSTRAINT orders_status_check
 **Fix target schema…** は、実行する文をそのまま表示し、承認したときだけ実行します。実行すると、そのテーブルの CDC が再開します。
 
 - **新しい列** は、NULL を許容し、DEFAULT を持たない列として追加されます。**ENUM** の列は、`CHECK` のない `text` として追加されます。`CHECK` を追加する文は、ダイアログの警告に表示されます。
-- **名前が変わった列** は、変更が名前変更と判断できる場合に、値を保ったまま名前が変更されます。たとえば、Step 1 のインベントリの同じ位置に、同じ型で古い名前の列がある場合です。
+- **名前が変わった列** は、変更が名前変更と判断できる場合に、値を保ったまま名前が変更されます。たとえば、Step 1 のインベントリの同じ位置に、同じ型で古い名前の列がある場合です。その列が、Aurora DSQL で `text` として格納する PostgreSQL の `bit varying` か、精度の指定がない `numeric` の場合は、Step 1 を再実行してから、**Stop CDC**、**Start CDC** の順に選択します。それまで、新しい値は dead letter になるか、異なる形で書き込まれます。
 - **ツールが名前変更と判断できない場合** は、新しい列として提示され、古い列についての警告が付きます。ダイアログの推測が間違っている場合は、キャンセルして手作業で変更してください。
 
 ダイアログは次の列を追加しません。代わりに、どうすればよいかを表示します。
@@ -522,7 +522,7 @@ Start CDC は、コネクタを作成する前に、publication、レプリケ�
 | *A table needs a Kafka topic with one partition* | [新しい型に値が収まりきらない主キー](06-limitations.md#新しい型に値が収まりきらない主キー) を持つテーブルのトピックに、パーティションが 2 つ以上あります。CDC インフラをデプロイした後に、型を変更したか、テーブルを追加した場合です。**Delete CDC infrastructure** を選択し、もう一度デプロイします。または、Schema Conversion で列を変換後の型に戻して適用し、**Drop & reload** でテーブルをロードし直します。 |
 | *The column types on Aurora DSQL could not be read* | もう一度 **Start CDC** を選択します。再び失敗する場合は、Connect ステップでターゲットへの接続をテストします。 |
 | *The MySQL version of the source could not be read* | Connect ステップでソースへの接続をテストしてから、もう一度 **Start CDC** を選択します。 |
-| *Too many key columns to send as text* (PostgreSQL) | Aurora DSQL で `text` として格納する `bit varying` と `numeric` の主キーの列が多すぎて、列名が CDC の設定に収まりません。このようなテーブルの選択を減らすか、Schema Conversion で一部の列の型を変更してテーブルを作り直します。 |
+| *Too many key columns to send as text* (PostgreSQL) | Aurora DSQL で `text` として格納する `bit varying` と `numeric` の主キーの列が多すぎて、列名が CDC の設定に収まりません。Schema Conversion で一部の列の型を変更して、テーブルを作り直します。または、**Start over** を使い、このようなテーブルを減らして移行します。 |
 
 ## 4.4 sink がデータパスで DSQL の制約を処理する方法
 

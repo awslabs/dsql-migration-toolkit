@@ -772,9 +772,13 @@ carried by CDC* names these columns. If one is part of the primary key, the chec
 **PostgreSQL `time with time zone` values.** CDC writes them in UTC: `12:00:00+09` becomes `03:00:00+00`.
 Validation reads the two as equal.
 
-**PostgreSQL `NaN` and `Infinity` in a `numeric` column.** CDC writes NULL instead. If the column is
-`NOT NULL`, the source connector stops, and **CDC stops for every table**. Replace these values on the
-source before you migrate. A `numeric` column without a precision that you changed to `text` keeps them.
+**PostgreSQL `NaN` and `Infinity`.** Replace these values on the source before you migrate:
+
+- **In a `real` or `double precision` column,** CDC writes 0 instead. Nothing is dead-lettered, but CHECKSUM
+  reports the row.
+- **In a `numeric` column,** CDC writes NULL instead. If the column is `NOT NULL`, the source connector
+  stops, and **CDC stops for every table**. A `numeric` column without a precision that you changed to
+  `text` keeps the values.
 
 **Very many PostgreSQL columns held as `text`.** Start CDC passes the names of the `bit varying` columns,
 and of the `numeric` columns without a precision, that Aurora DSQL holds as `text`. The list has room for
@@ -782,7 +786,8 @@ and of the `numeric` columns without a precision, that Aurora DSQL holds as `tex
 sent as text*):
 
 - **`bit varying` without a length:** CDC dead-letters every insert and update that has a value there.
-  Stop CDC, then [exclude the columns](13-excluding-tables-and-columns.md) or capture fewer tables.
+  Delete the CDC infrastructure, [exclude the columns](13-excluding-tables-and-columns.md), then deploy it
+  again and start CDC.
 - **The other columns:** CDC writes the value in another form, and CHECKSUM reports it.
 
 **MySQL `ENUM` and `SET` labels with a backslash.** While CDC runs, do not change such a

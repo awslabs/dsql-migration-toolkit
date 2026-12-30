@@ -581,11 +581,14 @@ PostgreSQL ソースには影響しません。
 
 **PostgreSQL の `time with time zone` の値。** CDC は、この値を UTC で書き込みます。`12:00:00+09` は `03:00:00+00` になります。Validation は 2 つの値を等しいとみなします。
 
-**PostgreSQL の `numeric` 列の `NaN` と `Infinity`。** CDC は、代わりに NULL を書き込みます。列が `NOT NULL` の場合はソースコネクタが停止し、**すべてのテーブルの CDC が止まります**。移行する前に、ソースでこれらの値を別の値に置き換えてください。精度の指定がない `numeric` を `text` に変更した列では、これらの値が保たれます。
+**PostgreSQL の `NaN` と `Infinity`。** 移行する前に、ソースでこれらの値を別の値に置き換えてください。
+
+- **`real` と `double precision` の列:** CDC は、代わりに 0 を書き込みます。dead letter にはなりませんが、CHECKSUM がその行を違いとして報告します。
+- **`numeric` の列:** CDC は、代わりに NULL を書き込みます。列が `NOT NULL` の場合はソースコネクタが停止し、**すべてのテーブルの CDC が止まります**。精度の指定がない `numeric` を `text` に変更した列では、これらの値が保たれます。
 
 **`text` として格納する PostgreSQL の列が非常に多い場合。** Start CDC は、Aurora DSQL で `text` として格納する `bit varying` の列と、精度の指定がない `numeric` の列の名前を CDC に渡します。この一覧に入るのは 4,096 バイトまでです。一覧がいっぱいになると、Start CDC は一部の列を外し、外した列をアクティビティログ (*columns sent as text*) に記録します。
 
-- **長さの指定がない `bit varying`:** この列に値がある挿入と更新は、すべて dead letter になります。CDC を停止してから、[列を除外](13-excluding-tables-and-columns.md)するか、キャプチャするテーブルを減らします。
+- **長さの指定がない `bit varying`:** この列に値がある挿入と更新は、すべて dead letter になります。CDC インフラストラクチャを削除し、[列を除外](13-excluding-tables-and-columns.md)してから、もう一度デプロイして CDC を開始します。
 - **そのほかの列:** CDC は値を異なる形で書き込み、CHECKSUM が違いとして報告します。
 
 **バックスラッシュを含む MySQL の `ENUM` と `SET` のメンバー。** CDC の実行中は、`NO_BACKSLASH_ESCAPES` を使うセッションで、`ALTER TABLE` によってこのような列の定義を変更しないでください。CDC がメンバーを変わった値で格納するか、その行を dead letter にします。

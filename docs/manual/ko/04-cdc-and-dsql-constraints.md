@@ -198,7 +198,9 @@ CDC가 다시 진행됩니다.
 - **새 컬럼**은 NULL을 허용하고 기본값이 없는 컬럼으로 추가됩니다. **ENUM** 컬럼은 `CHECK` 없이 `text`로
   추가됩니다. 그 `CHECK`를 추가하는 SQL 문은 대화 상자의 경고에 나옵니다.
 - **이름이 바뀐 컬럼**은 이름 변경으로 보일 때 값을 유지한 채 이름만 바뀝니다. 예를 들어 1단계 인벤토리의
-  같은 위치에 타입이 같은 이전 이름이 있을 때입니다.
+  같은 위치에 타입이 같은 이전 이름이 있을 때입니다. 그 컬럼이 Aurora DSQL에 `text`로 저장되는 PostgreSQL `bit
+  varying`이나 정밀도 없는 `numeric`이면, 1단계를 다시 실행한 뒤 **Stop CDC**와 **Start CDC**를 차례로
+  선택하세요. 그때까지는 새 값이 dead letter가 되거나 다른 형태로 저장됩니다.
 - **도구가 알아보지 못한 이름 변경**은 새 컬럼으로 제안되고, 이전 컬럼에 대한 경고가 함께 나옵니다. 대화
   상자의 짐작이 틀렸으면 취소하고 직접 바꾸세요.
 
@@ -640,7 +642,7 @@ Start CDC는 커넥터를 만들기 전에 publication, 복제 슬롯, 상속 �
 | *A table needs a Kafka topic with one partition* | [새 타입에 값이 다 담기지 않는 기본 키](06-limitations.md#새-타입에-값이-다-담기지-않는-기본-키)가 있는 테이블인데 토픽의 파티션이 둘 이상입니다. CDC 인프라를 배포한 뒤에 타입을 바꿨거나 테이블을 추가한 경우입니다. **Delete CDC infrastructure**를 선택하고 다시 배포하세요. 또는 Schema Conversion에서 컬럼을 변환된 타입으로 되돌려 적용하고, **Drop & reload**로 테이블을 다시 적재하세요. |
 | *The column types on Aurora DSQL could not be read* | **Start CDC**를 다시 선택하세요. 또 실패하면 Connect 단계에서 타깃 연결을 테스트하세요. |
 | *The MySQL version of the source could not be read* | Connect 단계에서 소스 연결을 테스트한 뒤 **Start CDC**를 다시 선택하세요. |
-| *Too many key columns to send as text* (PostgreSQL) | Aurora DSQL에 `text`로 저장되는 `bit varying`과 `numeric` 기본 키 컬럼이 너무 많아, 그 이름이 CDC 구성에 다 들어가지 않습니다. 이런 테이블을 더 적게 선택하거나, Schema Conversion에서 일부 컬럼의 타입을 바꾸고 테이블을 다시 만드세요. |
+| *Too many key columns to send as text* (PostgreSQL) | Aurora DSQL에 `text`로 저장되는 `bit varying`과 `numeric` 기본 키 컬럼이 너무 많아, 그 이름이 CDC 구성에 다 들어가지 않습니다. Schema Conversion에서 일부 컬럼의 타입을 바꾸고 테이블을 다시 만드세요. 또는 **Start over**를 선택해 이런 테이블을 더 적게 마이그레이션하세요. |
 
 ## 4.4 싱크가 데이터 경로에서 DSQL 제약을 처리하는 방식
 
