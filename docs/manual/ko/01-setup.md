@@ -83,7 +83,7 @@ Aurora DSQL 클러스터가 필요합니다. 도구가 대신 만들어 주지�
 | `dsql:DbConnectAdmin` | 기본 사용자인 `admin`으로 Aurora DSQL에 연결 |
 | `dsql:DbConnect` | 다른 데이터베이스 사용자로 Aurora DSQL에 연결 |
 | `dsql:GetCluster` | 클러스터 이름 표시, CDC 인프라 배포 |
-| `secretsmanager:GetSecretValue`, `rds:DescribeDBInstances`, `rds:DescribeDBClusters` | AWS Secrets Manager에서 소스의 사용자 이름과 비밀번호 읽기(선택 사항). 세 권한이 모두 필요합니다. |
+| `secretsmanager:GetSecretValue`, `rds:DescribeDBInstances`, `rds:DescribeDBClusters` | AWS Secrets Manager에서 소스의 사용자 이름과 비밀번호 읽기(선택 사항). RDS나 Aurora 엔드포인트에는 세 권한이 모두 필요합니다. `localhost`의 터널에는 첫 번째 권한만 필요합니다. |
 | `bedrock:InvokeModel`과 `bedrock:InvokeModelWithResponseStream` | AI 어시스트(선택 사항). 두 권한이 모두 필요합니다. |
 | [FAQ Q29](11-customer-faq.md#f-cut-over-롤백--운영)에 나열된 CDC 권한 | CDC 인프라 배포, 시작, 삭제. CDC를 쓰는 마이그레이션에만 필요합니다. |
 

@@ -278,8 +278,9 @@ Parameters:
     Default: 0.0.0.0/0
     Description: >
       CIDR for outbound HTTPS (443) to reach Aurora DSQL, Secrets Manager, ECR,
-      CloudWatch, and (when enabled) Bedrock via NAT. Tighten to your
-      VPC-endpoint/NAT CIDR when using PrivateLink.
+      CloudWatch, RDS (when the source's password is in Secrets Manager), and
+      (when enabled) Bedrock via NAT. Tighten to your VPC-endpoint/NAT CIDR when
+      using PrivateLink.
 
   # 9098 gets its OWN destination CIDR, deliberately NOT HttpsEgressCidr: that
   # parameter is documented as the NAT/PrivateLink range for AWS PUBLIC endpoints

@@ -384,6 +384,7 @@ works, on CDC infrastructure deployed by version 0.1.589 or later. Examples are 
 | Two tables whose names differ only in a `.` against a `_` | The same | Capture one of them. |
 | A table in a database or schema whose own name holds a `.` | **Unsupported** (`DOTTED_SCHEMA_NAME`). No step of the tool supports it. | Rename the database or schema, or leave its tables and views out of the migration ([§2.4](02-evaluation-and-schema-conversion.md#24-findings-reference)). |
 | A MySQL table with a database, table or captured column name over 63 bytes | *Names over 63 bytes CDC cannot stream*, and `IDENTIFIER_LENGTH` in Evaluation | Shorten the name on the source, exclude the column, or migrate the table with Full load only. |
+| A PostgreSQL database whose name contains `?`, `%`, `$`, `+`, `/` or `\` | *CDC cannot read a PostgreSQL database whose name contains one of these characters* | Rename the database on the source, or migrate it with Full load only. |
 
 - **A character that does not show** is written as its code point (`<U+0020>`, `<U+200B>`).
 - **A `.` against a `_`.** Two such pairs are `shop.orders.v2` and `shop.orders_v2`, or

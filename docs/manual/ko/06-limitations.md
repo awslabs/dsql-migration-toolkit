@@ -360,6 +360,7 @@ CDC는 데이터베이스, 스키마, 테이블 이름으로 Kafka 토픽 이름
 | 이름이 `.`과 `_`만 다른 두 테이블 | 위와 같습니다. | 둘 중 하나만 캡처합니다. |
 | 이름에 `.`이 있는 데이터베이스나 스키마의 테이블 | **Unsupported**(`DOTTED_SCHEMA_NAME`). 도구의 어느 단계도 지원하지 않습니다. | 데이터베이스나 스키마의 이름을 바꾸거나, 그 테이블과 뷰를 마이그레이션에서 뺍니다([§2.4](02-evaluation-and-schema-conversion.md#24-evaluation-항목-참조)). |
 | 데이터베이스, 테이블, 캡처하는 컬럼 중 하나의 이름이 63바이트를 넘는 MySQL 테이블 | *Names over 63 bytes CDC cannot stream*. Evaluation에서는 `IDENTIFIER_LENGTH`입니다. | 소스에서 이름을 줄이거나, 컬럼을 제외하거나, 테이블을 Full load only로 마이그레이션합니다. |
+| 이름에 `?`, `%`, `$`, `+`, `/`, `\` 중 하나가 있는 PostgreSQL 데이터베이스 | *CDC cannot read a PostgreSQL database whose name contains one of these characters* | 소스에서 데이터베이스의 이름을 바꾸거나, Full load only로 마이그레이션합니다. |
 
 - **보이지 않는 문자**는 코드 포인트로 표시됩니다(`<U+0020>`, `<U+200B>`).
 - **`.`과 `_`만 다른 이름.** `shop.orders.v2`와 `shop.orders_v2`, `app.v2_users`와 `app_v2.users`가 그

@@ -127,9 +127,10 @@ AWS_REGION=<region> deploy/create_test_cert.sh
 | `AllowedIngressCidr` | 내 데스크톱 공인 IP를 `/32`로 — `curl https://checkip.amazonaws.com`로 확인(예: `203.0.113.5/32`) |
 
 나머지 파라미터는 기본값 유지(예: 컨테이너 이미지). 특히 **`HttpsEgressCidr`는
-`0.0.0.0/0` 그대로 두세요** — 태스크가 NAT/IGW로 AWS API(DSQL·Secrets Manager·ECR·CloudWatch)에
-나가는 아웃바운드 CIDR입니다. 이 서비스들을 전부 VPC 엔드포인트(PrivateLink)로 둘 때만 좁히고,
-그렇지 않은데 좁히면 이미지 pull/DSQL이 막혀 태스크가 기동 실패합니다.
+`0.0.0.0/0` 그대로 두세요** — 태스크가 NAT/IGW로 AWS API(DSQL·Secrets Manager·ECR·CloudWatch,
+소스 비밀번호가 Secrets Manager에 있으면 RDS도)에 나가는 아웃바운드 CIDR입니다. 이 서비스들을 전부
+VPC 엔드포인트(PrivateLink)로 둘 때만 좁히고, 그렇지 않은데 좁히면 이미지 pull/DSQL이 막혀 태스크가
+기동 실패합니다.
 `MskEgressCidr`를 따로 둔 것은 의도적입니다 — PostgreSQL 소스의 cdc-stack은 앱이 직접
 MSK **9098** 포트로 시드하고, 그 주소는 CDC VPC *내부*로 해석되므로 별도 파라미터를
 쓰며 `HttpsEgressCidr`에 합치면 안 됩니다. → **Next**.
@@ -319,7 +320,7 @@ aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
 | `SourceDbSecurityGroupId` | no* | `""` | 소스 DB SG; raw CIDR보다 **선호(권장) egress 타깃**. *이것/`SourceDbCidr` 중 하나 필수. |
 | `SourceDbCidr` | no* | `""` | 소스 DB CIDR(SG id 없을 때 사용). *이것/`SourceDbSecurityGroupId` 중 하나 필수. |
 | `SourceDbPort` | no | `3306` | 소스 DB 포트 — **`3306`은 MySQL, `5432`는 PostgreSQL** (PostgreSQL 소스는 기본값을 재정의). |
-| `HttpsEgressCidr` | no | `0.0.0.0/0` | 태스크 아웃바운드 443(AWS API: DSQL 토큰·Secrets Manager·ECR·CloudWatch·Bedrock) + 5432(DSQL)의 **대상** CIDR. **권장: 기본값 `0.0.0.0/0` 그대로** — 태스크가 NAT/IGW로 퍼블릭 AWS 엔드포인트에 도달. 좁히기(예: 내 VPC CIDR)는 위 서비스들을 *전부* 인터페이스 VPC 엔드포인트(PrivateLink)로 둘 때만; 엔드포인트 없이 좁히면 이미지 pull/DSQL이 막혀 태스크가 기동 실패합니다. |
+| `HttpsEgressCidr` | no | `0.0.0.0/0` | 태스크 아웃바운드 443(AWS API: DSQL 토큰·Secrets Manager·ECR·CloudWatch·Bedrock, 소스 비밀번호가 Secrets Manager에 있으면 RDS도) + 5432(DSQL)의 **대상** CIDR. **권장: 기본값 `0.0.0.0/0` 그대로** — 태스크가 NAT/IGW로 퍼블릭 AWS 엔드포인트에 도달. 좁히기(예: 내 VPC CIDR)는 위 서비스들을 *전부* 인터페이스 VPC 엔드포인트(PrivateLink)로 둘 때만; 엔드포인트 없이 좁히면 이미지 pull/DSQL이 막혀 태스크가 기동 실패합니다. |
 | `MskEgressCidr` | no | `0.0.0.0/0` | 태스크 아웃바운드 **9098**(MSK Serverless, IAM/TLS SASL)의 대상 CIDR. **PostgreSQL 소스에서는 필수** — PostgreSQL cdc-stack은 항상 `SeedMode=External`이라 시더 Lambda가 아니라 *앱이 직접* CDC Kafka 토픽을 만들고 시작 오프셋을 시드합니다. `HttpsEgressCidr`와 분리한 이유: 그쪽은 *퍼블릭* AWS 엔드포인트용이고 MSK 부트스트랩은 CDC VPC 내부로 해석되므로, `HttpsEgressCidr`를 좁혀도 CDC가 조용히 깨지지 않게 하려는 것입니다. 기본값 그대로 두거나, CDC 인프라를 배포할 VPC의 CIDR로 좁히세요. |
 | `EnableCognitoAuth` | no | `false` | ALB가 Cognito(OIDC)로 인증. 기본 `false`: internal ALB(또는 내 CIDR로 범위 제한한 ALB)가 접근 게이트이고 운영자가 이미 IAM/DB 권한을 보유하므로 로그인 불필요. **`AllowedIngressCidr=0.0.0.0/0`일 때만 필수(강제됨).** `true`면 `CognitoDomainPrefix`와 `CognitoAdminEmail` **둘 다** 필요. |
 | `AppDomainName` | no | `""` | ALB 앞단 DNS 이름(인증서와 일치해야 함). **비워 두면** ALB 자체 DNS 이름을 Cognito 콜백 호스트로 사용 — 커스텀 도메인이나 Route 53 레코드가 필요 없습니다. |
@@ -1081,7 +1082,7 @@ access** 사전 점검도 제공합니다. 각 모델은 AWS 계정에서 한 �
   - **Aurora DSQL:** `dsql:DbConnect` + `dsql:DbConnectAdmin`(앱은 기본적으로 DSQL `admin` 역할로
     연결합니다)과 읽기 전용 `dsql:GetCluster` + `dsql:ListTagsForResource`. 모두 대상 클러스터로 제한됩니다.
   - **소스 시크릿:** `SourceSecretArn`에 대한 `secretsmanager:GetSecretValue`. 이 파라미터를 설정했을 때만
-    부여합니다.
+    부여합니다. 앱은 시크릿을 쓸 때 `rds:DescribeDBInstances`와 `rds:DescribeDBClusters`로 소스도 조회합니다.
   - **AI 어시스트:** `bedrock:InvokeModel` / `bedrock:InvokeModelWithResponseStream`. AI 어시스트를 켰을 때만
     부여하며, Anthropic 모델로(설정했다면 `BedrockModelArns`로) 제한됩니다.
   - **툴의 S3 버킷:** 버킷을 만들고, 객체를 나열하고 읽고 쓰고 삭제합니다. 앱은 세션과 작업 상태, CDC 파일을

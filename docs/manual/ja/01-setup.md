@@ -70,7 +70,7 @@ Aurora DSQL クラスターが必要です。ツールはクラスターを作�
 | `dsql:DbConnectAdmin` | 既定のユーザーである `admin` として Aurora DSQL に接続する |
 | `dsql:DbConnect` | ほかのデータベースユーザーとして Aurora DSQL に接続する |
 | `dsql:GetCluster` | クラスターの名前を表示する。CDC インフラをデプロイする |
-| `secretsmanager:GetSecretValue`、`rds:DescribeDBInstances`、`rds:DescribeDBClusters` | ソースのユーザー名とパスワードを AWS Secrets Manager から読み取る (任意)。3 つとも必要です。 |
+| `secretsmanager:GetSecretValue`、`rds:DescribeDBInstances`、`rds:DescribeDBClusters` | ソースのユーザー名とパスワードを AWS Secrets Manager から読み取る (任意)。RDS または Aurora のエンドポイントでは、3 つとも必要です。`localhost` のトンネルでは、最初の 1 つだけが必要です。 |
 | `bedrock:InvokeModel` と `bedrock:InvokeModelWithResponseStream` | AI アシストを使う (任意)。両方とも必要です。 |
 | [FAQ の Q29](11-customer-faq.md#f-切り替えロールバック運用) にある CDC 用の権限 | CDC インフラをデプロイ、開始、削除する。CDC を使う移行にだけ必要です。 |
 

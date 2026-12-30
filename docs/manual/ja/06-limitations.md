@@ -289,6 +289,7 @@ CDC は、データベース、スキーマ、テーブルの名前から Kafka 
 | 名前の違いが `.` と `_` だけの 2 つのテーブル | 同上。 | どちらか一方だけをキャプチャします。 |
 | 名前に `.` を含むデータベースまたはスキーマのテーブル | **Unsupported** (`DOTTED_SCHEMA_NAME`)。ツールのどのステップも対応していません。 | データベースまたはスキーマの名前を変更するか、そのテーブルとビューを移行の対象から外します ([§2.4](02-evaluation-and-schema-conversion.md#24-検出結果リファレンス))。 |
 | データベース、テーブル、またはキャプチャする列の名前が 63 バイトを超える MySQL テーブル | *Names over 63 bytes CDC cannot stream*。Evaluation では `IDENTIFIER_LENGTH` | ソースで名前を短くするか、列を除外するか、テーブルを Full load only で移行します。 |
+| 名前に `?`、`%`、`$`、`+`、`/`、`\` のいずれかを含む PostgreSQL データベース | *CDC cannot read a PostgreSQL database whose name contains one of these characters* | ソースでデータベースの名前を変更するか、Full load only で移行します。 |
 
 - **画面に見えない文字** は、`<U+0020>` や `<U+200B>` のようにコードポイントで表示されます。
 - **`.` と `_` だけが違う名前。** `shop.orders.v2` と `shop.orders_v2`、`app.v2_users` と `app_v2.users` がその例です。

@@ -133,9 +133,10 @@ machine — pick A or B:
 
 Leave the remaining parameters at their defaults (e.g. the container image).
 In particular **keep `HttpsEgressCidr` at `0.0.0.0/0`** — it's the task's
-outbound CIDR for reaching AWS APIs (DSQL, Secrets Manager, ECR, CloudWatch) via
-NAT/IGW; only tighten it if you front all of those with VPC endpoints (PrivateLink),
-otherwise the task can't pull its image or reach DSQL and fails to start.
+outbound CIDR for reaching AWS APIs (DSQL, Secrets Manager, ECR, CloudWatch, and RDS
+if the source's password is in Secrets Manager) via NAT/IGW; only tighten it if you front
+all of those with VPC endpoints (PrivateLink), otherwise the task can't pull its image or
+reach DSQL and fails to start.
 `MskEgressCidr` is deliberately separate: a PostgreSQL source's cdc-stack is seeded
 by the app itself over MSK port **9098**, which resolves *inside* the CDC VPC — so
 that destination gets its own parameter and must not be folded into
@@ -340,7 +341,7 @@ Key outputs: `LoadBalancerDns`, `AppUrl`, `ClusterName`, `ServiceName`,
 | `SourceDbSecurityGroupId` | no* | `""` | Source DB SG; **preferred (recommended) egress target** over a raw CIDR. *One of this / `SourceDbCidr` is required. |
 | `SourceDbCidr` | no* | `""` | Source DB CIDR (use if no SG id). *One of this / `SourceDbSecurityGroupId` is required. |
 | `SourceDbPort` | no | `3306` | Source DB port — **`3306` for MySQL, `5432` for PostgreSQL** (override the default for a PostgreSQL source). |
-| `HttpsEgressCidr` | no | `0.0.0.0/0` | Destination CIDR for the task's outbound 443 (AWS APIs: DSQL token, Secrets Manager, ECR, CloudWatch, Bedrock) and 5432 (DSQL). **Recommended: leave the `0.0.0.0/0` default** — the task reaches public AWS endpoints via NAT/IGW. Only tighten (e.g. to your VPC CIDR) when you front *all* those services with interface VPC endpoints (PrivateLink); tightening without them blocks image pull / DSQL and the task fails to start. |
+| `HttpsEgressCidr` | no | `0.0.0.0/0` | Destination CIDR for the task's outbound 443 (AWS APIs: DSQL token, Secrets Manager, ECR, CloudWatch, Bedrock, and RDS if the source's password is in Secrets Manager) and 5432 (DSQL). **Recommended: leave the `0.0.0.0/0` default** — the task reaches public AWS endpoints via NAT/IGW. Only tighten (e.g. to your VPC CIDR) when you front *all* those services with interface VPC endpoints (PrivateLink); tightening without them blocks image pull / DSQL and the task fails to start. |
 | `MskEgressCidr` | no | `0.0.0.0/0` | Destination CIDR for the task's outbound **9098** to MSK Serverless (IAM/TLS SASL). **Required for a PostgreSQL source:** its cdc-stack is always `SeedMode=External`, so the *app* — not a seeder Lambda — creates the CDC Kafka topics and seeds the start offset itself. Kept separate from `HttpsEgressCidr` on purpose: that one is for *public* AWS endpoints, while the MSK bootstrap resolves inside the CDC VPC, so narrowing `HttpsEgressCidr` must not silently break CDC. Leave the default, or narrow to the CIDR of the VPC you will deploy the CDC infrastructure into. |
 | `EnableCognitoAuth` | no | `false` | ALB authenticates via Cognito (OIDC). Defaults to `false`: an internal ALB (or one scoped to your CIDR) is the access gate and the operator already holds the IAM/DB permissions, so no login is needed. **Required (enforced) only when `AllowedIngressCidr=0.0.0.0/0`.** Needs **both** `CognitoDomainPrefix` and `CognitoAdminEmail` when `true`. |
 | `AppDomainName` | no | `""` | DNS name fronting the ALB (must match the cert). Leave **empty** to use the ALB's own DNS name as the Cognito callback host — then no custom domain or Route 53 record is needed. |
@@ -1164,7 +1165,8 @@ Full background on the tuning knobs: manual
     `admin` role by default), and the read-only `dsql:GetCluster` + `dsql:ListTagsForResource`.
     All are scoped to your cluster.
   - **The source secret:** `secretsmanager:GetSecretValue` on `SourceSecretArn`, only when you
-    set it.
+    set it. To use it, the app also looks the source up with `rds:DescribeDBInstances` and
+    `rds:DescribeDBClusters`.
   - **AI assist:** `bedrock:InvokeModel` / `bedrock:InvokeModelWithResponseStream`, only when AI
     assist is enabled. They are scoped to Anthropic models (or to `BedrockModelArns` when set).
   - **The tool's S3 bucket:** create the bucket, and list, read, write and delete its objects.

@@ -88,7 +88,7 @@ You need an Aurora DSQL cluster, which the tool does not create for you. See
 | `dsql:DbConnectAdmin` | Connecting to Aurora DSQL as `admin`, the default user |
 | `dsql:DbConnect` | Connecting to Aurora DSQL as another database user |
 | `dsql:GetCluster` | Showing the cluster's name, and deploying the CDC infrastructure |
-| `secretsmanager:GetSecretValue`, `rds:DescribeDBInstances` and `rds:DescribeDBClusters` | Reading the source user name and password from AWS Secrets Manager (optional). It needs all three. |
+| `secretsmanager:GetSecretValue`, `rds:DescribeDBInstances` and `rds:DescribeDBClusters` | Reading the source user name and password from AWS Secrets Manager (optional). An RDS or Aurora endpoint needs all three. A tunnel on `localhost` needs only the first. |
 | `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` | AI assist (optional). It needs both. |
 | The CDC permissions listed in [FAQ Q29](11-customer-faq.md#f-cut-over-rollback--operations) | Deploying, starting and deleting the CDC infrastructure. Only a migration with CDC needs them. |
 

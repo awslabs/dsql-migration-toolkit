@@ -1028,7 +1028,8 @@ def choose_fargate_network(
             )
         notes.append(
             f"{listed}: the task starts only if VPC endpoints cover ECR, S3, CloudWatch Logs, "
-            "Secrets Manager, STS and Aurora DSQL. This is not checked."
+            "Secrets Manager, STS and Aurora DSQL. A source password in Secrets Manager needs "
+            "one for RDS too. This is not checked."
         )
     return Network(service, alb, any(s.kind == PUBLIC for s in service), tuple(notes))
 
