@@ -27,13 +27,13 @@ This release (2026-12-30) makes CDC store the same MySQL `JSON` values and Postg
 ### Known issues
 
 - **CDC still writes a few PostgreSQL types in another form when you change them,** such as `money`, arrays and `time with time zone`. [Section 6.2](docs/manual/en/06-limitations.md#columns-that-cdc-writes-differently-from-full-load) of the manual lists them.
-- **An `UPDATE` that moves many rows onto each other's keys can lose rows** when the key's new type keeps less and the sink connector restarts in the middle. Run Validation with CHECKSUM after it.
+- **An `UPDATE` that moves many rows onto each other's keys can lose rows** when the key's new type keeps less and the sink connector restarts in the middle. An example is one that adds a day to a key held as `date`. Run Validation with CHECKSUM after it.
 
 ### Upgrade notes
 
 - **From v0.1.608 or later, only the image changes.** From v0.1.607 or earlier, update the app stack as the v0.1.608 notes say.
 - **CDC: to use plugins v63, choose Delete CDC infrastructure and deploy it again.** Older plugins work, but have the problems marked v63.
-- **Reload the tables with a column that a fix above names,** above all when it is in the primary key: rows in the old form stay beside the new ones.
+- **Reload the tables that a problem above affected:** those that an older CDC plugin wrote to, for the fixes marked v63, and those that a Full Load from MySQL 5.7 filled, for `JSON`. If the column is in the primary key, the old rows otherwise stay beside the new ones.
 - **An image older than v0.1.612 cannot start CDC infrastructure that v0.1.612 deployed or started.** Stop CDC and Delete CDC infrastructure work.
 
 ## v0.1.611
