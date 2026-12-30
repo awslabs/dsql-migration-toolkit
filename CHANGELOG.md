@@ -34,7 +34,7 @@ This release (2026-12-30) makes CDC store the same values as Full Load in MySQL 
 
 - **From v0.1.608 or later, only the image changes.** From v0.1.607 or earlier, update the app stack as the v0.1.608 notes say.
 - **CDC: to use plugins v63, choose Delete CDC infrastructure and deploy it again.** If a PostgreSQL table has a `money` column, run Evaluation again first.
-- **Reload the affected tables:** those that an older CDC plugin wrote to (v63), and those with `JSON` from a Full Load of MySQL 5.7. Otherwise, old rows stay beside the new ones when the column is in the primary key.
+- **Reload the affected tables:** those that a CDC plugin older than v63 wrote to, and those with `JSON` from a Full Load of MySQL 5.7. Otherwise, old rows stay beside the new ones when the column is in the primary key.
 - **An image older than v0.1.612 cannot start CDC infrastructure that v0.1.612 deployed or started.** Stop CDC and Delete CDC infrastructure work.
 
 ## v0.1.611

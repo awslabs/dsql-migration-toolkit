@@ -212,7 +212,7 @@ then resumes for that table.
   same type. If it is a [PostgreSQL column that CDC sends as
   text](06-limitations.md#columns-that-cdc-writes-differently-from-full-load), such as an array or
   a `bit varying` held as `text`, re-run Step 1, then choose **Stop CDC** and **Start CDC**. Until
-  then, CDC dead-letters its new values or writes them in another form.
+  then, CDC dead-letters its new values, or writes them in another form or as NULL.
 - **A rename that the tool does not recognize** is offered as a new column, with a warning
   about the old one. If the dialog guessed wrong, cancel it and make the change by hand.
 

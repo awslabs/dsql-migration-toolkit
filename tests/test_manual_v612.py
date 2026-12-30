@@ -124,14 +124,18 @@ def test_the_money_forms_have_the_effect_that_the_check_finds(lang) -> None:
     rows = _rows(section)
     assert len(rows) == len(effects)
     for row, effect in zip(rows, effects):
-        printed = re.findall(r"`([^`]*1.234[^`]*)`", row[0])
+        printed = re.findall(r"`([^`]*1.23[45][^`]*)`", row[0])
         assert printed
         for text in printed:
             assert effect == tuple(
                 _altered(target, mysql_type="money", money_text=f"-{text}")
                 for target in ("text", "numeric(23,4)")
             ), text
-    assert "SET lc_monetary = 'C'" in section
+    # The way out changes the amounts of a currency that does not have two decimals.
+    warning = "".join(line for line in section.splitlines() if line.startswith("> "))
+    assert re.search("`[₩￥]1,235`", rows[1][0]) and re.search("`[₩￥]1,235`", warning)
+    assert "`12.35`" in warning and "`numeric(23,4)`" in warning
+    assert section.index("[!WARNING]") < section.index("SET lc_monetary = 'C'")
 
 
 @pytest.mark.parametrize("lang", ["en", "ko", "ja"])

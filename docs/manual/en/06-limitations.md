@@ -942,13 +942,20 @@ source decides its form:
 | The source prints 1234.50 as | Effect on CDC |
 |---|---|
 | `$1,234.50` (`C` and `en_US`) | None. |
-| The same form with another currency sign of one character, such as `£1,234.50` | A `money` column that you changed to `text`, `varchar` or `char` gets `1234.50`, without the sign and the commas. Other types are not affected. |
+| A currency sign of one character, commas between the groups, and a point before any decimals, such as `£1,234.50` or `₩1,235` | A `money` column that you changed to `text`, `varchar` or `char` gets only the number, such as `1234.50`, without the currency sign and the commas. Other types are not affected. |
 | Any other form, such as `1.234,50 €` or `HK$1,234.50` | The first change with a `money` value stops the source connector, and **CDC stops for every table**. This happens with every type on Aurora DSQL, and also when you exclude the column. |
 
 The prerequisite check *Every column's type can be carried by CDC* names these columns. For the last form,
 it holds the migration.
 
-**To avoid both effects,** do the following before the Full Load. Or migrate the table with Full load only.
+**To avoid both effects when the currency has two decimals,** set `lc_monetary` to `C` before the Full Load.
+Or migrate the table with Full load only.
+
+> [!WARNING]
+> Do not do this for a currency that does not have two decimals, such as the Korean won or the Japanese yen.
+> PostgreSQL then reads the amounts with two decimals: `₩1,235` becomes `12.35` on both paths, and
+> Validation does not find it. Keep `numeric(23,4)` for such a column. If the source prints the last form in
+> the table, migrate the table with Full load only.
 
 1. Run this statement on the source, with the name of the user that the tool and CDC connect as:
 
@@ -961,7 +968,8 @@ it holds the migration.
 
 A `text` column then holds `$1,234.50` on both paths.
 
-With **CDC only**, the first copy of the tables rounds a `money` value of more than 15 digits.
+With **CDC only**, the first copy of the tables rounds a `money` value of more than 15 digits. To keep every
+digit, use **Full load + CDC**.
 
 #### Large values an `UPDATE` leaves unchanged
 
@@ -1199,8 +1207,8 @@ unless the last column says that you do not need one.
   - **PostgreSQL arrays that you changed to `text`:** `bytea[]`, `timetz[]` and `numeric[]` columns are
     dead-lettered. Others, such as `interval[]` and `money[]`, arrive as NULL, or as JSON (`[1, 2]`).
   - **Other PostgreSQL columns that you changed to `text`:** a `numeric` without a precision loses the zeros
-    at its end, and `money` its sign and commas. A domain over `bit(1)`, `char(n)`, `inet` or `hstore` is
-    written in another form.
+    at its end, and `money` its currency sign and commas. A domain over `bit(1)`, `char(n)`, `inet` or
+    `hstore` is written in another form.
   - **PostgreSQL `interval` columns that you changed to `time`:** every insert and update with a value there
     is dead-lettered.
   - **[A primary key whose new type keeps less](#primary-keys-whose-new-type-keeps-less):** a deleted row
