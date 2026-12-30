@@ -472,20 +472,19 @@ def test_the_manual_gives_a_chains_other_option_with_every_check(lang, needles) 
 
 
 def test_the_enrich_query_reads_how_the_source_prints_money() -> None:
-    def read(dollars: bool) -> "dict[str, bool]":
-        connection = _EnrichConnection([
-            _row("m", "money", money_in_dollars=dollars), _row("t", "text", money_in_dollars=dollars),
-            _row("d", "app.price", typkind="d", base_typ="money", money_in_dollars=dollars),
-        ])
-        table = TableDef(name="t", primary_key=[], columns=[
-            ColumnDef(name=name, mysql_type="x") for name in ("m", "t", "d")])
-        _pg_enrich_columns(connection, "app", [table])
-        assert "(-1234.5)::numeric::money::text = '-$1,234.50' AS money_in_dollars" in connection.sql
-        return {c.name: c.money_in_dollars for c in table.columns}
-
-    assert read(True) == {"m": True, "t": False, "d": True}
-    assert not any(read(False).values())
-    assert "money_in_dollars" not in ColumnDef(name="m", mysql_type="money").model_dump()
+    connection = _EnrichConnection([
+        _row("m", "money", money_text="-1.234,50 €"), _row("t", "text", money_text=None)])
+    table = TableDef(name="t", primary_key=[], columns=[
+        ColumnDef(name=name, mysql_type="x") for name in ("m", "t")])
+    _pg_enrich_columns(connection, "app", [table])
+    assert {c.name: c.money_text for c in table.columns} == {"m": "-1.234,50 €", "t": None}
+    # Only for a money column: it is an error where the encoding lacks the currency's sign.
+    assert (
+        "CASE WHEN COALESCE(dom.base_typ, format_type(a.atttypid, a.atttypmod)) = 'money' "
+        "THEN (-1234.5)::numeric::money::text END AS money_text"
+    ) in connection.sql
+    assert connection.sql.count("::money") == 1
+    assert "money_text" not in ColumnDef(name="m", mysql_type="money").model_dump()
 
 
 # ---------------------------------------------------------------------------

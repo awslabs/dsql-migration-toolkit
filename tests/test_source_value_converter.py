@@ -398,11 +398,16 @@ def test_a_domain_counts_by_its_base_type_and_a_generated_column_not_at_all() ->
 def test_money_is_listed_only_when_the_source_prints_it_in_the_form_the_connector_makes() -> None:
     price = {"mysql_type": "public.price", "type_kind": "domain", "base_type": "money"}
     held = {"public.t": {"m": "text", "p": "varchar"}}
-    dollars = _table("public.t", {
-        "m": {"mysql_type": "money", "money_in_dollars": True}, "p": {**price, "money_in_dollars": True}})
+
+    def table(text):  # noqa: ANN001, ANN202
+        return _table("public.t", {
+            "m": {"mysql_type": "money", "money_text": text}, "p": {**price, "money_text": text}})
+
+    dollars = table("-$1,234.50")
     assert source_text_columns([dollars], held)[0] == r"^(public\.t\.(m|p))$"
     assert source_text_columns([dollars], {"public.t": {"m": "numeric"}})[0] == ""
-    assert source_text_candidates([_table("public.t", {"m": "money", "p": price})]) == {}
+    for text in (None, "-£1,234.50", "-1.234,50 €"):
+        assert source_text_candidates([table(text)]) == {}, text
 
 
 @pytest.mark.parametrize("schema, table, column", [

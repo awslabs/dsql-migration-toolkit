@@ -74,6 +74,8 @@ def _quoted(name: str) -> str:
 UNCARRYABLE_ROW_DEAD_LETTERS = "row_dead_letters"
 UNCARRYABLE_COLUMN_ARRIVES_NULL = "column_arrives_null"
 UNCARRYABLE_COLUMN_ARRIVES_WRONG = "column_arrives_wrong"
+# A value the connector cannot read: it stops, for every captured table. This one is a FAIL.
+UNCARRYABLE_CONNECTOR_STOPS = "connector_stops"
 
 # The built-in types the shipped Debezium 2.7.4 PostgreSQL connector has no converter for at
 # all, scalar or array (G171, K28): it types each as java.sql.Types.OTHER (an array as ARRAY)
@@ -467,7 +469,7 @@ def uncarryable_columns_of(table: TableDef) -> "list[UncarryableCdcColumn]":
 # parse_target_column_types spells them), what CDC does, the plugin version from which it
 # stores what Full Load stores -- of a column of the type itself, and of one whose type is a
 # domain over it (None: no version does) -- and a type that is the same on both paths. Each
-# row was measured through both write paths.
+# row was measured through both write paths. Applied types of None: whatever the type.
 _TEXT_TYPES = frozenset({"text", "varchar"})
 _CHARACTER_TYPES = _TEXT_TYPES | {"char", "bpchar"}
 _INTEGER_TYPES = frozenset({"smallint", "int", "bigint"})
@@ -475,6 +477,7 @@ _DECIMAL_TYPES = frozenset({"decimal", "real", "double precision"})
 _NUMERIC_WITH_SCALE = "numeric(p,s)"
 _UNBOUNDED_BITS = "varbit without a length"
 _OTHER_MONEY = "money in another form"
+_MISREAD_MONEY = "money the connector cannot read"
 _V62, _V63 = FULL_LOAD_FORM_MIN_PLUGIN_VERSION, SOURCE_TEXT_MIN_PLUGIN_VERSION
 _ALTERED_FORMS = (
     ({"hstore"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, (_V62, _V63), "jsonb"),
@@ -498,6 +501,7 @@ _ALTERED_FORMS = (
      "numeric(23,4)"),
     ({_OTHER_MONEY}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, (None, None),
      "numeric(23,4)"),
+    ({_MISREAD_MONEY}, None, UNCARRYABLE_CONNECTOR_STOPS, (None, None), ""),
     ({"timetz"}, _CHARACTER_TYPES | {"time"}, UNCARRYABLE_COLUMN_ARRIVES_WRONG, (None, None),
      "time with time zone"),
     ({"interval"}, {"time"}, UNCARRYABLE_ROW_DEAD_LETTERS, (_V63, _V63), "interval"),
@@ -514,8 +518,7 @@ def _source_form(column: ColumnDef) -> str:
     """``column``'s source type as :data:`_ALTERED_FORMS` names it, a domain's by its base type;
     ``""`` for a user-defined type. A numeric with a precision is ``numeric(p,s)``. An inet
     counts only through a domain: a plain one has a warning of its own (core.cdc
-    ``inet_text_key_warning``). Money is judged by how the source prints it
-    (``ColumnDef.money_in_dollars``). Pure."""
+    ``inet_text_key_warning``). Money is judged by how the source prints it. Pure."""
     declared, kind = _judged_type(column)
     is_array, base, typmod = _catalog_discriminators(declared)
     if is_array:
@@ -533,9 +536,20 @@ def _source_form(column: ColumnDef) -> str:
     if base in ("character", "bpchar"):
         return "char"
     if base == "money":
-        return base if column.money_in_dollars else _OTHER_MONEY
+        return _money_form(column.money_text)
     # An extension's type is qualified when its schema is not on the search path.
     return "hstore" if base.rpartition(".")[2] == "hstore" else base
+
+
+def _money_form(printed: Optional[str]) -> str:
+    """The form of a money column whose source prints -1234.50 as ``printed`` (None: not read).
+    The connector drops one character for the currency and every comma, and stops when the rest
+    is no number, as with ``-1.234,50 €``. Pure."""
+    if printed == "-$1,234.50":
+        return "money"
+    # 1,235 where the currency has no decimals.
+    read = printed is None or re.fullmatch(r"[-(]?[^-(\d]-?1,?23(4\.50*|5)\)?", printed)
+    return _OTHER_MONEY if read else _MISREAD_MONEY
 
 
 def held_as_text(column: ColumnDef, target_type: Optional[str]) -> bool:
@@ -616,7 +630,7 @@ def altered_columns_of(
     for column, form in forms:
         target = applied.get(column.name) or ("text" if form in _TEXT_BY_DEFAULT else "")
         for sources, targets, reason, fixed_since, instead in _ALTERED_FORMS:
-            if form not in sources or target not in targets:
+            if form not in sources or (targets is not None and target not in targets):
                 continue
             since = fixed_since[column.type_kind == "domain"]
             if since is not None and _plugin_at_least(plugin_tier, since):
@@ -628,7 +642,7 @@ def altered_columns_of(
                     reason=reason,
                     nullable=False if column.not_null_not_valid else column.nullable,
                     target_nullable=True if column.not_null_not_valid else None,
-                    target_type=_SPELLED_TYPES.get(target, target),
+                    target_type=_SPELLED_TYPES.get(target, target) if targets else "",
                     needs_newer_plugin=since is not None,
                     same_type=instead,
                     unchecked=_checksum_omits_column(
@@ -1742,10 +1756,11 @@ def check_columns_replicable(
     from dsql_migrator.core.key_rounding import rounded_keys
 
     # Only columns this migration still writes: an excluded column is never captured.
+    # The connector reads its value all the same, so one it stops at is still judged.
     skip = set(excluded or ())
     altered = [
         c for c in altered_columns_of(table, applied_ddl, plugin_tier=plugin_tier)
-        if c.column not in skip
+        if c.column not in skip or c.reason == UNCARRYABLE_CONNECTOR_STOPS
     ]
     per_table = facts.cdc_uncarryable_columns
     if per_table is None and not altered:
@@ -2174,12 +2189,13 @@ def connector_stopping_columns(
     event as a field Debezium failed to convert: a nullable one is NULL on every insert and
     update, but a NOT NULL one is a required field left null, and
     ``event.processing.failure.handling.mode`` defaults to fail -- nothing is dead-lettered.
-    Pure."""
+    So does money that the connector cannot read (:func:`_money_form`). Pure."""
     return [
         c for c in found
-        if c.reason == UNCARRYABLE_COLUMN_ARRIVES_NULL
-        and _stays_in_event(c)
-        and c.nullable is False
+        if c.reason == UNCARRYABLE_CONNECTOR_STOPS
+        or (c.reason == UNCARRYABLE_COLUMN_ARRIVES_NULL
+            and _stays_in_event(c)
+            and c.nullable is False)
     ]
 
 
@@ -2303,7 +2319,9 @@ def uncarryable_column_texts(
     has_default = set(defaulted)
     lost = [c for c in found if c.reason == UNCARRYABLE_COLUMN_ARRIVES_NULL]
     present = [c for c in lost if _stays_in_event(c)]
-    stopped = connector_stopping_columns(found)
+    stopping = connector_stopping_columns(found)
+    misread = [c for c in stopping if c.reason == UNCARRYABLE_CONNECTOR_STOPS]
+    stopped = [c for c in stopping if c not in misread]
     # One that stays in the event arrives as an explicit NULL the sink binds, so a target
     # column that is NOT NULL refuses every insert and update, a DEFAULT or not.
     sent = [c for c in present if c.nullable is not False]
@@ -2337,6 +2355,13 @@ def uncarryable_column_texts(
             "leaves a required field null, which STOPS the PostgreSQL source connector -- "
             "CDC halts for every captured table, and nothing is dead-lettered."
         )
+    if misread:
+        sentences.append(
+            f"The source prints {_describe_columns(misread)} in a form that Debezium cannot read "
+            "(its lc_monetary setting): the first change with a value there STOPS the PostgreSQL "
+            "source connector -- CDC halts for every captured table, and nothing is "
+            "dead-lettered. Excluding the column does not avoid it."
+        )
     why_refused = [
         f"{_describe_columns(group)} {_is_are(group)} {how} NOT NULL{no_default} on the target"
         for group, how, no_default in (
@@ -2353,7 +2378,7 @@ def uncarryable_column_texts(
         )
     # "Separately" because when the table already dead-letters, a column-level loss is a
     # SECOND finding about the same table rather than a milder description of the first.
-    lead = "Separately, " if fatal or why_refused or stopped or keyed else ""
+    lead = "Separately, " if fatal or why_refused or stopping or keyed else ""
     if nulled_always:
         sentences.append(
             f"{lead}{_describe_columns(nulled_always)} {_is_are(nulled_always)} sent "
@@ -2394,6 +2419,12 @@ def uncarryable_column_texts(
         "divergence exists only on rows that arrive via CDC."
     )
 
+    money_route = (
+        "set lc_monetary to C for the source user on the source (ALTER ROLE ... SET lc_monetary "
+        "= 'C'; both paths then read money as $1,234.50) and run Evaluation again, "
+        if misread
+        else ""
+    )
     # A domain's NOT NULL is not in the DDL to drop: the column's type has to change.
     refused_all = [*refused, *refused_sent]
     by_domain = [c for c in refused_all if c.domain_not_null]
@@ -2423,7 +2454,7 @@ def uncarryable_column_texts(
     exclude_route = (
         "exclude the column in Exclude tables & columns (under the table list; it "
         "then migrates as NULL and CDC never captures it), "
-        if len({c.column for c in (*unexcludable, *domain_kept)}) < len(found)
+        if len({c.column for c in (*unexcludable, *domain_kept, *misread)}) < len(found)
         else ""
     )
     # Held as text, every array is the same on both paths.
@@ -2436,6 +2467,7 @@ def uncarryable_column_texts(
         ("Decide before you start CDC: " if any(c.needs_newer_plugin for c in found)
          else "Decide before the CDC infrastructure is created: ")
         + "".join(f"{route}, " for route in _other_form_routes(other_form, each=True))
+        + money_route
         + not_null_route
         + exclude_route
         + "remodel the column on the source to a type CDC does carry (text / text[] "
@@ -2452,7 +2484,7 @@ def uncarryable_column_texts(
             )
             + "and the table is made correct again by stopping writes to it and using the Full "
             "Load step's per-table Reload before you cut over."
-            if not stopped
+            if not stopping
             else "Do not accept it as it is: the first change to the table stops CDC for "
             "every captured table."
         )

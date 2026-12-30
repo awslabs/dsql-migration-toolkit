@@ -801,8 +801,11 @@ def _pg_enrich_columns(connection: object, enrich_db: str, tables: list) -> None
                 "    WHERE dep.classid = 'pg_attrdef'::regclass AND dep.objid = ad.oid "
                 "      AND dep.refclassid = 'pg_proc'::regclass "
                 "      AND pn.nspname <> 'pg_catalog') END AS default_function_names "
-                # How this session prints money (lc_monetary), as the Full Load's does.
-                ", (-1234.5)::numeric::money::text = '-$1,234.50' AS money_in_dollars "
+                # How this session prints money (lc_monetary), as the Full Load's does. Only
+                # for a money column: it fails when the database's encoding lacks the
+                # currency's sign.
+                ", CASE WHEN COALESCE(dom.base_typ, format_type(a.atttypid, a.atttypmod)) "
+                "= 'money' THEN (-1234.5)::numeric::money::text END AS money_text "
                 "FROM pg_attribute a "
                 "JOIN pg_type t ON t.oid = a.atttypid "
                 "JOIN pg_class c ON c.oid = a.attrelid "
@@ -830,7 +833,7 @@ def _pg_enrich_columns(connection: object, enrich_db: str, tables: list) -> None
                     zip(row.get("default_functions") or (), row.get("default_function_names") or ())
                 ),
                 row.get("inner_domains"), row.get("domain_not_null"),
-                row.get("money_in_dollars"),
+                row.get("money_text"),
             )
             for row in rows
         }
@@ -880,8 +883,7 @@ def _pg_enrich_columns(connection: object, enrich_db: str, tables: list) -> None
                 if len(resolved) > 10 and resolved[10]:
                     column.domain_not_null = True
                 if len(resolved) > 11 and resolved[11]:
-                    column.money_in_dollars = (
-                        column.base_type or column.mysql_type) == "money"
+                    column.money_text = str(resolved[11])
                 # The type's KIND and, for an enum, its labels. Both are read from the
                 # pg_type join that was already there; only the values were missing.
                 if len(resolved) > 6 and resolved[6]:

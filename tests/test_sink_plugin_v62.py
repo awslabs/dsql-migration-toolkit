@@ -40,6 +40,7 @@ from dsql_migrator.core.prerequisites import PrerequisiteChecker
 from dsql_migrator.core.prerequisites_postgres import (
     UNCARRYABLE_COLUMN_ARRIVES_NULL as LOST,
     UNCARRYABLE_COLUMN_ARRIVES_WRONG as WRONG,
+    UNCARRYABLE_CONNECTOR_STOPS as STOPS,
     UNCARRYABLE_ROW_DEAD_LETTERS as REFUSED,
     PostgresCdcFacts,
     UncarryableCdcColumn,
@@ -337,8 +338,8 @@ _FORMS = [
     ("text[]", "JSONB", None, None, None),
     ("interval", "TIME", None, REFUSED, REFUSED),
     ("interval(3)", "INTERVAL", None, None, None),
-    # Another value than Full Load's, or refused, on every version. Money: when the source does
-    # not print it as -$1,234.50.
+    # Another value than Full Load's, or refused, on every version. Money: when it is not known
+    # how the source prints it.
     ("money", "TEXT", WRONG, WRONG, WRONG),
     ("money", "NUMERIC(20,2)", None, None, None),
     ("time with time zone", "TEXT", WRONG, WRONG, WRONG),
@@ -373,9 +374,40 @@ def test_a_domain_is_judged_by_its_base_type(base, target, v63, v62) -> None:
 
 
 def test_money_that_the_source_prints_in_dollars_is_written_as_full_load_does() -> None:
-    assert _verdicts(_table("money", money_in_dollars=True), _ddl("TEXT")) == (None, WRONG, WRONG)
-    price = _table("app.price", **_domain("money"), money_in_dollars=True)
+    dollars = {"money_text": "-$1,234.50"}
+    assert _verdicts(_table("money", **dollars), _ddl("TEXT")) == (None, WRONG, WRONG)
+    price = _table("app.price", **_domain("money"), **dollars)
     assert _verdicts(price, _ddl("VARCHAR(30)")) == (None, WRONG, WRONG)
+
+
+@pytest.mark.parametrize("printed, stops", [
+    ("-£1,234.50", False), ("-R1,234.50", False), ("￥-1,234.50", False), ("₩-1,235", False),
+    ("($1,234.50)", False), ("$-1,234.50", False),
+    ("-1.234,50 €", True), ("€ -1.234,50", True), ("-R$ 1.234,50", True), ("-$ 1 234.50", True),
+    ("-1\u202f234,50 kr", True), ("(HK$1,234.50)", True), ("฿ -1,234.50", True),
+    ("₪ 1,234.50-", True), ("-₫1.235", True), ("-1,234.50", True),
+])
+def test_money_the_connector_cannot_read_stops_it_whatever_the_target_type(printed, stops) -> None:
+    table = _table("money", money_text=printed)
+    assert _verdicts(table, _ddl("TEXT")) == ((STOPS if stops else WRONG),) * 3
+    assert _verdicts(table, _ddl("NUMERIC(23,4)")) == ((STOPS if stops else None),) * 3
+    assert _verdicts(table, "") == ((STOPS if stops else None),) * 3
+
+
+def test_such_money_holds_the_migration_also_when_it_is_excluded() -> None:
+    table = _table("money", money_text="-1.234,50 €")
+    for excluded in ((), ("v",)):
+        result = check_columns_replicable(
+            table, _NOTHING_FOUND, applied_ddl=_ddl("NUMERIC(23,4)"), excluded=excluded)
+        assert (result.status, result.required) == (PrerequisiteStatus.FAIL, True)
+        assert "The source prints `v` (money) in a form that Debezium cannot read" in result.detail
+        assert "STOPS the PostgreSQL source connector" in result.detail
+        assert "ALTER ROLE ... SET lc_monetary = 'C'" in result.remediation
+        assert "run Evaluation again" in result.remediation
+        assert "Exclude tables & columns" not in result.remediation
+        assert "Do not accept it as it is" in result.remediation
+    (found,) = uncarryable_columns_of(table)
+    assert found.reason == STOPS
 
 
 def test_what_is_not_judged() -> None:
