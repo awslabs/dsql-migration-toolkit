@@ -7,7 +7,7 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 
 ## v0.1.612
 
-CDC가 MySQL `JSON` 컬럼과 더 많은 PostgreSQL 컬럼에 Full Load와 똑같은 값을 저장하고, 체크섬이 텍스트를 Aurora DSQL과 같은 방식으로 읽게 한 릴리스(2026-12-30)입니다. 소스와 싱크의 CDC 플러그인은 v63이 됩니다.
+CDC가 MySQL `JSON` 컬럼과 더 많은 PostgreSQL 컬럼에 Full Load와 똑같은 값을 저장하고, 체크섬이 텍스트를 Aurora DSQL과 같은 방식으로 읽게 한 릴리스(2026-12-31)입니다. 소스와 싱크의 CDC 플러그인은 v63이 됩니다.
 
 ### 수정
 
@@ -15,6 +15,8 @@ CDC가 MySQL `JSON` 컬럼과 더 많은 PostgreSQL 컬럼에 Full Load와 똑�
 - **CDC가 PostgreSQL `bit varying` 값의 길이를 유지합니다**(v63). 지금까지 길이 없는 컬럼은 dead letter가 되었습니다.
 - **타입을 바꾼 더 많은 PostgreSQL 컬럼을 CDC가 Full Load처럼 씁니다**(v63). `text`로 바꾼 배열, `money`, 정밀도 없는 `numeric`, `hstore`·`bit(1)`·`char(n)`·`inet`의 도메인과, `time`으로 바꾼 `interval`입니다. 지금까지 그중 일부 행은 dead letter가 되었습니다.
 - **기본 키 컬럼을 값의 일부만 저장하는 타입으로 바꿔도 CDC가 행을 삭제합니다**(v63). `DATETIME`을 `date`로 바꾼 경우가 그 예이며, 재시작한 뒤에도 삭제합니다.
+- **Aurora DSQL에서 `text`인 PostgreSQL `jsonb` 키로도 CDC가 행을 삭제합니다**(v63).
+- **`"orderId"`처럼 기본 키 이름에 따옴표가 필요해도, `UPDATE`가 바꾸지 않은 큰 PostgreSQL 값을 CDC가 유지합니다**(v63). 지금까지 `NOT NULL` 컬럼에서는 그 `UPDATE`가 dead letter가 되었습니다.
 - **정수 컬럼에 들어가는 빈 PostgreSQL 비트 문자열 때문에 CDC가 멈추지 않습니다**(v63).
 - **체크섬이 MySQL 텍스트를 Aurora DSQL과 같은 방식으로 읽습니다.** `date` 컬럼의 `Jan 2, 2024`가 더 이상 차이로 표시되지 않습니다(v0.1.611의 알려진 문제).
 - **MySQL 5.7의 Full Load가 57바이트를 넘는 바이너리 값이 있는 `JSON` 문서를 적재합니다.** 지금까지는 그 행이 거부되거나, `text` 컬럼에 잘못된 문서가 저장되었습니다.
@@ -22,7 +24,7 @@ CDC가 MySQL `JSON` 컬럼과 더 많은 PostgreSQL 컬럼에 Full Load와 똑�
 ### 추가
 
 - **새 타입에 값이 다 담기지 않는 기본 키 컬럼을 CDC 사전 점검이 알려 줍니다.** 이런 키에서는 소스의 두 행이 Aurora DSQL에서 한 행이 될 수 있습니다.
-- **기본 키 때문에 `UPDATE`가 잃을 수 있는 큰 PostgreSQL 값을 CDC 사전 점검이 알려 줍니다.** 기본 키가 `timestamp`이거나 이름이 `"orderId"`인 컬럼일 때가 그 예입니다.
+- **기본 키의 타입 때문에 `UPDATE`가 잃을 수 있는 큰 PostgreSQL 값을 CDC 사전 점검이 알려 줍니다.** `timestamp`와 `hstore`가 그런 타입입니다.
 - **PostgreSQL `money`가 CDC를 멈추게 하는 형태이면 CDC 사전 점검이 마이그레이션을 막습니다.** `1.234,50 €`가 그 예이며, 할 일은 매뉴얼 [6.2절](docs/manual/ko/06-limitations.md#money-값)에 있습니다.
 
 ### 알려진 문제

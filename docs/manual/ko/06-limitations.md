@@ -928,12 +928,14 @@ PostgreSQL은 행이 약 2 KB를 넘으면 그 행의 큰 값부터 행 바깥�
 | 첫 번째 행의 컬럼이 `NOT NULL`인 경우 | 소스 커넥터가 멈추고 **모든 테이블의 CDC가 중단됩니다**. |
 
 `text`, `varchar`, `json`, `jsonb`, `integer[]`, `bigint[]`, `text[]`, `varchar[]`, `date[]`, `json[]`,
-`jsonb[]` 컬럼은 영향을 받지 않습니다. `text`, `varchar`, `char`로 바꾼 배열도 모두 영향을 받지 않습니다. 단, 다음 세
+`jsonb[]` 컬럼은 영향을 받지 않습니다. `text`, `varchar`, `char`로 바꾼 배열도 모두 영향을 받지 않습니다. 단, 다음
 경우에는 `bytea`처럼 동작합니다.
 
-- 기본 키에 `timestamp`, `date`, `time`, `bit` 컬럼이나 정밀도 없는 `numeric` 컬럼이 있는 경우.
-- `"orderId"`나 `"order"`처럼 기본 키 컬럼이나 그 타입의 이름을 SQL에서 따옴표로 감싸야 하는 경우. 또는 그 타입이
-  소스 사용자의 `search_path`에 없는 스키마에 있는 경우.
+- 기본 키에 `timestamp`, `date`, `time`, `bit`, `bytea`, `hstore` 컬럼, 정밀도 없는 `numeric` 컬럼, 또는 Aurora DSQL에서
+  `text`, `varchar`, `char`가 아닌 `bit varying` 컬럼이 있는 경우.
+- 기본 키 컬럼의 타입이 소스 사용자의 `search_path`에 없는 스키마에 있는 경우.
+- CDC 플러그인이 v63보다 오래되었고, 기본 키에 `bit varying` 컬럼이 있거나 `"orderId"`나 `"order"`처럼 컬럼이나
+  타입의 이름을 SQL에서 따옴표로 감싸야 하는 경우. 새 플러그인을 쓰려면 CDC 인프라를 삭제하고 다시 배포하세요.
 - 이 중 한 컬럼의 [이름에 ASCII가 아닌 문자](#cdc가-읽지-못하는-컬럼-이름)가 있고, 같은 `UPDATE`가 그 컬럼의
   큰 값을 바꾸지 않은 경우. `text`로 바꾼 배열이라면 그 컬럼만 영향을 받습니다.
 

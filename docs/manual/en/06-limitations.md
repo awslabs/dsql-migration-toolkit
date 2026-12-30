@@ -987,12 +987,14 @@ those that Aurora DSQL holds as `jsonb`:
 
 `text`, `varchar`, `json`, `jsonb`, `integer[]`, `bigint[]`, `text[]`, `varchar[]`, `date[]`, `json[]`
 and `jsonb[]` columns are not affected, and neither is any array that you changed to `text`, `varchar` or
-`char`. The exceptions are these three cases, in which they behave like `bytea`:
+`char`. The exceptions are these cases, in which they behave like `bytea`:
 
-- The primary key has a `timestamp`, `date`, `time` or `bit` column, or a `numeric` column without a
-  precision.
-- The name of a primary-key column, or of its type, needs quotes in SQL, such as `"orderId"` or `"order"`.
-  Or its type is in a schema that is not on the source user's `search_path`.
+- The primary key has a `timestamp`, `date`, `time`, `bit`, `bytea` or `hstore` column, a `numeric` column
+  without a precision, or a `bit varying` column that is not `text`, `varchar` or `char` on Aurora DSQL.
+- The type of a primary-key column is in a schema that is not on the source user's `search_path`.
+- The CDC plugins are older than v63, and the primary key has a `bit varying` column, or a column whose
+  name or type name needs quotes in SQL, such as `"orderId"` or `"order"`. To use newer plugins, delete the
+  CDC infrastructure and deploy it again.
 - One of these columns has a [name outside ASCII](#column-names-cdc-cannot-read), and the same `UPDATE`
   leaves a large value in it unchanged. An array that you changed to `text` affects only itself.
 

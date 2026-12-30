@@ -231,6 +231,17 @@ def test_a_note_beside_the_sinks_time_refusal_keeps_the_time_explanation(monkeyp
     assert fix._drift_why(fit, is_pg=False) == fix._VALUE_FIT_TIME_WHY + fix._VALUE_FIT_SERVER_ALSO
 
 
+def test_a_postgresql_interval_refused_for_a_time_column_gets_the_time_explanation(
+    monkeypatch,
+) -> None:
+    """FAILS WITHOUT THE FIX: a PostgreSQL group showed the boolean and fraction reason. An
+    interval column edited to time meets the same refusal as a MySQL TIME duration."""
+    from dsql_migrator.ui.data_migration import _cdc_drift_fix as fix
+
+    fit = _summary(monkeypatch, [_TIME_REFUSAL])[("shop.orders", "value-does-not-fit")]
+    assert fix._drift_why(fit, is_pg=True) == fix._VALUE_FIT_TIME_WHY
+
+
 _TIME6_REFUSAL = _TIME_REFUSAL.replace("'dur' of type time:", "'d' of type time(6):")
 
 

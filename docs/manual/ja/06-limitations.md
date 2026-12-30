@@ -736,10 +736,11 @@ PostgreSQL は、行が約 2 KB を超えると、その行の大きな値から
 | `NOT NULL` の `bytea` または `uuid[]` | Aurora DSQL がその `UPDATE` を拒否し (`23502`)、CDC は dead letter にします。 |
 | 最初の行の列が `NOT NULL` の場合 | ソースコネクタが停止し、**すべてのテーブルの CDC が止まります**。 |
 
-`text`、`varchar`、`json`、`jsonb`、`integer[]`、`bigint[]`、`text[]`、`varchar[]`、`date[]`、`json[]`、`jsonb[]` の列は影響を受けません。`text`、`varchar`、`char` に変更した配列も、すべて影響を受けません。ただし、次の 3 つの場合は、`bytea` と同じ動作になります。
+`text`、`varchar`、`json`、`jsonb`、`integer[]`、`bigint[]`、`text[]`、`varchar[]`、`date[]`、`json[]`、`jsonb[]` の列は影響を受けません。`text`、`varchar`、`char` に変更した配列も、すべて影響を受けません。ただし、次の場合は、`bytea` と同じ動作になります。
 
-- 主キーに、`timestamp`、`date`、`time`、`bit` の列、または精度の指定がない `numeric` の列がある場合。
-- `"orderId"` や `"order"` のように、主キーの列の名前またはその型の名前を、SQL で引用符で囲む必要がある場合。または、その型が、ソースのユーザーの `search_path` にないスキーマにある場合。
+- 主キーに、`timestamp`、`date`、`time`、`bit`、`bytea`、`hstore` の列、精度の指定がない `numeric` の列、または Aurora DSQL で `text`、`varchar`、`char` ではない `bit varying` の列がある場合。
+- 主キーの列の型が、ソースのユーザーの `search_path` にないスキーマにある場合。
+- CDC プラグインが v63 より古く、主キーに `bit varying` の列があるか、`"orderId"` や `"order"` のように、列または型の名前を SQL で引用符で囲む必要がある場合。新しいプラグインを使うには、CDC インフラを削除して、もう一度デプロイしてください。
 - このうちの列の[名前に ASCII 以外の文字](#cdc-が読み取れない列名)が含まれ、同じ `UPDATE` がその列の大きな値を変更しない場合。`text` に変更した配列では、影響を受けるのはその列だけです。
 
 `UPDATE` が複数の行のキーを、ほかの行が使っていたキーに変えると、ある行に別の行の大きな値が入ることもあります。

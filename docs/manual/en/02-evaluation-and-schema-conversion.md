@@ -820,7 +820,7 @@ The CDC column and the notes on CDC below are for `jsonb`. If you change an arra
 Conversion, CDC writes it as Full Load does (CDC plugins v63 or later).
 
 - **Arrays as keys.** A table whose primary key uses an array column fails to apply
-  (`PG_UNINDEXABLE_COLUMN`).
+  (`PG_UNINDEXABLE_COLUMN`), unless you change the column to `text`.
 - **Other arrays that arrive NULL with CDC.** These are arrays of every other type marked *Arrives
   NULL*, and arrays of any domain. Evaluation does not report an array of a domain, but Data
   Migration's CDC check does.

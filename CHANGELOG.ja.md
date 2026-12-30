@@ -7,7 +7,7 @@ _言語: [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md) | **日本語**_
 
 ## v0.1.612
 
-CDC が、MySQL の `JSON` の列と、より多くの PostgreSQL の列に Full Load と同じ値を格納し、チェックサムがテキストを Aurora DSQL と同じように読み取るようにしたリリース (2026-12-30) です。ソースとシンクの CDC プラグインは v63 になります。
+CDC が、MySQL の `JSON` の列と、より多くの PostgreSQL の列に Full Load と同じ値を格納し、チェックサムがテキストを Aurora DSQL と同じように読み取るようにしたリリース (2026-12-31) です。ソースとシンクの CDC プラグインは v63 になります。
 
 ### 修正
 
@@ -15,6 +15,8 @@ CDC が、MySQL の `JSON` の列と、より多くの PostgreSQL の列に Full
 - **CDC が、PostgreSQL の `bit varying` の値の長さを保ちます** (v63)。これまで、長さの指定がない列は dead letter になっていました。
 - **型を変更した、より多くの PostgreSQL の列を、CDC が Full Load と同じように書き込みます** (v63)。`text` に変更した配列、`money`、精度の指定がない `numeric`、`hstore`・`bit(1)`・`char(n)`・`inet` に基づくドメインと、`time` に変更した `interval` です。これまで、その一部の行は dead letter になっていました。
 - **主キーの列を、値の一部しか保持できない型に変更しても、CDC が行を削除します** (v63)。`DATETIME` を `date` に変更した場合がその例で、再起動した後も削除します。
+- **Aurora DSQL で `text` である PostgreSQL の `jsonb` のキーでも、CDC が行を削除します** (v63)。
+- **`"orderId"` のように主キーの名前に引用符が必要な場合も、`UPDATE` が変更しない大きな PostgreSQL の値を CDC が保持します** (v63)。これまで、`NOT NULL` の列では、その `UPDATE` は dead letter になっていました。
 - **整数の列に入る空の PostgreSQL のビット列で、CDC が停止しなくなりました** (v63)。
 - **チェックサムが、MySQL のテキストを Aurora DSQL と同じように読み取ります。** `date` 列の `Jan 2, 2024` は、違いとして表示されなくなりました (v0.1.611 の既知の問題)。
 - **MySQL 5.7 からの Full Load が、57 バイトを超えるバイナリの値を含む `JSON` ドキュメントをロードします。** これまでは、その行が拒否されるか、`text` の列に無効なドキュメントが格納されていました。
@@ -22,7 +24,7 @@ CDC が、MySQL の `JSON` の列と、より多くの PostgreSQL の列に Full
 ### 追加
 
 - **新しい型に値が収まりきらない主キーの列を、CDC の前提条件チェックが示します。** このようなキーでは、ソースの 2 つの行が Aurora DSQL で 1 つの行になることがあります。
-- **主キーが原因で `UPDATE` が失うことのある PostgreSQL の大きな値を、CDC の前提条件チェックが示します。** 主キーが `timestamp` の列や `"orderId"` という名前の列の場合がその例です。
+- **主キーの型が原因で `UPDATE` が失うことのある PostgreSQL の大きな値を、CDC の前提条件チェックが示します。** `timestamp` や `hstore` がその例です。
 - **PostgreSQL の `money` が CDC を停止させる形式の場合、CDC の前提条件チェックが移行を止めます。** `1.234,50 €` がその例で、対処はマニュアルの [6.2](docs/manual/ja/06-limitations.md#money-の値) にあります。
 
 ### 既知の問題

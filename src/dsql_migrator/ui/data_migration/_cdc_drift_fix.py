@@ -319,9 +319,9 @@ def _drift_why(group, *, is_pg: bool, cdc_only: bool = False) -> str:
         server = codes - {_SINK_VALUE_FIT_CODE}
         if server and _SINK_VALUE_FIT_CODE not in codes:
             return _VALUE_FIT_SERVER_WHY.format(pg=_VALUE_FIT_SERVER_PG if is_pg else "")
-        # A MySQL TIME duration refused for a time-of-day column: its own reason, not the
-        # boolean / fraction / decimal-places one (and no TINYINT(1) advice).
-        if not is_pg and _value_fit_times_only(group):
+        # A duration (a MySQL TIME, a PostgreSQL interval) refused for a time-of-day column: its
+        # own reason, not the boolean / fraction / decimal-places one (and no TINYINT(1) advice).
+        if _value_fit_times_only(group):
             return _VALUE_FIT_TIME_WHY + (_VALUE_FIT_SERVER_ALSO if server else "")
         why = _VALUE_FIT_WHY_PG if is_pg else why
         return why + (_VALUE_FIT_SERVER_ALSO if server else "")

@@ -790,7 +790,7 @@ primary key is stored as text on Aurora DSQL*).
 CDC 열과 아래의 CDC 설명은 `jsonb`일 때의 동작입니다. Schema Conversion에서 배열을 `text`로 바꾸면 CDC가 Full
 Load와 똑같이 씁니다(CDC 플러그인 v63 이상).
 
-- **키로 쓰는 배열.** 기본 키에 배열 컬럼이 있는 테이블은 적용에 실패합니다(`PG_UNINDEXABLE_COLUMN`).
+- **키로 쓰는 배열.** 기본 키에 배열 컬럼이 있는 테이블은 적용에 실패합니다(`PG_UNINDEXABLE_COLUMN`). 컬럼을 `text`로 바꾸면 적용됩니다.
 - **CDC에서 NULL로 도착하는 그 밖의 배열.** *NULL로 도착*으로 표시된 다른 모든 타입의 배열과, 모든 도메인의
   배열입니다. Evaluation은 도메인의 배열을 보고하지 않지만, Data Migration의 CDC 검사는 보고합니다.
 - **CDC와 비트 배열.** `bit(n)[]`나 `bit varying(n)[]` 컬럼, 또는 그 도메인 컬럼에는 insert와 update 모두
