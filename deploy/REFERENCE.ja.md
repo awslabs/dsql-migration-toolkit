@@ -569,8 +569,8 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 >
 > **v0.1.612 より古いイメージは、v0.1.612 以降がデプロイまたは開始した CDC インフラを
 > 開始できません。** テンプレートに存在しないパラメータ（`SourceValueConverter`、
-> `SourceTextColumns`）があるという CloudFormation のエラーで Start CDC が失敗し、何も
-> 変更されません。**Stop CDC** と **Delete CDC infrastructure** は動作します。CDC を開始するには、
+> `SourceTextColumns`）があるという CloudFormation のエラーで Start CDC が失敗し、インフラは
+> そのまま残ります。**Stop CDC** と **Delete CDC infrastructure** は動作します。CDC を開始するには、
 > v0.1.612 以降をもう一度実行してください。
 
 ## AI アシスト変換の有効化 (オプション)

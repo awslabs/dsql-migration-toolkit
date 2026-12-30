@@ -571,8 +571,9 @@ this account?* in the security notes below.
 >
 > **An image older than v0.1.612 cannot start CDC infrastructure that v0.1.612 or later deployed
 > or started.** Start CDC fails with a CloudFormation error about parameters that do not exist in
-> the template (`SourceValueConverter`, `SourceTextColumns`), and changes nothing. **Stop CDC**
-> and **Delete CDC infrastructure** work. To start CDC, run v0.1.612 or later again.
+> the template (`SourceValueConverter`, `SourceTextColumns`), and the infrastructure stays as it
+> is. **Stop CDC** and **Delete CDC infrastructure** work. To start CDC, run v0.1.612 or later
+> again.
 
 ## Enable AI-assisted conversion (optional)
 
