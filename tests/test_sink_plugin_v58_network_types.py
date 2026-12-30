@@ -77,7 +77,7 @@ def test_the_sink_reads_the_network_columns_before_any_write() -> None:
     pass_ = pass_[: pass_.index("batch.add(")]
     # Unconditional: no "a delete needs no types" shortcut (its key may be an inet).
     assert "types = targetTypes.get(event.table(), now);" in " ".join(pass_.split())
-    assert "batch.add(new Applicable(record, event, types, row));" in sink
+    assert "batch.add(new Applicable(record, event, types, sourceRow));" in sink
     assert "ps.setObject(i + 1, text, java.sql.Types.OTHER);" in sink
     assert sink.count("bind(ps, ") == 2
     assert "bind(ps, a.event(), described.meta(), a.types());" in sink

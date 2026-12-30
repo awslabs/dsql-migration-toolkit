@@ -278,7 +278,8 @@ final class ValueFit {
       return nearestReal(number);
     }
     return Double.isFinite(number.doubleValue())
-        ? atScale(new BigDecimal(DebeziumTypeConverter.shortestDecimalText(number)), type)
+        ? new BigDecimal(DebeziumTypeConverter.shortestDecimalText(number))
+            .setScale(type.scale(), RoundingMode.HALF_UP)
         : value;
   }
 
@@ -296,11 +297,6 @@ final class ValueFit {
       return value instanceof Number && !(value instanceof Float);
     }
     return type.kind() == Kind.NUMERIC && (value instanceof Double || value instanceof Float);
-  }
-
-  /** {@code value} as a numeric column of {@code type} stores it. */
-  static BigDecimal atScale(BigDecimal value, TargetType type) {
-    return value.setScale(type.scale(), RoundingMode.HALF_UP);
   }
 
   /** {@code value} as a real, or itself when it is out of a real's range. */
