@@ -410,6 +410,21 @@ def test_such_money_holds_the_migration_also_when_it_is_excluded() -> None:
     assert found.reason == STOPS
 
 
+@pytest.mark.parametrize("printed, two_decimals", [
+    ("-1.234,50 €", True), ("(HK$1,234.50)", True), ("-$ 1 234.50", True), ("₪ 1,234.50-", True),
+    ("-₫1.235", False), ("د.ك. 1,234.500-", False),
+])
+def test_lc_monetary_c_is_the_way_out_only_with_two_decimals(printed, two_decimals) -> None:
+    # PostgreSQL reads 1,235 of a currency without decimals as 12.35 after that statement.
+    result = check_columns_replicable(
+        _table("money", money_text=printed), _NOTHING_FOUND, applied_ddl=_ddl("NUMERIC(23,4)"))
+    assert result.status is PrerequisiteStatus.FAIL
+    assert ("lc_monetary" in result.remediation) is two_decimals
+    assert ("run Evaluation again" in result.remediation) is two_decimals
+    assert "remodel the column on the source" in result.remediation
+    assert "migrate it with Full Load only" in result.remediation
+
+
 def test_what_is_not_judged() -> None:
     nothing = (None, None, None)
     assert _verdicts(_table("integer"), _ddl("TEXT")) == nothing

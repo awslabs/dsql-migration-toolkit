@@ -1400,8 +1400,8 @@ def _fix_runbook(plan, *, migration_type, named_at_start=()) -> Optional[str]:
             "name, then run Validation (step 4) to confirm the table matches."
         ) + (
             f" If Aurora DSQL holds {_fix_names(named_at_start)} as text, also choose Stop CDC, "
-            "then Start CDC after Step 1. Until then, CDC sets its new values aside or writes "
-            "them in another form." if named_at_start else ""
+            "then Start CDC after Step 1. Until then, CDC sets its new values aside, or writes "
+            "them in another form or as NULL." if named_at_start else ""
         )
     if any(isinstance(s, AddColumnStep) for s in plan.steps) or (
         not plan.steps and not plan.held
