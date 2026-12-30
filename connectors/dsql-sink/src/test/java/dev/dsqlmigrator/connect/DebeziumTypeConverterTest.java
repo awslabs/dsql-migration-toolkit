@@ -777,13 +777,19 @@ class DebeziumTypeConverterTest {
   }
 
   @Test
-  void pgBitStringHandlesWideValuesAndNonBytes() {
+  void pgBitStringHandlesWideValuesAndText() {
     // > 64 bits must not overflow (BigInteger, not long): 9 bytes of 0xFF at length 72.
     byte[] wide = new byte[9];
     java.util.Arrays.fill(wide, (byte) 0xFF);
     assertEquals("1".repeat(72), DebeziumTypeConverter.pgBitString(wide, bitsSchema(72)));
-    // a non-bytes value passes through unchanged (binds as-is; fails loudly if truly wrong).
-    assertEquals("x", DebeziumTypeConverter.pgBitString("x", bitsSchema(8)));
+    // Digits are kept as they are; any other text is refused, with no value in the message.
+    assertEquals("0010", DebeziumTypeConverter.pgBitString("0010", bitsSchema(8)));
+    assertEquals("", DebeziumTypeConverter.pgBitString("", bitsSchema(8)));
+    IllegalArgumentException refused =
+        org.junit.jupiter.api.Assertions.assertThrows(
+            IllegalArgumentException.class,
+            () -> DebeziumTypeConverter.pgBitString("x", bitsSchema(8)));
+    assertEquals("the source connector could not read the bit string", refused.getMessage());
   }
 
   @Test

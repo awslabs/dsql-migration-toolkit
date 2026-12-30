@@ -287,7 +287,7 @@ final class DebeziumEvents {
       return complete ? event.withOldKeyUnknown() : event;
     }
     List<Object> old = project(before, composite, engine);
-    if (sameKey(old, pk)) {
+    if (sameKey(old, pk) && !scaleChanged(before.schema(), composite, old, pk)) {
       return event;
     }
     requireNoNullKeyComponent(table, composite, old, "UPDATE");
@@ -373,6 +373,23 @@ final class DebeziumEvents {
       }
     }
     return true;
+  }
+
+  /**
+   * Whether a key's {@code numeric} that arrives with its own scale has another one now. Its
+   * column holds text on Aurora DSQL, where {@code 1.5} and {@code 1.50} are two keys.
+   */
+  private static boolean scaleChanged(
+      Schema row, List<String> columns, List<Object> old, List<Object> now) {
+    for (int i = 0; i < columns.size(); i++) {
+      Field field = fieldOf(row, columns.get(i));
+      if (field != null
+          && DebeziumTypeConverter.isDecimalWithOwnScale(field.schema())
+          && !Objects.equals(old.get(i), now.get(i))) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -742,7 +759,10 @@ final class DebeziumEvents {
    *   <li>an array holding only it (text[], varchar[], json[], jsonb[]) or only the UUID made
    *       from it (uuid[]);
    *   <li>an array of its 28 bytes as numbers (integer[], bigint[], date[]);
-   *   <li>an hstore's JSON with it as the one key and value.
+   *   <li>an hstore's JSON with it as the one key and value, also for a bit varying that the
+   *       source plugin's converter sends as digits;
+   *   <li>the text of a numeric that the converter sends ({@link
+   *       DebeziumTypeConverter#decimalText}).
    * </ul>
    *
    * Checked on the RAW value BEFORE type conversion so a {@code json} sentinel is caught before
@@ -756,6 +776,9 @@ final class DebeziumEvents {
     }
     if (raw instanceof byte[] b) {
       return Arrays.equals(b, TOAST_UNAVAILABLE_PLACEHOLDER_BYTES);
+    }
+    if (raw instanceof Struct struct) {
+      return TOAST_UNAVAILABLE_PLACEHOLDER.equals(DebeziumTypeConverter.decimalText(struct));
     }
     if (!(raw instanceof List<?> elements)) {
       return false;

@@ -2204,6 +2204,7 @@ public class DsqlSinkTask extends SinkTask {
     boolean character = type.kind() == ValueFit.Kind.CHARACTER;
     if (value instanceof String text) {
       if (type.kind() == ValueFit.Kind.INTEGRAL
+          && !text.isEmpty() // no number: Aurora DSQL refuses it, as it does Full Load's
           && DebeziumTypeConverter.BITS_TYPE.equals(afterFieldType(record, column))) {
         return new BigDecimal(new BigInteger(text, 2));
       }
