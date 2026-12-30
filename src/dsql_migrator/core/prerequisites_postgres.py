@@ -293,8 +293,9 @@ def classify_uncarryable_cdc_column(
 # connector can put in the event: every string type, and the arrays of these elements.
 # bytea and uuid[] (sink plugin v61) are left out by the sink: Aurora DSQL keeps the value of
 # the row, but refuses a NOT NULL column that is left out, and an UPDATE of the key inserts a
-# new row, whose value is then NULL. Every other array and PostGIS's two types arrive NULL. Run
-# against the bundled Debezium 2.7.4 classes.
+# new row, whose value is then NULL. So is every looked-up column of a row that the connector
+# cannot find. Every other array and PostGIS's two types arrive NULL. Run against the bundled
+# Debezium 2.7.4 classes.
 _CDC_RESELECTED_ARRAY_ELEMENTS = frozenset(
     {"text", "varchar", "json", "jsonb", "int4", "int8", "date"}
 )
@@ -316,15 +317,16 @@ def looked_up_when_unchanged(
 
 def left_out_when_unchanged(
     *, is_array: bool, base_type_name: Optional[str], domain: bool = False,
-    beside_unread_name: bool = False,
+    look_up_fails: bool = False,
 ) -> bool:
     """Whether the sink leaves this column out of an UPDATE whose large value did not change:
     the event has a marker the sink knows, and the connector does not look the value up again.
 
-    ``beside_unread_name``: a column of a type that the connector looks up has a name with a
-    character outside ASCII. When the UPDATE leaves large values of both unchanged, the
-    connector's one SELECT for the row fails. A domain over an array has no marker. Pure."""
-    if beside_unread_name and looked_up_when_unchanged(
+    ``look_up_fails``: the connector's one SELECT for the row fails. It does when the primary key
+    has a type that the connector cannot compare (``_PG_CDC_UNCHANGED_LARGE_VALUES_SQL``), and
+    when the UPDATE also leaves a large value unchanged in a looked-up column whose name has a
+    character outside ASCII. A domain over an array has no marker. Pure."""
+    if look_up_fails and looked_up_when_unchanged(
         is_array=is_array, base_type_name=base_type_name, domain=domain
     ):
         return True
@@ -335,7 +337,7 @@ def left_out_when_unchanged(
 
 def loses_unchanged_large_value(
     *, is_array: bool, base_type_name: Optional[str], domain: bool = False,
-    beside_unread_name: bool = False,
+    look_up_fails: bool = False,
 ) -> bool:
     """Whether CDC can lose this column's value, or the UPDATE, when an UPDATE leaves a large
     value unchanged.
@@ -345,7 +347,7 @@ def loses_unchanged_large_value(
     type name, so no domain over an array is looked up again. Pure."""
     if left_out_when_unchanged(
         is_array=is_array, base_type_name=base_type_name, domain=domain,
-        beside_unread_name=beside_unread_name,
+        look_up_fails=look_up_fails,
     ):
         return True
     if is_array:
@@ -647,8 +649,8 @@ class UnchangedLargeValueColumn:
     # The sink leaves the column out (:func:`left_out_when_unchanged`), where another arrives
     # NULL.
     left_out: bool = False
-    # For a NOT NULL column: whether one of the rows read keeps its value outside the row.
-    # None: not looked for, or not read.
+    # For a NOT NULL column, and one that the connector fails to look up: whether one of the rows
+    # read keeps its value outside the row. None: not looked for, or not read.
     stored: Optional[bool] = None
 
     @property
@@ -1683,8 +1685,8 @@ def check_columns_replicable(
     The same row reports the columns CDC carries except when an UPDATE leaves a large value
     unchanged (``facts.unchanged_large_values``). WARN too: it is FAIL only for a NOT NULL
     column that already holds such a value, where that UPDATE stops CDC for every table, and
-    INFO when only an UPDATE of the primary key loses a value, or when no such value was found
-    in the column whose UPDATE Aurora DSQL would refuse.
+    INFO when only an UPDATE of the primary key loses a value, in a column not known to hold
+    one, or when no such value was found in the column whose UPDATE Aurora DSQL would refuse.
     """
     # Only columns this migration still writes: an excluded column is never captured.
     skip = set(excluded or ())
@@ -1740,7 +1742,7 @@ def check_columns_replicable(
             status=(
                 PrerequisiteStatus.FAIL if blocks
                 else PrerequisiteStatus.INFO
-                if all(c.lost_on_key_change or c.none_found for c in large)
+                if all((c.lost_on_key_change and not c.stored) or c.none_found for c in large)
                 else PrerequisiteStatus.WARN
             ),
             required=blocks,

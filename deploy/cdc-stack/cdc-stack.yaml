@@ -2419,6 +2419,9 @@ Resources:
         # placeholder in the column:
         #   * read again: every string type (text, varchar, json, jsonb, citext, hstore, ...)
         #     and text[], varchar[], json[], jsonb[], integer[], bigint[] and date[].
+        #     Not in a table whose primary key has a timestamp, date, time or bit column, or a
+        #     numeric without a precision: that SELECT fails, and these columns are left out
+        #     like the next ones.
         #   * bytea, uuid[] and the columns SourceTextColumns names: the sink recognizes the
         #     placeholder and leaves the column out, so Aurora DSQL keeps the value. It
         #     refuses the row when the column is NOT NULL, and an UPDATE of the primary key

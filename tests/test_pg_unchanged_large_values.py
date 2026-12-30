@@ -85,16 +85,17 @@ def test_a_scalar_the_connector_looks_up_again_is_not_reported(base) -> None:
     assert not loses_unchanged_large_value(is_array=False, base_type_name=base)
 
 
-def test_nothing_is_looked_up_again_beside_a_name_that_the_connector_misreads() -> None:
-    # Its SELECT for the row names a column that the source does not have, so it fails.
+def test_a_look_up_that_fails_leaves_out_every_type_that_is_looked_up() -> None:
+    # Its SELECT for the row names a column that the source does not have, or compares a key of
+    # a type that it cannot bind.
     for base, is_array in (
         ("text", False), ("jsonb", False), ("xml", False), ("text", True), ("int4", True)
     ):
-        asked = dict(is_array=is_array, base_type_name=base, beside_unread_name=True)
+        asked = dict(is_array=is_array, base_type_name=base, look_up_fails=True)
         assert left_out_when_unchanged(**asked) and loses_unchanged_large_value(**asked)
     for base, is_array in (("int4", False), ("numeric", False), ("float4", True)):
         assert not left_out_when_unchanged(
-            is_array=is_array, base_type_name=base, beside_unread_name=True
+            is_array=is_array, base_type_name=base, look_up_fails=True
         )
 
 
@@ -125,10 +126,12 @@ class _Rows:
 
 
 class _Source:
-    """Answers the catalog read with ``columns`` and each sample read with ``sampled``."""
+    """Answers the catalog read with ``columns`` and each sample read with ``sampled``.
+    ``key_unread``: the connector cannot look a row of the table up by its primary key."""
 
-    def __init__(self, columns=(), sampled=(), fail_sample=False) -> None:
-        self.columns, self.sampled, self.fail_sample = columns, sampled, fail_sample
+    def __init__(self, columns=(), sampled=(), fail_sample=False, key_unread=False) -> None:
+        self.columns = [(*c, key_unread) for c in columns]
+        self.sampled, self.fail_sample = sampled, fail_sample
         self.statements: list[str] = []
 
     def rollback(self) -> None:
@@ -292,6 +295,38 @@ def test_a_misread_name_of_a_type_that_is_not_looked_up_affects_no_other_column(
     assert not any("pg_column_size" in s for s in source.statements)
 
 
+def test_every_looked_up_type_counts_when_the_connector_cannot_compare_the_key() -> None:
+    source = _Source([_TAGS, _BODY, _NULLABLE], sampled=(True, True), key_unread=True)
+    columns = {c.column: c for c in _probe(source).unchanged_large_values["app.items"]}
+    assert list(columns) == ["tags", "body", "embedding"]
+    assert columns["tags"].refused and columns["tags"].stored
+    assert columns["body"].lost_on_key_change and columns["body"].stored
+    assert not columns["embedding"].left_out
+    # Its own large value is enough, also beside a name that the connector misreads.
+    source = _Source([_TAGS, _NAME, _BODY], sampled=(True, True, True), key_unread=True)
+    _probe(source)
+    assert "greatest(" not in source.statements[source.index("pg_column_size")]
+
+
+def test_a_looked_up_type_without_a_large_value_is_not_reported() -> None:
+    # A short text beside a large bytea: every UPDATE carries the text.
+    source = _Source([_TAGS, _BODY, _DOC], sampled=(False, None), key_unread=True)
+    (column,) = _probe(source).unchanged_large_values["app.items"]
+    assert column.column == "doc"
+
+
+def test_the_catalog_read_asks_the_type_of_each_primary_key_column() -> None:
+    sql = _PG_CDC_UNCHANGED_LARGE_VALUES_SQL
+    for condition in (
+        "i.indisprimary",
+        "kt.typname IN ('timestamp', 'date', 'time', 'bit')",
+        # A numeric with a precision works, and a domain has its own.
+        "kt.typname = 'numeric' AND COALESCE(dom.typmod, k.atttypmod) = -1",
+        "names.non_ascii OR key.unread",
+    ):
+        assert condition in sql, condition
+
+
 def test_the_catalog_read_skips_full_identity_and_tables_without_out_of_line_data() -> None:
     sql = _PG_CDC_UNCHANGED_LARGE_VALUES_SQL
     for condition in (
@@ -413,6 +448,15 @@ def test_a_value_that_only_an_update_of_the_key_loses_is_named_without_a_warning
     row = _row(_DOCUMENT, full_identity_refused={"app.items": True})
     assert "Otherwise, exclude the column" in row.remediation
     assert "ALTER TABLE" not in row.remediation
+
+
+def test_a_column_that_holds_a_value_a_key_change_loses_is_a_warning() -> None:
+    row = _row(replace(_DOCUMENT, column="body", declared_type="text", stored=True))
+    assert row.status is PrerequisiteStatus.WARN and row.required is False
+    assert "`body` (text)" in row.detail and "changes the primary key" in row.detail
+    assert "NULL" in row.detail
+    assert row.remediation.startswith("Nothing is needed if no UPDATE changes the primary key")
+    assert f"Otherwise, run {_FULL}" in row.remediation
 
 
 def test_a_value_that_every_update_loses_is_a_warning_beside_it() -> None:
