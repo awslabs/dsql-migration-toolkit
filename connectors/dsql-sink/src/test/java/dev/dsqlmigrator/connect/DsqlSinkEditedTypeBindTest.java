@@ -785,6 +785,16 @@ class DsqlSinkEditedTypeBindTest {
   }
 
   @ParameterizedTest
+  @CsvSource({"text", "character varying", "character"})
+  void aJsonbKeyMadeTextIsItsText(String type) throws Exception {
+    // FAILS WITHOUT THE FIX: the delete sent json, which has no comparison with text (42883).
+    items(type, "text");
+    Schema json = SchemaBuilder.string().name(DebeziumTypeConverter.JSON_TYPE).build();
+    task().put(List.of(change("postgresql", "d", json, "{\"a\": 1.50}", json, "{}")));
+    assertEquals(List.of(Bind.plain("{\"a\": 1.50}")), onlyCommittedBinds());
+  }
+
+  @ParameterizedTest
   @CsvSource({"text", "character varying"})
   void aCharKeyMadeTextHasNoPadding(String type) throws Exception {
     // Full Load reads a char(n) without its padding, so an update added a second row and a delete
