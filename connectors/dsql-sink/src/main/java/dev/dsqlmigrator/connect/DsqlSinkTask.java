@@ -223,15 +223,18 @@ public class DsqlSinkTask extends SinkTask {
   private final Set<String> catalogWarned = new HashSet<>();
 
   // The source row that wrote each stored key last, for tables whose key rounds (StoredRow): the
-  // WRITERS_KEPT used last. In memory, per task, and dropped when the task loses a partition.
-  final Map<List<Object>, List<Object>> writers =
+  // writesKept used last. In memory, per task, and dropped when the task loses a partition.
+  final Map<Long, Long> writes =
       new java.util.LinkedHashMap<>(16, 0.75f, true) {
         @Override
-        protected boolean removeEldestEntry(Map.Entry<List<Object>, List<Object>> eldest) {
-          return size() > WRITERS_KEPT;
+        protected boolean removeEldestEntry(Map.Entry<Long, Long> eldest) {
+          return size() > writesKept;
         }
       };
-  static final int WRITERS_KEPT = 100_000;
+  int writesKept = 1_000_000; // about 100 bytes each; a test sets less
+
+  // By table: the time of the last transaction that changed keys that round, and its rows so far.
+  private final Map<String, long[]> keyChanges = new HashMap<>();
 
   // What each column of a table can hold (ValueRange), read only for a row Aurora DSQL refused
   // with 22001 / 22003, so its dead letter names the column (unfitColumnNote): one read per
@@ -748,6 +751,12 @@ public class DsqlSinkTask extends SinkTask {
       if (row != null) {
         event = asItsOwnRow(record, event, types, now);
       }
+      if (row != null
+          && event.isInsert()
+          && KeyChange.isOne(record)
+          && !hasDefaultNumericKey(record, event, types)) {
+        countKeyChange(event);
+      }
       // A source-keyed delete or move (G15): key its delete on the SOURCE key once Aurora
       // DSQL's unique index on exactly those columns is valid -- a REPLICA IDENTITY DEFAULT
       // before-image carries a placeholder in the added column, so the exact composite key
@@ -1028,7 +1037,7 @@ public class DsqlSinkTask extends SinkTask {
    * the poison row is isolated to the DLQ and the healthy rows still commit.
    */
   private void applyChunk(List<Applicable> chunk) {
-    Map<List<Object>, List<Object>> written = new HashMap<>();
+    Map<Long, Long> written = new HashMap<>();
     List<Applicable> own = withoutDeletesOfOthersRows(chunk, written);
     try {
       retried(
@@ -1038,7 +1047,7 @@ public class DsqlSinkTask extends SinkTask {
             conn.commit();
             return null;
           });
-      writers.putAll(written);
+      writes.putAll(written);
       recordOps(chunk); // committed: count the chunk's per-table applied ops
     } catch (SQLException e) {
       rollbackQuietly();
@@ -1070,12 +1079,33 @@ public class DsqlSinkTask extends SinkTask {
     }
   }
 
+  /** The WARN when a transaction changes more keys than {@link #writes} keeps. */
+  static final String KEY_CHANGES_FORGOTTEN =
+      "Table {}: one transaction changed the primary key of more than {} rows, more than the sink "
+          + "keeps in memory. The key's type on Aurora DSQL keeps less than the source's, so two "
+          + "rows can have had one key for a while, and one of them can be missing now. Run "
+          + "Validation for this table.";
+
+  /** Count a primary-key change of a key that rounds; true when it logged the WARN. */
+  boolean countKeyChange(ChangeEvent event) {
+    long[] rows = keyChanges.computeIfAbsent(event.table(), table -> new long[2]);
+    if (rows[0] != event.sourceTsMs()) {
+      rows[0] = event.sourceTsMs();
+      rows[1] = 0;
+    }
+    if (++rows[1] != writesKept + 1L) {
+      return false;
+    }
+    log.warn(KEY_CHANGES_FORGOTTEN, event.table(), writesKept);
+    return true;
+  }
+
   /**
    * {@code chunk} without each delete of a row that another source row has written since
    * ({@link #deletesAnothersRow}), and in {@code written} who writes each stored key last.
    */
   private List<Applicable> withoutDeletesOfOthersRows(
-      List<Applicable> chunk, Map<List<Object>, List<Object>> written) {
+      List<Applicable> chunk, Map<Long, Long> written) {
     List<Applicable> out = null;
     for (int i = 0; i < chunk.size(); i++) {
       Applicable a = chunk.get(i);
@@ -1097,18 +1127,18 @@ public class DsqlSinkTask extends SinkTask {
    * stored key for a while, as in an UPDATE that moves each row of a table to the next day, and
    * the later one's row is the one that is there.
    */
-  private boolean deletesAnothersRow(Applicable a, Map<List<Object>, List<Object>> written) {
+  private boolean deletesAnothersRow(Applicable a, Map<Long, Long> written) {
     ChangeEvent event = a.event();
     if (a.row() == null || !event.isDelete()) {
       return false;
     }
     boolean bySourceKey = event.pkColumns().equals(event.sourceKeyColumns());
-    List<Object> key = bySourceKey ? a.row().sourceKey() : a.row().key();
-    List<Object> writer = written.getOrDefault(key, writers.get(key));
+    Long key = bySourceKey ? a.row().sourceKey() : a.row().key();
+    Long writer = written.getOrDefault(key, writes.get(key));
     return writer != null && !writer.equals(a.row().source());
   }
 
-  private static void noteWriter(Applicable a, Map<List<Object>, List<Object>> written) {
+  private static void noteWriter(Applicable a, Map<Long, Long> written) {
     StoredRow row = a.row();
     if (row == null || a.event().isDelete()) {
       return;
@@ -1710,7 +1740,7 @@ public class DsqlSinkTask extends SinkTask {
    */
   @Override
   public void close(Collection<TopicPartition> partitions) {
-    writers.clear(); // the partitions' next owner writes their rows
+    writes.clear(); // the partitions' next owner writes their rows
     for (TopicPartition tp : partitions) {
       UniqueHold hold = holds.remove(tp);
       if (hold != null) {
@@ -2325,11 +2355,11 @@ public class DsqlSinkTask extends SinkTask {
   /**
    * The row of a change, in a table whose key rounds: two source rows can be one row there.
    *
-   * @param key its table and primary key, as stored
-   * @param sourceKey of a re-keyed table, its table and source key, as stored; else null
-   * @param source the source row's own key
+   * @param key the {@link #hash} of its table and primary key, as stored
+   * @param sourceKey of a re-keyed table, the hash of its table and source key, as stored; else null
+   * @param source the hash of the source row's own key
    */
-  private record StoredRow(List<Object> key, List<Object> sourceKey, List<Object> source) {}
+  private record StoredRow(Long key, Long sourceKey, Long source) {}
 
   /** The row of {@code event}, which has its values as they came; null when its key is exact. */
   private static StoredRow storedRow(
@@ -2338,16 +2368,33 @@ public class DsqlSinkTask extends SinkTask {
     for (int i = 0; i < columns.size(); i++) {
       if (rounds(record, types, columns.get(i), event.pkValues().get(i))) {
         return new StoredRow(
-            storedKey(record, types, event.table(), columns, event.pkValues()),
+            hash(storedKey(record, types, event.table(), columns, event.pkValues())),
             event.hasSourceKey()
-                ? storedKey(
-                    record, types, event.table(), event.sourceKeyColumns(),
-                    event.sourceKeyValues())
+                ? hash(
+                    storedKey(
+                        record, types, event.table(), event.sourceKeyColumns(),
+                        event.sourceKeyValues()))
                 : null,
-            rowKey(event));
+            hash(rowKey(event)));
       }
     }
     return null;
+  }
+
+  /** A 64-bit hash (FNV-1a) of the text of each of {@code values}; two lists hardly ever share one. */
+  static long hash(List<Object> values) {
+    long hash = 0xcbf29ce484222325L;
+    for (Object value : values) {
+      String text =
+          value instanceof java.nio.ByteBuffer bytes
+              ? java.util.HexFormat.of().formatHex(bytes.array())
+              : String.valueOf(value);
+      hash = (hash ^ text.length()) * 0x100000001b3L;
+      for (int i = 0; i < text.length(); i++) {
+        hash = (hash ^ text.charAt(i)) * 0x100000001b3L;
+      }
+    }
+    return hash;
   }
 
   /** {@code table} and each value of a key as its column stores it, to compare. */
@@ -2807,7 +2854,7 @@ public class DsqlSinkTask extends SinkTask {
           conn.commit();
           return null;
         });
-    noteWriter(a, writers);
+    noteWriter(a, writes);
   }
 
   private void executeStatement(

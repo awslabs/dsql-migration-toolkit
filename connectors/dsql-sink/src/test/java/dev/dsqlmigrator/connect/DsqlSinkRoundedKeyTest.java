@@ -635,16 +635,68 @@ class DsqlSinkRoundedKeyTest {
       items("id", exact.getValue(), "v", "text");
       task = task(null);
       task.put(List.of(insert("mysql", exact.getKey(), "x")));
-      assertEquals(0, task.writers.size(), exact.getValue());
+      assertEquals(0, task.writes.size(), exact.getValue());
     }
-    task = task(null);
     items("id", "timestamp without time zone(3)", "v", "text");
-    List<SinkRecord> records = new ArrayList<>();
-    for (int i = 0; i < DsqlSinkTask.WRITERS_KEPT + 10; i++) {
-      records.add(insert("mysql", day("id", SUNDAY + i * 1_000L), "x"));
+    task = task(null);
+    task.writesKept = 1_000;
+    List<SinkRecord> inserts = millisecondsAfterSunday(1_001);
+    task.put(inserts.subList(0, 1));
+    task.put(inserts.subList(1, 1_001));
+    assertEquals(1_000, task.writes.size());
+    dsql.committed.clear();
+    // The deletes of the source rows that had the first and the last key before.
+    task.put(
+        List.of(
+            delete("mysql", day("id", SUNDAY + 1)), delete("mysql", day("id", SUNDAY + 1_000_001))));
+    assertEquals(List.of("DELETE 2024-01-07 13:45:07.654"), written());
+  }
+
+  @Test
+  void aRowIsStillKnownAfterMoreThanAHundredThousandOthers() throws Exception {
+    // One UPDATE of a row a day for each of many devices, in the order in which they were inserted.
+    items("id", "timestamp without time zone(3)", "v", "text");
+    DsqlSinkNetworkTypeBindTest.Task task = task(null);
+    task.put(millisecondsAfterSunday(110_000));
+    dsql.committed.clear();
+    task.put(List.of(delete("mysql", day("id", SUNDAY + 1))));
+    assertEquals(List.of(), written());
+  }
+
+  /** {@code rows} inserts, each a millisecond after the one before. */
+  private List<SinkRecord> millisecondsAfterSunday(int rows) {
+    List<SinkRecord> inserts = new ArrayList<>();
+    for (int i = 0; i < rows; i++) {
+      inserts.add(insert("mysql", day("id", SUNDAY + i * 1_000L), "x"));
     }
-    task.put(records);
-    assertEquals(DsqlSinkTask.WRITERS_KEPT, task.writers.size());
+    return inserts;
+  }
+
+  @Test
+  void aTransactionThatChangesMoreKeysThanAreRememberedIsLoggedOnce() throws Exception {
+    DsqlSinkNetworkTypeBindTest.Task task = task(null);
+    task.writesKept = 3;
+    List<Boolean> logged = new ArrayList<>();
+    for (long at : new long[] {10, 10, 11, 11, 11, 11, 11, 12}) {
+      ChangeEvent change =
+          ChangeEvent.insert("shop.items", List.of("id"), List.of(1), List.of("id"), List.of(1), at);
+      logged.add(task.countKeyChange(change));
+    }
+    assertEquals(List.of(false, false, false, false, false, true, false, false), logged);
+  }
+
+  @Test
+  void aHashTellsKeysApart() {
+    java.util.function.Function<byte[], Object> bytes = java.nio.ByteBuffer::wrap;
+    List<List<Object>> keys =
+        List.of(
+            List.of("ab", "c"), List.of("a", "bc"), List.of("abc"), List.of("abc", ""),
+            List.of("c", "ab"), List.of(bytes.apply(new byte[] {1, 2})),
+            List.of(bytes.apply(new byte[] {2, 1})), List.of(1L), List.of(-1L));
+    assertEquals(keys.size(), keys.stream().map(DsqlSinkTask::hash).distinct().count());
+    assertEquals(
+        DsqlSinkTask.hash(List.of(bytes.apply(new byte[] {1, 2}))),
+        DsqlSinkTask.hash(List.of(bytes.apply(new byte[] {1, 2}))));
   }
 
   // --- Re-keyed tables ------------------------------------------------------------------------------
