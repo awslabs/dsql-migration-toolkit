@@ -294,7 +294,9 @@ final class ValueFit {
   /** {@code value} as a real, or itself when it is out of a real's range. */
   private static Object nearestReal(Number value) {
     float real = value instanceof Double d ? d.floatValue() : Float.parseFloat(value.toString());
-    boolean tooLarge = Float.isInfinite(real) && !Double.isInfinite(value.doubleValue());
+    boolean tooLarge =
+        Float.isInfinite(real)
+            && (value instanceof BigDecimal || !Double.isInfinite(value.doubleValue()));
     boolean tooSmall =
         real == 0 && (value instanceof BigDecimal d ? d.signum() != 0 : value.doubleValue() != 0);
     return tooLarge || tooSmall ? value : (Object) real;

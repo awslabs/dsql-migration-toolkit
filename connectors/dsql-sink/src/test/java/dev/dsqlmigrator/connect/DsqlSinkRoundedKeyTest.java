@@ -261,6 +261,18 @@ class DsqlSinkRoundedKeyTest {
   }
 
   @Test
+  void aNumericTooLargeForARealIsAsItWasSent() {
+    // Aurora DSQL refuses the number, but would store Infinity.
+    ValueFit.TargetType real = ValueFit.TargetType.fromCatalog("real", null, null);
+    for (String number : List.of("1E+39", "-1E+39", "1E+400", "-1E+400")) {
+      BigDecimal value = new BigDecimal(number);
+      assertEquals(value, ValueFit.stored(value, real));
+    }
+    assertEquals(
+        Float.POSITIVE_INFINITY, ValueFit.stored(Double.POSITIVE_INFINITY, real));
+  }
+
+  @Test
   void aColumnOutsideTheKeyIsAsItWasSent() throws Exception {
     items("id", "bigint", "v", "timestamp without time zone(0)");
     List<Col> key = List.of(col("id", "bigint", "1"));
