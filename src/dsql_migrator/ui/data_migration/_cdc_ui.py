@@ -1103,7 +1103,7 @@ def _with_source_text(migration_state, session, tables, params, *, live_types=No
     if _cdc_source_type(session) is not SourceType.POSTGRES:
         converter = mysql_value_converter(getattr(session, "source_server_version", None))
         return (with_source_text(params, converter) if converter else params), []
-    applied = applied_conversions_of(migration_state)
+    applied = applied_conversions_of(migration_state) or {}
     live_getter = getattr(migration_state, "live_target_column_types", None)
     known = (live_getter() if callable(live_getter) else None) or {}
     columns, left_out = source_text_columns(

@@ -508,6 +508,17 @@ def test_an_unreadable_target_leaves_it_to_the_applied_ddl_and_says_so(worker) -
     assert len(worker.events) == 2
 
 
+def test_an_unreadable_conversion_leaves_it_to_the_default_one(monkeypatch) -> None:
+    def _fail(_self):  # noqa: ANN001, ANN202
+        raise RuntimeError("no conversion to read")
+
+    monkeypatch.setattr(DataMigrationState, "applied_conversions", _fail)
+    params, left_out = _cdc_ui._with_source_text(
+        DataMigrationState(), _session(SourceType.POSTGRES), [_ORDERS], _start_params())
+    assert dict(params.filled)[CDC_SOURCE_TEXT_COLUMNS_PARAM] == r"^(public\.orders\.(flags))$"
+    assert left_out == []
+
+
 def test_no_such_column_asks_the_target_nothing(worker) -> None:
     assert worker.run(tables=[_table("public.plain", {"t": "text"})]) == ["postgres", ""]
     assert worker.reads == []
