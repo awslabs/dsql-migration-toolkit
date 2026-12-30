@@ -212,7 +212,7 @@ class ValueFitTest {
     String reason = ValueFit.refusal(shift, Map.of("worked", time), c -> false);
     assertNotNull(reason);
     assertTrue(reason.startsWith(ValueFit.REASON_PREFIX), reason);
-    assertTrue(reason.contains("'worked' of type time: a MySQL TIME outside"), reason);
+    assertTrue(reason.contains("'worked' of type time: a time outside"), reason);
     assertFalse(reason.contains("838"), reason); // value-free
     // A column remapped to interval is not guarded: the value lands.
     ValueFit.TargetType interval = ValueFit.TargetType.fromCatalog("interval", null, null);

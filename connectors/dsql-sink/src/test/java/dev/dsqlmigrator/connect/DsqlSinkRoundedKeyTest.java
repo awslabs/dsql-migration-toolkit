@@ -59,7 +59,9 @@ class DsqlSinkRoundedKeyTest {
   private final RecordingReporter dlq = new RecordingReporter();
   private long offset;
 
+  /** A new task. The next record is the oldest of its partition, so that it reads none back. */
   private DsqlSinkNetworkTypeBindTest.Task task(String targetKeys) throws Exception {
+    offset = 0;
     DsqlSinkNetworkTypeBindTest.Task task = new DsqlSinkNetworkTypeBindTest.Task();
     task.initialize(task.ctx);
     Map<String, String> props = new HashMap<>();
@@ -404,9 +406,9 @@ class DsqlSinkRoundedKeyTest {
     task.put(moved); // the row that had the day before is deleted next
     assertEquals(List.of("DELETE 2024-01-07"), written());
     assertEquals(Map.of(new TopicPartition("dsqlcdc.shop.items", 0), 1L), task.heldOffsets());
-    task = task(null);
     List<SinkRecord> twice = new ArrayList<>(moved.subList(0, 2));
     twice.addAll(toTheNextDay(List.of(), SUNDAY + DAY, "later"));
+    task = task(null);
     task.put(twice);
     assertEquals(
         List.of("DELETE 2024-01-07", "DELETE 2024-01-08", "INSERT 2024-01-09, later"), written());
@@ -557,17 +559,6 @@ class DsqlSinkRoundedKeyTest {
                   insert("postgresql", times.get(0), "new"), delete("postgresql", times.get(1))));
       assertEquals(List.of("INSERT 24:00:00, new"), written());
     }
-  }
-
-  @Test
-  void aTaskForgetsWhoWroteARowOfAPartitionItLoses() throws Exception {
-    // Another task writes the rows then, and this one may get the partition back.
-    items("id", "date", "v", "text");
-    DsqlSinkNetworkTypeBindTest.Task task = task(null);
-    task.put(List.of(insert("mysql", day("id", SUNDAY + 5), "new")));
-    task.close(List.of(new TopicPartition("dsqlcdc.shop.items", 0)));
-    task.put(List.of(delete("mysql", day("id", SUNDAY))));
-    assertEquals(List.of("INSERT 2024-01-07, new", "DELETE 2024-01-07"), written());
   }
 
   @Test

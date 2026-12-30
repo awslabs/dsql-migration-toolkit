@@ -50,6 +50,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.postgresql.util.PGobject;
 
 class DsqlSinkEditedTypeBindTest {
 
@@ -1027,5 +1028,51 @@ class DsqlSinkEditedTypeBindTest {
     assertEquals(
         "{\"a\":0.10}",
         ((org.postgresql.util.PGobject) onlyCommittedBinds().get(1).value()).getValue());
+  }
+
+  // --- A PostgreSQL interval in a time column -----------------------------------------------------
+
+  private static SinkRecord interval(String connector, String iso) {
+    return insert(
+        connector,
+        SchemaBuilder.string().name(DebeziumTypeConverter.INTERVAL_TYPE).optional().build(),
+        iso);
+  }
+
+  @ParameterizedTest
+  @CsvSource({
+    "P0Y0M0DT2H3M4.5S,02:03:04.5",
+    "P0Y0M0DT0H0M0S,00:00:00",
+    "P0Y0M0DT23H59M59.999999S,23:59:59.999999",
+    "P0Y0M0DT24H0M0S,24:00:00",
+  })
+  void anIntervalWithinADayIsThatTimeInATimeColumn(String iso, String text) throws Exception {
+    // As Full Load stores it: PostgreSQL's time input reads the interval's text.
+    items("bigint", "time without time zone");
+    task().put(List.of(interval("postgresql", iso)));
+    assertEquals(text, DebeziumTypeConverter.keyText(onlyCommittedBinds().get(1).value()));
+  }
+
+  @ParameterizedTest
+  @ValueSource(
+      strings = {
+        "P0Y0M1DT2H3M4S", "P0Y1M0DT0H0M0S", "P1Y0M0DT0H0M0S", "P0Y0M0DT-1H0M0S",
+        "P0Y0M0DT0H0M-0.4S", "P0Y0M0DT24H0M0.000001S", "P0Y0M0DT2562047788H0M54.775807S",
+      })
+  void anyOtherIntervalIsDeadLetteredByName(String iso) throws Exception {
+    // PostgreSQL's time input refuses its text, so Full Load quarantines the row too.
+    items("bigint", "time without time zone");
+    task().put(List.of(interval("postgresql", iso)));
+    assertTrue(dsql.committed.isEmpty(), dsql.committed::toString);
+    String reason = dlq.causes.get(0).getMessage();
+    assertTrue(reason.contains("'v' of type time: a time outside 00:00:00..24:00:00"), reason);
+  }
+
+  @Test
+  void anIntervalInAnIntervalColumnStaysOne() throws Exception {
+    items("bigint", "interval");
+    task().put(List.of(interval("postgresql", "P0Y0M0DT2H3M4.5S")));
+    PGobject bound = (PGobject) onlyCommittedBinds().get(1).value();
+    assertEquals("interval P0Y0M0DT2H3M4.5S", bound.getType() + " " + bound.getValue());
   }
 }

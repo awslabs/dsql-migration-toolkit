@@ -324,7 +324,7 @@ def test_the_sink_wires_the_event_into_the_size_guard_quarantine() -> None:
 
     # The size guard must use the 3-arg overload (record, event, cause).
     guard = src[src.index("String oversized = oversizedColumn(event);") :]
-    guard = guard[: guard.index("batch.add(")]
+    guard = guard[: guard.index("batch).add(")]
     assert "reportOrThrow(\n            record,\n            event," in guard, guard[:600]
 
     # Both quarantine paths that HAVE an event must render the op.
@@ -1017,7 +1017,7 @@ def test_the_sink_runs_the_value_fit_guard_before_batching() -> None:
     base = pathlib.Path(__file__).resolve().parents[1] / "connectors/dsql-sink/src/main/java"
     sink = (base / "dev/dsqlmigrator/connect/DsqlSinkTask.java").read_text(encoding="utf-8")
     guard = sink[sink.index("String oversized = oversizedColumn(event);") :]
-    guard = guard[: guard.index("batch.add(")]
+    guard = guard[: guard.index("batch).add(")]
     assert "valueFitRefusal(" in guard, guard[:800]
     assert "reportOrThrow(record, event, new DataException(unfit))" in guard
     value_fit = (base / "dev/dsqlmigrator/connect/ValueFit.java").read_text(encoding="utf-8")

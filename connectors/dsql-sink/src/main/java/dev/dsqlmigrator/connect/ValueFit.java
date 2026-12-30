@@ -211,7 +211,7 @@ final class ValueFit {
             + " each backslash doubled) cannot be stored"),
     NOT_A_UUID("a uuid holds exactly 16 bytes, and the source value has another length"),
     DURATION(
-        "a MySQL TIME outside 00:00:00..24:00:00 is a duration, which a time-of-day column"
+        "a time outside 00:00:00..24:00:00 is a duration, which a time-of-day column"
             + " cannot hold (remap the column to interval at Schema Conversion, as for Full"
             + " Load)");
 

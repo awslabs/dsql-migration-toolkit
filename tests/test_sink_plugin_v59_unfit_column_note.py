@@ -171,7 +171,7 @@ def test_the_summary_lists_every_column_the_notes_name_once_and_capped(monkeypat
 
 
 _TIME_REFUSAL = (
-    "Value does not fit target column 'dur' of type time: a MySQL TIME outside "
+    "Value does not fit target column 'dur' of type time: a time outside "
     "00:00:00..24:00:00 is a duration, which a time-of-day column cannot hold (remap the "
     "column to interval at Schema Conversion, as for Full Load). Not applied and never "
     "retried: the Aurora DSQL column needs a type that holds the source values. | pk: id=1 "

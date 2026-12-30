@@ -2968,7 +2968,9 @@ def test_the_committed_sink_zip_contains_the_current_java_sources() -> None:
     class_markers = {
         # v63: a bit varying arrives as its digits and a numeric without a precision with its own
         # scale, NaN and Infinity; a key is the value its column stores where that is a rounded
-        # one, and a delete leaves a row that another source row has written since.
+        # one, and a delete leaves a row that another source row has written since: after a
+        # restart the changes before it are read back to know that row; an interval within a day
+        # is that time in a time column.
         "bit varying as digits": (
             "dev/dsqlmigrator/connect/DebeziumTypeConverter.class",
             b"the source connector could not read the bit string",
@@ -2984,6 +2986,12 @@ def test_the_committed_sink_zip_contains_the_current_java_sources() -> None:
         ),
         "delete of a row that another source row wrote": (
             "dev/dsqlmigrator/connect/DsqlSinkTask.class", b"deletesAnothersRow"
+        ),
+        "changes before a restart read back": (
+            "dev/dsqlmigrator/connect/DsqlSinkTask.class", b"its key can keep less than the source's"
+        ),
+        "interval within a day as a time": (
+            "dev/dsqlmigrator/connect/DebeziumTypeConverter.class", b"timeOfDay"
         ),
         # v62: an unchecked exception of the driver drops the connection and dead-letters its row
         # (it ended the task); text for a bytea column is sent as bytes; a MySQL label is the
