@@ -222,12 +222,12 @@ public class DsqlSinkTask extends SinkTask {
   // Tables whose unreadable column types were already WARNed about on this task (once each).
   private final Set<String> catalogWarned = new HashSet<>();
 
-  // The source row that wrote each stored key last, for tables whose key rounds (StoredRow): the
-  // writesKept used last. In memory, per task, and dropped when the task loses a partition.
-  final Map<Long, Long> writes =
+  // The last write of each stored key, for tables whose key rounds (StoredRow): the writesKept used
+  // last. In memory, per task, and dropped when the task loses a partition.
+  final Map<Long, Write> writes =
       new java.util.LinkedHashMap<>(16, 0.75f, true) {
         @Override
-        protected boolean removeEldestEntry(Map.Entry<Long, Long> eldest) {
+        protected boolean removeEldestEntry(Map.Entry<Long, Write> eldest) {
           return size() > writesKept;
         }
       };
@@ -747,10 +747,7 @@ public class DsqlSinkTask extends SinkTask {
       // cache hit otherwise -- never runs inside a chunk transaction. Kept with the event, so a
       // later invalidation or expiry cannot change its bind.
       Map<String, ValueFit.TargetType> types = targetTypes.get(event.table(), now);
-      StoredRow row = storedRow(record, sent, types);
-      if (row != null) {
-        event = asItsOwnRow(record, event, types, now);
-      }
+      StoredRow row = storedRow(record, sent, event, types, now);
       if (row != null
           && event.isInsert()
           && KeyChange.isOne(record)
@@ -1037,8 +1034,8 @@ public class DsqlSinkTask extends SinkTask {
    * the poison row is isolated to the DLQ and the healthy rows still commit.
    */
   private void applyChunk(List<Applicable> chunk) {
-    Map<Long, Long> written = new HashMap<>();
-    List<Applicable> own = withoutDeletesOfOthersRows(chunk, written);
+    Map<Long, Write> written = new HashMap<>();
+    List<Applicable> own = onTheirOwnRows(chunk, written);
     try {
       retried(
           () -> {
@@ -1100,53 +1097,61 @@ public class DsqlSinkTask extends SinkTask {
     return true;
   }
 
-  /**
-   * {@code chunk} without each delete of a row that another source row has written since
-   * ({@link #deletesAnothersRow}), and in {@code written} who writes each stored key last.
-   */
-  private List<Applicable> withoutDeletesOfOthersRows(
-      List<Applicable> chunk, Map<Long, Long> written) {
-    List<Applicable> out = null;
-    for (int i = 0; i < chunk.size(); i++) {
-      Applicable a = chunk.get(i);
-      if (deletesAnothersRow(a, written)) {
-        out = out == null ? new ArrayList<>(chunk.subList(0, i)) : out;
-        continue;
-      }
-      noteWriter(a, written);
-      if (out != null) {
-        out.add(a);
+  /** {@code chunk} with each change {@link #onItsOwnRow}; {@code written} gets its writes. */
+  private List<Applicable> onTheirOwnRows(List<Applicable> chunk, Map<Long, Write> written) {
+    List<Applicable> out = new ArrayList<>(chunk.size());
+    for (Applicable a : chunk) {
+      Applicable own = onItsOwnRow(a, written);
+      if (own != null) {
+        out.add(own);
       }
     }
-    return out == null ? chunk : out;
+    return out;
   }
 
   /**
-   * Whether {@code a} deletes a row that a change of another source row wrote last: in
-   * {@code written}, the changes of this transaction, or before it. Two source rows can have one
-   * stored key for a while, as in an UPDATE that moves each row of a table to the next day, and
-   * the later one's row is the one that is there.
+   * {@code a}, unless it deletes a row that another source row wrote last: in {@code written}, the
+   * writes of this transaction, or before it. Two source rows can have one stored key for a while,
+   * as in an UPDATE that moves each row of a table to the next day, and the later one's row is the
+   * one that is there. It stays ({@code null}), but the columns that its writes have left out can
+   * still hold the large values of the deleted one: they are reset.
    */
-  private boolean deletesAnothersRow(Applicable a, Map<Long, Long> written) {
+  private Applicable onItsOwnRow(Applicable a, Map<Long, Write> written) {
+    StoredRow row = a.row();
+    if (row == null) {
+      return a;
+    }
     ChangeEvent event = a.event();
-    if (a.row() == null || !event.isDelete()) {
-      return false;
+    if (!event.isDelete()) {
+      noteWrite(row.key(), row, written);
+      if (row.sourceKey() != null) {
+        noteWrite(row.sourceKey(), row, written);
+      }
+      return a;
     }
     boolean bySourceKey = event.pkColumns().equals(event.sourceKeyColumns());
-    Long key = bySourceKey ? a.row().sourceKey() : a.row().key();
-    Long writer = written.getOrDefault(key, writes.get(key));
-    return writer != null && !writer.equals(a.row().source());
+    Long key = bySourceKey ? row.sourceKey() : row.key();
+    Write last = lastWrite(key, written);
+    if (last == null || last.source() == row.source()) {
+      return a;
+    }
+    return last.leftOut().isEmpty()
+        ? null
+        : new Applicable(a.record(), event.asReset(last.leftOut()), a.types(), null);
   }
 
-  private static void noteWriter(Applicable a, Map<Long, Long> written) {
-    StoredRow row = a.row();
-    if (row == null || a.event().isDelete()) {
-      return;
+  private void noteWrite(Long key, StoredRow row, Map<Long, Write> written) {
+    List<String> leftOut = row.leftOut();
+    Write last = lastWrite(key, written);
+    if (!leftOut.isEmpty() && last != null && last.source() == row.source()) {
+      leftOut = leftOut.stream().filter(last.leftOut()::contains).toList();
     }
-    written.put(row.key(), row.source());
-    if (row.sourceKey() != null) {
-      written.put(row.sourceKey(), row.source());
-    }
+    written.put(key, new Write(row.source(), leftOut));
+  }
+
+  private Write lastWrite(Long key, Map<Long, Write> written) {
+    Write last = written.get(key);
+    return last == null ? writes.get(key) : last;
   }
 
   /**
@@ -2358,24 +2363,50 @@ public class DsqlSinkTask extends SinkTask {
    * @param key the {@link #hash} of its table and primary key, as stored
    * @param sourceKey of a re-keyed table, the hash of its table and source key, as stored; else null
    * @param source the hash of the source row's own key
+   * @param leftOut the columns that this write leaves as they are in a row that may be another's
    */
-  private record StoredRow(Long key, Long sourceKey, Long source) {}
+  private record StoredRow(Long key, Long sourceKey, long source, List<String> leftOut) {}
 
-  /** The row of {@code event}, which has its values as they came; null when its key is exact. */
-  private static StoredRow storedRow(
-      SinkRecord record, ChangeEvent event, Map<String, ValueFit.TargetType> types) {
-    List<String> columns = event.pkColumns();
+  /**
+   * The last write of a stored key.
+   *
+   * @param source the hash of the source row's own key
+   * @param leftOut the columns that no write of this source row has set, so that they can hold the
+   *     values of another one
+   */
+  record Write(long source, List<String> leftOut) {}
+
+  /**
+   * The row of a change, {@code sent} with its values as they came and {@code event} as Full Load
+   * sends them; null when its key is exact.
+   */
+  private StoredRow storedRow(
+      SinkRecord record,
+      ChangeEvent sent,
+      ChangeEvent event,
+      Map<String, ValueFit.TargetType> types,
+      long nowNanos) {
+    List<String> columns = sent.pkColumns();
     for (int i = 0; i < columns.size(); i++) {
-      if (rounds(record, types, columns.get(i), event.pkValues().get(i))) {
+      if (rounds(record, types, columns.get(i), sent.pkValues().get(i))) {
+        List<String> leftOut = DebeziumEvents.leftOut(record, event);
+        if (!leftOut.isEmpty()
+            && event.isInsert()
+            && hasDefaultNumericKey(record, event, types)
+            && keepsStoredKey(record, event, nowNanos) == null) {
+          // The row that is there may be its own, whose delete comes later from another partition.
+          leftOut = List.of();
+        }
         return new StoredRow(
-            hash(storedKey(record, types, event.table(), columns, event.pkValues())),
-            event.hasSourceKey()
+            hash(storedKey(record, types, sent.table(), columns, sent.pkValues())),
+            sent.hasSourceKey()
                 ? hash(
                     storedKey(
-                        record, types, event.table(), event.sourceKeyColumns(),
-                        event.sourceKeyValues()))
+                        record, types, sent.table(), sent.sourceKeyColumns(),
+                        sent.sourceKeyValues()))
                 : null,
-            hash(rowKey(event)));
+            hash(rowKey(sent)),
+            leftOut);
       }
     }
     return null;
@@ -2428,29 +2459,6 @@ public class DsqlSinkTask extends SinkTask {
     return event.isDelete()
         && !event.hasSourceKey()
         && Boolean.TRUE.equals(keepsStoredKey(record, event, nowNanos));
-  }
-
-  /**
-   * {@code event}, or for the insert of a primary-key change that leaves out a large value and gave
-   * the row another stored key, the delete of the row that has that key and then the insert: it is
-   * another source row's, and the insert would keep that row's large value.
-   */
-  private ChangeEvent asItsOwnRow(
-      SinkRecord record,
-      ChangeEvent event,
-      Map<String, ValueFit.TargetType> types,
-      long nowNanos) {
-    if (!event.isInsert()
-        || event.columns().size()
-            == ((Struct) record.value()).getStruct("after").schema().fields().size()) {
-      return event;
-    }
-    Boolean keeps = keepsStoredKey(record, event, nowNanos);
-    if (keeps == null) {
-      // The delete before this insert has taken its row, but not one by a default numeric.
-      keeps = hasDefaultNumericKey(record, event, types);
-    }
-    return keeps ? event : event.withMovedFrom(event.pkValues());
   }
 
   /**
@@ -2622,7 +2630,7 @@ public class DsqlSinkTask extends SinkTask {
   /**
    * {@code chunk} with each move's delete (G15, {@link ChangeEvent#moveDelete()}) placed before
    * the move, paired with the same {@link SinkRecord}; {@code chunk} itself when it holds no
-   * move. Pure and package-private for tests.
+   * move (every table but a re-keyed one). Pure and package-private for tests.
    *
    * <p>A group of consecutive moves of different rows ({@link #moveGroupEnd}) runs all its
    * deletes, then all its upserts: each half is then ONE same-SQL run, sent as one batch,
@@ -2815,6 +2823,9 @@ public class DsqlSinkTask extends SinkTask {
 
   /** Render the upsert/delete SQL for a change event (its batching group key). */
   static String renderSql(ChangeEvent event) {
+    if (event.isReset()) {
+      return DsqlDialect.resetSql(event.table(), event.pkColumns(), event.columns());
+    }
     if (event.isDelete() && event.unlessColumns() != null) {
       return DsqlDialect.deleteUnlessSql(event.table(), event.pkColumns(), event.unlessColumns());
     }
@@ -2844,17 +2855,19 @@ public class DsqlSinkTask extends SinkTask {
    * caller rolls back on the error it throws.
    */
   private void commitOne(Applicable a) throws SQLException {
-    if (deletesAnothersRow(a, Map.of())) {
+    Map<Long, Write> written = new HashMap<>();
+    Applicable own = onItsOwnRow(a, written);
+    if (own == null) {
       return;
     }
     retried(
         () -> {
           Connection conn = connection();
-          executeOne(conn, a.event(), a.types());
+          executeOne(conn, own.event(), own.types());
           conn.commit();
           return null;
         });
-    noteWriter(a, writes);
+    writes.putAll(written);
   }
 
   private void executeStatement(

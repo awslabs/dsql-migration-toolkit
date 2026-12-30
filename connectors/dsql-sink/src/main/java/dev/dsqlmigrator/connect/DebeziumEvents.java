@@ -751,6 +751,20 @@ final class DebeziumEvents {
     return complete;
   }
 
+  /** The columns that {@code event} leaves out of {@code record}'s after-image. */
+  static List<String> leftOut(SinkRecord record, ChangeEvent event) {
+    Struct envelope = (Struct) record.value();
+    Struct after = optStruct(envelope, "after");
+    if (after == null || after.schema().fields().size() == event.columns().size()) {
+      return List.of();
+    }
+    Engine engine = engineOf(envelope);
+    return after.schema().fields().stream()
+        .map(field -> columnName(field, engine))
+        .filter(column -> !event.columns().contains(column))
+        .toList();
+  }
+
   /**
    * True when a raw after-image value is Debezium's TOAST unavailable-value placeholder:
    *

@@ -195,14 +195,14 @@ class DsqlSinkNetworkTypeBindTest {
   /** One executed statement row: its SQL and its binds, in placeholder order. */
   record Executed(String sql, List<Bind> binds) {}
 
-  private static final Pattern TABLE = Pattern.compile("(?:INTO|FROM) \"([^\"]+)\"\\.\"([^\"]+)\"");
+  private static final Pattern TABLE = Pattern.compile("(?:INTO|FROM|UPDATE) \"([^\"]+)\"\\.\"([^\"]+)\"");
   private static final Pattern INSERT_COLUMNS = Pattern.compile("\\(([^)]*)\\) VALUES");
   private static final Pattern COMPARED = Pattern.compile("\"([^\"]+)\" = \\?");
 
   /**
    * Aurora DSQL, as far as binding goes: the catalog read answers {@link #columns} (or throws
    * {@link #catalogFailure}); a write whose bind type its column does not take is rejected
-   * (42804 on an INSERT, 42883 on a DELETE's compare), else kept until COMMIT.
+   * (42804 on an INSERT, 42883 on the compare of a DELETE or an UPDATE), else kept until COMMIT.
    * {@link #reject} can refuse a row for another reason.
    */
   static final class FakeDsql {
@@ -261,11 +261,11 @@ class DsqlSinkNetworkTypeBindTest {
         String column = i < bound.size() ? bound.get(i) : null;
         String type = types.get(column);
         String bind = bindType(b);
-        boolean delete = row.sql().startsWith("DELETE");
-        if (type == null || bind == null || takes(type, bind, delete)) {
+        boolean compared = !row.sql().startsWith("INSERT");
+        if (type == null || bind == null || takes(type, bind, compared)) {
           continue;
         }
-        throw delete
+        throw compared
             ? new SQLException("operator does not exist: " + type + " = " + bind, "42883")
             : new SQLException(
                 "column \"" + column + "\" is of type " + type + " but expression is of type "

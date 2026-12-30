@@ -146,6 +146,20 @@ final class ChangeEvent {
         table, true, -1, List.of(), List.of(), List.copyOf(pkColumns), pkValues, sourceTsMs);
   }
 
+  /** This delete as a reset: it keeps the row, and sets its {@code columns} to their defaults. */
+  ChangeEvent asReset(List<String> columns) {
+    if (!delete) {
+      throw new IllegalStateException("only a delete can be a reset");
+    }
+    return new ChangeEvent(
+        table, true, netRowDelta, columns, List.of(), pkColumns, pkValues, sourceTsMs);
+  }
+
+  /** Whether this delete is a reset ({@link #asReset}) of its {@link #columns()}. */
+  boolean isReset() {
+    return delete && !columns.isEmpty();
+  }
+
   String table() {
     return table;
   }
@@ -235,10 +249,7 @@ final class ChangeEvent {
         oldKeyUnknown, null, null);
   }
 
-  /**
-   * This upsert as a move from the old composite key {@code oldPkValues}, or from its own key to
-   * replace the row that has it; null: as no move.
-   */
+  /** This upsert as a move from the old composite key {@code oldPkValues}; null: as no move. */
   ChangeEvent withMovedFrom(List<Object> oldPkValues) {
     if (delete) {
       throw new IllegalStateException("a delete cannot be a move");
@@ -288,8 +299,7 @@ final class ChangeEvent {
 
   /**
    * True for an UPDATE that changed a composite-key column -- or, once its delete is keyed on
-   * the source key, one whose old composite key is unknown -- and for an insert that replaces
-   * the row that has its key: delete old, then upsert new.
+   * the source key, one whose old composite key is unknown: delete old, then upsert new.
    */
   boolean isMove() {
     return !delete && (movedFromPkValues != null || moveBySourceKey);

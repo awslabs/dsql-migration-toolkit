@@ -354,8 +354,7 @@ class DsqlSinkRoundedKeyTest {
             keyChange(
                 List.of(w, col("id", type, first)),
                 List.of(col("w", "int", "8"), col("id", type, second))));
-    assertEquals(
-        List.of("DELETE 7, " + stored, "DELETE 8, " + stored, "INSERT 8, " + stored), written());
+    assertEquals(List.of("DELETE 7, " + stored, "INSERT 8, " + stored), written());
   }
 
   @ParameterizedTest
@@ -383,20 +382,18 @@ class DsqlSinkRoundedKeyTest {
 
   @Test
   void theRowOfAChangedStoredKeyIsDeleted() throws Exception {
-    // And the row that has the new key: its large value is not that of this row.
     items("id", "date", "v", "text");
     Col sunday = col("id", "datetime", "1704635107654321");
     task(null).put(keyChange(List.of(sunday), List.of(col("id", "datetime", "1704807907654321"))));
-    assertEquals(
-        List.of("DELETE 2024-01-07", "DELETE 2024-01-09", "INSERT 2024-01-09"), written());
+    assertEquals(List.of("DELETE 2024-01-07", "INSERT 2024-01-09"), written());
     items("id", "numeric(10,2)", "v", "text");
     task(null)
         .put(keyChange(List.of(col("id", "double", "1.5")), List.of(col("id", "double", "2.5"))));
-    assertEquals(List.of("DELETE 1.50", "DELETE 2.50", "INSERT 2.50"), written());
+    assertEquals(List.of("DELETE 1.50", "INSERT 2.50"), written());
     // Between 1.5049999 and 1.5050001 in the header: 1.50 or 1.51.
     task(null)
         .put(keyChange(List.of(col("id", "double", "1.501")), List.of(col("id", "double", "1.505"))));
-    assertEquals(List.of("DELETE 1.50", "DELETE 1.51", "INSERT 1.51"), written());
+    assertEquals(List.of("DELETE 1.50", "INSERT 1.51"), written());
     items("id", "text", "v", "text"); // rounds nothing
     task(null).put(keyChange(List.of(sunday), List.of(col("id", "datetime", "1704635107999999"))));
     assertEquals(
@@ -436,11 +433,7 @@ class DsqlSinkRoundedKeyTest {
         keyChange(
             List.of(w, col("id", "datetime", "1704635107654321")),
             List.of(w, col("id", "datetime", "1704635107999999")));
-    DsqlSinkNetworkTypeBindTest.Task task = task(null);
-    task.put(change.subList(0, 1));
-    assertEquals(List.of("DELETE a\"b, 2024-01-07"), written());
-    // A row that is there now is another one, with its own large value.
-    task.put(change.subList(1, 2));
+    task(null).put(change);
     assertEquals(List.of("DELETE a\"b, 2024-01-07", "INSERT a\"b, 2024-01-07"), written());
   }
 
@@ -510,7 +503,7 @@ class DsqlSinkRoundedKeyTest {
     return col(name, "datetime", String.valueOf(micros));
   }
 
-  /** An UPDATE that moves the row {@code v} to the next day: a delete and an insert. */
+  /** An UPDATE that moves a row to the next day and sends {@code v}: a delete and an insert. */
   private List<SinkRecord> toTheNextDay(List<Col> lead, long at, String v) {
     Col old = day("id", at);
     Col now = day("id", at + DAY);
@@ -528,11 +521,15 @@ class DsqlSinkRoundedKeyTest {
   }
 
   /** Three days' rows, a second apart from day to day, each moved to the next day in one UPDATE. */
-  private List<SinkRecord> threeDaysMoved(List<Col> lead) {
-    List<SinkRecord> records = new ArrayList<>(toTheNextDay(lead, SUNDAY, "a"));
-    records.addAll(toTheNextDay(lead, SUNDAY + DAY + 1_000_000, "b"));
-    records.addAll(toTheNextDay(lead, SUNDAY + 2 * DAY + 2_000_000, "c"));
+  private List<SinkRecord> threeDaysMoved(List<Col> lead, String a, String b, String c) {
+    List<SinkRecord> records = new ArrayList<>(toTheNextDay(lead, SUNDAY, a));
+    records.addAll(toTheNextDay(lead, SUNDAY + DAY + 1_000_000, b));
+    records.addAll(toTheNextDay(lead, SUNDAY + 2 * DAY + 2_000_000, c));
     return records;
+  }
+
+  private List<SinkRecord> threeDaysMoved(List<Col> lead) {
+    return threeDaysMoved(lead, "a", "b", "c");
   }
 
   @Test
@@ -559,6 +556,116 @@ class DsqlSinkRoundedKeyTest {
     assertEquals(List.of("DELETE 2024-01-07"), written());
   }
 
+  private static final String LEFT_OUT = DebeziumEvents.TOAST_UNAVAILABLE_PLACEHOLDER;
+
+  /** An UPDATE of the row at {@code at} that sends {@code v}. */
+  private SinkRecord update(long at, String v) {
+    Col id = day("id", at);
+    return change("postgresql", "u", List.of(id), null, List.of(id, col("v", "text", v)));
+  }
+
+  @Test
+  void aLargeValueThatAnotherSourceRowLeftIsReset() throws Exception {
+    // Each insert updates the row of the next day, which has that day's large value until then.
+    items("id", "date", "v", "text");
+    List<SinkRecord> moved = threeDaysMoved(List.of(), LEFT_OUT, LEFT_OUT, "c");
+    List<String> reset =
+        List.of(
+            "DELETE 2024-01-07", "INSERT 2024-01-08", "UPDATE 2024-01-08", "INSERT 2024-01-09",
+            "UPDATE 2024-01-09", "INSERT 2024-01-10, c");
+    DsqlSinkNetworkTypeBindTest.Task task = task(null);
+    task.put(moved);
+    assertEquals(
+        "UPDATE \"shop\".\"items\" SET \"v\" = DEFAULT WHERE \"id\" = ?",
+        dsql.committed.get(2).sql());
+    assertEquals(reset, written());
+    // Applied again, it does not take the value that the row was given since.
+    task.put(List.of(update(SUNDAY + DAY, "new")));
+    task.put(moved);
+    assertEquals(
+        List.of(
+            "INSERT 2024-01-08, new", "INSERT 2024-01-08", "INSERT 2024-01-09",
+            "UPDATE 2024-01-09", "INSERT 2024-01-10, c"),
+        written().stream().filter(s -> !s.startsWith("DELETE")).toList());
+    task = task(null);
+    for (SinkRecord record : moved) {
+      task.put(List.of(record));
+    }
+    assertEquals(reset, written());
+  }
+
+  @Test
+  void aLargeValueOfItsOwnStays() throws Exception {
+    items("id", "date", "v", "text");
+    List<SinkRecord> toMonday = toTheNextDay(List.of(), SUNDAY, LEFT_OUT);
+    SinkRecord mondaysDelete = toTheNextDay(List.of(), SUNDAY + DAY + 1, "b").get(0);
+    // To a day with no row, or with the row itself, loaded after the change: nothing tells which.
+    task(null).put(toMonday);
+    assertEquals(List.of("DELETE 2024-01-07", "INSERT 2024-01-08"), written());
+    // The row is given its value before the other source row goes.
+    DsqlSinkNetworkTypeBindTest.Task task = task(null);
+    task.put(toMonday);
+    task.put(List.of(update(SUNDAY + DAY, "own"), update(SUNDAY + DAY, LEFT_OUT), mondaysDelete));
+    assertEquals(
+        List.of(
+            "DELETE 2024-01-07", "INSERT 2024-01-08", "INSERT 2024-01-08, own",
+            "INSERT 2024-01-08"),
+        written());
+    // An update that does not send it leaves the other row's value there.
+    task = task(null);
+    task.put(toMonday);
+    task.put(List.of(update(SUNDAY + DAY, LEFT_OUT), mondaysDelete));
+    assertEquals(
+        List.of(
+            "DELETE 2024-01-07", "INSERT 2024-01-08", "INSERT 2024-01-08", "UPDATE 2024-01-08"),
+        written());
+  }
+
+  @Test
+  void aDefaultNumericsOwnLargeValueStaysWhenItsNewKeyComesFirst() throws Exception {
+    // From another partition, with a header that does not tell the other key.
+    items("w", "text", "id", "numeric", "v", "text");
+    Col w = col("w", "text", "a\"b");
+    List<SinkRecord> change =
+        keyChange(
+            List.of(w, col("id", "number", "1.5")), List.of(w, col("id", "number", "1.5000001")));
+    DsqlSinkNetworkTypeBindTest.Task task = task(null);
+    task.put(change.subList(1, 2));
+    task.put(change.subList(0, 1));
+    assertEquals(List.of("INSERT a\"b, 1.500000"), written());
+  }
+
+  @Test
+  void aRowWhoseKeyChangedTwiceIsAppliedAgainWithoutAWait() throws Exception {
+    // Its first new key conflicts with its last one on a unique index, and the next record of the
+    // row replaces it.
+    items("id", "date", "u", "integer", "v", "text");
+    Col u = col("u", "int", "7");
+    List<SinkRecord> twice = new ArrayList<>();
+    for (long at : List.of(SUNDAY, SUNDAY + DAY)) {
+      List<SinkRecord> change = toTheNextDay(List.of(u), at, LEFT_OUT);
+      twice.addAll(change);
+    }
+    DsqlSinkNetworkTypeBindTest.Task task = task(null);
+    task.put(twice);
+    assertEquals(
+        List.of(
+            "DELETE 2024-01-07", "INSERT 7, 2024-01-08", "DELETE 2024-01-08",
+            "INSERT 7, 2024-01-09"),
+        written());
+    dsql.reject =
+        e ->
+            e.sql().startsWith("INSERT")
+                    && java.time.LocalDate.parse("2024-01-08").equals(e.binds().get(1).value())
+                ? HoldHarness.uniqueViolation("uk_u")
+                : null;
+    task.put(twice);
+    assertEquals(
+        List.of("DELETE 2024-01-07", "DELETE 2024-01-08", "INSERT 7, 2024-01-09"), written());
+    assertTrue(task.ctx.paused.isEmpty(), task.ctx.calls::toString);
+    assertTrue(task.heldOffsets().isEmpty());
+  }
+
   @ParameterizedTest
   @CsvSource({"false,'DELETE 5, 2024-01-07'", "true,DELETE 2024-01-07"})
   void aRowOfARekeyedTableThatAnotherSourceRowHasWrittenStays(boolean index, String first)
@@ -571,6 +678,17 @@ class DsqlSinkRoundedKeyTest {
         List.of(
             first, "INSERT 5, 2024-01-08, a", "INSERT 5, 2024-01-09, b",
             "INSERT 5, 2024-01-10, c"),
+        written());
+    task.put(toTheNextDay(List.of(col("lead", "bigint", "5")), SUNDAY + 7 * DAY, LEFT_OUT));
+    task.put(toTheNextDay(List.of(col("lead", "bigint", "5")), SUNDAY + 8 * DAY + 1, "e"));
+    assertEquals(
+        index
+            ? List.of(
+                "DELETE 2024-01-14", "INSERT 5, 2024-01-15", "UPDATE 2024-01-15",
+                "INSERT 5, 2024-01-16, e")
+            : List.of(
+                "DELETE 5, 2024-01-14", "INSERT 5, 2024-01-15", "UPDATE 5, 2024-01-15",
+                "INSERT 5, 2024-01-16, e"),
         written());
     // By the source key alone, a late delete would match the row with another lead.
     Col six = col("lead", "bigint", "6");
