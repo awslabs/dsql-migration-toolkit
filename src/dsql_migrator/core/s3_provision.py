@@ -1128,29 +1128,37 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #     Dates, times, BINARY and BIT values and some doubles had another form.
 #   * PostgreSQL: a bit varying held as text keeps its length (v62 padded it to whole bytes,
 #     and dead-lettered every row of a column without a length), and a numeric without a
-#     precision held as text keeps its last zeros and NaN. A domain over bit(1), char(n) or
-#     inet held as text is written as the type itself is.
+#     precision held as text keeps its last zeros and NaN. An array held as text is PostgreSQL's
+#     own text (v62 wrote JSON or NULL, or dead-lettered the row), also when an UPDATE leaves a
+#     large one unchanged, and money is $1,234.50 when the source prints it that way. A domain
+#     over bit(1), char(n), inet or hstore held as text is written as the type itself is.
+#   * PostgreSQL: an interval from 00:00:00 to 24:00:00 for a time column is that time (v62
+#     dead-lettered every one). Any other is dead-lettered, as Full Load quarantines it.
 #   * a key column changed in Schema Conversion to a type that keeps less of the value (a
 #     timestamp in a date column, a double in a numeric(12,2)) finds its row for a DELETE and a
 #     change of the key. Both leave a row that another source row has written since: an UPDATE
 #     that moves many rows can give two of them one key for a while. The sink remembers the
-#     last writer of 1,000,000 such keys per task, in memory. Deploy gives the topic of such a
-#     table one partition, and Start CDC refuses a stack that gives it more
-#     (core.key_rounding).
+#     last writer of 1,000,000 such keys in memory, for all such tables of a task together. After
+#     a start it reads them back from Kafka, at the first delete, change of a key or key that
+#     loses something. Deploy gives the topic of such a table one partition, and Start CDC
+#     refuses a stack that gives it more (core.key_rounding).
 #   * a large value that an UPDATE of a PostgreSQL row left unchanged is read again also by a
 #     primary key whose name or type name needs quotes ("orderId", "order").
 #   * a delete finds the row of a PostgreSQL jsonb key held as text (v62 dead-lettered it: 42883).
 #   The converter runs only when Start CDC sets the template parameter SourceValueConverter,
 #   which it does for a stack whose PluginVersion is v63 or later (core.cdc choose_source_text):
 #   an older stack keeps its source configuration. SourceTextColumns names the PostgreSQL
-#   columns it sends as text. The worker configuration, seeder Lambda and the sink's version()
-#   string are unchanged. A stack on an older plugin is told by the Data Migration step
-#   (core.prerequisites_postgres altered_columns_of). Bumped because the ZIPs changed; the one
+#   columns it sends as text. With the converter, the PostgreSQL source connector also has
+#   ReselectTextColumns, which reads a large unchanged array again as text, and
+#   driver.binaryTransfer false, without which the driver makes another text of some arrays.
+#   The worker configuration, seeder Lambda and the sink's version() string are unchanged. A
+#   stack on an older plugin is told by the Data Migration step (core.prerequisites_postgres
+#   altered_columns_of). Bumped because the ZIPs changed; the one
 #   PluginVersion names both source plugins and the sink. Picking up v63 needs Delete + Deploy
 #   CDC infrastructure (Start CDC does not re-register the plugins), which also restarts the
 #   stream from its start point (MySQL re-reads from the watermark; the PostgreSQL slot is
-#   recreated). A table with a bit varying or numeric key held as text that an older plugin's
-#   CDC wrote to is reloaded (Drop & reload) first.
+#   recreated). A table with a bit varying, numeric, array or money key held as text that an
+#   older plugin's CDC wrote to is reloaded (Drop & reload) first.
 # Every bump also adds its row to core.cdc SINK_PLUGIN_BUMPS: whether a stack deployed with the
 # version before writes every change the same (only dead-letter text changed, and in which
 # words), which decides the CDC step's older-plugin notice. A test fails until it does.

@@ -528,7 +528,7 @@ MySQL のテキスト列のほとんどは、このような照合順序を使�
 | `numeric(p,s)` (`decimal(p,s)`) | `numeric(p,s)` | AUTO | — | 精度とスケールは保たれます。精度の上限は 1000 です。 |
 | `numeric` (`decimal`)、精度の指定なし | `numeric` | MANUAL `PG_UNCONSTRAINED_NUMERIC` | — | Aurora DSQL は `numeric(18,6)` として格納します。後述の「精度の指定がない数値」を参照してください。 |
 | `real`, `double precision` (`float4`, `float8`) | `real`, `double precision` | AUTO | — | 同じ型です。 |
-| `money` | `numeric(23,4)` | MANUAL `PG_UNSUPPORTED_TYPE` | — | 金額は正確に保たれます。通貨の書式設定と `money` の演算は、アプリケーションで行います。 |
+| `money` | `numeric(23,4)` | MANUAL `PG_UNSUPPORTED_TYPE` | — | 金額は正確に保たれます。通貨の書式設定と `money` の演算は、アプリケーションで行います。CDC では、ソースの `lc_monetary` の設定によっては CDC が停止します。[`money` の値](06-limitations.md#money-の値) を参照してください。 |
 
 **精度の指定がない数値。** `numeric(18,6)` では、小数点以下 6 桁を超える部分が丸められます。整数部が 12 桁を超える値は収まりません。このような値を保持する列には、適用する前に `numeric(p,s)` を明示的に指定してください。
 
@@ -568,7 +568,7 @@ MySQL のテキスト列のほとんどは、このような照合順序を使�
 | ユーザー定義の enum (`CREATE TYPE … AS ENUM`) | `text` (値の CHECK 付き) | MANUAL `PG_UNSUPPORTED_TYPE` | — | 使用できる値は CHECK で引き続き制限されます。既定値はテキストとして保たれます。並べ替えは、enum の順序ではなくアルファベット順になります。 |
 | 複合型 (`CREATE TYPE … AS (…)`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL で届く | 列を `text` に変更してください。Full Load は、`(1,abc)` のような値のテキスト形式をコピーします。 |
 | ドメイン (`CREATE DOMAIN`) | ソースと同じ | MANUAL `PG_UNSUPPORTED_TYPE` | — | ツールはドメインを作成しません。自分でドメインを作成するか、列をその基本型に変更してください。[ドメイン](#ドメイン) を参照してください。サイズの確認 (`OVERSIZED_LOB`) は基本型に従います。 |
-| Aurora DSQL にない型に基づくドメイン (`CREATE DOMAIN … AS money`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | 列の型を変更してください。たとえば、`money` に基づくドメインなら `numeric(23,4)`、`hstore` に基づくドメインなら `jsonb`、それ以外なら `text` にします。[ドメイン](#ドメイン) を参照してください。 |
+| Aurora DSQL にない型に基づくドメイン (`CREATE DOMAIN … AS money`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | 列の型を変更してください。たとえば、`money` に基づくドメインなら `numeric(23,4)`、それ以外なら `text` にします。[ドメイン](#ドメイン) を参照してください。 |
 
 ##### ドメイン
 
@@ -628,8 +628,10 @@ MySQL のテキスト列のほとんどは、このような照合順序を使�
 | PostgreSQL の型 | Aurora DSQL の型 | 分類 | CDC | 知っておくべきこと |
 |---|---|---|---|---|
 | `integer[]`, `text[]` などの配列 | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | — | JSON 配列として格納されます。`{1,2}` は `[1, 2]` になります。配列の演算子と添字は、JSON のものに置き換えてください。CDC では、[`UPDATE` が変更しない大きな値](06-limitations.md#update-が変更しない大きな値)を保つために、ソースの設定が必要な配列の型があります。 |
-| `numeric[]` (精度の指定なし), `time with time zone[]`, `bytea[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | dead letter になる | ほかの配列と同じです。CDC は `numeric(p,s)[]` には対応しているため、`numeric[]` にはソースで精度を指定してください。 |
+| `numeric[]` (精度の指定なし), `time with time zone[]`, `bytea[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | dead letter になる | ほかの配列と同じです。 |
 | `interval[]`, `money[]`, `xml[]`, `point[]`, `bit(n)[]`, `bit varying(n)[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL で届く | ほかの配列と同じです。 |
+
+CDC の列と、以下の CDC についての説明は、`jsonb` の場合の動作です。Schema Conversion で配列を `text` に変更すると、CDC は Full Load と同じように書き込みます (CDC プラグイン v63 以降)。
 
 - **キーとしての配列。** 主キーに配列の列を使うテーブルは、適用に失敗します (`PG_UNINDEXABLE_COLUMN`)。
 - **CDC で NULL で届くそのほかの配列。** *NULL で届く* と示したほかの型の配列と、ドメインの配列が該当します。Evaluation はドメインの配列を報告しませんが、Data Migration の CDC チェックは報告します。

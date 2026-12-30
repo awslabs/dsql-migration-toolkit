@@ -198,16 +198,18 @@ CDC가 다시 진행됩니다.
 - **새 컬럼**은 NULL을 허용하고 기본값이 없는 컬럼으로 추가됩니다. **ENUM** 컬럼은 `CHECK` 없이 `text`로
   추가됩니다. 그 `CHECK`를 추가하는 SQL 문은 대화 상자의 경고에 나옵니다.
 - **이름이 바뀐 컬럼**은 이름 변경으로 보일 때 값을 유지한 채 이름만 바뀝니다. 예를 들어 1단계 인벤토리의
-  같은 위치에 타입이 같은 이전 이름이 있을 때입니다. 그 컬럼이 Aurora DSQL에 `text`로 저장되는 PostgreSQL `bit
-  varying`이나 정밀도 없는 `numeric`이면, 1단계를 다시 실행한 뒤 **Stop CDC**와 **Start CDC**를 차례로
-  선택하세요. 그때까지는 새 값이 dead letter가 되거나 다른 형태로 저장됩니다.
+  같은 위치에 타입이 같은 이전 이름이 있을 때입니다. 그 컬럼이 `text`로 저장되는 배열이나 `bit varying`처럼 [CDC가
+  텍스트로 보내는 PostgreSQL 컬럼](06-limitations.md#cdc가-full-load와-다르게-쓰는-컬럼)이면, 1단계를 다시 실행한 뒤
+  **Stop CDC**와 **Start CDC**를 차례로 선택하세요. 그때까지는 새 값이 dead letter가
+  되거나, 다른 형태나 NULL로 저장됩니다.
 - **도구가 알아보지 못한 이름 변경**은 새 컬럼으로 제안되고, 이전 컬럼에 대한 경고가 함께 나옵니다. 대화
   상자의 짐작이 틀렸으면 취소하고 직접 바꾸세요.
 
 대화 상자는 다음 컬럼을 추가하지 않으며, 대신 할 일을 알려 줍니다.
 
 - 생성 컬럼
-- Aurora DSQL이 담을 수 없는 타입의 컬럼
+- Aurora DSQL이 담을 수 없는 타입의 컬럼. PostgreSQL 배열을 직접 `text`로 추가했다면, 1단계를 다시 실행한 뒤
+  **Stop CDC**와 **Start CDC**를 차례로 선택하세요.
 - 제외 설정으로 뺀 컬럼([§13.8](13-excluding-tables-and-columns.md#138-cdc-캡처-목록)). 캡처 목록이 바뀔
   때까지 그 행은 dead letter가 됩니다.
 
@@ -253,14 +255,16 @@ CDC only에서 테이블이 없어졌을 때 **Start over**가 필요한 이유�
 다음 dead letter는 dead letter 큐 카드에만 나옵니다.
 
 - Aurora DSQL에 너무 큰 값([§4.5](#45-1-mib-값당-한도-그리고-dlq))
-- 싱크가 변환할 수 없는 값. PostgreSQL의 `timetz[]`, `bytea[]`, 제약 없는 `numeric[]` 컬럼이 그 예입니다.
+- 싱크가 변환할 수 없는 값. Aurora DSQL에 `jsonb`로 저장되는 PostgreSQL의 `timetz[]`, `bytea[]`, 제약 없는
+  `numeric[]` 컬럼이 그 예입니다.
 - 키가 없는 변경. MySQL이나 PostgreSQL에서 소스의 기본 키를 삭제한 뒤에 생깁니다. 소스 스키마 재확인은
   이를 "primary key changed at the source"로 보고합니다.
 - 그 밖의 모든 거부. `22P02`, `22007`, `22008`, `22021`, `23503`, `54000`이 그 예입니다.
 
 CDC가 옮길 수 없는 컬럼은 Evaluation이 `CDC_UNCARRYABLE_COLUMN`으로 미리 알려 줍니다. NULL로 도착하는
 컬럼도 함께 알려 줍니다. `interval[]`, `money[]`, `tsvector`, pgvector의 `vector`가 그
-예입니다([§6.2](06-limitations.md#62-마이그레이션-프로세스-한계)).
+예입니다([§6.2](06-limitations.md#62-마이그레이션-프로세스-한계)). 배열이라면 Schema Conversion에서 `text`를 고르세요.
+그러면 CDC가 Full Load와 똑같이 씁니다(CDC 플러그인 v63 이상).
 
 #### 컬럼이 담을 수 없는 값
 
@@ -345,7 +349,7 @@ letter로 보내고, **Rows set aside: a value does not fit its Aurora DSQL colu
 | 타깃이 여전히 받아들이는 더 넓은 `VARCHAR`나 정수 | 값이 그대로 유지됩니다. |
 | 타깃이 `numeric(p,s)`인 컬럼을 `FLOAT`나 `DOUBLE`로 변경 | 소수 자릿수가 더 많은 값은 반올림됩니다. |
 | 테이블의 삭제, 이름 변경, 다른 스키마로의 이동 | 타깃 테이블이 더 이상 바뀌지 않습니다. |
-| PostgreSQL: 생성 컬럼, 또는 `interval[]`처럼 CDC가 변환할 수 없는 타입의 컬럼 | 그 컬럼의 값이 도착하지 않습니다. |
+| PostgreSQL: 생성 컬럼, 또는 `tsvector`처럼 CDC가 변환할 수 없는 타입의 컬럼 | 그 컬럼의 값이 도착하지 않습니다. |
 | NULL 규칙이나 기본 키의 변경 | 아직 거부된 행이 없어도 정의가 서로 다릅니다. |
 
 이런 변경을 찾기 위해, 도구는 소스에서 캡처하는 테이블의 정의를 다시 읽습니다. 그리고 1단계(Evaluation)
@@ -557,6 +561,10 @@ start point**를 선택합니다.
 - **MySQL:** 다시 시작할 때 기록된 위치의 binlog가 남아 있어야 합니다.
 - **잦은 재시작:** 재시작할 때마다 MSK 파티션 용량을 더 쓰며, 그 용량은 해제되지 않습니다. 여러 번
   재시작했다면 CDC 인프라를 삭제하고 다시 배포해야 할 수 있습니다.
+- **[새 타입에 기본 키의 값이 다 담기지 않는](06-limitations.md#새-타입에-값이-다-담기지-않는-기본-키) 테이블과,
+  기본 키 타입의 초 소수 자릿수가 6자리보다 적은 테이블:** 시작한 뒤 싱크가 그 테이블의 이전 변경을 최대 300만
+  개까지 먼저 다시 읽을 수 있습니다. 테스트에서는 100만 개에 22초가 걸렸습니다. 그동안 그 테이블의 새 변경은
+  기다리고, **Stream lag**는 갱신되지 않습니다.
 
 #### 다음 Start가 하는 일
 
@@ -642,7 +650,7 @@ Start CDC는 커넥터를 만들기 전에 publication, 복제 슬롯, 상속 �
 | *A table needs a Kafka topic with one partition* | [새 타입에 값이 다 담기지 않는 기본 키](06-limitations.md#새-타입에-값이-다-담기지-않는-기본-키)가 있는 테이블인데 토픽의 파티션이 둘 이상입니다. CDC 인프라를 배포한 뒤에 타입을 바꿨거나 테이블을 추가한 경우입니다. **Delete CDC infrastructure**를 선택하고 다시 배포하세요. 또는 Schema Conversion에서 컬럼을 변환된 타입으로 되돌려 적용하고, **Drop & reload**로 테이블을 다시 적재하세요. |
 | *The column types on Aurora DSQL could not be read* | **Start CDC**를 다시 선택하세요. 또 실패하면 Connect 단계에서 타깃 연결을 테스트하세요. |
 | *The MySQL version of the source could not be read* | Connect 단계에서 소스 연결을 테스트한 뒤 **Start CDC**를 다시 선택하세요. |
-| *Too many key columns to send as text* (PostgreSQL) | Aurora DSQL에 `text`로 저장되는 `bit varying`과 `numeric` 기본 키 컬럼이 너무 많아, 그 이름이 CDC 구성에 다 들어가지 않습니다. Schema Conversion에서 일부 컬럼의 타입을 바꾸고 테이블을 다시 만드세요. 또는 **Start over**를 선택해 이런 테이블을 더 적게 마이그레이션하세요. |
+| *Too many key columns to send as text* (PostgreSQL) | Aurora DSQL에 `text`로 저장되는 `bit varying`, `numeric`, `money`, 배열 기본 키 컬럼이 너무 많아, 그 이름이 CDC 구성에 다 들어가지 않습니다. Schema Conversion에서 일부 컬럼의 타입을 바꾸고 테이블을 다시 만드세요. 또는 **Start over**를 선택해 이런 테이블을 더 적게 마이그레이션하세요. |
 
 ## 4.4 싱크가 데이터 경로에서 DSQL 제약을 처리하는 방식
 

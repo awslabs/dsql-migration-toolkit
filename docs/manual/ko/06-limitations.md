@@ -695,6 +695,9 @@ DSQL에서 주문만 삭제하고, 주문 상세 행은 그대로 남습니다.
 
 보통 1단계 이후에 소스 타입이 넓어졌거나, Schema Conversion에서 더 좁은 타입을 골랐을 때 생깁니다.
 
+**`time`으로 바꾼 PostgreSQL `interval` 컬럼**에는 00:00:00부터 24:00:00까지만 들어갑니다. `1 day`나 `-1 hour` 같은
+그 밖의 interval이 있는 행은 Full Load가 격리하고, CDC가 dead letter로 보냅니다.
+
 **해결하려면** 값을 담을 수 있는 타입을 컬럼에 지정하고, **Replace**로 적용한 뒤 테이블을 다시
 적재하세요. 또는 소스 데이터를 바로잡으세요.
 
@@ -718,14 +721,14 @@ letter가 되지 않습니다. 이전 버전이 배포한 CDC 인프라에는 [�
 
 | 소스 컬럼 | Aurora DSQL 타입 | 대신 고를 타입 |
 |---|---|---|
-| `money` | `text`, `varchar`, `char` | `numeric(23,4)` |
-| 배열 | `text`, `varchar`, `char` | `jsonb` |
 | `time with time zone` | `text`, `varchar`, `char`, `time` | `time with time zone` |
-| `hstore`의 도메인 | `text`, `varchar`, `char` | `jsonb` |
-| `interval` | `time` | `interval`. CDC는 이 행을 dead letter로 보냅니다. |
+| `money`(소스가 `$1,234.50` 형태로 출력하지 않을 때) | `text`, `varchar`, `char` | `numeric(23,4)`, 또는 [소스의 설정 변경](#money-값) |
 
 **PostgreSQL `time with time zone` 값.** CDC는 이 값을 UTC로 씁니다. `12:00:00+09`는 `03:00:00+00`이 됩니다.
-Validation은 두 값을 같다고 봅니다.
+`time with time zone` 컬럼이라면 Validation은 두 값을 같다고 봅니다.
+
+**`text`로 저장되는 PostgreSQL `interval[]` 컬럼.** CDC는 값을 소스의 `IntervalStyle` 형식으로 씁니다. Full Load는
+항상 `postgres` 형식을 쓰므로, 소스에도 이 형식을 설정하세요.
 
 **PostgreSQL의 `NaN`과 `Infinity`.** 마이그레이션하기 전에 소스에서 이 값을 다른 값으로 바꾸세요.
 
@@ -734,13 +737,16 @@ Validation은 두 값을 같다고 봅니다.
 - **`numeric` 컬럼:** CDC가 이 값 대신 NULL을 씁니다. 컬럼이 `NOT NULL`이면 소스 커넥터가 멈추고 **모든
   테이블의 CDC가 중단됩니다**. 정밀도 없는 `numeric`을 `text`로 바꾼 컬럼에서는 이 값이 유지됩니다.
 
-**`text`로 저장되는 PostgreSQL 컬럼이 아주 많을 때.** Start CDC는 Aurora DSQL에 `text`로 저장되는 `bit
-varying` 컬럼과 정밀도 없는 `numeric` 컬럼의 이름을 CDC에 넘깁니다. 이 목록에는 4,096바이트까지만 들어갑니다.
-목록이 가득 차면 Start CDC는 일부 컬럼을 빼고, 뺀 컬럼을 활동 로그(*columns sent as text*)에 남깁니다.
+**`text`로 저장되는 PostgreSQL 컬럼이 아주 많을 때.** Start CDC는 Aurora DSQL에 `text`로 저장되는 일부 컬럼의 이름을
+CDC에 넘깁니다. `bit varying`, 배열, `money`, 정밀도 없는 `numeric`, `hstore`의 도메인입니다. 이 목록에는
+4,096바이트까지만 들어갑니다. 목록이 가득 차면 Start CDC는 일부 컬럼을 빼고, 뺀 컬럼을 활동 로그(*columns sent as
+text*)에 남깁니다.
 
-- **길이 없는 `bit varying`:** 이 컬럼에 값이 있는 insert와 update가 모두 dead letter가 됩니다. CDC 인프라를
-  삭제하고 [컬럼을 제외](13-excluding-tables-and-columns.md)한 뒤, 다시 배포하고 CDC를 시작하세요.
-- **나머지 컬럼:** CDC가 값을 다른 형태로 쓰며, CHECKSUM이 이를 차이로 표시합니다.
+- **길이 없는 `bit varying`, `bytea[]`, `timetz[]`, `numeric[]`, 그리고 `interval[]` 같은 `NOT NULL` 배열:** 이
+  컬럼에 값이 있는 insert와 update가 모두 dead letter가 됩니다. `NOT NULL`인 `bit(n)[]` 컬럼은 모든 테이블의 CDC를
+  멈춥니다. CDC 인프라를 삭제하고 [컬럼을 제외](13-excluding-tables-and-columns.md)한 뒤, 다시 배포하고 CDC를
+  시작하세요.
+- **나머지 컬럼:** CDC가 값을 다른 형태나 NULL로 쓰며, CHECKSUM이 이를 차이로 표시합니다.
 
 **백슬래시가 있는 MySQL `ENUM`과 `SET` 멤버.** CDC가 실행되는 동안에는 `NO_BACKSLASH_ESCAPES`를 쓰는 세션에서
 `ALTER TABLE`로 이런 컬럼의 정의를 바꾸지 마세요. CDC가 멤버를 바뀐 값으로 저장하거나 그 행을 dead letter로
@@ -766,9 +772,9 @@ CDC 사전 점검 *The primary key keeps its whole value on Aurora DSQL*이 이�
 - 이런 테이블의 **Kafka 토픽**은 파티션이 하나여야 합니다. **Deploy CDC infrastructure**가 그렇게 만듭니다. 그
   뒤에 타입을 바꾸면 [Start CDC가 시작을 거부할 수
   있습니다](04-cdc-and-dsql-constraints.md#그-밖의-start-cdc-메시지).
-- **많은 행의 키를 다른 행이 쓰던 키로 바꾸는 `UPDATE`** 도중에 싱크 커넥터가 재시작하거나, 바꾸는 행이 100만
-  개를 넘으면 행을 잃을 수 있습니다. `date`로 저장되는 키에 하루를 더하는 `UPDATE`가 그 예입니다. 이런
-  `UPDATE` 뒤에는 CHECKSUM으로 Validation을 실행하세요.
+- **많은 행의 키를 다른 행이 쓰던 키로 바꾸는 `UPDATE`** 뒤에는 행이 없어질 수 있습니다. 싱크 태스크 하나가 쓰는
+  이런 테이블의 키가 모두 합해 100만 개를 넘을 때 그렇습니다. `date`로 저장되는 키에 하루를 더하는 `UPDATE`가 그
+  예입니다. 이런 `UPDATE`를 실행했다면 CHECKSUM으로 Validation을 실행하세요.
 
 다음 키에서는 **삭제된 행이 Aurora DSQL에 남을 수 있습니다.** Cut over 전에 Validation에서 행 수를 비교하세요.
 삭제된 행이 남아 있으면 Aurora DSQL의 행 수가 소스보다 많습니다.
@@ -873,10 +879,46 @@ PostgreSQL CDC는 일부 컬럼 이름을 읽지 못합니다. ASCII가 아닌 �
 컬럼은 배포된 싱크 플러그인이 v62보다 오래되었거나 그 컬럼을 제외했을 때만 알려 줍니다. 컬럼을 제외해도 CDC가 그
 컬럼을 계속 받으므로 해결되지 않습니다.
 
+#### `money` 값
+
+CDC는 PostgreSQL `money` 값을 소스가 출력하는 텍스트에서 읽습니다. 그 형태는 소스의 `lc_monetary` 설정이 정합니다.
+
+| 소스가 1234.50을 출력하는 형태 | CDC에 주는 영향 |
+|---|---|
+| `$1,234.50`(`C`와 `en_US`) | 없습니다. |
+| 한 글자 통화 기호와 천 단위 쉼표를 쓰고, 소수가 있으면 점으로 구분하는 형태(`£1,234.50`이나 `₩1,235`) | `text`, `varchar`, `char`로 바꾼 `money` 컬럼에 통화 기호와 쉼표가 빠진 숫자(`1234.50`)만 들어갑니다. 다른 타입에는 영향이 없습니다. |
+| 그 밖의 형태(`1.234,50 €`나 `HK$1,234.50`) | `money` 값이 있는 첫 변경에서 소스 커넥터가 멈추고 **모든 테이블의 CDC가 중단됩니다**. Aurora DSQL의 타입과 관계없이 생기며, 컬럼을 제외해도 생깁니다. |
+
+사전 점검 *Every column's type can be carried by CDC*가 이런 컬럼을 알려 줍니다. 마지막 형태라면 마이그레이션을
+막습니다.
+
+**통화의 소수 자릿수가 2자리일 때 두 영향을 모두 피하려면** Full Load 전에 `lc_monetary`를 `C`로 설정하세요. 또는
+테이블을 Full load only로 마이그레이션하세요.
+
+> [!WARNING]
+> 원이나 엔처럼 소수 자릿수가 2자리가 아닌 통화에는 이 설정을 쓰지 마세요. PostgreSQL이 금액을 소수 2자리로 읽게
+> 되어 `₩1,235`가 두 경로 모두에서 `12.35`가 되고, Validation도 이를 찾아내지 못합니다. 이런 컬럼은
+> `numeric(23,4)`로 두세요. 소스가 표의 마지막 형태로 출력한다면 테이블을 Full load only로 마이그레이션하세요.
+
+1. 소스에서 다음 문을 실행합니다. 사용자 이름에는 도구와 CDC가 접속할 때 쓰는 사용자를 넣습니다.
+
+   ```sql
+   ALTER ROLE migration_user SET lc_monetary = 'C';
+   ```
+
+2. Evaluation을 다시 실행합니다. Evaluation이 이 형태를 읽으므로, 도구를 0.1.611 이하에서 업그레이드한 뒤에도 다시
+   실행하세요.
+
+그러면 두 경로 모두 `text` 컬럼에 `$1,234.50`을 씁니다.
+
+**CDC only**에서는 테이블을 처음 복사할 때 15자리를 넘는 `money` 값이 반올림됩니다. 모든 자릿수를 유지하려면
+**Full load + CDC**를 사용하세요.
+
 #### `UPDATE`가 바꾸지 않은 큰 값
 
 PostgreSQL은 행이 약 2 KB를 넘으면 그 행의 큰 값부터 행 바깥에 저장합니다. 그 값을 바꾸지 않는 `UPDATE`는
-값을 CDC로 보내지 않습니다. 대부분의 타입은 CDC가 소스에서 값을 다시 읽지만, 다음 컬럼은 다시 읽지 못합니다.
+값을 CDC로 보내지 않습니다. 대부분의 타입은 CDC가 소스에서 값을 다시 읽지만, 다음 컬럼은 다시 읽지 못합니다. 이
+표의 배열은 Aurora DSQL에 `jsonb`로 저장되는 배열입니다.
 
 | 컬럼 | 이런 `UPDATE`의 영향 |
 |---|---|
@@ -886,11 +928,14 @@ PostgreSQL은 행이 약 2 KB를 넘으면 그 행의 큰 값부터 행 바깥�
 | 첫 번째 행의 컬럼이 `NOT NULL`인 경우 | 소스 커넥터가 멈추고 **모든 테이블의 CDC가 중단됩니다**. |
 
 `text`, `varchar`, `json`, `jsonb`, `integer[]`, `bigint[]`, `text[]`, `varchar[]`, `date[]`, `json[]`,
-`jsonb[]` 컬럼은 영향을 받지 않습니다. 단, 다음 두 경우에는 `bytea`처럼 동작합니다.
+`jsonb[]` 컬럼은 영향을 받지 않습니다. `text`, `varchar`, `char`로 바꾼 배열도 모두 영향을 받지 않습니다. 단, 다음 세
+경우에는 `bytea`처럼 동작합니다.
 
 - 기본 키에 `timestamp`, `date`, `time`, `bit` 컬럼이나 정밀도 없는 `numeric` 컬럼이 있는 경우.
+- `"orderId"`나 `"order"`처럼 기본 키 컬럼이나 그 타입의 이름을 SQL에서 따옴표로 감싸야 하는 경우. 또는 그 타입이
+  소스 사용자의 `search_path`에 없는 스키마에 있는 경우.
 - 이 중 한 컬럼의 [이름에 ASCII가 아닌 문자](#cdc가-읽지-못하는-컬럼-이름)가 있고, 같은 `UPDATE`가 그 컬럼의
-  큰 값을 바꾸지 않은 경우.
+  큰 값을 바꾸지 않은 경우. `text`로 바꾼 배열이라면 그 컬럼만 영향을 받습니다.
 
 `UPDATE`가 여러 행의 키를 다른 행이 쓰던 키로 바꾸면, 한 행에 다른 행의 큰 값이 들어갈 수도 있습니다.
 
@@ -1000,7 +1045,7 @@ PostgreSQL 13부터 18까지 지원합니다. 17과 18에서는 네 가지를 �
 
 **무한 interval(17 이상).** Aurora DSQL의 `interval`에는 `infinity`와 `-infinity` 값이 없습니다.
 
-- **영향:** Full Load는 그 행을 격리합니다. CDC는 오류 없이 0 interval(`00:00:00`)을 쓰며,
+- **영향:** Full Load는 그 행을 격리합니다. CDC는 `time` 컬럼에서도 오류 없이 0 interval(`00:00:00`)을 쓰며,
   CHECKSUM에서만 드러납니다. `date`나 `timestamp`의 무한 값은 그대로 저장됩니다.
 - **할 일:** 마이그레이션 전에 유한한 값으로 바꾸세요.
 
@@ -1060,7 +1105,7 @@ PostgreSQL 13부터 18까지 지원합니다. 17과 18에서는 네 가지를 �
 | 싱크 플러그인 v54 이전 | 오래된 날짜가 바뀐 값으로 저장됩니다. [아래](#싱크-플러그인-v54-이전의-날짜)를 보세요. | 해당하는 테이블을 다시 적재하고 CHECKSUM으로 검증하세요. |
 | 싱크 플러그인 v61 이전 | Schema Conversion에서 타입을 바꾼 컬럼의 변경이 dead letter가 될 수 있습니다. | [해당하는 컬럼](04-cdc-and-dsql-constraints.md#타입을-바꾼-컬럼)을 참고하세요. |
 | 싱크 플러그인 v62 이전 | 일부 값을 Full Load와 다른 형태로 쓰거나 dead letter로 보냅니다. | 아래의 설명을 보세요. |
-| 0.1.612 이전(CDC 플러그인 v63 이전) | `JSON`이나 `bit varying` 값이 있는 일부 행이 빠집니다. 다른 일부 값은 바꿔서 씁니다. | 아래의 마지막 설명을 보세요. |
+| 0.1.612 이전(CDC 플러그인 v63 이전) | `JSON`, `bit varying`, 배열, `interval` 값이 있는 일부 행이 빠집니다. 다른 일부 값은 바꿔서 씁니다. | 아래의 마지막 설명을 보세요. |
 
 - **0.1.566 이하.** 스택에 마지막으로 실행했을 때의 `gtid_mode` 기록이 없습니다. 0.1.565 이하가 기록한
   시작 지점에도 없습니다.
@@ -1088,8 +1133,11 @@ PostgreSQL 13부터 18까지 지원합니다. 17과 18에서는 네 가지를 �
     `BINARY`와 `BIT` 값, 일부 `DOUBLE` 숫자는 MySQL의 출력과 다른 형태가 됩니다.
   - **PostgreSQL `bit varying`:** 길이 없는 컬럼은 dead letter가 됩니다. 길이가 있는 컬럼은 값 앞에 0이 더
     붙고, `bit varying(1)`은 `true`나 `false`가 됩니다.
-  - **`text`로 바꾼 PostgreSQL 컬럼:** 정밀도 없는 `numeric`은 끝의 0이 빠집니다. `bit(1)`, `char(n)`, `inet`의
-    도메인은 다른 형태가 됩니다.
+  - **`text`로 바꾼 PostgreSQL 배열:** `bytea[]`, `timetz[]`, `numeric[]` 컬럼은 dead letter가 됩니다. `interval[]`과
+    `money[]` 같은 그 밖의 배열은 NULL이나 JSON(`[1, 2]`)이 됩니다.
+  - **`text`로 바꾼 그 밖의 PostgreSQL 컬럼:** 정밀도 없는 `numeric`은 끝의 0이, `money`는 통화 기호와 쉼표가
+    빠집니다. `bit(1)`, `char(n)`, `inet`, `hstore`의 도메인은 다른 형태가 됩니다.
+  - **`time`으로 바꾼 PostgreSQL `interval` 컬럼:** 이 컬럼에 값이 있는 insert와 update가 모두 dead letter가 됩니다.
   - **[새 타입에 값이 다 담기지 않는 기본 키](#새-타입에-값이-다-담기지-않는-기본-키):** 삭제된 행이 Aurora DSQL에
     남을 수 있습니다.
 

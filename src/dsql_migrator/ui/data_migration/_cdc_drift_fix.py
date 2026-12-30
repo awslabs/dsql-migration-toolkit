@@ -214,10 +214,11 @@ _DRIFT_LABELS: dict[str, tuple[str, str]] = {
 
 # The same "why" for a PostgreSQL source, which has no TINYINT(1): there a boolean target only
 # meets other numbers after a source boolean column was changed to an integer type.
-# A MySQL TIME duration (outside 00:00:00..24:00:00) the sink refuses for a time column.
+# A duration (a MySQL TIME or a PostgreSQL interval outside 00:00:00..24:00:00) the sink refuses
+# for a time column.
 _VALUE_FIT_TIME_WHY = (
     "the sink set these rows aside instead of writing a value this column would change: a "
-    "MySQL TIME outside 00:00:00..24:00:00 is a duration, which an Aurora DSQL time column "
+    "time outside 00:00:00..24:00:00 is a duration, which an Aurora DSQL time column "
     "(a time of day) cannot hold -- give the column the interval type instead. Values that "
     "fit keep flowing"
 )
@@ -1399,8 +1400,8 @@ def _fix_runbook(plan, *, migration_type, named_at_start=()) -> Optional[str]:
             "name, then run Validation (step 4) to confirm the table matches."
         ) + (
             f" If Aurora DSQL holds {_fix_names(named_at_start)} as text, also choose Stop CDC, "
-            "then Start CDC after Step 1. Until then, CDC sets its new values aside or writes "
-            "them in another form." if named_at_start else ""
+            "then Start CDC after Step 1. Until then, CDC sets its new values aside, or writes "
+            "them in another form or as NULL." if named_at_start else ""
         )
     if any(isinstance(s, AddColumnStep) for s in plan.steps) or (
         not plan.steps and not plan.held

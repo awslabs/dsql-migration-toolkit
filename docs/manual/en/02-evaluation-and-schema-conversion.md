@@ -695,7 +695,7 @@ Of the validation methods, only CHECKSUM finds *Arrives NULL* differences. For w
 | `numeric(p,s)` (`decimal(p,s)`) | `numeric(p,s)` | AUTO | — | Precision and scale are kept, up to a precision of 1000. |
 | `numeric` (`decimal`), with no precision | `numeric` | MANUAL `PG_UNCONSTRAINED_NUMERIC` | — | Aurora DSQL stores it as `numeric(18,6)`. See *Numbers with no precision* below. |
 | `real`, `double precision` (`float4`, `float8`) | `real`, `double precision` | AUTO | — | The same type. |
-| `money` | `numeric(23,4)` | MANUAL `PG_UNSUPPORTED_TYPE` | — | The exact amount is kept. Currency formatting and `money` arithmetic move to the application. |
+| `money` | `numeric(23,4)` | MANUAL `PG_UNSUPPORTED_TYPE` | — | The exact amount is kept. Currency formatting and `money` arithmetic move to the application. With CDC, some `lc_monetary` settings of the source stop CDC. See [`money` values](06-limitations.md#money-values). |
 
 **Numbers with no precision.** `numeric(18,6)` rounds a value past 6 decimal places, and a value with
 more than 12 integer digits does not fit. If the column holds such values, give it an explicit
@@ -741,7 +741,7 @@ function that returns the column with `RETURN QUERY` as `varchar` needs a `::var
 | A user-defined enum (`CREATE TYPE … AS ENUM`) | `text`, with a CHECK on the values | MANUAL `PG_UNSUPPORTED_TYPE` | — | The CHECK keeps the allowed values, and a default is kept as text. Sorting becomes alphabetical instead of the enum's order. |
 | A composite type (`CREATE TYPE … AS (…)`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | Arrives NULL | Change the column to `text`. Full Load then copies the value's text form, such as `(1,abc)`. |
 | A domain (`CREATE DOMAIN`) | As on the source | MANUAL `PG_UNSUPPORTED_TYPE` | — | The tool does not create domains. Create the domain yourself, or change the column to its base type. See [Domains](#domains). The size check (`OVERSIZED_LOB`) follows the base type. |
-| A domain over a type Aurora DSQL lacks (`CREATE DOMAIN … AS money`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Change the column's type, for example to `numeric(23,4)` for a domain over `money`, to `jsonb` for one over `hstore`, or to `text`. See [Domains](#domains). |
+| A domain over a type Aurora DSQL lacks (`CREATE DOMAIN … AS money`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | Change the column's type, for example to `numeric(23,4)` for a domain over `money`, or to `text`. See [Domains](#domains). |
 
 ##### Domains
 
@@ -813,8 +813,11 @@ specifics](06-limitations.md#postgresql-specifics) gives the full steps.
 | PostgreSQL type | Aurora DSQL type | Classification | CDC | What to know |
 |---|---|---|---|---|
 | `integer[]`, `text[]` and other arrays | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | — | Stored as a JSON array: `{1,2}` becomes `[1, 2]`. Replace array operators and subscripts with JSON ones. With CDC, some array types need a setting on the source to keep [a large value an `UPDATE` leaves unchanged](06-limitations.md#large-values-an-update-leaves-unchanged). |
-| `numeric[]` (no precision), `time with time zone[]`, `bytea[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | Dead-lettered | As for other arrays. CDC carries a `numeric(p,s)[]`, so give a `numeric[]` a precision on the source. |
+| `numeric[]` (no precision), `time with time zone[]`, `bytea[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | Dead-lettered | As for other arrays. |
 | `interval[]`, `money[]`, `xml[]`, `point[]`, `bit(n)[]`, `bit varying(n)[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | Arrives NULL | As for other arrays. |
+
+The CDC column and the notes on CDC below are for `jsonb`. If you change an array to `text` in Schema
+Conversion, CDC writes it as Full Load does (CDC plugins v63 or later).
 
 - **Arrays as keys.** A table whose primary key uses an array column fails to apply
   (`PG_UNINDEXABLE_COLUMN`).

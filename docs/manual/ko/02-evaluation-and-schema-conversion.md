@@ -669,7 +669,7 @@ Evaluation은 이런 테이블을 MANUAL로 분류합니다. `_bin`이나 `_cs` 
 | `numeric(p,s)` (`decimal(p,s)`) | `numeric(p,s)` | AUTO | — | 정밀도 1000까지, 정밀도와 스케일이 유지됩니다. |
 | `numeric` (`decimal`), 정밀도 없음 | `numeric` | MANUAL `PG_UNCONSTRAINED_NUMERIC` | — | Aurora DSQL은 `numeric(18,6)`으로 저장합니다. 아래 *정밀도 없는 숫자*를 참고하세요. |
 | `real`, `double precision` (`float4`, `float8`) | `real`, `double precision` | AUTO | — | 같은 타입입니다. |
-| `money` | `numeric(23,4)` | MANUAL `PG_UNSUPPORTED_TYPE` | — | 금액이 정확히 유지됩니다. 통화 형식 지정과 `money` 연산은 애플리케이션으로 옮겨야 합니다. |
+| `money` | `numeric(23,4)` | MANUAL `PG_UNSUPPORTED_TYPE` | — | 금액이 정확히 유지됩니다. 통화 형식 지정과 `money` 연산은 애플리케이션으로 옮겨야 합니다. CDC를 쓰면 소스의 `lc_monetary` 설정에 따라 CDC가 멈출 수 있습니다. [`money` 값](06-limitations.md#money-값)을 참고하세요. |
 
 **정밀도 없는 숫자.** `numeric(18,6)`은 소수 6자리를 넘는 값을 반올림합니다. 정수부가 12자리를 넘는 값은
 들어가지 않습니다. 컬럼에 이런 값이 있다면 적용하기 전에 `numeric(p,s)`를 명시하세요.
@@ -714,7 +714,7 @@ Aurora DSQL에서 이런 행을 업데이트하세요.
 | 사용자 정의 enum (`CREATE TYPE … AS ENUM`) | `text`, 값을 제한하는 CHECK 포함 | MANUAL `PG_UNSUPPORTED_TYPE` | — | CHECK가 허용 값을 유지하고, 기본값은 텍스트로 유지됩니다. 정렬은 enum의 순서가 아니라 알파벳순이 됩니다. |
 | 복합(composite) 타입 (`CREATE TYPE … AS (…)`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | NULL로 도착 | 컬럼을 `text`로 바꾸세요. 그러면 Full Load가 `(1,abc)` 같은 값의 텍스트 형태를 복사합니다. |
 | 도메인 (`CREATE DOMAIN`) | 소스와 같음 | MANUAL `PG_UNSUPPORTED_TYPE` | — | 도구는 도메인을 만들지 않습니다. 도메인을 직접 만들거나, 컬럼을 기본 타입으로 바꾸세요. [도메인](#도메인)을 참고하세요. 크기 확인(`OVERSIZED_LOB`)은 기본 타입을 따릅니다. |
-| Aurora DSQL에 없는 타입의 도메인 (`CREATE DOMAIN … AS money`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | 컬럼의 타입을 바꾸세요. 예를 들어 `money`의 도메인이면 `numeric(23,4)`로, `hstore`의 도메인이면 `jsonb`로, 그 밖에는 `text`로 바꿉니다. [도메인](#도메인)을 참고하세요. |
+| Aurora DSQL에 없는 타입의 도메인 (`CREATE DOMAIN … AS money`) | — | UNSUPPORTED `PG_UNSUPPORTED_TYPE` | — | 컬럼의 타입을 바꾸세요. 예를 들어 `money`의 도메인이면 `numeric(23,4)`로, 그 밖에는 `text`로 바꿉니다. [도메인](#도메인)을 참고하세요. |
 
 ##### 도메인
 
@@ -784,8 +784,11 @@ primary key is stored as text on Aurora DSQL*).
 | PostgreSQL 타입 | Aurora DSQL 타입 | 분류 | CDC | 알아 둘 점 |
 |---|---|---|---|---|
 | `integer[]`, `text[]`와 그 밖의 배열 | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | — | JSON 배열로 저장됩니다. `{1,2}`는 `[1, 2]`가 됩니다. 배열 연산자와 첨자는 JSON 연산자로 바꾸세요. CDC를 쓰면 일부 배열 타입은 소스에 설정을 해야 [`UPDATE`가 바꾸지 않은 큰 값](06-limitations.md#update가-바꾸지-않은-큰-값)이 유지됩니다. |
-| `numeric[]` (정밀도 없음), `time with time zone[]`, `bytea[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | dead letter로 보냄 | 다른 배열과 같습니다. CDC는 `numeric(p,s)[]`는 옮기므로, 소스에서 `numeric[]`에 정밀도를 지정하세요. |
+| `numeric[]` (정밀도 없음), `time with time zone[]`, `bytea[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | dead letter로 보냄 | 다른 배열과 같습니다. |
 | `interval[]`, `money[]`, `xml[]`, `point[]`, `bit(n)[]`, `bit varying(n)[]` | `jsonb` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL로 도착 | 다른 배열과 같습니다. |
+
+CDC 열과 아래의 CDC 설명은 `jsonb`일 때의 동작입니다. Schema Conversion에서 배열을 `text`로 바꾸면 CDC가 Full
+Load와 똑같이 씁니다(CDC 플러그인 v63 이상).
 
 - **키로 쓰는 배열.** 기본 키에 배열 컬럼이 있는 테이블은 적용에 실패합니다(`PG_UNINDEXABLE_COLUMN`).
 - **CDC에서 NULL로 도착하는 그 밖의 배열.** *NULL로 도착*으로 표시된 다른 모든 타입의 배열과, 모든 도메인의

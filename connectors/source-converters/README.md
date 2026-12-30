@@ -2,15 +2,16 @@
 
 Debezium's own form of some values drops what Full Load writes. This jar sends them in the source
 database's own text, so that CDC and Full Load store the same. It runs inside the Debezium source
-connector, as two Debezium custom converters:
+connector, as two Debezium custom converters and a post-processor:
 
 | Class | What it sends | Setting |
 |---|---|---|
 | `dev.dsqlmigrator.source.MySqlValueConverter` | A MySQL `JSON` column, in the text that MySQL prints | `server.version`: `5.7`, or `8.0` for every later version |
-| `dev.dsqlmigrator.source.PostgresValueConverter` | The digits of a `bit varying`, a `numeric` without a precision with all its zeros, and the base type of a domain over `bit(1)`, `char(n)` or `inet` | `text.columns`: a regular expression of the `schema.table.column` names of the `bit varying` and `numeric` columns that Aurora DSQL holds as `text`, `varchar` or `char` |
+| `dev.dsqlmigrator.source.PostgresValueConverter` | The digits of a `bit varying`, a `numeric` without a precision with all its zeros, PostgreSQL's text of an array, `money` as `$1,234.50`, and the base type of a domain over `hstore`, `bit(1)`, `char(n)` or `inet` | `text.columns`: a regular expression of the `schema.table.column` names of the `bit varying`, `numeric`, array and `money` columns, and those of a domain over `hstore`, that Aurora DSQL holds as `text`, `varchar` or `char` |
+| `dev.dsqlmigrator.source.ReselectTextColumns` | The text of such an array when an `UPDATE` leaves a large value unchanged. It is Debezium's `ReselectColumnsPostProcessor`, which reads the value from the source again | That class's settings |
 
 Both source plugins, `connectors/plugins/debezium-mysql-plugin.zip` and
-`debezium-postgres-plugin.zip`, hold the jar. Start CDC turns the converter on when the CDC
+`debezium-postgres-plugin.zip`, hold the jar. Start CDC turns these classes on when the CDC
 infrastructure was deployed with plugin version v63 or later (the `SourceValueConverter` and
 `SourceTextColumns` parameters of the [cdc-stack template](../../deploy/cdc-stack/README.md)).
 

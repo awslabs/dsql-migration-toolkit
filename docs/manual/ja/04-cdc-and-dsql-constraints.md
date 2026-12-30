@@ -162,13 +162,13 @@ ALTER TABLE orders ADD CONSTRAINT orders_status_check
 **Fix target schema…** は、実行する文をそのまま表示し、承認したときだけ実行します。実行すると、そのテーブルの CDC が再開します。
 
 - **新しい列** は、NULL を許容し、DEFAULT を持たない列として追加されます。**ENUM** の列は、`CHECK` のない `text` として追加されます。`CHECK` を追加する文は、ダイアログの警告に表示されます。
-- **名前が変わった列** は、変更が名前変更と判断できる場合に、値を保ったまま名前が変更されます。たとえば、Step 1 のインベントリの同じ位置に、同じ型で古い名前の列がある場合です。その列が、Aurora DSQL で `text` として格納する PostgreSQL の `bit varying` か、精度の指定がない `numeric` の場合は、Step 1 を再実行してから、**Stop CDC**、**Start CDC** の順に選択します。それまで、新しい値は dead letter になるか、異なる形で書き込まれます。
+- **名前が変わった列** は、変更が名前変更と判断できる場合に、値を保ったまま名前が変更されます。たとえば、Step 1 のインベントリの同じ位置に、同じ型で古い名前の列がある場合です。その列が、`text` として格納する配列や `bit varying` のように、[CDC がテキストとして送る PostgreSQL の列](06-limitations.md#cdc-が-full-load-と異なる形で書き込む列) の場合は、Step 1 を再実行してから、**Stop CDC**、**Start CDC** の順に選択します。それまで、新しい値は dead letter になるか、異なる形または NULL で書き込まれます。
 - **ツールが名前変更と判断できない場合** は、新しい列として提示され、古い列についての警告が付きます。ダイアログの推測が間違っている場合は、キャンセルして手作業で変更してください。
 
 ダイアログは次の列を追加しません。代わりに、どうすればよいかを表示します。
 
 - 生成列。
-- Aurora DSQL が保持できない型の列。
+- Aurora DSQL が保持できない型の列。PostgreSQL の配列を手動で `text` として追加した場合は、Step 1 を再実行してから、**Stop CDC**、**Start CDC** の順に選択します。
 - 除外設定の対象になっている列 ([§13.8](13-excluding-tables-and-columns.md#138-cdc-キャプチャリスト))。キャプチャリストを変更するまで、この列を含む行は dead letter になります。
 
 **主キーまたは CDC キーの列** の名前変更、削除、変更にも、ダイアログは手を加えません。テーブルを作り直す手順を表示します。
@@ -209,11 +209,11 @@ CDC only でテーブルがなくなった場合に **Start over** が必要な�
 次の dead letter は、dead-letter queue のカードだけに表示されます。
 
 - Aurora DSQL には大きすぎる値 ([§4.5](#45-値ごとの-1-mib-上限および-dlq))。
-- sink が変換できない値。PostgreSQL の `timetz[]`、`bytea[]`、精度を指定していない `numeric[]` の列がその例です。
+- sink が変換できない値。Aurora DSQL で `jsonb` として格納する、PostgreSQL の `timetz[]`、`bytea[]`、精度を指定していない `numeric[]` の列がその例です。
 - MySQL または PostgreSQL で、ソースの主キーが削除された後に届いた、キーのない変更。ソーススキーマの再確認が "primary key changed at the source" として報告します。
 - そのほかの拒否。たとえば `22P02`、`22007`、`22008`、`22021`、`23503`、`54000` です。
 
-CDC が複製できない列は、Evaluation が事前に `CDC_UNCARRYABLE_COLUMN` として示します。`interval[]`、`money[]`、`tsvector`、pgvector の `vector` など、NULL として届く列も示します ([§6.2](06-limitations.md#62-移行プロセスの制限))。
+CDC が複製できない列は、Evaluation が事前に `CDC_UNCARRYABLE_COLUMN` として示します。`interval[]`、`money[]`、`tsvector`、pgvector の `vector` など、NULL として届く列も示します ([§6.2](06-limitations.md#62-移行プロセスの制限))。配列の場合は、Schema Conversion で `text` を選びます。CDC は、その配列を Full Load と同じように書き込みます (CDC プラグイン v63 以降)。
 
 #### 列が保持できない値
 
@@ -284,7 +284,7 @@ CDC が複製できない列は、Evaluation が事前に `CDC_UNCARRYABLE_COLUM
 | より広い `VARCHAR` や整数型への変更 (ターゲットが引き続き受け入れる場合) | 値はそのまま保たれます。 |
 | `FLOAT` または `DOUBLE` への変更 (ターゲットが `numeric(p,s)` の場合) | 小数点以下の桁数がより多い値は丸められます。 |
 | テーブルの削除、名前変更、別のスキーマへの移動 | ターゲットのテーブルが更新されなくなります。 |
-| PostgreSQL: 生成列、または `interval[]` のように CDC が変換できない型の列 | その列の値は届きません。 |
+| PostgreSQL: 生成列、または `tsvector` のように CDC が変換できない型の列 | その列の値は届きません。 |
 | NULL の可否、または主キーの変更 | まだ行が拒否されていなくても、定義が異なっています。 |
 
 このような変更を見つけるため、ツールはキャプチャ対象のテーブルの定義をソースから読み直し、Step 1 (Evaluation) のインベントリと比較します。
@@ -453,6 +453,7 @@ Start CDC の動作は、エンジンによって異なります。
 - **PostgreSQL:** CDC の停止中も、スロットがソースに WAL を保持させます。ソースのディスク使用量が増えます。
 - **MySQL:** 再開始するときに、記録済みの位置の binlog が残っている必要があります。
 - **再開始を何度も行う場合:** 再開始のたびに MSK のパーティション容量が消費され、解放されません。回数が多くなると、CDC インフラの削除と再デプロイが必要になることがあります。
+- **主キーの[新しい型に値が収まりきらない](06-limitations.md#新しい型に値が収まりきらない主キー)テーブルと、主キーの型が保持する秒の小数桁数が 6 桁より少ないテーブル:** 開始した後、sink が、そのテーブルの以前の変更を最大 300 万件まで先に読み直すことがあります。テストでは、100 万件に 22 秒かかりました。その間、そのテーブルの新しい変更は待機し、**Stream lag** は更新されません。
 
 #### 次の Start が行うこと
 
@@ -522,7 +523,7 @@ Start CDC は、コネクタを作成する前に、publication、レプリケ�
 | *A table needs a Kafka topic with one partition* | [新しい型に値が収まりきらない主キー](06-limitations.md#新しい型に値が収まりきらない主キー) を持つテーブルのトピックに、パーティションが 2 つ以上あります。CDC インフラをデプロイした後に、型を変更したか、テーブルを追加した場合です。**Delete CDC infrastructure** を選択し、もう一度デプロイします。または、Schema Conversion で列を変換後の型に戻して適用し、**Drop & reload** でテーブルをロードし直します。 |
 | *The column types on Aurora DSQL could not be read* | もう一度 **Start CDC** を選択します。再び失敗する場合は、Connect ステップでターゲットへの接続をテストします。 |
 | *The MySQL version of the source could not be read* | Connect ステップでソースへの接続をテストしてから、もう一度 **Start CDC** を選択します。 |
-| *Too many key columns to send as text* (PostgreSQL) | Aurora DSQL で `text` として格納する `bit varying` と `numeric` の主キーの列が多すぎて、列名が CDC の設定に収まりません。Schema Conversion で一部の列の型を変更して、テーブルを作り直します。または、**Start over** を使い、このようなテーブルを減らして移行します。 |
+| *Too many key columns to send as text* (PostgreSQL) | Aurora DSQL で `text` として格納する `bit varying`、`numeric`、`money`、配列の主キーの列が多すぎて、列名が CDC の設定に収まりません。Schema Conversion で一部の列の型を変更して、テーブルを作り直します。または、**Start over** を使い、このようなテーブルを減らして移行します。 |
 
 ## 4.4 sink がデータパスで DSQL の制約を処理する方法
 

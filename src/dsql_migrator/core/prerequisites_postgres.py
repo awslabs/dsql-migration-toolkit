@@ -650,6 +650,8 @@ def altered_columns_of(
                     unchecked=_checksum_omits_column(
                         column.model_copy(update={"target_type": target}), True
                     ),
+                    two_decimals=form == _MISREAD_MONEY
+                    and bool(re.search(r"[.,]50(?!\d)", column.money_text or "")),
                 )
             )
             break
@@ -694,6 +696,9 @@ class UncarryableCdcColumn:
     needs_newer_plugin: bool = False
     same_type: str = ""
     unchecked: bool = False
+    # Money that the connector cannot read, of a currency with two decimals. PostgreSQL stores
+    # the smallest unit, and lc_monetary C has two: 1,235 of another currency would read 12.35.
+    two_decimals: bool = False
 
 
 # How many rows of a table are read to find a large value in a NOT NULL column.
@@ -2443,7 +2448,7 @@ def uncarryable_column_texts(
     money_route = (
         "set lc_monetary to C for the source user on the source (ALTER ROLE ... SET lc_monetary "
         "= 'C'; both paths then read money as $1,234.50) and run Evaluation again, "
-        if misread
+        if misread and all(c.two_decimals for c in misread)
         else ""
     )
     # A domain's NOT NULL is not in the DDL to drop: the column's type has to change.

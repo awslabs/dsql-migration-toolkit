@@ -110,9 +110,11 @@ The app sets the first three of these parameters for you. In a manual deploy, yo
   plugin ZIPs and a `PluginVersion` of v63 or later: earlier ZIPs do not hold the converter, and
   the source connector fails.
 - **`SourceTextColumns`** (PostgreSQL) — a regular expression that matches, as
-  `schema.table.column`, the `bit varying` columns and the `numeric` columns without a precision
-  that are `text`, `varchar` or `char` on Aurora DSQL. Name no other column: with more than one
-  partition, a key column that it names by mistake can lose rows.
+  `schema.table.column`, the columns of the following types that are `text`, `varchar` or `char` on
+  Aurora DSQL: `bit varying`, arrays, `money`, `numeric` without a precision, and domains over
+  `hstore`. Name a `money` column only if the source prints it like `$1,234.50`, because CDC then
+  always writes this form. Name no other column: with more than one partition, a key column that it
+  names by mistake can lose rows.
 - **`SinkTopicPartitions`** — give 1 partition to each table with a primary key column whose type on
   Aurora DSQL keeps less of the value, such as a `timestamp` changed to `date`. With more, the
   changes of one row can be applied out of order.

@@ -333,7 +333,8 @@ longer has it. The effect depends on whether data has moved:
 The prerequisite checks take your exclusions into account:
 
 - `TARGET_COLUMNS_LOADABLE` accepts an excluded NOT NULL column with no DEFAULT.
-- On PostgreSQL, `COLUMN_REPLICABLE` skips excluded columns.
+- On PostgreSQL, `COLUMN_REPLICABLE` skips excluded columns, except a `money` column that [stops
+  CDC](06-limitations.md#money-values). Excluding that column does not help.
 - If you change the exclusions after the checks ran, a note says that the results describe
   the earlier set. It does not block you. A table that you add after the checks does block,
   so run the checks again.
