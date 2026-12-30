@@ -556,18 +556,20 @@ _PG_CDC_UNCARRYABLE_COLUMNS_SQL = (
 # The array, bytea and PostGIS columns of the selected tables that hold out-of-line (TOASTed)
 # values and are not on REPLICA IDENTITY FULL: an UPDATE that leaves such a value unchanged does
 # not carry it (graded by ``loses_unchanged_large_value``). Every column of a table that has a
-# name with a character outside ASCII, or that has ``key.unread``: a primary key column of a type,
-# or of a domain over it, by which the bundled connector cannot look the row up again ("Failed to
-# re-select row"; run with each type, and timestamptz, numeric(p,s), integer, string, uuid and
-# inet keys work), or one that its ``name=?::type``, with no quotes and no schema, does not name:
-# "orderId", a reserved word, a type outside the search path (``plain.found``). A bit varying
-# one works when the connector sends it as text, which only the target's type tells
-# (``key.only_bits``: nothing else fails). The types of the columns decide whether that matters.
-# ``columns``: every stored column, whose sizes _pg_kept_outside_sql adds up. Catalog-only, and
-# one round trip: pg_relation_size reads the TOAST table's file size, not its rows. A partitioned
-# table is judged by its partitions, whose own identity and storage count. ``a.attstorage``: 'p'
-# is never stored out of line, and 'm' only when the row does not fit a page, so its size alone
-# proves nothing (``moved_out``). A generated column is not published.
+# name with a character outside ASCII, or that has ``key.unread``: a primary key column by which
+# the connector does not find the row again ("Failed to re-select row"). The bundled one does not
+# (``finds.quoted`` is false) by a type, or a domain over it, whose value it sends in another form
+# (run with each type), by a type outside the search path, which ``"name"=?::"type"`` does not
+# name, and by a name outside ASCII. One before v63 does not either where ``name=?::type`` lacks
+# the quotes (``finds.unquoted`` is false: "orderId", a reserved word), nor by a bit varying
+# column. That one works when it is sent as text, which only the target's type tells
+# (``key.from_v63``: it is lost for these two reasons alone). The types of the columns decide
+# whether that matters. ``columns``: every stored column, whose sizes _pg_kept_outside_sql adds
+# up. Catalog-only, and one round trip: pg_relation_size reads the TOAST table's file size, not
+# its rows. A partitioned table is judged by its partitions, whose own identity and storage
+# count. ``a.attstorage``: 'p' is never stored out of line, and 'm' only when the row does not
+# fit a page, so its size alone proves nothing (``moved_out``). A generated column is not
+# published.
 _PG_CDC_UNCHANGED_LARGE_VALUES_SQL = (
     "SELECT n.nspname || '.' || c.relname AS qname, a.attname AS col, "
     "pg_catalog.format_type(a.atttypid, a.atttypmod) AS declared_type, "
@@ -579,7 +581,7 @@ _PG_CDC_UNCHANGED_LARGE_VALUES_SQL = (
     "c.relkind AS relkind, "
     "names.stored AS columns, "
     "key.unread AS key_unread, "
-    "key.only_bits AS key_only_bits "
+    "key.from_v63 AS key_from_v63 "
     "FROM pg_catalog.pg_attribute a "
     "JOIN pg_catalog.pg_class c ON c.oid = a.attrelid "
     "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
@@ -591,20 +593,23 @@ _PG_CDC_UNCHANGED_LARGE_VALUES_SQL = (
     "  FROM pg_catalog.pg_attribute o "
     "  WHERE o.attrelid = c.oid AND o.attnum > 0 AND NOT o.attisdropped) names "
     "CROSS JOIN LATERAL ("
-    "  SELECT count(*) > 0 AS unread, "
-    "    bool_and(kt.typname = 'varbit' AND plain.found) AS only_bits "
+    "  SELECT count(*) > 0 AS unread, bool_and(finds.quoted) AS from_v63 "
     "  FROM pg_catalog.pg_index i "
     "  JOIN pg_catalog.pg_attribute k ON k.attrelid = i.indrelid AND k.attnum = ANY(i.indkey) "
     "  JOIN pg_catalog.pg_type t ON t.oid = k.atttypid "
     + _PG_DOMAIN_CHAIN_LATERAL
     + "  JOIN pg_catalog.pg_type kt ON kt.oid = COALESCE(dom.base_oid, t.oid) "
-    "  CROSS JOIN LATERAL (SELECT pg_catalog.pg_type_is_visible(t.oid) "
-    "    AND (k.attname::text || t.typname::text) ~ '^[a-z_][a-z0-9_$]*$' "
+    "  CROSS JOIN LATERAL (SELECT "
+    "    pg_catalog.pg_type_is_visible(t.oid) AND k.attname::text !~ '[^\\x01-\\x7F]' "
+    "    AND kt.typname NOT IN ('timestamp', 'date', 'time', 'bit', 'bytea') "
+    "    AND (kt.typname <> 'numeric' OR COALESCE(dom.typmod, k.atttypmod) <> -1) AS quoted, "
+    "    k.attname::text ~ '^[a-z_][a-z0-9_$]*$' "
     "    AND k.attname::text <> ALL(ARRAY(SELECT w.word FROM pg_catalog.pg_get_keywords() w "
-    "                                     WHERE w.catcode IN ('R', 'T'))) AS found) plain "
+    "                                     WHERE w.catcode IN ('R', 'T'))) "
+    "    AND (t.typnamespace = 'pg_catalog'::regnamespace "
+    "         OR pg_catalog.quote_ident(t.typname::text) = t.typname::text) AS unquoted) finds "
     "  WHERE i.indrelid = c.oid AND i.indisprimary "
-    "    AND (NOT plain.found OR kt.typname IN ('timestamp', 'date', 'time', 'bit', 'varbit') "
-    "         OR (kt.typname = 'numeric' AND COALESCE(dom.typmod, k.atttypmod) = -1))) key "
+    "    AND NOT (finds.quoted AND finds.unquoted AND kt.typname <> 'varbit')) key "
     + _PG_DOMAIN_CHAIN_LATERAL
     + "JOIN pg_catalog.pg_type bt "
     "  ON bt.oid = CASE WHEN t.typtype = 'd' THEN dom.base_oid ELSE t.oid END "
@@ -2665,7 +2670,8 @@ class PostgresSourceDialect(SourceDialect):
                     declared_type=str(r[2]),
                     nullable=not bool(r[6]),
                     left_out=left_out_when_unchanged(**kind),
-                    needs_text_key=name in looked_up and bool(rows[0][11]) and not misread,
+                    needs_newer_plugin=name in looked_up and bool(rows[0][11])
+                    and not misread,
                     lost_as_text=(key_unread and not rows[0][11]) or bool(misread)
                     or not name.isascii(),
                 )

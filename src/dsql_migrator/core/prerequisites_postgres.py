@@ -598,9 +598,11 @@ def _judged_as_text(
     return {c.name for c in columns if held_as_text(c, applied.get(c.name))}
 
 
-def _bit_key_sent_as_text(table: TableDef, applied_ddl: str, plugin_tier: str) -> bool:
-    """Whether the source connector of ``plugin_tier`` sends each bit varying column of the
-    primary key as text, as it does for one that Aurora DSQL holds as text. Pure."""
+def _finds_row_by_key(table: TableDef, applied_ddl: str, plugin_tier: str) -> bool:
+    """Whether the source connector of ``plugin_tier`` finds a row again by a primary key by which
+    only an older one never does (``UnchangedLargeValueColumn.needs_newer_plugin``): it does,
+    unless a bit varying column of the key is not held as text on Aurora DSQL, and so not sent
+    as text. Pure."""
     from dsql_migrator.core.converter import parse_target_column_types
 
     applied = parse_target_column_types(applied_ddl) if applied_ddl else {}
@@ -712,8 +714,8 @@ class UnchangedLargeValueColumn:
     # For a NOT NULL column, and one that the connector fails to look up: whether one of the rows
     # read keeps its value outside the row. None: not looked for, or not read.
     stored: Optional[bool] = None
-    # Lost only while the connector does not send the bit varying primary key as text.
-    needs_text_key: bool = False
+    # Not lost with a connector that finds the row by its key (:func:`_finds_row_by_key`).
+    needs_newer_plugin: bool = False
     # For an array: lost also when the connector sends it as text, because it cannot find the
     # row again. Any other such array it reads again.
     lost_as_text: bool = False
@@ -1805,16 +1807,19 @@ def check_columns_replicable(
         c
         for c in (facts.unchanged_large_values or {}).get(table.name) or ()
         if c.column not in skip and c.column not in never
-        and not (c.needs_text_key and _bit_key_sent_as_text(table, applied_ddl, plugin_tier))
+        and not (c.needs_newer_plugin and _finds_row_by_key(table, applied_ddl, plugin_tier))
         and (c.column not in by_target or c.lost_as_text)
     ]
     large = [replace(c, left_out=True) if c.column in by_target else c for c in large]
     shared_key = bool(large and rounded_keys(table, applied_ddl, key_columns))
+    redeploy = bool(large) and all(c.needs_newer_plugin for c in large) and _finds_row_by_key(
+        table, applied_ddl, _V63
+    )
     if not probed:
         if not large:
             return None
         detail, remediation, blocks = _unchanged_large_value_texts(
-            table, facts, large, shared_key=shared_key
+            table, facts, large, shared_key=shared_key, redeploy=redeploy
         )
         return PrerequisiteResult(
             check_id=PrerequisiteCheckId.COLUMN_REPLICABLE,
@@ -1860,7 +1865,7 @@ def check_columns_replicable(
     )
     if large:
         more, more_remedy, more_blocks = _unchanged_large_value_texts(
-            table, facts, large, shared_key=shared_key
+            table, facts, large, shared_key=shared_key, redeploy=redeploy
         )
         detail, remediation = f"{detail} {more}", f"{remediation} {more_remedy}"
         blocks = blocks or more_blocks
@@ -1881,11 +1886,12 @@ def _unchanged_large_value_texts(
     columns: "Sequence[UnchangedLargeValueColumn]",
     *,
     shared_key: bool = False,
+    redeploy: bool = False,
 ) -> "tuple[str, str, bool]":
     """``(what happens, what to do, whether it blocks)`` for the columns whose value CDC loses
     when an UPDATE leaves a large one unchanged. ``shared_key``: two source rows can have one key
-    on Aurora DSQL (core.key_rounding). The statement is only named: the tool sets
-    REPLICA IDENTITY on a re-keyed table alone."""
+    on Aurora DSQL (core.key_rounding). ``redeploy``: the plugins of this version lose none of
+    them. The statement is only named: the tool sets REPLICA IDENTITY on a re-keyed table alone."""
     stopping = [c for c in columns if c.stops_connector]
     nulled = [c for c in columns if c.nullable and not c.left_out]
     refused = [c for c in columns if c.refused and not c.none_found]
@@ -1896,6 +1902,11 @@ def _unchanged_large_value_texts(
         "PostgreSQL stores the largest values of a row outside it when the row is over about "
         "2 KB, and an UPDATE that does not change such a value does not send it to CDC."
     ]
+    if redeploy:
+        detail.append(
+            "The deployed CDC plugins are older than this version's and cannot read it again by "
+            "this table's primary key."
+        )
     if stopping:
         holds = (
             f" {_names([c.column for c in stored])} already "
@@ -1956,6 +1967,12 @@ def _unchanged_large_value_texts(
         if len(small) + len(kept) == len(columns)
         else ""
     )
+    if redeploy:
+        needless += (
+            f"{'delete' if needless else 'Delete'} the CDC infrastructure, re-run these checks and "
+            "deploy it again with this version of the tool, whose CDC plugins read these values "
+            "again. Or "
+        )
     if facts.full_identity_refused.get(table.name):
         remediation = (
             f"{needless or 'Before the Full Load, '}{exclude}migrate this table with Full load "
