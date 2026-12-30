@@ -123,8 +123,9 @@ handling DSQL's constraints directly:
   a parameter of the row schema; the key's columns are looked up there; since plugin v62
   also of `hstore`, `bit` and `char(n)` columns), and the
   sink adds the `/32` or `/128`. An `inet` column stores the same value either way.
-  A domain over `inet` is not matched, and an event without the parameter
-  (infrastructure deployed before v60) binds exactly as before.
+  The type of a domain over `inet` comes from this project's
+  [source value converter](../source-converters/README.md) (plugin v63). An event without the
+  parameter (infrastructure deployed before v60) binds exactly as before.
 - **Binding by the column's type (plugin v61; network addresses since v58)** — Debezium
   sends every source character column as a plain string, and Schema Conversion lets the
   operator give such a column another type on Aurora DSQL (`uuid`, `jsonb`, a date, a
@@ -161,7 +162,9 @@ handling DSQL's constraints directly:
   and `date[]`; and `hstore`. For any other array and for PostGIS values Debezium sends NULL,
   which the sink cannot tell from an `UPDATE` to NULL. An `UPDATE` of the primary key inserts a
   new row, where a column that is left out is NULL; the source connector looks up all of these
-  again first, except `bytea` and `uuid[]`.
+  again first, except `bytea` and `uuid[]`. Debezium 2.7.4 cannot look a row up by a primary key
+  with a `timestamp`, `date`, `time` or `bit` column or a `numeric` without a precision, so in such
+  a table every one of these columns is left out.
 - **PostgreSQL column names outside ASCII (plugin v62)** — Debezium 2.7.4 makes one character of
   each UTF-8 byte of a column name in a change (`é` arrives as `U+FFC3 U+FFA9`). The task puts
   the name together again. Before v62 every insert and update of such a table was refused
@@ -187,7 +190,10 @@ handling DSQL's constraints directly:
   with a backslash is stored changed (`C:\new` as `C:`, a line break and `ew`), or dead-lettered
   when the column's CHECK constraint refuses it, until the source connector reads the table's
   definition again. The event does not tell the two sessions apart.
-- **MySQL JSON (plugin v62)** — the task writes a document with MySQL's spaces, and a double with
+- **MySQL JSON (plugin v62; MySQL's own text since v63)** — the
+  [source value converter](../source-converters/README.md) sends a document in the text that MySQL
+  prints, and the task adds the space after each comma and colon. The rest of this item is about an
+  event without the converter: the task writes a double with
   a fraction by its shortest digits (`0.0005`, for which Debezium sends all 61 decimals of the
   double). Everything else is written as Debezium sends it, which is not MySQL's text for a
   `BINARY` or `BIT` value (`"AQI="`, in MySQL `"base64:type15:AQI="`), a date or time whose
@@ -204,10 +210,29 @@ handling DSQL's constraints directly:
   `double precision` column is `1` or `0`. From PostgreSQL, a `bit(n)` for an integer column is
   the number its bits mean; and in a `text`, `varchar` or `char` column an `hstore` is its own
   text (`"a"=>"1"`, `HstoreText`), a `bit(1)` is `0` or `1`, and a `char(n)` has no padding in
-  `text` and `varchar`. The last three need the source type that the CDC stack sends since v62:
-  without it, and for a domain, they are written as Debezium sends them. For an array of text
+  `text` and `varchar`. The last three need the source type that the CDC stack sends since v62, and
+  since v63 also for a domain over `bit(1)` or `char(n)`: without it, and for a domain over
+  `hstore`, they are written as Debezium sends them. For an array of text
   inside an array, Debezium sends the name of a Java object (`[Ljava.lang.String;@23355756`), so an
   array whose elements all look like that is dead-lettered.
+- **Bit strings and numbers in their own text (plugin v63)** — for a `bit varying`, and a `numeric`
+  without a precision, that a `text`, `varchar` or `char` column holds, the
+  [source value converter](../source-converters/README.md) sends what Debezium's own form drops: the
+  length of the bit string (`B'010'`, not `10`), and the zeros at the end of the number (`1.50`),
+  `NaN` and the infinities. The task writes them as Full Load does. A key is looked up by the same
+  text, so an `UPDATE` of `1.5` to `1.50` changes the key there. An empty bit string for an integer
+  column is dead-lettered; before v63 it ended the task. Debezium's own forms are read as before.
+- **A key that its column rounds (plugin v63)** — Aurora DSQL rounds a value when it inserts a row,
+  and never when it compares one. So the task rounds the key of a delete as the insert does
+  (`ValueFit.stored`): a date and time for a `date`, a time or timestamp with fewer digits of the
+  second, a number for a `real`, and a float for a `numeric(p,s)`. A number out of a `real`'s range
+  is refused (`22003`). Two source rows can then have one stored key. The task remembers which source
+  row wrote each stored key last, and skips a delete of a row that another source row has written
+  since. It keeps 1,000,000 such keys (two hashes each), only for tables with such a key, and forgets
+  them at a restart or a rebalance: an `UPDATE` that moves rows onto each other's keys can then lose
+  rows, so validate the table after one that was interrupted. Such a table needs a topic with one
+  partition. A `numeric` key without a precision is not rounded: a delete whose key has more than 6
+  decimals finds no row.
 - **Verified TLS (plugin v61)** — the connection to Aurora DSQL verifies the cluster's
   certificate and host name (`sslmode=verify-full`) against the Java runtime's trust store.
 - **The column a `22001` / `22003` refused (plugin v59)** — Aurora DSQL's
@@ -270,7 +295,7 @@ errors — it does **not** run this connector in-process. This connector is the
 | `DsqlSinkTask.java` | `SinkTask`: parse → batch (≤3,000) → OCC/`XX000`-retried upsert/delete → commit; IAM-token reconnect; a unique conflict (`23505`) held on its partition, for up to 5 min per held change (restarted after a transient failure of that task), until the earlier change that frees the value applies, released only when a put returns normally and counted as its table's lag meanwhile; failures re-thrown for the Connect DLQ |
 | `DebeziumEvents.java` | Maps a Debezium envelope `SinkRecord` to a `ChangeEvent` (record key = PK; `c/r/u`→upsert, `d`→delete; the target table is `source` db/schema + table, read back at its first '.', so a table name may hold a '.' but a change whose database or schema name holds one, or that has no `source.table`, is dead-lettered). A table listed in `target.key.columns` whose record is keyed on the SOURCE primary key is written by its composite key instead: an `UPDATE` of a composite-key column becomes delete-old + insert-new in one transaction, and a delete uses the exact composite key of its before-image (or the source key once its unique index is valid). `DsqlSinkTask` skips every tombstone before parsing |
 | `ChangeEvent.java` | Parsed change event (table, delete flag, columns/values, pk columns/values) |
-| `ValueFit.java` | The pre-write value-fit guard (a value its Aurora DSQL column would silently change, such as a number other than 0/1 for a boolean, a decimal or fraction the column would round, or a MySQL `TIME` duration for a `time`, is dead-lettered before any write) and the per-table column-type cache it shares with binding: a column that is neither a number, a boolean nor a time is never refused, and a string binds untyped for every column but a character one (`Kind.CHARACTER`) |
+| `ValueFit.java` | The pre-write value-fit guard (a value its Aurora DSQL column would silently change, such as a number other than 0/1 for a boolean, a decimal or fraction the column would round, or a MySQL `TIME` duration for a `time`, is dead-lettered before any write) and the per-table column-type cache it shares with binding: a column that is neither a number, a boolean nor a time is never refused, and a string binds untyped for every column but a character one (`Kind.CHARACTER`). `stored` gives a key as its column rounds it |
 | `ValueRange.java` | Which columns of a row refused with `22001` / `22003` cannot hold their value (mirrors `core/value_range.py`), the catalog read it judges by, and the dead-letter note naming them |
 | `DsqlDialect.java` | Pure DSQL SQL builders: identifier quoting, `INSERT ... ON CONFLICT` upsert, `DELETE` |
 | `Batches.java` | Partitions events into ≤`batch.size` chunks (rows weighted: a move counts 2) |
@@ -278,7 +303,7 @@ errors — it does **not** run this connector in-process. This connector is the
 | `OccRetry.java` | Re-runs a transaction (a chunk, or one row) that failed with a `40001` conflict or Aurora DSQL's `XX000` server unavailable, with backoff + jitter (mirrors `core/occ.py`), rolling back the failed attempt first (the step between attempts receives the retried error, which the task counts by SQLSTATE); injectable sleeper/jitter for tests |
 | `DsqlIamTokenProvider.java` | DSQL IAM token cache + refresh policy (mirrors `core/target_connection.py`); injectable token source + clock for tests |
 | `AwsDsqlTokenSource.java` | The only class touching the AWS SDK: `DsqlUtilities` admin/non-admin token generation |
-| `src/test/java/...` | JUnit 5 tests: dialect SQL, OCC retry (incl. a `40001` or `XX000` raised while a statement runs or at COMMIT, against a double with PostgreSQL's aborted-transaction semantics; a COMMIT that landed re-runs to the same rows for every write shape), the unique-conflict hold (`DsqlSinkUniqueHoldTest`: a primary-key change across partitions, per-key order, a genuine conflict's dead letter, redelivery, rebalance; `DsqlSinkHoldRedeliveryTest`: a put that ends a hold and then fails, redelivered and crashed under `ConnectSinkLoop`, a model of Kafka Connect 3.7's `WorkerSinkTask` loop, and a skipped change that such a redelivery runs again — skipped again, or written once its conflict has cleared — and never dead-letters; `DsqlSinkHoldBudgetAndLagTest`: an outage longer than the wait, a held change's tries backing off and logged while Aurora DSQL does not answer, the held change's lag; `DsqlSinkSupersededSkipTest`: the skip of a replaced change, in the batch or one poll further, and its known limit, another row's change it strands dead-lettered after its wait), the retry summary (`DsqlSinkRetrySummaryTest`), a failed describe inside a move (`MoveDescribeCauseTest`), a string for a network-address column bound untyped on every write path (`DsqlSinkNetworkTypeBindTest`), a column whose type was changed in Schema Conversion (`DsqlSinkEditedTypeBindTest`), an `inet` value and key spelled as Full Load does (`DebeziumEventsInetTest`), the value-range rules against the shared verdict table (`ValueRangeTest`) and the column a `22001` / `22003` dead letter names (`DsqlSinkUnfitColumnNoteTest`), batch partition, Debezium parse, token refresh |
+| `src/test/java/...` | JUnit 5 tests: dialect SQL, OCC retry (incl. a `40001` or `XX000` raised while a statement runs or at COMMIT, against a double with PostgreSQL's aborted-transaction semantics; a COMMIT that landed re-runs to the same rows for every write shape), the unique-conflict hold (`DsqlSinkUniqueHoldTest`: a primary-key change across partitions, per-key order, a genuine conflict's dead letter, redelivery, rebalance; `DsqlSinkHoldRedeliveryTest`: a put that ends a hold and then fails, redelivered and crashed under `ConnectSinkLoop`, a model of Kafka Connect 3.7's `WorkerSinkTask` loop, and a skipped change that such a redelivery runs again — skipped again, or written once its conflict has cleared — and never dead-letters; `DsqlSinkHoldBudgetAndLagTest`: an outage longer than the wait, a held change's tries backing off and logged while Aurora DSQL does not answer, the held change's lag; `DsqlSinkSupersededSkipTest`: the skip of a replaced change, in the batch or one poll further, and its known limit, another row's change it strands dead-lettered after its wait), the retry summary (`DsqlSinkRetrySummaryTest`), a failed describe inside a move (`MoveDescribeCauseTest`), a string for a network-address column bound untyped on every write path (`DsqlSinkNetworkTypeBindTest`), a column whose type was changed in Schema Conversion (`DsqlSinkEditedTypeBindTest`), an `inet` value and key spelled as Full Load does (`DebeziumEventsInetTest`), a key that its column rounds (`DsqlSinkRoundedKeyTest`), the value-range rules against the shared verdict table (`ValueRangeTest`) and the column a `22001` / `22003` dead letter names (`DsqlSinkUnfitColumnNoteTest`), batch partition, Debezium parse, token refresh |
 
 ## Build and test
 
