@@ -11045,19 +11045,23 @@ def _start_cdc_deploy(
         _describe = getattr(deployer, "describe_stack_or_none", None)
 
         def _stack_of_this_source():
-            """The stack as it is now and its source; refused when that is another one."""
+            """The stack as it is now and its source; refused when that is another one, or one
+            that its connector must not log in to."""
             stack = _describe(stack_name) if callable(_describe) else None
-            source = cdc_stack_source(getattr(stack, "current_parameters", None))
+            _stack_params = getattr(stack, "current_parameters", None)
+            source = cdc_stack_source(_stack_params)
             block = cdc_source_block(
                 migration_state, stack_name, source, _start_source_config
             )
             if block is not None:
                 # The card then offers the way out from what the stack says now.
                 migration_state.set_cdc_deployed_source(source)
+                refusal: "Optional[tuple[str, str]]" = (block.header, block.body)
+            else:
+                refusal = _connector_login_refusal(stack_name, _stack_params, aws_profile)
+            if refusal is not None:
                 raise _start_refusal(
-                    migration_state,
-                    ("error", "", block.header, block.body),
-                    getattr(handle, "job_id", None),
+                    migration_state, ("error", "", *refusal), getattr(handle, "job_id", None)
                 )
             return stack, source
 
@@ -11365,6 +11369,27 @@ class _CdcSourceLogin(NamedTuple):
             host=getattr(config, "host", None) or "",
             port=getattr(config, "port", None),
         )
+
+
+def _connector_login_refusal(
+    stack_name: str, stack_params: "Optional[Mapping[str, str]]", aws_profile: Optional[str]
+) -> "Optional[tuple[str, str]]":
+    """Why the source connector of a stack must not be started, as ``(header, body)``, or
+    ``None``. BLOCKING when the stack reads a secret that the tool did not make: Deploy checks
+    the host too, but an earlier version may have deployed the stack."""
+    from dsql_migrator.core.secrets import app_owns_source_secret, secret_host_refusal
+
+    redeploy = (
+        "The source and the secret of this CDC infrastructure were set when it was deployed. To "
+        "change them, choose Delete CDC infrastructure and deploy it again."
+    )
+    if app_owns_source_secret(stack_name, stack_params):
+        return None
+    host = str((stack_params or {}).get("SourceDbHostname") or "").strip()
+    refusal = secret_host_refusal(host, aws_profile)
+    if refusal is not None:
+        return "The password of the secret cannot go to this source host", f"{refusal} {redeploy}"
+    return None
 
 
 def _refresh_cdc_source_secret(

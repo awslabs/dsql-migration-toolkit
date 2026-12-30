@@ -28,12 +28,14 @@ from dsql_migrator.core.cdc_deployer import CdcDeployError, run_cdc_start
 from dsql_migrator.ui.data_migration import DataMigrationState, _cdc_status, _cdc_ui
 from dsql_migrator.ui.data_migration._cdc_source_check import cdc_stack_source
 
+from _fake_rds import FakeRds
 from tests import test_cdc_deploy_stages as stages
 from tests import test_ui_data_migration as udm
 
 STACK = DataMigrationState().cdc_stack_name
 TOOL_SECRET = secrets.cdc_source_secret_name(STACK)
 PASSWORD = "n3w-Pa55word"
+RDS_HOST = "orders.abc123.us-east-1.rds.amazonaws.com"
 
 
 def _aws_error(code: str, message: str = "refused") -> Exception:
@@ -58,21 +60,24 @@ class _Secrets:
 
 
 def _use(monkeypatch, client: _Secrets) -> _Secrets:
+    rds = FakeRds(instances=[RDS_HOST]).session()
     monkeypatch.setattr(
         secrets, "build_session",
-        lambda *_a, **_k: SimpleNamespace(client=lambda *_a, **_k: client))
+        lambda *_a, **_k: SimpleNamespace(
+            client=lambda service, **k: rds.client(service, **k) if service == "rds" else client))
     return client
 
 
 def _start(monkeypatch, client, *, deployed=TOOL_SECRET, password=PASSWORD, verified=True,
-           secret_id=None, params=None):
-    """The real Start CDC worker; ``deployed`` is the stack's SourceSecretName."""
+           secret_id=None, params=None, host="db.example"):
+    """The real Start CDC worker; ``deployed`` is the stack's SourceSecretName, ``host`` the
+    source of the session and of the stack."""
     _use(monkeypatch, client)
     real = _cdc_ui._start_cdc_deploy
 
     def _logged_in(ui, state, jobs, refresh, *, inventory=None, session=None):
         session.source_config.username = "cdc_new"
-        session.source_config.host, session.source_config.port = "db.example", 3306
+        session.source_config.host, session.source_config.port = host, 3306
         session.source_verified = verified
         session.source_secret_id = secret_id
         result = real(ui, state, jobs, refresh, inventory=inventory, session=session)
@@ -87,7 +92,7 @@ def _start(monkeypatch, client, *, deployed=TOOL_SECRET, password=PASSWORD, veri
         monkeypatch, source_password=SecretValue(password) if password else None,
         describe_params={
             "DeploySink": "false", "MskBootstrapServers": "", "EngineType": "mysql",
-            "SourceDbHostname": "db.example", "SourceDbPort": "3306",
+            "SourceDbHostname": host, "SourceDbPort": "3306",
             "SourceSecretName": deployed, **(params or {}),
         },
     )
@@ -146,7 +151,8 @@ def test_start_saves_the_login_of_the_session_in_the_secret_the_connector_reads(
 
 @pytest.mark.parametrize("change", [
     {"password": None},                      # restored after a restart: the stored one stays
-    {"deployed": "team/orders/source"},      # not the tool's own secret: never written
+    # Not the tool's own secret: never written.
+    {"deployed": "team/orders/source", "host": RDS_HOST},
     {"deployed": ""},                        # the stack does not say
     {"secret_id": TOOL_SECRET},              # connected with that very secret
 ])

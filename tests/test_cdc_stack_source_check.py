@@ -22,6 +22,7 @@ import pytest
 
 from dsql_migrator.config import SecretValue
 from dsql_migrator.core.models import SourceConnectionConfig, SourceType, TargetConnectionConfig
+from dsql_migrator.core.secrets import cdc_source_secret_name
 from dsql_migrator.core.table_selection import TableSelection
 from dsql_migrator.ui.data_migration import (
     DataMigrationState,
@@ -41,7 +42,7 @@ from dsql_migrator.ui.data_migration._cdc_source_check import (
 )
 from dsql_migrator.ui.session import SessionConnectionState
 
-from _fake_rds import serve
+from _fake_rds import client_error, serve
 from tests import test_ui_data_migration as udm
 
 MYSQL, PG = SourceType.MYSQL, SourceType.POSTGRES
@@ -100,7 +101,8 @@ def test_the_comparison(stack, config, expected) -> None:
 # --- Start CDC and Retry CDC ----------------------------------------------------------------
 
 
-def _start(monkeypatch, *, host=PROD, port=3306, stack=None, cached=None, confirm=False):
+def _start(monkeypatch, *, host=PROD, port=3306, stack=None, cached=None, confirm=False,
+           profile=None):
     """The real Start CDC worker, with a session on ``host`` and a stack described as
     ``stack``. ``cached``: what the last probe read (none: the worker's describe decides)."""
     real = _cdc_ui._start_cdc_deploy
@@ -108,6 +110,7 @@ def _start(monkeypatch, *, host=PROD, port=3306, stack=None, cached=None, confir
     def _with_host(ui, state, jobs, refresh, *, inventory=None, session=None):
         session.source_config.host = host
         session.source_config.port = port
+        session.aws_profile = profile
         return real(ui, state, jobs, refresh, inventory=inventory, session=session)
 
     monkeypatch.setattr(_cdc_ui, "_start_cdc_deploy", _with_host)
@@ -160,6 +163,60 @@ def test_start_runs_once_the_operator_confirmed_the_two_host_names(monkeypatch) 
 
 
 # --- the probe ------------------------------------------------------------------------------
+
+
+def _changed(monkeypatch) -> list:
+    """What Start CDC changes on Aurora DSQL before it starts the connectors."""
+    changed: list = []
+    monkeypatch.setattr(
+        _cdc_ui, "_apply_start_cdc_overlay", lambda *_a, **_k: changed.append("overlay"))
+    return changed
+
+
+@pytest.mark.parametrize("host", [PROD, "localhost"])
+def test_start_gives_the_operators_secret_to_a_host_that_may_get_it(monkeypatch, host) -> None:
+    account = serve(monkeypatch, instances=[PROD])
+    run = _start(monkeypatch, host=host, stack=_params(host, SourceSecretName="team/source"),
+                 profile="work")
+    assert run["error"] is None and run["kwargs"]
+    assert {(profile, region) for profile, region, _config in account.clients} == (
+        {("work", "us-east-1")} if host == PROD else set())
+
+
+@pytest.mark.parametrize("host, error, said", [
+    # An earlier version deployed the stack without this check.
+    ("prod-b.xyz.us-east-1.rds.amazonaws.com", None, "no DB instance or cluster"),
+    ("db.example", None, "'db.example' is neither"),
+    (PROD, client_error("AccessDenied"), "needs rds:DescribeDBInstances"),
+    (PROD, TimeoutError(), "Try again."),
+])
+def test_start_does_not_give_the_operators_secret_to_any_other_host(
+    monkeypatch, host, error, said
+) -> None:
+    serve(monkeypatch, instances=[PROD], error=error)
+    changed = _changed(monkeypatch)
+    run = _start(monkeypatch, host=host, stack=_params(host, SourceSecretName="team/source"))
+    assert run["kwargs"] == {} and changed == []  # no connector, and nothing changed
+    pointer, text = str(run["error"]).split("\n", 1)
+    assert pointer.startswith("Start CDC blocked: The password of the secret cannot go to this")
+    assert said in text and "choose Delete CDC infrastructure and deploy it again." in text
+
+
+def test_start_checks_the_host_again_right_before_the_connectors(monkeypatch) -> None:
+    # Another session can deploy the stack's name for another host during the checks.
+    account = serve(monkeypatch, instances=[PROD])
+    monkeypatch.setattr(
+        _cdc_ui, "_apply_start_cdc_overlay", lambda *_a, **_k: account._instances.clear())
+    run = _start(monkeypatch, stack=_params(PROD, SourceSecretName="team/source"))
+    assert run["kwargs"] == {} and "no DB instance or cluster" in str(run["error"])
+
+
+def test_the_tools_own_secret_needs_no_check_of_the_host(monkeypatch) -> None:
+    # Deploy made it from the login that was typed for this host.
+    account = serve(monkeypatch)
+    own = cdc_source_secret_name(DataMigrationState().cdc_stack_name)
+    run = _start(monkeypatch, host="db.example", stack=_params("db.example", SourceSecretName=own))
+    assert run["error"] is None and run["kwargs"] and account.clients == []
 
 
 def _probe(monkeypatch, state, session, stacks):
