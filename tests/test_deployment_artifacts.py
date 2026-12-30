@@ -3725,9 +3725,9 @@ def test_plugin_v52_history_records_the_g22_rebuild() -> None:
     history = " ".join(text.replace("#", " ").split())
     # v55 A7, v56 T1, v57 dotted table names, v58 network-address types, v59 the column a
     # 22001 / 22003 refused, v60 inet held as text, v61 a value written by its column's type,
-    # v62 a value written as Full Load writes it
+    # v62 a value written as Full Load writes it, v63 a value in the source's own text
     # (s3_provision's history lists every bump).
-    assert 'PLUGIN_VERSION = "v62"' in text
+    assert 'PLUGIN_VERSION = "v63"' in text
     assert "rebuilt in place (G22" in history
     assert "XX000" in history
     # G22 also changed paths other than XX000 (a failed error-path rollback drops the

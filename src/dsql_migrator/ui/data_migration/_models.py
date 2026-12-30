@@ -2715,14 +2715,17 @@ def _cdc_table_lists(names: "Sequence[str]") -> "list[tuple[str, str]]":
 
 
 def _cdc_deploy_lists(
-    names: "Sequence[str]", row_counts_by_table: "Optional[Mapping[str, int]]"
+    names: "Sequence[str]",
+    row_counts_by_table: "Optional[Mapping[str, int]]",
+    one_partition: "Iterable[str]" = (),
 ) -> "list[tuple[str, str]]":
-    """The deploy's per-table lists: the two above plus the size plan the deploy computes
-    from ``row_counts_by_table`` (``core.cdc.cdc_scaling_params``)."""
+    """The deploy's per-table lists: the two above plus the partition plan the deploy computes
+    from ``row_counts_by_table`` and ``one_partition`` (``core.cdc.cdc_scaling_params``)."""
     from dsql_migrator.core.cdc import CDC_DEFAULT_TOPIC_PREFIX, cdc_scaling_params
 
     return _cdc_table_lists(names) + cdc_scaling_params(
-        names, CDC_DEFAULT_TOPIC_PREFIX, row_counts_by_table=row_counts_by_table
+        names, CDC_DEFAULT_TOPIC_PREFIX, row_counts_by_table=row_counts_by_table,
+        one_partition=one_partition,
     )
 
 
@@ -2731,15 +2734,17 @@ def cdc_table_list_refusal(
     *,
     deploy: bool,
     row_counts_by_table: "Optional[Mapping[str, int]]" = None,
+    one_partition: "Iterable[str]" = (),
 ) -> "Optional[str]":
     """Why one CDC pipeline cannot capture these tables, or ``None``. Pure.
 
     The per-table lists the cdc-stack parameter builders send for ``table_names``, judged by
     ``core.cdc.list_parameter_size_refusal``: TableIncludeList and SinkTopics (Deploy CDC
-    infrastructure and Start CDC) and, with ``deploy``, the size plan the deploy computes from
-    ``row_counts_by_table`` -- SinkTopicPartitions / TopicGroupInclude2 / TopicGroupInclude4
-    for a skewed capture, none for an even or absent size signal (the uniform plan) -- exactly
-    as the builders do (a Start keeps the deployed ones). Where the row estimates the deploy
+    infrastructure and Start CDC) and, with ``deploy``, the partition plan the deploy computes
+    from ``row_counts_by_table`` and ``one_partition`` -- SinkTopicPartitions /
+    TopicGroupInclude2 / TopicGroupInclude4 for a skewed capture, else SinkTopicPartitions for
+    the tables of ``one_partition`` alone, when the others get more -- exactly as the builders
+    do (a Start keeps the deployed ones). Where the row estimates the deploy
     will plan from are not known yet, :func:`cdc_partition_map_worst_case` says what its
     largest plan needs. Each caller appends :func:`table_picker_remedy` (a deploy before a
     Full load + CDC load, :func:`cdc_pre_load_table_list_routes`).
@@ -2748,7 +2753,9 @@ def cdc_table_list_refusal(
 
     names = list(table_names)
     return list_parameter_size_refusal(
-        _cdc_deploy_lists(names, row_counts_by_table) if deploy else _cdc_table_lists(names)
+        _cdc_deploy_lists(names, row_counts_by_table, one_partition)
+        if deploy
+        else _cdc_table_lists(names)
     )
 
 
@@ -3132,12 +3139,13 @@ def split_inet_key_entries(
     plugin ``sink_plugin``. Pure.
 
     From core.cdc ``INET_NETMASK_MIN_PLUGIN_VERSION`` on, CDC writes a key whose own type is
-    inet as Full Load does: ``told`` (information only). A key whose type is a domain over
-    inet is still written without its netmask, so it stays ``warned``, as every key is on an
-    older or unknown plugin; ``redeploy`` then says that deploying CDC infrastructure again
-    would fix at least one of them."""
-    from dsql_migrator.core.cdc import plugin_writes_inet_netmask
+    inet as Full Load does: ``told`` (information only). So does a key whose type is a domain
+    over inet from ``SOURCE_TEXT_MIN_PLUGIN_VERSION`` on. Every other key is ``warned``, and
+    ``redeploy`` says that there is one: deploying CDC infrastructure again fixes it."""
+    from dsql_migrator.core.cdc import plugin_writes_inet_netmask, plugin_writes_source_text
 
+    if plugin_writes_source_text(sink_plugin):
+        return [], list(entries), False
     tables = {t.name: t for t in getattr(inventory, "tables", None) or ()}
     own = [
         entry for entry in entries
@@ -3147,8 +3155,9 @@ def split_inet_key_entries(
         )
     ]
     if not plugin_writes_inet_netmask(sink_plugin):
-        return list(entries), [], bool(own)
-    return [entry for entry in entries if entry not in own], own, False
+        return list(entries), [], bool(entries)
+    warned = [entry for entry in entries if entry not in own]
+    return warned, own, bool(warned)
 
 
 def cdc_inet_key_columns(table_names: "Sequence[str]", *, inventory) -> "dict[str, list[str]]":
@@ -4591,14 +4600,15 @@ _OTHER_SINK_JUDGED = (
 
 
 def prereq_judged_other_sink(
-    report: Optional[PrerequisiteReport], older_sink: Optional[bool]
+    report: Optional[PrerequisiteReport], plugin_tier: Optional[str]
 ) -> Optional[str]:
-    """Why ``report`` must be run again: a column's result depends on the CDC sink plugin, and
-    the checks judged another one than ``older_sink`` says CDC has now (an Attach to a stack
-    with an older plugin, or a deploy after checks that did not know the stack). ``None`` when
-    it need not, or with ``older_sink`` ``None`` (not a CDC run). Pure."""
-    judged = getattr(report, "older_sink", None)
-    if judged is None or older_sink is None or judged is older_sink:
+    """Why ``report`` must be run again: a result depends on the CDC plugins, and the checks
+    judged plugins of another tier (core.cdc ``plugin_value_tier``) than ``plugin_tier``, which
+    CDC has now (an Attach to a stack with older plugins, or a deploy after checks that did not
+    know the stack). ``None`` when it need not, or with ``plugin_tier`` ``None`` (not a CDC
+    run). Pure."""
+    judged = getattr(report, "plugin_tier", None)
+    if judged is None or plugin_tier is None or judged == plugin_tier:
         return None
     return _OTHER_SINK_JUDGED
 
@@ -4607,7 +4617,7 @@ def cdc_prerequisite_block_header(
     report: Optional[PrerequisiteReport],
     *,
     cdc_checks_already_passed: bool = False,
-    older_sink: Optional[bool] = None,
+    plugin_tier: Optional[str] = None,
 ) -> str:
     """The notice header that matches :func:`cdc_prerequisite_block_reason`'s verdict.
 
@@ -4617,7 +4627,7 @@ def cdc_prerequisite_block_header(
     """
     if report is None and not cdc_checks_already_passed:
         return "Run the CDC prerequisite checks first"
-    if prereq_judged_other_sink(report, older_sink):
+    if prereq_judged_other_sink(report, plugin_tier):
         return "Run the CDC prerequisite checks again"
     return "A CDC prerequisite is failing"
 
@@ -4660,7 +4670,7 @@ def cdc_prerequisite_block_reason(
     report: Optional[PrerequisiteReport],
     *,
     cdc_checks_already_passed: bool = False,
-    older_sink: Optional[bool] = None,
+    plugin_tier: Optional[str] = None,
 ) -> Optional[str]:
     """Why the CDC lifecycle must not proceed, or ``None`` when it may.
 
@@ -4719,7 +4729,7 @@ def cdc_prerequisite_block_reason(
     STARTED once the CDC-superset checks passed), which is durable. A report that is
     present but failing still blocks -- that is a live signal. Pure/unit-testable.
 
-    ``older_sink`` is what :func:`prereq_judged_other_sink` compares the report with.
+    ``plugin_tier`` is what :func:`prereq_judged_other_sink` compares the report with.
     """
     if report is None:
         if cdc_checks_already_passed:
@@ -4735,7 +4745,7 @@ def cdc_prerequisite_block_reason(
             "PostgreSQL: wal_level=logical and the replication objects) before any "
             "billable infrastructure is created."
         )
-    other_sink = prereq_judged_other_sink(report, older_sink)
+    other_sink = prereq_judged_other_sink(report, plugin_tier)
     if other_sink:
         return other_sink
     # An unreachable source comes FIRST. The checker then reports the change-stream check

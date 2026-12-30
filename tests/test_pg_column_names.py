@@ -42,8 +42,8 @@ def _table(*names, key=("id",), generated=()) -> TableDef:
 
 def test_ordinary_names_add_no_row() -> None:
     table = _table("id", "Name", "a b", "price")
-    for older_sink in (False, True):
-        assert check_column_names(table, excluded=("price",), older_sink=older_sink) is None
+    for tier in ("v63", "v62", ""):
+        assert check_column_names(table, excluded=("price",), plugin_tier=tier) is None
 
 
 def test_two_names_that_differ_only_in_case_block() -> None:
@@ -68,7 +68,8 @@ def test_names_that_differ_in_another_way_do_not_block() -> None:
 def test_a_value_column_named_outside_ascii_needs_the_new_sink() -> None:
     table = _table("id", "이름", "v")
     assert check_column_names(table) is None
-    row = check_column_names(table, older_sink=True)
+    assert check_column_names(table, plugin_tier="v62") is None
+    row = check_column_names(table, plugin_tier="")
     assert row.status is PrerequisiteStatus.WARN and row.required is False
     assert "`이름`" in row.detail and "dead-letter queue" in row.detail
     steps = ["Delete the CDC infrastructure", "re-run these checks", "deploy it again"]
@@ -76,13 +77,13 @@ def test_a_value_column_named_outside_ascii_needs_the_new_sink() -> None:
     assert at == sorted(at)
 
 
-@pytest.mark.parametrize("older_sink", [False, True])
-def test_a_key_column_named_outside_ascii_blocks_whatever_the_sink(older_sink) -> None:
-    alone = check_column_names(_table("키", "v", key=("키",)), older_sink=older_sink)
+@pytest.mark.parametrize("tier", ["v63", ""])
+def test_a_key_column_named_outside_ascii_blocks_whatever_the_sink(tier) -> None:
+    alone = check_column_names(_table("키", "v", key=("키",)), plugin_tier=tier)
     assert alone.status is PrerequisiteStatus.FAIL and alone.required is True
     assert "the changes carry no key" in alone.detail
     composite = check_column_names(
-        _table("a", "키", "v", key=("a", "키")), older_sink=older_sink
+        _table("a", "키", "v", key=("a", "키")), plugin_tier=tier
     )
     assert composite.required is True
     assert "a DELETE removes EVERY target row with the deleted row's `a`" in composite.detail
@@ -94,7 +95,7 @@ def test_a_column_added_to_the_key_is_judged_as_a_value() -> None:
     table = _table("id", "지역", "v")
     keys = ("지역", "id")
     assert check_column_names(table, key_columns=keys) is None
-    assert not check_column_names(table, key_columns=keys, older_sink=True).required
+    assert not check_column_names(table, key_columns=keys, plugin_tier="").required
     # A key without the source primary key is what the change is keyed on.
     assert check_column_names(table, key_columns=("지역",)).required
 
@@ -135,11 +136,11 @@ def test_the_report_blocks_on_an_excluded_twin() -> None:
 
 
 def test_the_report_records_the_sink_it_judged_a_name_for() -> None:
-    for older_sink in (True, False):
-        report = _report(_table("id", "이름"), older_sink=older_sink)
-        assert bool(_named(report)) is older_sink
-        assert report.older_sink is older_sink
-    assert _report(_table("id", "name"), older_sink=True).older_sink is None
+    for tier in ("", "v62", "v63"):
+        report = _report(_table("id", "이름"), plugin_tier=tier)
+        assert bool(_named(report)) is (tier == "")
+        assert report.plugin_tier == tier
+    assert _report(_table("id", "name"), plugin_tier="").plugin_tier is None
 
 
 def test_only_cdc_from_postgresql_is_judged() -> None:

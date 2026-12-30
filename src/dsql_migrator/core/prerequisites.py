@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from dsql_migrator.core.catalog_postgres import RowSecurityFacts
     from dsql_migrator.core.prerequisites_postgres import PostgresCdcFacts
 
+from dsql_migrator.core.cdc import SOURCE_TEXT_MIN_PLUGIN_VERSION, plugin_writes_source_text
 from dsql_migrator.core.cdc_coords import gtid_mode_is_on
 from dsql_migrator.core.dsql_limits import DSQL_MAX_CHAR_LENGTH, DSQL_MAX_VARCHAR_LENGTH
 from dsql_migrator.core.models import (
@@ -1066,46 +1067,63 @@ def _as_int(value: Optional[str]) -> Optional[int]:
 _MIN_BINLOG_RETENTION_HOURS = 24
 
 
-def check_date_key(
-    table: TableDef, applied_ddl: str, key_columns: "Iterable[str]" = ()
+def check_rounded_key(
+    table: TableDef, applied_ddl: str, key_columns: "Iterable[str]" = (), *,
+    plugin_tier: str = SOURCE_TEXT_MIN_PLUGIN_VERSION,
 ) -> Optional[PrerequisiteResult]:
-    """WARN when a DATETIME or timestamp column of the key CDC applies a change by is a
-    ``date`` in ``applied_ddl``: the sink compares the source's date and time with the date, so
-    a DELETE finds only a row whose time is midnight. ``None`` for any other table. Pure; the
-    DDL is read only for a table with such a key."""
-    from dsql_migrator.core.converter import parse_target_column_types
+    """WARN when a column of the key CDC applies a change by has a type in ``applied_ddl`` that
+    keeps less of the source's value (core.key_rounding): what CDC of ``plugin_tier`` (core.cdc
+    ``plugin_value_tier``) then does with such a row. ``None`` for any other table. Pure."""
+    from dsql_migrator.core.key_rounding import rounded_keys
 
-    keys = set(table.primary_key or ()) | set(key_columns or ())
-    timed = [
-        c for c in table.columns
-        if c.name in keys
-        and (c.base_type or c.mysql_type).lower().startswith(("datetime", "timestamp"))
-    ]
-    applied = parse_target_column_types(applied_ddl) if timed and applied_ddl else {}
-    dated = [c for c in timed if applied.get(c.name) == "date"]
-    if not dated:
+    rounded = rounded_keys(table, applied_ddl, key_columns)
+    if not rounded:
         return None
-    names = ", ".join(f"`{c.name}` ({c.mysql_type})" for c in dated)
-    one = len(dated) == 1
+    names = ", ".join(
+        f"`{c.column}` ({c.source_type}, {c.target_type} on Aurora DSQL)" for c in rounded
+    )
+    one = len(rounded) == 1
+    detail = (
+        f"{names} {'is' if one else 'are'} part of the primary key, and Aurora DSQL keeps less "
+        "of the source's value in that type. "
+    )
+    retype = (
+        f"set the key column{'' if one else 's'} back to the converted type in Schema "
+        "Conversion, apply it and load the table with Drop & reload."
+    )
+    if plugin_writes_source_text(plugin_tier):
+        detail += (
+            "Source rows whose keys are the same in that type are one row on Aurora DSQL: a "
+            "later change replaces the earlier row, and a DELETE of either one removes it. "
+            "Nothing is dead-lettered. Full Load stops a table that has such rows. CDC applies "
+            "the changes of this table one after another, in a Kafka topic with one partition."
+        )
+        remediation = (
+            f"If two source rows can have the same key in that type, {retype} If you changed "
+            "the type after you deployed the CDC infrastructure, delete the infrastructure and "
+            "deploy it again."
+        )
+    else:
+        detail += (
+            "The deployed CDC plugins look for a deleted row by the source's value, so a DELETE "
+            "finds the row only when Aurora DSQL keeps that value whole (for a date, when the "
+            "time is 00:00:00). Any other deleted row stays on Aurora DSQL, and nothing is "
+            "dead-lettered. A change of the key leaves the old row in the same way."
+        )
+        remediation = (
+            "Delete the CDC infrastructure, re-run these checks and deploy it again with this "
+            f"version of the tool, whose CDC plugins find these rows. Or {retype} If you do "
+            "neither, compare the row counts in Validation before you cut over: Aurora DSQL "
+            "has more rows than the source when a deleted row stayed."
+        )
     return PrerequisiteResult(
         check_id=PrerequisiteCheckId.COLUMN_REPLICABLE,
-        title="CDC finds each deleted row by its key",
+        title="The primary key keeps its whole value on Aurora DSQL",
         status=PrerequisiteStatus.WARN,
         required=False,
         target=table.name,
-        detail=(
-            f"{names} {'is' if one else 'are'} part of the primary key and "
-            f"{'a date' if one else 'dates'} on Aurora DSQL. CDC looks for a deleted row by the "
-            "source's date and time, so a DELETE finds the row only when the time is 00:00:00. "
-            "Any other deleted row stays on Aurora DSQL, and nothing is dead-lettered. Inserts "
-            "and updates are applied."
-        ),
-        remediation=(
-            f"Set the key column{'' if one else 's'} back to the converted type in Schema "
-            "Conversion, apply it and load the table with Drop & reload. If you keep the date, "
-            "compare the row counts in Validation before you cut over: Aurora DSQL has more rows "
-            "than the source when a deleted row stayed."
-        ),
+        detail=detail,
+        remediation=remediation,
     )
 
 
@@ -1653,7 +1671,7 @@ class PrerequisiteChecker:
         lob_limit_types: Optional[Mapping[str, Mapping[str, str]]] = None,
         cdc_stack_started: bool = False,
         applied_ddls: Optional[Mapping[str, str]] = None,
-        older_sink: bool = False,
+        plugin_tier: str = SOURCE_TEXT_MIN_PLUGIN_VERSION,
         foreign_keys: "Sequence[ForeignKeyColumns]" = (),
     ) -> PrerequisiteReport:
         """Run all checks for ``request.mode`` over the resolved ``tables``.
@@ -1663,12 +1681,11 @@ class PrerequisiteChecker:
 
         ``applied_ddls`` (optional, table name -> its applied target DDL, CDC only): what the
         column-replicable row judges each column's NULL rule and type on the target by, and
-        :func:`check_date_key` the key's type.
+        :func:`check_rounded_key` the key's type.
 
-        ``older_sink`` (PostgreSQL CDC only): the CDC infrastructure is deployed, with a sink
-        plugin that does not write every value as Full Load does (core.cdc
-        ``plugin_writes_full_load_forms``), or it is not known. The report says so where a
-        column's result depends on it.
+        ``plugin_tier`` (CDC only): the tier (core.cdc ``plugin_value_tier``) of the plugins the
+        deployed CDC infrastructure runs, or of this version's when none is deployed. The
+        report keeps it when a result depends on it.
 
         ``cdc_stack_started`` (G25, PostgreSQL CDC only): the CDC stack's connectors were
         started before, as the caller's stack-phase cache reads it. Its publication/slot row
@@ -1855,28 +1872,30 @@ class PrerequisiteChecker:
             )
 
         # CDC-only checks (SKIP in Full Load).
-        judged_older_sink: Optional[bool] = None
+        judged_tier: Optional[str] = None
         if request.mode == MigrationMode.CDC:
-            results.extend(
-                check_date_key(
+            for table in tables:
+                rounded = check_rounded_key(
                     effective[table.name],
                     (applied_ddls or {}).get(table.name) or "",
                     (request.message_key_columns or {}).get(table.name) or (),
+                    plugin_tier=plugin_tier,
                 )
-                for table in tables
-            )
+                if rounded is not None:
+                    results.append(rounded)
+                    judged_tier = plugin_tier
         if request.mode == MigrationMode.CDC and request.source_type is SourceType.POSTGRES:
             from dsql_migrator.core import prerequisites_postgres
 
             # On the tables with their excluded columns: an exclusion changes no name.
             for table in tables:
                 if prerequisites_postgres.unread_name_columns(table):
-                    judged_older_sink = older_sink
+                    judged_tier = plugin_tier
                 named = prerequisites_postgres.check_column_names(
                     table,
                     key_columns=(request.message_key_columns or {}).get(table.name) or (),
                     excluded=exclusions.get(table.name) or (),
-                    older_sink=older_sink,
+                    plugin_tier=plugin_tier,
                 )
                 if named is not None:
                     results.append(named)
@@ -1966,20 +1985,20 @@ class PrerequisiteChecker:
                             excluded_columns=exclusions,
                             cdc_stack_started=cdc_stack_started,
                             applied_ddls=applied_ddls,
-                            older_sink=older_sink,
+                            plugin_tier=plugin_tier,
                         )
                     )
                     if any(
-                        column.needs_newer_sink
+                        column.needs_newer_plugin
                         and column.column not in (exclusions.get(table.name) or ())
                         for table in tables
                         for column in prerequisites_postgres.altered_columns_of(
                             effective[table.name],
                             (applied_ddls or {}).get(table.name) or "",
-                            older_sink=True,
+                            plugin_tier="",
                         )
                     ):
-                        judged_older_sink = older_sink
+                        judged_tier = plugin_tier
             # MySQL's binlog/GTID rows are NOT listed for a PostgreSQL source, in either
             # mode. They were kept as SKIPs to satisfy a mode-symmetry rule (a check id
             # present in the weaker mode but absent in the stronger one reads as an
@@ -2102,7 +2121,7 @@ class PrerequisiteChecker:
         report = PrerequisiteReport.build(
             request.mode, [r for r in results if r is not None]
         )
-        report.older_sink = judged_older_sink
+        report.plugin_tier = judged_tier
         return report
 
 

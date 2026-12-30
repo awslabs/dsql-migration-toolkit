@@ -556,12 +556,17 @@ _PG_CDC_UNCARRYABLE_COLUMNS_SQL = (
 # The array, bytea and PostGIS columns of the selected tables that hold out-of-line (TOASTed)
 # values and are not on REPLICA IDENTITY FULL: an UPDATE that leaves such a value unchanged does
 # not carry it (graded by ``loses_unchanged_large_value``). Every column of a table that has a
-# name with a character outside ASCII: the types decide whether that matters. ``columns``: every
-# stored column, whose sizes _pg_kept_outside_sql adds up. Catalog-only, and one round trip:
-# pg_relation_size reads the TOAST table's file size, not its rows. A partitioned table is
-# judged by its partitions, whose own identity and storage count. ``a.attstorage``: 'p' is
-# never stored out of line, and 'm' only when the row does not fit a page, so its size alone
-# proves nothing (``moved_out``). A generated column is not published.
+# name with a character outside ASCII, or that has ``key.unread``: a primary key column of a type,
+# or of a domain over it, by which the bundled connector cannot look the row up again ("Failed to
+# re-select row"; run with each type, and timestamptz, numeric(p,s), integer, string, uuid and
+# inet keys work). A bit varying one works when the connector sends it as text, which only the
+# target's type tells (``key.only_bits``: no other type fails). The types of the columns decide
+# whether that matters. ``columns``: every stored column, whose sizes _pg_kept_outside_sql adds
+# up. Catalog-only, and one round trip: pg_relation_size reads the TOAST table's file size, not
+# its rows. A partitioned table is judged by its partitions, whose own identity and storage
+# count. ``a.attstorage``: 'p' is never stored out of line, and 'm' only when the row does not
+# fit a page, so its size alone proves nothing (``moved_out``). A generated column is not
+# published.
 _PG_CDC_UNCHANGED_LARGE_VALUES_SQL = (
     "SELECT n.nspname || '.' || c.relname AS qname, a.attname AS col, "
     "pg_catalog.format_type(a.atttypid, a.atttypmod) AS declared_type, "
@@ -571,7 +576,9 @@ _PG_CDC_UNCHANGED_LARGE_VALUES_SQL = (
     "(a.attnotnull OR (t.typtype = 'd' AND t.typnotnull)) AS not_null, "
     "(a.attstorage IN ('x', 'e')) AS moved_out, "
     "c.relkind AS relkind, "
-    "names.stored AS columns "
+    "names.stored AS columns, "
+    "key.unread AS key_unread, "
+    "key.only_bits AS key_only_bits "
     "FROM pg_catalog.pg_attribute a "
     "JOIN pg_catalog.pg_class c ON c.oid = a.attrelid "
     "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
@@ -582,6 +589,16 @@ _PG_CDC_UNCHANGED_LARGE_VALUES_SQL = (
     "    array_agg(o.attname::text) FILTER (WHERE o.attgenerated <> 'v') AS stored "
     "  FROM pg_catalog.pg_attribute o "
     "  WHERE o.attrelid = c.oid AND o.attnum > 0 AND NOT o.attisdropped) names "
+    "CROSS JOIN LATERAL ("
+    "  SELECT count(*) > 0 AS unread, bool_and(kt.typname = 'varbit') AS only_bits "
+    "  FROM pg_catalog.pg_index i "
+    "  JOIN pg_catalog.pg_attribute k ON k.attrelid = i.indrelid AND k.attnum = ANY(i.indkey) "
+    "  JOIN pg_catalog.pg_type t ON t.oid = k.atttypid "
+    + _PG_DOMAIN_CHAIN_LATERAL
+    + "  JOIN pg_catalog.pg_type kt ON kt.oid = COALESCE(dom.base_oid, t.oid) "
+    "  WHERE i.indrelid = c.oid AND i.indisprimary "
+    "    AND (kt.typname IN ('timestamp', 'date', 'time', 'bit', 'varbit') "
+    "         OR (kt.typname = 'numeric' AND COALESCE(dom.typmod, k.atttypmod) = -1))) key "
     + _PG_DOMAIN_CHAIN_LATERAL
     + "JOIN pg_catalog.pg_type bt "
     "  ON bt.oid = CASE WHEN t.typtype = 'd' THEN dom.base_oid ELSE t.oid END "
@@ -592,7 +609,7 @@ _PG_CDC_UNCHANGED_LARGE_VALUES_SQL = (
     "  AND c.relkind IN ('r', 'p') "
     "  AND n.nspname || '.' || c.relname = ANY(:names) "
     "  AND (et.oid IS NOT NULL OR bt.typname IN ('bytea', 'geometry', 'geography') "
-    "       OR names.non_ascii) "
+    "       OR names.non_ascii OR key.unread) "
     "  AND EXISTS ("
     "    SELECT 1 FROM ("
     "      SELECT c.oid AS relid WHERE c.relkind = 'r' "
@@ -2597,8 +2614,8 @@ class PostgresSourceDialect(SourceDialect):
         :data:`_PG_CDC_UNCHANGED_LARGE_VALUES_SQL`. ``read`` runs one bounded statement and
         returns its rows, or ``None``.
 
-        A NOT NULL column, and one that is only lost beside a name the connector misreads, is
-        looked up in the first rows of the table, never in a scan: does it hold such a value?"""
+        A NOT NULL column, and one that is only lost because the connector's look-up fails, is
+        looked for in the first rows of the table, never in a scan: does it hold such a value?"""
         from dsql_migrator.core.prerequisites_postgres import (
             LARGE_VALUE_SAMPLE_ROWS,
             UnchangedLargeValueColumn,
@@ -2621,11 +2638,12 @@ class PostgresSourceDialect(SourceDialect):
             }
             looked_up = {name for name, kind in kinds.items() if looked_up_when_unchanged(**kind)}
             misread = [name for name in kinds if name in looked_up and not name.isascii()]
+            key_unread = bool(rows[0][10])
             lost: dict[str, UnchangedLargeValueColumn] = {}
             asked: dict[str, "Sequence[str]"] = {}
             for r in rows:
                 name = str(r[1])
-                kind = dict(kinds[name], beside_unread_name=bool(misread))
+                kind = dict(kinds[name], look_up_fails=key_unread or bool(misread))
                 if not loses_unchanged_large_value(**kind):
                     continue
                 lost[name] = column = UnchangedLargeValueColumn(
@@ -2633,9 +2651,10 @@ class PostgresSourceDialect(SourceDialect):
                     declared_type=str(r[2]),
                     nullable=not bool(r[6]),
                     left_out=left_out_when_unchanged(**kind),
+                    needs_text_key=name in looked_up and bool(rows[0][11]) and not misread,
                 )
                 if name in looked_up:
-                    asked[name] = () if name in misread else misread
+                    asked[name] = () if key_unread or name in misread else misread
                 elif column.refused:
                     asked[name] = ()
                 elif column.stops_connector and bool(r[7]):

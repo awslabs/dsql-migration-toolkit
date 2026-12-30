@@ -778,9 +778,15 @@ def stage_start_cdc(args) -> None:
             "Use --yes.")
         return
     _require_creds()
-    from dsql_migrator.core.cdc import CDC_DEFAULT_TOPIC_PREFIX
+    from dsql_migrator.core.cdc import (
+        CDC_DEFAULT_TOPIC_PREFIX, SOURCE_VALUE_CONVERTER_POSTGRES, with_source_text,
+    )
     from dsql_migrator.core.cdc_deployer import run_cdc_start
-    from dsql_migrator.core.cdc_postgres import dispatch_cdc_stack_params
+    from dsql_migrator.core.cdc_postgres import (
+        dispatch_cdc_stack_params, source_text_candidates, source_text_columns,
+    )
+    from dsql_migrator.core.target_connection import DsqlConnector
+    from dsql_migrator.core.target_introspector import target_column_types
 
     # IN-VPC REQUIREMENT (runtime notice): SeedMode=External makes run_cdc_start reach
     # the PRIVATE MSK Serverless IAM bootstrap on port 9098 IN-PROCESS before creating
@@ -803,6 +809,19 @@ def stage_start_cdc(args) -> None:
         topic_prefix=CDC_DEFAULT_TOPIC_PREFIX,
         deploy_sink=True,
     )
+    # As the app does: the columns the source connector sends as text, from the types the
+    # target has now. run_cdc_start leaves both parameters out for an older plugin.
+    text_columns, left_out = source_text_columns(
+        tables,
+        target_column_types(
+            source_text_candidates(tables),
+            connection_factory=DsqlConnector(_target_config(), aws_profile=_profile()).connect,
+        ),
+        source_config.message_key_columns,
+    )
+    if left_out:
+        log(f"  not sent as text, the list is full: {', '.join(left_out)}")
+    params = with_source_text(params, SOURCE_VALUE_CONVERTER_POSTGRES, text_columns)
     deployer = _deployer()
     log(f"Starting CDC on '{STACK_NAME}' (PG source, SeedMode=External) …")
 

@@ -437,8 +437,8 @@ def test_the_older_plugin_advisory_says_the_redeploy_streams_them(monkeypatch) -
     monkeypatch.setattr(s3_provision, "PLUGIN_VERSION", "v58")
     (hit,) = _card(state, monkeypatch)
     assert hit["body"] == (
-        "It was deployed with sink plugin v57, and this version of the tool bundles v58. Start "
-        "CDC keeps the plugin a stack was deployed with, so the sink fixes made since v57 do "
+        "It was deployed with CDC plugins v57, and this version of the tool bundles v58. Start "
+        "CDC keeps the plugins a stack was deployed with, so the fixes made since v57 do "
         "not reach this pipeline, nor can it stream an inet, cidr, macaddr or macaddr8 column "
         "(Start CDC refuses a table that has one), until you Delete CDC infrastructure and "
         "deploy it again, which registers v58. The Delete confirmation says what deleting also "

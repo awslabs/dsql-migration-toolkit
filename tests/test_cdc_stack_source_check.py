@@ -494,6 +494,7 @@ def _deploy(monkeypatch, connect, *, meanwhile=None):
     monkeypatch.setattr(deployer, "run_cdc_infra_deploy", _job)
     monkeypatch.setattr(_cdc_ui, "_msk_seed_admission", lambda *a, **k: MskSeedAdmission())
     monkeypatch.setattr(_cdc_ui, "_estimate_cdc_table_rows", lambda *a: None)
+    monkeypatch.setattr(_cdc_ui, "_deploy_one_partition_tables", lambda *a: [])
     monkeypatch.setattr(_cdc_ui, "_log_cdc_event", lambda *a, **k: None)
 
     class _Jobs(g131._Jobs):

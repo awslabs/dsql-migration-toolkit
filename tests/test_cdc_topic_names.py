@@ -1096,13 +1096,13 @@ def test_the_card_and_the_early_deploy_except_a_dotted_database_or_schema(monkey
 
 def test_the_same_click_with_names_cdc_can_stream_goes_on_to_the_reads(monkeypatch) -> None:
     # Guards the guard: with names CDC can stream, the click reads the source's row estimates
-    # and goes on to an AWS call, which the fake fails, so the refused click's empty record is
-    # the refusal's doing.
+    # and the target's key types and goes on to an AWS call, which the fake fails, so the refused
+    # click's empty record is the refusal's doing.
     calls = _fake_nicegui(monkeypatch, None)
     legal = ["shop.orders", "shop.items"]
     with pytest.raises(AssertionError, match="no AWS call may run before the refusal"):
         _click_deploy(_deploy_ready(legal), _inventory(legal))
-    assert len(calls) == 2, calls  # the row estimates, then the AWS call
+    assert len(calls) == 3, calls  # the row estimates, the key types, then the AWS call
 
 
 def test_the_start_section_holds_start_with_the_refusal(monkeypatch) -> None:
@@ -1420,12 +1420,12 @@ def test_the_deploy_surfaces_judge_the_bundled_sink_plugin(monkeypatch, bundled)
         assert not [n for n in notices if n[1] == CDC_TOPIC_NAME_HEADER]
         assert ui.deploy_button().enabled is True
         assert pre_load_topic_name_warning(card, _Jobs({}), None, inv) is None
-        # The click goes on to the source's row estimates, then to an AWS call (which the fake
-        # fails): the names did not stop it.
+        # The click goes on to the source's row estimates and the target's key types, then to an
+        # AWS call (which the fake fails): the names did not stop it.
         calls = _fake_nicegui(monkeypatch, None)
         with pytest.raises(AssertionError, match="no AWS call may run before the refusal"):
             _click_deploy(cdc_only, inv)
-        assert len(calls) == 2, calls
+        assert len(calls) == 3, calls
         return
     early = f"{facts} {_ROUTES_DOTTED}{_ROUTES_OR}{_OPEN}"
     assert _deploy_block_notice(before, _Jobs({}), inv, None) == (CDC_TOPIC_NAME_HEADER, early)

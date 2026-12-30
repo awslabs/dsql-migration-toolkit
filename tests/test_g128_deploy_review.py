@@ -473,7 +473,7 @@ def _card(state, monkeypatch):
     _cdc_ui._render_cdc_start_action(
         _RecordingUi(), state, _StubJobManager({}), lambda: None, inventory=None, session=None
     )
-    return [n for n in notices if n.get("header") == "This CDC infrastructure runs an older sink plugin"]
+    return [n for n in notices if n.get("header") == "This CDC infrastructure runs older CDC plugins"]
 
 
 def test_a_stack_on_an_older_sink_plugin_warns_with_the_way_to_the_bundled_one(monkeypatch) -> None:
@@ -482,7 +482,7 @@ def test_a_stack_on_an_older_sink_plugin_warns_with_the_way_to_the_bundled_one(m
     state.set_cdc_deployed_plugin_version("v53")
     (hit,) = _card(state, monkeypatch)
     assert hit["tone"] == "warning"
-    assert "sink plugin v53" in hit["body"] and f"bundles {PLUGIN_VERSION}" in hit["body"]
+    assert "CDC plugins v53" in hit["body"] and f"bundles {PLUGIN_VERSION}" in hit["body"]
     assert "Delete CDC infrastructure and deploy it again" in hit["body"]
     # The bundled plugin, an unknown one and no stack: nothing to say.
     for version in (PLUGIN_VERSION, None):

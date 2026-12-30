@@ -58,14 +58,22 @@ from dsql_migrator.core.cdc import (
     CDC_DEFAULT_STACK_NAME,
     CDC_DEFAULT_TOPIC_PREFIX,
     CDC_PLACEHOLDER_PREFIX,
+    CDC_SOURCE_TEXT_COLUMNS_PARAM,
+    CDC_SOURCE_VALUE_CONVERTER_PARAM,
     CDC_STACK_NAME_PREFIX,
+    SOURCE_VALUE_CONVERTER_POSTGRES,
     CdcPipelineOrchestrator,
     CdcResumePoint,
     MskSeedAdmission,
     build_cdc_stack_name,
     cdc_expected_connector_names,
     cdc_seed_watermark,
+    choose_source_text,
     mysql_snapshot_mode,
+    mysql_value_converter,
+    one_partition_refusal,
+    plugin_writes_source_text,
+    source_text_size_refusal,
     start_point_check_due,
     composite_cdc_excluded_key_columns,
     split_column_exclude_value,
@@ -74,6 +82,7 @@ from dsql_migrator.core.cdc import (
     edited_type_warning,
     inet_text_key_info,
     inet_text_key_warning,
+    with_source_text,
 )
 from dsql_migrator.core.cdc_coords import (
     gtid_mode_is_on,
@@ -101,7 +110,10 @@ from dsql_migrator.core.cdc_postgres import (
     dispatch_source_config,
     pg_publication_autocreate_mode,
     pg_snapshot_mode,
+    source_text_candidates,
+    source_text_columns,
 )
+from dsql_migrator.core.key_rounding import one_partition_tables
 from dsql_migrator.core.models import (
     LoadStatusView,
     MigrationMode,
@@ -160,6 +172,7 @@ from dsql_migrator.ui.data_migration._models import (
     cdc_edited_type_columns,
     cdc_inet_text_key_tables,
     split_inet_key_entries,
+    _applied_column_types,
     applied_conversions_of,
     stored_exclusion_block_reason,
     stored_exclusion_issues,
@@ -957,6 +970,7 @@ def _render_cdc_source_config_card(
         start_facts=mysql_start_facts(migration_state, seed, source_type),
         exclude_list=exclude_list,
     )
+    params = choose_source_text(params, _cdc_plugin_in_use(migration_state, job_manager))
 
     # SECONDARY (collapsed): connector configuration to hand to the cdc-stack.
     # Human-readable summary + the actual deployable parameter file. Advanced
@@ -1079,6 +1093,137 @@ def _cdc_scoped_message_key_columns(migration_state, tables_for_config) -> dict:
     }
 
 
+# The activity-log action of the Start CDC job's lines about SourceTextColumns.
+_SOURCE_TEXT_ACTION = "columns sent as text"
+
+
+def _with_source_text(migration_state, session, tables, params, *, live_types=None):
+    """``(params, columns left out)`` with the source value converter for the captured
+    ``tables`` (core.cdc ``with_source_text``); ``params`` as it is while the MySQL version is
+    not known. ``live_types``: the target's column types as Start CDC just read them. For a
+    column that is not in them the applied DDL decides, then the last catalog read. Pure apart
+    from the state reads."""
+    if _cdc_source_type(session) is not SourceType.POSTGRES:
+        converter = mysql_value_converter(getattr(session, "source_server_version", None))
+        return (with_source_text(params, converter) if converter else params), []
+    applied = applied_conversions_of(migration_state) or {}
+    live_getter = getattr(migration_state, "live_target_column_types", None)
+    known = (live_getter() if callable(live_getter) else None) or {}
+    columns, left_out = source_text_columns(
+        tables,
+        {
+            table.name: {
+                **(known.get(table.name) or {}),
+                **_applied_column_types(applied, table.name),
+                **((live_types or {}).get(table.name) or {}),
+            }
+            for table in tables
+        },
+        _cdc_scoped_message_key_columns(migration_state, tables),
+    )
+    return with_source_text(params, SOURCE_VALUE_CONVERTER_POSTGRES, columns), left_out
+
+
+def _live_decided_types(migration_state, session, tables) -> "dict[str, dict[str, str]]":
+    """``{table: {column: type}}``, as Aurora DSQL has them now, of the columns of ``tables``
+    whose type decides how CDC runs: the key columns (core.key_rounding) and those the source
+    connector can send as text. BLOCKING, one catalog query. Raises when the target cannot be
+    read."""
+    from dsql_migrator.core.prerequisites_postgres import change_key_columns
+    from dsql_migrator.core.target_introspector import target_column_types
+
+    keys = _cdc_scoped_message_key_columns(migration_state, tables)
+    asked = {
+        table.name: change_key_columns(table, keys.get(table.name) or ()) for table in tables
+    }
+    for name, columns in source_text_candidates(tables).items():
+        asked[name] = [*asked[name], *columns]
+    return target_column_types(
+        asked, connection_factory=_cdc_fk_connection_factory(session), with_precision=True
+    )
+
+
+def _source_text_left_out_note(tables, left_out: "Sequence[str]") -> str:
+    """What CDC does with the columns that ``SourceTextColumns`` has no room for. Pure."""
+    from dsql_migrator.core.prerequisites_postgres import set_aside_unless_text
+
+    unwritten = {
+        f"{table.name}.{column.name}"
+        for table in tables for column in table.columns if set_aside_unless_text(column)
+    }
+    lost = [name for name in left_out if name in unwritten]
+    other = [name for name in left_out if name not in unwritten]
+    note = (
+        "The list of columns that the source connector sends as text is full "
+        f"({CDC_SOURCE_TEXT_COLUMNS_PARAM}, one CloudFormation parameter)."
+    )
+    if lost:
+        note += (
+            " Every insert and update with a value in one of these bit varying columns without a "
+            "length goes to the dead-letter queue, so its row is missing or old on Aurora DSQL: "
+            f"{', '.join(lost)}. To avoid that, stop CDC, then exclude these columns in Exclude "
+            "tables & columns or capture fewer tables."
+        )
+    if other:
+        note += (
+            " CDC writes these columns in another form than Full Load, and Validation reports "
+            f"the difference: {', '.join(other)}."
+        )
+    return note
+
+
+def _live_source_text(
+    migration_state, session, tables, params, stack_params, job_id, live_types
+):
+    """``params`` with the source value converter as this Start sends it to the stack whose
+    parameters are ``stack_params``. On the job's worker thread before anything changes, and
+    only for plugins that have the converter.
+
+    PostgreSQL: by ``live_types`` (:func:`_live_decided_types`). MySQL: BLOCKING,
+    ``SELECT VERSION()`` when the session does not know the version. If that fails, a stack
+    keeps the setting it has, and one without it is not started (:func:`_start_refusal`)."""
+    if not plugin_writes_source_text((stack_params or {}).get("PluginVersion")):
+        return params
+    if _cdc_source_type(session) is not SourceType.POSTGRES:
+        if CDC_SOURCE_VALUE_CONVERTER_PARAM in dict(params.filled):
+            return params
+        from dsql_migrator.ui.data_migration._cdc_status import read_source_version_once
+
+        converter = mysql_value_converter(read_source_version_once(session))
+        if converter:
+            return with_source_text(params, converter)
+        if stack_params.get(CDC_SOURCE_VALUE_CONVERTER_PARAM):
+            return params
+        raise _start_refusal(
+            migration_state,
+            (
+                "error",
+                "",
+                "The MySQL version of the source could not be read",
+                "CDC sends a JSON column in the form that the source's MySQL version prints, so "
+                "Start CDC needs the version. Nothing was changed. Test the source connection "
+                "on the Connect screen, then Start CDC again.",
+            ),
+            job_id,
+        )
+    params, left_out = _with_source_text(
+        migration_state, session, tables, params, live_types=live_types
+    )
+    if left_out:
+        note = _source_text_left_out_note(tables, left_out)
+        migration_state.append_cdc_deploy_log(datetime.now(timezone.utc), note)
+        for line in _activity_lines(note):
+            _log_cdc_event(_SOURCE_TEXT_ACTION, status=ActivityStatus.WARNING, detail=line)
+    refusal = source_text_size_refusal(params)
+    if refusal:
+        raise _start_refusal(
+            migration_state,
+            ("error", "", "Too many key columns to send as text", refusal),
+            job_id,
+        )
+    return params
+
+
 def _cdc_start_connector_params(
     migration_state,
     session,
@@ -1100,7 +1245,10 @@ def _cdc_start_connector_params(
     routing (``choose_rekey_routing`` moves a re-keyed table's key to ``SinkKeyColumns`` on a
     stack whose sink plugin reads it); the file keeps the routing every sink plugin applies.
     A third is Require TLS turned off: Start sends ``SourceRequireTls="false"`` only to a
-    stack that carries ``"true"``, so the file never has the ``"false"``.
+    stack that carries ``"true"``, so the file never has the ``"false"``. The source value
+    converter is in these parameters whatever the plugins: ``run_cdc_start`` and the preview
+    drop it for plugins that do not have it (``choose_source_text``), and Start's worker reads
+    the target's column types for it (:func:`_live_decided_types`).
     Everything that decides the parameters is resolved here --
     the engine, the start coordinate (MySQL: the ``seed`` Start offers the seeder;
     PostgreSQL: the job ``watermark``), the resume signal, the captured tables' key map, the
@@ -1160,6 +1308,7 @@ def _cdc_start_connector_params(
         # preview shows the SinkMcuCount that Start then sends).
         sink_mcu_count=_sink_mcu_count(),
     )
+    params, _left_out = _with_source_text(migration_state, session, tables_for_config, params)
     return source_config, sink_config, params
 
 
@@ -3339,13 +3488,14 @@ def _render_cdc_start_action(
 
 
 def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
-    """The advisory's sentences on what sink plugin ``deployed`` writes differently from the
-    bundled one, for the source engine (:func:`_render_cdc_plugin_advisory`), or ``""`` when
+    """The advisory's sentences on what CDC plugins ``deployed`` write differently from the
+    bundled ones, for the source engine (:func:`_render_cdc_plugin_advisory`), or ``""`` when
     core.cdc knows of nothing. Pure."""
     from dsql_migrator.core.cdc import (
         plugin_writes_by_column_type,
         plugin_writes_full_load_forms,
         plugin_writes_inet_netmask,
+        plugin_writes_source_text,
     )
 
     cases = []
@@ -3384,11 +3534,25 @@ def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
             cases.append("a BINARY or VARBINARY column changed to uuid")
             if plugin_writes_by_column_type(deployed):
                 cases.append("a FLOAT key column changed to text (every delete)")
+    if not plugin_writes_source_text(deployed):
+        if postgres:
+            cases.append("a bit varying column stored as text (every insert and update when the "
+                         "column has no length)")
+            cases.append("a numeric column without a precision stored as text (it writes 1.5 for "
+                         "1.50)")
+            cases.append("a column of a domain over bit(1), char(n) or inet stored as text")
+        else:
+            cases.append("a JSON column that SQL built (with JSON_OBJECT, for example) from an "
+                         "unsigned integer (one from 2,147,483,648 up can become negative, and a "
+                         "document over 64 KB can be set aside), a date or time, or a BINARY or "
+                         "BIT value, or that holds a double that is whole or from 10,000,000 up")
+        cases.append("a key column changed to a type that keeps less of its value, such as a "
+                     "timestamp key changed to date (a deleted row can stay)")
     if not cases:
         return ""
     text = (
-        f" It matters if a table has {'; '.join(cases)}: {deployed} sets such a change aside or "
-        "writes another value. It writes every other change the same way."
+        f" It matters if a table has {'; '.join(cases)}: {deployed} sets such a change aside, "
+        "writes another value or does not find the row. It writes every other change the same way."
     )
     if plugin_writes_by_column_type(deployed) and not plugin_writes_full_load_forms(deployed):
         text += (
@@ -3404,9 +3568,9 @@ def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
 
 
 def _render_cdc_plugin_advisory(ui, migration_state, session=None) -> None:
-    """Warn while the deployed cdc-stack runs an older sink plugin than this version bundles.
+    """Warn while the deployed cdc-stack runs older plugins than this version bundles.
 
-    Start CDC never re-registers the plugins, so such a stack keeps its sink -- and every
+    Start CDC never re-registers the plugins, so such a stack keeps them -- and every
     defect fixed since -- until Delete + Deploy CDC infrastructure. The version is the one
     the stack-phase probe read (no AWS call here); unknown says nothing. A stack whose
     plugin already writes every change as the bundled one does (only dead-letter reasons
@@ -3432,11 +3596,11 @@ def _render_cdc_plugin_advisory(ui, migration_state, session=None) -> None:
         render_notice(
             ui,
             tone="info",
-            header="This CDC infrastructure runs an older sink plugin",
+            header="This CDC infrastructure runs older CDC plugins",
             body=(
-                f"It was deployed with sink plugin {deployed}, and this version of the tool "
+                f"It was deployed with CDC plugins {deployed}, and this version of the tool "
                 f"bundles {PLUGIN_VERSION}. No action is needed: this pipeline writes every "
-                f"change the same way on {deployed}, and the sink changes since then only add "
+                f"change the same way on {deployed}, and the changes since then only add "
                 f"detail to dead-letter reasons ({'; '.join(changes)}). To pick them up "
                 "anyway, Delete CDC infrastructure and deploy it again, which registers "
                 f"{PLUGIN_VERSION}; CDC then starts again from its start point (on PostgreSQL "
@@ -3462,11 +3626,11 @@ def _render_cdc_plugin_advisory(ui, migration_state, session=None) -> None:
     render_notice(
         ui,
         tone="warning",
-        header="This CDC infrastructure runs an older sink plugin",
+        header="This CDC infrastructure runs older CDC plugins",
         body=(
-            f"It was deployed with sink plugin {deployed}, and this version of the tool "
-            f"bundles {PLUGIN_VERSION}. Start CDC keeps the plugin a stack was deployed "
-            f"with, so the sink fixes made since {deployed} do not reach this pipeline"
+            f"It was deployed with CDC plugins {deployed}, and this version of the tool "
+            f"bundles {PLUGIN_VERSION}. Start CDC keeps the plugins a stack was deployed "
+            f"with, so the fixes made since {deployed} do not reach this pipeline"
             f"{network} until you Delete CDC infrastructure and deploy it again, which "
             f"registers {PLUGIN_VERSION}.{matters} The Delete confirmation says what "
             "deleting also removes."
@@ -4316,7 +4480,7 @@ def _render_cdc_start_button(
         cdc_checks_already_passed=(
             getattr(migration_state, "prereq_gated_mode", None) is MigrationMode.CDC
         ),
-        older_sink=cdc_sink_is_older(migration_state, job_manager),
+        plugin_tier=cdc_plugin_tier(migration_state, job_manager),
     )
     if prereq_block:
         render_notice(
@@ -4328,7 +4492,7 @@ def _render_cdc_start_button(
                     getattr(migration_state, "prereq_gated_mode", None)
                     is MigrationMode.CDC
                 ),
-                older_sink=cdc_sink_is_older(migration_state, job_manager),
+                plugin_tier=cdc_plugin_tier(migration_state, job_manager),
             ),
             body=prereq_block,
         )
@@ -5025,7 +5189,7 @@ def _render_cdc_infra_deploy_action(
         cdc_checks_already_passed=(
             getattr(migration_state, "prereq_gated_mode", None) is MigrationMode.CDC
         ),
-        older_sink=cdc_sink_is_older(migration_state, job_manager),
+        plugin_tier=cdc_plugin_tier(migration_state, job_manager),
     )
     deploy_btn = ui.button(  # type: ignore[attr-defined]
         "Deploy CDC infrastructure", on_click=_confirm, icon="cloud_upload"
@@ -5044,7 +5208,7 @@ def _render_cdc_infra_deploy_action(
                     getattr(migration_state, "prereq_gated_mode", None)
                     is MigrationMode.CDC
                 ),
-                older_sink=cdc_sink_is_older(migration_state, job_manager),
+                plugin_tier=cdc_plugin_tier(migration_state, job_manager),
             ),
             body=_prereq_block,
         )
@@ -5183,7 +5347,11 @@ def _deploy_block_notice(
             ),
         )
     names, counts = _deploy_table_names_and_counts(migration_state, job_manager, inventory)
-    refusal = cdc_table_list_refusal(names, deploy=True, row_counts_by_table=counts)
+    captured = _deploy_captured_tables(migration_state, job_manager, inventory)
+    refusal = cdc_table_list_refusal(
+        names, deploy=True, row_counts_by_table=counts,
+        one_partition=_one_partition_tables(migration_state, captured),
+    )
     if refusal:
         return (
             CDC_TABLE_LIST_HEADER,
@@ -5196,8 +5364,7 @@ def _deploy_block_notice(
             _deploy_topic_name_refused(refusal, migration_state, job_manager, session),
         )
     refusal = _deploy_long_name_refused(
-        migration_state, job_manager, session,
-        _deploy_captured_tables(migration_state, job_manager, inventory), capture,
+        migration_state, job_manager, session, captured, capture
     )
     if refusal:
         return CDC_LONG_NAME_HEADER, refusal
@@ -5212,6 +5379,42 @@ def _deploy_table_names_and_counts(migration_state, job_manager, inventory):
     _wm = _cdc_watermark(_job, migration_state)
     captured = _cdc_tables_for_config(migration_state, inventory, _wm)
     return [t.name for t in captured], _cdc_row_counts_from_watermark(_wm, captured)
+
+
+def _one_partition_tables(migration_state, tables, live_types=None) -> "list[str]":
+    """The tables of ``tables`` whose CDC topic must have one partition (core.key_rounding), by
+    ``live_types`` (:func:`_live_decided_types`), else by the applied DDL. Pure apart from the
+    state reads."""
+    applied = applied_conversions_of(migration_state) or {}
+    return one_partition_tables(
+        tables,
+        {name: getattr(conversion, "target_ddl", None) for name, conversion in applied.items()},
+        _cdc_scoped_message_key_columns(migration_state, tables),
+        live_types,
+    )
+
+
+def _deploy_one_partition_tables(migration_state, session, tables) -> "list[str]":
+    """:func:`_one_partition_tables` as Deploy CDC infrastructure plans the topics: a table that
+    needs one partition by the applied DDL or by its types on Aurora DSQL now. Start CDC judges
+    the topics by the types after the load, which may still create the table again from the DDL.
+    BLOCKING. The applied DDL alone decides when the types cannot be read."""
+    try:
+        live_types = _live_decided_types(migration_state, session, tables)
+    except Exception as exc:  # noqa: BLE001 - a deploy needs no target; say so
+        live_types = None
+        _log_cdc_event(
+            "topics with one partition",
+            status=ActivityStatus.WARNING,
+            detail=(
+                f"could not read the target's column types ({type(exc).__name__}), so the "
+                "applied DDL alone decided which tables get a Kafka topic with one partition"
+            ),
+        )
+    return sorted({
+        *_one_partition_tables(migration_state, tables),
+        *_one_partition_tables(migration_state, tables, live_types),
+    })
 
 
 def _deploy_partition_map_warning(migration_state, job_manager, inventory):
@@ -5331,23 +5534,26 @@ def _judged_sink_plugin(migration_state, *, deploy: bool) -> object:
     return getattr(migration_state, "cdc_deployed_plugin_version", None)
 
 
-def cdc_sink_is_older(migration_state, job_manager) -> bool:
-    """Do the prerequisite checks judge a sink plugin that does not write every value as Full
-    Load does (core.cdc ``plugin_writes_full_load_forms``)?
+def _cdc_plugin_in_use(migration_state, job_manager) -> object:
+    """The version of the CDC plugins this session's CDC runs, or will run.
 
-    The one of this session's stack, as probed; a version that is not known is older. This
-    version's own while the session has no stack, or one being created or deleted: a deploy
-    comes next. Another stack found in the account (``"adopt"``) does not count before an
-    Attach, because it can belong to another migration and would hold this one's deploy; after
-    the Attach it does (``_models.prereq_judged_other_sink``). Pure."""
-    from dsql_migrator.core.cdc import plugin_writes_full_load_forms
-
+    The one of this session's stack, as probed (``None``: not known). This version's own while
+    the session has no stack, or one being created or deleted: a deploy comes next. Another
+    stack found in the account (``"adopt"``) does not count before an Attach, because it can
+    belong to another migration and would hold this one's deploy; after the Attach it does
+    (``_models.prereq_judged_other_sink``). Pure."""
     deploys = cdc_infra_prep_state(migration_state, job_manager) in (
         "deploy", "deploying", "adopt"
     ) or cdc_stack_being_deleted(migration_state, job_manager)
-    return not plugin_writes_full_load_forms(
-        _judged_sink_plugin(migration_state, deploy=deploys)
-    )
+    return _judged_sink_plugin(migration_state, deploy=deploys)
+
+
+def cdc_plugin_tier(migration_state, job_manager) -> str:
+    """The tier (core.cdc ``plugin_value_tier``) the prerequisite checks judge
+    (:func:`_cdc_plugin_in_use`). Pure."""
+    from dsql_migrator.core.cdc import plugin_value_tier
+
+    return plugin_value_tier(_cdc_plugin_in_use(migration_state, job_manager))
 
 
 def _network_type_context(
@@ -10846,6 +11052,43 @@ def _start_cdc_deploy(
                 detail=_seen_refusal,
             )
             raise RuntimeError(f"Start CDC blocked: {_seen_refusal}")
+        _live_types = None
+        if plugin_writes_source_text((_pre_params or {}).get("PluginVersion")):
+            # The types on Aurora DSQL decide the columns the source connector sends as text and
+            # the topics that need one partition. A guess can lose rows (this session may not
+            # know a type that was changed elsewhere), so there is no Start without them.
+            try:
+                _live_types = _live_decided_types(migration_state, session, tables_for_config)
+            except Exception as exc:  # noqa: BLE001 - unreadable is not "as converted"
+                raise _start_refusal(
+                    migration_state,
+                    (
+                        "error",
+                        "",
+                        "The column types on Aurora DSQL could not be read",
+                        f"The read of the target's catalog failed ({type(exc).__name__}). The "
+                        "types decide how CDC sends some columns and which tables need a Kafka "
+                        "topic with one partition. Nothing was changed. Start CDC again. If the "
+                        "read fails again, test the target connection on the Connect screen.",
+                    ),
+                    getattr(handle, "job_id", None),
+                ) from exc
+            # These plugins delete a row by its rounded key, so a table with such a key needs
+            # one partition. Older ones do not find that row, and only the prerequisite check
+            # says so.
+            _split_refusal = one_partition_refusal(
+                _one_partition_tables(migration_state, tables_for_config, _live_types),
+                _pre_params,
+            )
+            if _split_refusal:
+                raise _start_refusal(
+                    migration_state,
+                    (
+                        "error", "", "A table needs a Kafka topic with one partition",
+                        _split_refusal,
+                    ),
+                    getattr(handle, "job_id", None),
+                )
         # MySQL: the gtid_mode the GTID start check read (G20), recorded on the stack by the
         # pass that creates the connectors; None when the check did not run or could not
         # read it (the stack then keeps its record).
@@ -10854,6 +11097,10 @@ def _start_cdc_deploy(
             _start_gtid_mode = _check_mysql_start_on_worker(
                 _pre, _pre_params, job_id=getattr(handle, "job_id", None), deployer=deployer
             )
+        _start_params = _live_source_text(
+            migration_state, session, tables_for_config, params, _pre_params,
+            getattr(handle, "job_id", None), _live_types,
+        )
         # The column-exclusion overlay: every captured excluded column nullable with no
         # DEFAULT (recorded first) BEFORE any connector is created or changed, so every row
         # CDC writes holds NULL there. Covers Retry CDC and a re-Start after Stop; a no-op
@@ -10900,7 +11147,7 @@ def _start_cdc_deploy(
             run_cdc_start(
                 handle,
                 stack_name=stack_name,
-                params=params,
+                params=_start_params,
                 deployer=deployer,
                 on_log=migration_state.append_cdc_deploy_log,
                 # The start offset offered to the seeder (_cdc_start_seed): the Full Load
@@ -11224,6 +11471,7 @@ async def _start_cdc_infra_deploy(
     _captured = _cdc_tables_for_config(migration_state, inventory, _deploy_wm)
     _captured_names = [t.name for t in _captured]
     _deploy_row_counts = None
+    _one_partition: "list[str]" = []
     _tables_refusal = cdc_table_list_refusal(_captured_names, deploy=False)
     if not _tables_refusal:
         # A table name CDC cannot stream on the stack this deploy creates (the bundled sink
@@ -11253,8 +11501,12 @@ async def _start_cdc_infra_deploy(
         _deploy_row_counts = _cdc_row_counts_from_watermark(_deploy_wm, _captured) or (
             await run.io_bound(_estimate_cdc_table_rows, session, _captured_names)
         )
+        _one_partition = await run.io_bound(
+            _deploy_one_partition_tables, migration_state, session, _captured
+        )
         _tables_refusal = cdc_table_list_refusal(
-            _captured_names, deploy=True, row_counts_by_table=_deploy_row_counts
+            _captured_names, deploy=True, row_counts_by_table=_deploy_row_counts,
+            one_partition=_one_partition,
         )
     if _tables_refusal:
         ui.notify(  # type: ignore[attr-defined]
@@ -11538,6 +11790,7 @@ async def _start_cdc_infra_deploy(
         stack_name=migration_state.cdc_stack_name,
         topic_prefix=CDC_DEFAULT_TOPIC_PREFIX,
         row_counts_by_table=row_counts_by_table,
+        one_partition=_one_partition,
         sink_mcu_count=_sink_mcu_count(),
         seed_mode=_cfg.cdc_seed_mode,
         host_subnet_cidr=_admission.cidr,

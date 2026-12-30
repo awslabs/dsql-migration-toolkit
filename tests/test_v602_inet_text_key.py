@@ -2,10 +2,10 @@
 
 An older plugin's CDC writes a host address as 1.2.3.4 where Full Load wrote 1.2.3.4/32, so an
 update inserts a second row and a delete removes none. From v60 on CDC writes the netmask too
-(connectors/dsql-sink DebeziumEventsInetTest), for a column whose own type is inet; a domain
-over inet still arrives without it. So:
+(connectors/dsql-sink DebeziumEventsInetTest), for a column whose own type is inet; from v63 on
+for a domain over inet too. So:
 
-- the warnings stop for a key that is itself inet on such a plugin, and stay for a domain;
+- the warnings stop for a key that is itself inet on such a plugin, and for a domain on v63;
 - Start CDC still says, as information, that a row written without the netmask before is not
   found (a table an older plugin's CDC, or another tool, wrote is reloaded first);
 - with CDC only, where another tool loaded the rows, Start CDC says so from v60 on; where
@@ -55,10 +55,9 @@ def test_an_older_or_unknown_plugin_keeps_the_warning(monkeypatch, plugin, domai
         state, _pg(), _inventory(domain=domain), _NAMES)
     assert (tone, header) == ("warning", _HEADER)
     assert _REMEDY in body
-    # FAILS WITHOUT THE FIX: the redeploy was not a way out. It is not one for a domain.
-    assert (_REDEPLOY in body) is not domain
-    if not domain:
-        assert "except for a column whose type is a domain over inet" in body
+    # FAILS WITHOUT THE FIX: the redeploy was not a way out.
+    assert _REDEPLOY in body
+    assert "CDC then writes the netmask too." in body
 
 
 def test_from_v60_the_start_section_says_it_as_information(monkeypatch) -> None:
@@ -84,18 +83,31 @@ def test_from_v60_the_dialog_says_it_as_information_too(monkeypatch) -> None:
     assert ui.buttons["Start CDC"].enabled is not False
 
 
-def test_from_v60_a_domain_over_inet_is_still_warned_about() -> None:
+@pytest.mark.parametrize("plugin", ["v60", "v62"])
+def test_before_v63_a_domain_over_inet_is_still_warned_about(plugin) -> None:
     # Guard: Debezium's type name for such a column is the domain's, so it gets no netmask.
     from dsql_migrator.ui.data_migration import _cdc_ui, pre_load_inet_text_key_warning
 
-    state = _text_state(plugin="v60", applied=_applied("text"), loaded=True)
+    state = _text_state(plugin=plugin, applied=_applied("text"), loaded=True)
     ((tone, _header, body),) = _cdc_ui._inet_text_key_notice(
         state, _pg(), _inventory(domain=True), _NAMES)
-    assert tone == "warning" and _REMEDY in body and _REDEPLOY not in body
-    before = _text_state(plugin="v60", applied=_applied("text"))
+    assert tone == "warning" and _REMEDY in body and _REDEPLOY in body
+    before = _text_state(plugin=plugin, applied=_applied("text"))
     _header, body = pre_load_inet_text_key_warning(
         before, _Jobs({}), _pg(), _inventory(domain=True))
-    assert _REMEDY in body and _REDEPLOY not in body
+    assert _REMEDY in body and _REDEPLOY in body
+
+
+def test_from_v63_a_domain_over_inet_is_information_too() -> None:
+    from dsql_migrator.ui.data_migration import _cdc_ui, pre_load_inet_text_key_warning
+
+    state = _text_state(plugin="v63", applied=_applied("text"), loaded=True)
+    ((tone, _header, body),) = _cdc_ui._inet_text_key_notice(
+        state, _pg(), _inventory(domain=True), _NAMES)
+    assert tone == "info" and "CDC finds the rows Full Load wrote" in body
+    before = _text_state(plugin="v63", applied=_applied("text"))
+    assert pre_load_inet_text_key_warning(
+        before, _Jobs({}), _pg(), _inventory(domain=True)) is None
 
 
 @pytest.mark.parametrize("plugin, warned", [("v59", True), ("v60", False)])
@@ -120,7 +132,9 @@ def test_a_key_of_each_kind_gets_its_own_notice() -> None:
                            base_type="inet")])])
     a, b = ("app.pairs", "a", "text"), ("app.pairs", "b", "text")
     assert split_inet_key_entries([a, b], inventory=inventory, sink_plugin="v60") == (
-        [b], [a], False)
+        [b], [a], True)
+    assert split_inet_key_entries([a, b], inventory=inventory, sink_plugin="v63") == (
+        [], [a, b], False)
     assert split_inet_key_entries([a, b], inventory=inventory, sink_plugin="v59") == (
         [a, b], [], True)
     assert split_inet_key_entries([], inventory=inventory, sink_plugin="v59") == ([], [], False)
@@ -197,7 +211,7 @@ def test_cdc_only_after_this_tools_full_load_warns(monkeypatch, plugin, domain, 
     assert "each host address then gets a second copy at once" in body
     # CDC only has no Full Load step to reload on.
     assert "switch the migration type to Full load + CDC" in body
-    assert (_REDEPLOY in body) is not domain
+    assert _REDEPLOY in body
 
 
 def test_cdc_only_after_a_full_load_from_v60_stays_information() -> None:

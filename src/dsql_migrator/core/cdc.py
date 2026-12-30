@@ -43,6 +43,7 @@ from enum import Enum
 from typing import (
     TYPE_CHECKING,
     Callable,
+    Container,
     Iterable,
     Literal,
     Mapping,
@@ -942,6 +943,7 @@ class CdcPartitionPlan:
 def compute_cdc_partition_plan(
     row_counts_by_topic: Mapping[str, int],
     *,
+    one_partition: "Container[str]" = (),
     env: Optional[Mapping[str, str]] = None,
 ) -> Optional[CdcPartitionPlan]:
     """Allocate Kafka topic partitions proportional to per-table size, or ``None``.
@@ -950,7 +952,8 @@ def compute_cdc_partition_plan(
     row count (scan-free ``information_schema`` estimates are fine -- only the
     RELATIVE sizes matter). Returns a :class:`CdcPartitionPlan` when a hot table is
     worth elevating, else ``None`` so the caller falls back to the uniform
-    :func:`compute_cdc_scaling_defaults`. Pure. Returns ``None`` (uniform) when:
+    :func:`compute_cdc_scaling_defaults`. A topic of ``one_partition`` keeps 1, whatever its
+    size. Pure. Returns ``None`` (uniform) when:
 
     * an explicit ``DSQL_MIGRATOR_CDC_TOPIC_PARTITIONS`` override is set (the
       operator asked for a fixed uniform count);
@@ -978,7 +981,7 @@ def compute_cdc_partition_plan(
         excess = (rows / total_rows) / fair_share  # 1.0 == an average-sized table
         partitions = 1
         for min_excess, tier in _CDC_TIER_THRESHOLDS:  # highest tier first
-            if excess >= min_excess:
+            if excess >= min_excess and topic not in one_partition:
                 partitions = tier
                 elevated = True
                 break
@@ -2234,7 +2237,8 @@ NETWORK_TYPE_MIN_PLUGIN_VERSION = "v58"
 NETWORK_COLUMN_TYPES = frozenset({"inet", "cidr", "macaddr", "macaddr8"})
 # The sink plugin version that writes a PostgreSQL inet value into a character column as Full
 # Load does, a single host with its netmask (1.2.3.4/32): the stack's PostgreSQL source sends
-# it the column's source type (datatype.propagate.source.type -- not for a domain over inet).
+# it the column's source type (datatype.propagate.source.type; for a domain over inet the
+# source sends it from SOURCE_TEXT_MIN_PLUGIN_VERSION on).
 # An older sink writes 1.2.3.4, so it does not find a row Full Load wrote by such a key
 # (:func:`plugin_writes_inet_netmask`).
 INET_NETMASK_MIN_PLUGIN_VERSION = "v60"
@@ -2254,6 +2258,12 @@ COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION = "v61"
 # dead-letters the change (:func:`plugin_writes_full_load_forms`, core.prerequisites_postgres
 # ``altered_columns_of``).
 FULL_LOAD_FORM_MIN_PLUGIN_VERSION = "v62"
+# The plugin version from which the source connectors can send a value in the source database's
+# own text (their ZIPs hold the converter that SourceValueConverter turns on) and the sink
+# writes it: a MySQL JSON column; a PostgreSQL bit varying, a numeric without a precision, and
+# a domain over bit(1), char(n) or inet, each held as text. Start CDC sends the setting to no
+# older stack: its source connector would fail on it (:func:`choose_source_text`).
+SOURCE_TEXT_MIN_PLUGIN_VERSION = "v63"
 # The sink plugin bumps from the newest one that changed what the sink writes up to the
 # bundled one, oldest first, with what a stack deployed with the version before each misses.
 # ``None``: the bump changed what the sink writes, so the CDC step's older-plugin notice warns
@@ -2271,6 +2281,7 @@ SINK_PLUGIN_BUMPS: "tuple[tuple[str, Optional[str]], ...]" = (
             "names the columns of both"),
     ("v61", None),  # writes a value by its column's type; keeps unchanged arrays and hstore
     ("v62", None),  # writes labels, JSON, hstore, bits, floats, char(n), uuid bytes as Full Load
+    ("v63", None),  # writes JSON, bit varying, numeric and domains in the source's own text
 )
 POSTGRES_WRITE_BUMPS = frozenset({"v60"})  # an inet value held as text gets its netmask
 # The oldest sink plugin version that writes every change as the bundled one does, whatever
@@ -2366,6 +2377,27 @@ def plugin_writes_full_load_forms(plugin_version: object) -> bool:
     ``False``. Pure.
     """
     return _plugin_at_least(plugin_version, FULL_LOAD_FORM_MIN_PLUGIN_VERSION)
+
+
+def plugin_writes_source_text(plugin_version: object) -> bool:
+    """Does a stack whose ``PluginVersion`` parameter is ``plugin_version`` have the source
+    value converter, and a sink that writes what it sends
+    (:data:`SOURCE_TEXT_MIN_PLUGIN_VERSION`)?
+
+    ``v<N>`` with N at least that version's. ``None``, ``""`` and any other shape are
+    ``False``. Pure.
+    """
+    return _plugin_at_least(plugin_version, SOURCE_TEXT_MIN_PLUGIN_VERSION)
+
+
+def plugin_value_tier(plugin_version: object) -> str:
+    """The newest of the two versions above that ``plugin_version`` reaches, or ``""``: what the
+    prerequisite checks' results depend on, and all they depend on. Pure."""
+    if plugin_writes_source_text(plugin_version):
+        return SOURCE_TEXT_MIN_PLUGIN_VERSION
+    if plugin_writes_full_load_forms(plugin_version):
+        return FULL_LOAD_FORM_MIN_PLUGIN_VERSION
+    return ""
 
 
 # The last item of an ``edited_type_warning`` entry for a MySQL binary column held as a uuid, and
@@ -2486,6 +2518,92 @@ def choose_rekey_routing(
                 after="MessageKeyColumns",
             )
         }
+    )
+
+
+# The cdc-stack parameters of the source value converter: which one the source connector runs
+# (mysql57, mysql80 or postgres), and the PostgreSQL columns it sends as text.
+CDC_SOURCE_VALUE_CONVERTER_PARAM = "SourceValueConverter"
+CDC_SOURCE_TEXT_COLUMNS_PARAM = "SourceTextColumns"
+SOURCE_VALUE_CONVERTER_POSTGRES = "postgres"
+
+
+def mysql_value_converter(server_version: object) -> "Optional[str]":
+    """The ``SourceValueConverter`` of a MySQL server whose ``VERSION()`` is
+    ``server_version``: ``mysql57`` up to 5.7, else ``mysql80``. ``None`` when it does not
+    start with a version number. Pure."""
+    found = re.match(r"\s*(\d+)\.\d+", str(server_version or ""))
+    if not found:
+        return None
+    return "mysql57" if int(found.group(1)) < 8 else "mysql80"
+
+
+def with_source_text(
+    params: "CdcStackParams", converter: str, text_columns: str = ""
+) -> "CdcStackParams":
+    """``params`` with the source value converter's two parameters set. Pure."""
+    values = {
+        CDC_SOURCE_VALUE_CONVERTER_PARAM: converter,
+        CDC_SOURCE_TEXT_COLUMNS_PARAM: text_columns,
+    }
+    kept = [(key, value) for key, value in params.filled if key not in values]
+    return params.model_copy(update={"filled": [*kept, *values.items()]})
+
+
+def choose_source_text(params: "CdcStackParams", plugin_version: object) -> "CdcStackParams":
+    """``params`` without the source value converter's parameters unless the deployed stack's
+    ``PluginVersion`` is ``plugin_version`` with the converter in its source plugin.
+
+    The version is all it takes: the plugin ZIP and PluginVersion are deployed together, and a
+    Start changes neither. Pure.
+    """
+    if plugin_writes_source_text(plugin_version):
+        return params
+    ours = (CDC_SOURCE_VALUE_CONVERTER_PARAM, CDC_SOURCE_TEXT_COLUMNS_PARAM)
+    kept = [(key, value) for key, value in params.filled if key not in ours]
+    return params.model_copy(update={"filled": kept}) if len(kept) < len(params.filled) else params
+
+
+def source_text_size_refusal(params: "CdcStackParams") -> "Optional[str]":
+    """Why Start CDC must not send ``SourceTextColumns``, or ``None``: it is over
+    CloudFormation's limit with the key columns alone, which cannot be left out (their changes
+    would not find the rows Full Load wrote). Pure."""
+    size = len(str(dict(params.filled).get(CDC_SOURCE_TEXT_COLUMNS_PARAM, "")).encode("utf-8"))
+    if size <= CDC_PARAMETER_BYTE_LIMIT:
+        return None
+    return (
+        "The primary key columns of type bit varying, or numeric without a precision, that "
+        f"Aurora DSQL holds as text need {size:,} bytes in the CDC configuration "
+        f"({CDC_SOURCE_TEXT_COLUMNS_PARAM}), over CloudFormation's "
+        f"{CDC_PARAMETER_BYTE_LIMIT:,}-byte limit for one parameter. No connectors were "
+        "changed. Select fewer of these tables, or change the type of some of these columns in "
+        "Schema Conversion (their Aurora DSQL tables must then be recreated), then Start CDC."
+    )
+
+
+def one_partition_refusal(
+    tables: "Iterable[str]", stack_parameters: "Mapping[str, object]"
+) -> "Optional[str]":
+    """Why CDC must not start on the stack whose live parameters are ``stack_parameters``, or
+    ``None``: it gives one of ``tables`` (core.key_rounding ``one_partition_tables``) a topic
+    with more than one partition. Pure."""
+    from dsql_migrator.core.cdc_kafka_prep import parse_partitions_map
+
+    lead = stack_parameters.get("TopicPrefix") or CDC_DEFAULT_TOPIC_PREFIX
+    planned = parse_partitions_map(str(stack_parameters.get("SinkTopicPartitions") or ""))
+    default = int(str(stack_parameters.get("TopicDefaultPartitions") or 1))
+    split = [table for table in tables if planned.get(f"{lead}.{table}", default) > 1]
+    if not split:
+        return None
+    one = len(split) == 1
+    return (
+        f"{_bounded_names(split)} {'has' if one else 'have'} a key column whose type on Aurora "
+        "DSQL keeps less of the source's value (a timestamp changed to date, for example). Only "
+        "a Kafka topic with one partition keeps the changes of such a table in order. The "
+        f"deployed CDC infrastructure gives {'it' if one else 'them'} more than one, so CDC "
+        f"could lose rows. No connectors were changed. {_PLUGIN_REDEPLOY} Or set the key column "
+        "back to the converted type in Schema Conversion, apply it and load the table with Drop "
+        "& reload. Then Start CDC."
     )
 
 
@@ -3206,10 +3324,9 @@ def inet_text_key_warning(
     ``"ddl"`` (the applied DDL the load creates it from) or ``"mixed"`` (some keys each).
     Without it, for Start CDC (its section and its dialog), after the load.
 
-    ``redeploy``: the deployed sink plugin is older than
-    :data:`INET_NETMASK_MIN_PLUGIN_VERSION` and a key's own type is inet, so the body also
+    ``redeploy``: the deployed plugins are too old for a key of ``entries``, so the body also
     names the other way out, which keeps the key as text: CDC infrastructure deployed again
-    with this version. That does not help a domain over inet, which the body says.
+    with this version.
 
     ``cdc_only`` (after the load): this tool's Full Load wrote the rows and CDC only starts
     CDC, which copies every row again, so each gets its second copy at once; its reload needs
@@ -3251,8 +3368,7 @@ def inet_text_key_warning(
     if redeploy:
         body += (
             " Or keep it as text and, before you start CDC, Delete CDC infrastructure and "
-            "deploy it again with this version of the tool: CDC then writes the netmask too, "
-            "except for a column whose type is a domain over inet."
+            "deploy it again with this version of the tool: CDC then writes the netmask too."
         )
     return CDC_INET_TEXT_KEY_HEADER, body
 
@@ -3670,6 +3786,7 @@ def cdc_scaling_params(
     topic_prefix: str,
     *,
     row_counts_by_table: Optional[Mapping[str, int]] = None,
+    one_partition: "Iterable[str]" = (),
     env: Optional[Mapping[str, str]] = None,
 ) -> list[tuple[str, str]]:
     """Build the (partition/parallelism) CFN parameters for a CDC deploy.
@@ -3681,8 +3798,10 @@ def cdc_scaling_params(
     tables go into elevated ``topic.creation`` groups and the default drops to 1;
     otherwise it falls back to the uniform :func:`compute_cdc_scaling_defaults`
     (empty groups). ``topics`` are table names (``db.table``); the group include
-    regexes use the real topic names (``<topic_prefix>.<db>.<table>``). Pure.
+    regexes use the real topic names (``<topic_prefix>.<db>.<table>``). The topic of a table of
+    ``one_partition`` (core.key_rounding) gets 1 partition in either plan. Pure.
     """
+    single = {f"{topic_prefix}.{table}" for table in set(topics).intersection(one_partition)}
     plan = None
     if row_counts_by_table:
         counts_by_topic = {
@@ -3690,7 +3809,7 @@ def cdc_scaling_params(
             for table, count in row_counts_by_table.items()
             if table in set(topics)
         }
-        plan = compute_cdc_partition_plan(counts_by_topic, env=env)
+        plan = compute_cdc_partition_plan(counts_by_topic, one_partition=single, env=env)
 
     if plan is not None:
         by_tier = {group.partitions: group for group in plan.groups}
@@ -3719,9 +3838,11 @@ def cdc_scaling_params(
         ("TopicCreationGroups", ""),
         ("TopicGroupInclude2", ""),
         ("TopicGroupInclude4", ""),
-        # Uniform plan: every topic gets TopicDefaultPartitions, so no per-topic map
-        # is needed (the seeder falls back to the flat count).
-        ("SinkTopicPartitions", ""),
+        # Uniform plan: every topic gets TopicDefaultPartitions (the seeder falls back to the
+        # flat count), so the per-topic map names only the topics that must have fewer.
+        ("SinkTopicPartitions",
+         ",".join(f"{topic}:1" for topic in sorted(single))
+         if scaling.partitions_per_topic > 1 else ""),
     ]
 
 
@@ -3970,6 +4091,8 @@ def build_cdc_infra_params(
     # even load falls back to the uniform partition default. Set at create because
     # partition counts are fixed for the life of the topic.
     row_counts_by_table: Optional[Mapping[str, int]] = None,
+    # Tables whose topic gets one partition whatever their size (core.key_rounding).
+    one_partition: "Iterable[str]" = (),
     # Sink connector MSK Connect compute (operator-tunable; 1/2/4/8). Carried on the
     # create path too so a fresh stack records the operator's value from the start,
     # rather than only picking it up at the first Start CDC.
@@ -4003,7 +4126,8 @@ def build_cdc_infra_params(
     """
     scaling = compute_cdc_scaling_defaults(len(sink_config.topics))
     scaling_params = cdc_scaling_params(
-        sink_config.topics, topic_prefix, row_counts_by_table=row_counts_by_table
+        sink_config.topics, topic_prefix, row_counts_by_table=row_counts_by_table,
+        one_partition=one_partition,
     )
     filled: list[tuple[str, str]] = [
         # VPC / networking

@@ -3891,6 +3891,29 @@ def read_source_gtid_state_once(session, gtid_set: Optional[str]) -> object:
         engine.dispose()
 
 
+def read_source_version_once(session) -> Optional[str]:
+    """The MySQL source's ``VERSION()``, or ``None`` when it cannot be read. BLOCKING; ONE
+    bounded read on an engine of its own, as :func:`read_source_gtid_state_once`."""
+    from sqlalchemy import text
+
+    source_config = getattr(session, "source_config", None)
+    password = getattr(session, "source_password", None)
+    if source_config is None or password is None:
+        return None
+    engine = None
+    try:
+        engine = make_source_engine_factory(
+            password, read_timeout_seconds=_SOURCE_CATALOG_READ_TIMEOUT_SECONDS
+        )(source_config)
+        with engine.connect() as connection:
+            return str(connection.execute(text("SELECT VERSION()")).scalar() or "") or None
+    except Exception:  # noqa: BLE001 - unreadable is a state, not a crash
+        return None
+    finally:
+        if engine is not None:
+            engine.dispose()
+
+
 # Tailwind tone -> (border, background, icon-color, icon) for the health cards.
 _CDC_TONE_STYLE = {
     "ok": ("border-green-200", "bg-green-50", "positive", "check_circle"),

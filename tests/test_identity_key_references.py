@@ -1163,7 +1163,7 @@ def test_the_session_probe_reads_the_live_types() -> None:
             self.params = params
 
         def fetchall(self):
-            return [("app", "orders", "user_id", "numeric")]
+            return [("app", "orders", "user_id", "numeric", None)]
 
         def close(self):
             pass
