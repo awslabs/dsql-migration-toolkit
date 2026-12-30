@@ -841,6 +841,149 @@ class DsqlSinkEditedTypeBindTest {
     }
   }
 
+  // --- PostgreSQL values in the source plugin's own form --------------------------------------------
+
+  private static final Schema DIGITS =
+      SchemaBuilder.string().name(DebeziumTypeConverter.BITS_TYPE).optional().build();
+
+  private static final Schema OWN_SCALE =
+      SchemaBuilder.struct()
+          .name(DebeziumTypeConverter.VARIABLE_SCALE_DECIMAL)
+          .field("scale", Schema.INT32_SCHEMA)
+          .field("value", Schema.OPTIONAL_BYTES_SCHEMA)
+          .field("text", Schema.OPTIONAL_STRING_SCHEMA)
+          .optional()
+          .build();
+
+  private static final String PLACEHOLDER = DebeziumEvents.TOAST_UNAVAILABLE_PLACEHOLDER;
+
+  private static Struct number(String digits) {
+    BigDecimal number = new BigDecimal(digits);
+    return new Struct(OWN_SCALE)
+        .put("scale", number.scale())
+        .put("value", number.unscaledValue().toByteArray());
+  }
+
+  private static Struct noNumber(String text) {
+    return new Struct(OWN_SCALE).put("scale", 0).put("text", text);
+  }
+
+  @ParameterizedTest
+  @CsvSource({"text,''", "text,00101", "character varying,0", "text,1"})
+  void aBitVaryingSentAsDigitsIsThoseDigits(String type, String digits) throws Exception {
+    items("bigint", type);
+    task().put(List.of(insert("postgresql", DIGITS, digits)));
+    assertEquals(Bind.plain(digits), onlyCommittedBinds().get(1));
+  }
+
+  @Test
+  void aBitVaryingKeySentAsDigitsIsFound() throws Exception {
+    items("text", "text");
+    for (String op : List.of("c", "u", "d")) {
+      task()
+          .put(List.of(change("postgresql", op, DIGITS, "00101", Schema.STRING_SCHEMA, "x")));
+      assertEquals(Bind.plain("00101"), onlyCommittedBinds().get(0), op);
+      dsql.committed.clear();
+    }
+  }
+
+  @Test
+  void aBitVaryingSentAsDigitsIsItsNumberInAnIntegerColumn() throws Exception {
+    items("bigint", "bigint");
+    task().put(List.of(insert("postgresql", DIGITS, "0110")));
+    assertEquals(Bind.plain(new BigDecimal(6)), onlyCommittedBinds().get(1));
+    dsql.committed.clear();
+    // B'' is no number. The task goes on, and Aurora DSQL refuses the text, as Full Load's.
+    task().put(List.of(insert("postgresql", DIGITS, "")));
+    assertEquals(Bind.untyped(""), onlyCommittedBinds().get(1));
+  }
+
+  @Test
+  void aValueTheSourcePluginCouldNotReadIsDeadLetteredWithNoValue() throws Exception {
+    items("bigint", "text");
+    for (SinkRecord bad :
+        List.of(
+            insert("postgresql", DIGITS, "secret"),
+            insert("postgresql", OWN_SCALE, noNumber("secret")))) {
+      dlq.causes.clear();
+      task().put(List.of(bad));
+      assertTrue(dsql.committed.isEmpty(), dsql.committed::toString);
+      String reason = dlq.causes.get(0).getMessage();
+      assertTrue(reason.contains("'v'") && reason.contains("could not read"), reason);
+      assertTrue(!reason.contains("secret"), reason);
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"1.50", "0.000", "-12", "100", "123456789012345678901234567890.10"})
+  void aNumericKeepsItsOwnScaleInAText(String digits) throws Exception {
+    items("text", "text");
+    for (String op : List.of("c", "u", "d")) {
+      task()
+          .put(
+              List.of(
+                  change("postgresql", op, OWN_SCALE, number(digits), OWN_SCALE, number(digits))));
+      for (Bind bind : onlyCommittedBinds()) {
+        Object value = bind.value();
+        assertEquals(
+            digits, value instanceof String s ? s : DebeziumTypeConverter.keyText(value), op);
+      }
+      dsql.committed.clear();
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"NaN", "Infinity", "-Infinity"})
+  void aNumericThatIsNoNumberIsItsWord(String word) throws Exception {
+    items("text", "text");
+    for (String op : List.of("c", "u", "d")) {
+      task()
+          .put(
+              List.of(
+                  change("postgresql", op, OWN_SCALE, noNumber(word), OWN_SCALE, noNumber(word))));
+      for (Bind bind : onlyCommittedBinds()) {
+        Object value = bind.value();
+        assertEquals(
+            word, value instanceof String s ? s : DebeziumTypeConverter.keyText(value), op);
+      }
+      dsql.committed.clear();
+    }
+    items("bigint", "numeric"); // Aurora DSQL parses it, or refuses it by name
+    task().put(List.of(insert("postgresql", OWN_SCALE, noNumber(word))));
+    assertEquals(
+        word,
+        ((org.postgresql.util.PGobject) onlyCommittedBinds().get(1).value()).getValue());
+  }
+
+  @Test
+  void anUnchangedLargeValueInTheSourcePluginsFormIsLeftAsItIs() throws Exception {
+    items("bigint", "text");
+    String object = "{\"" + PLACEHOLDER + "\":\"" + PLACEHOLDER + "\"}";
+    for (SinkRecord unchanged :
+        List.of(
+            change("postgresql", "u", Schema.INT64_SCHEMA, 1L, DIGITS, object),
+            change(
+                "postgresql", "u", Schema.INT64_SCHEMA, 1L, OWN_SCALE, noNumber(PLACEHOLDER)))) {
+      task().put(List.of(unchanged));
+      assertEquals(List.of(Bind.plain(1L)), onlyCommittedBinds());
+      dsql.committed.clear();
+    }
+  }
+
+  @Test
+  void aDomainNamedByItsBaseTypeIsWrittenAsThatType() throws Exception {
+    items("bigint", "text");
+    task().put(List.of(insert("postgresql", typed(SchemaBuilder.bool(), "BIT"), true)));
+    assertEquals(Bind.plain(1), onlyCommittedBinds().get(1));
+    dsql.committed.clear();
+    task().put(List.of(insert("postgresql", typed(SchemaBuilder.string(), "BPCHAR"), "ab  ")));
+    assertEquals(Bind.plain("ab"), onlyCommittedBinds().get(1));
+    dsql.committed.clear();
+    task()
+        .put(List.of(insert("postgresql", typed(SchemaBuilder.string(), "INET"), "10.0.0.1")));
+    assertEquals(Bind.plain("10.0.0.1/32"), onlyCommittedBinds().get(1));
+  }
+
   // --- MySQL's own text ----------------------------------------------------------------------------
 
   @Test

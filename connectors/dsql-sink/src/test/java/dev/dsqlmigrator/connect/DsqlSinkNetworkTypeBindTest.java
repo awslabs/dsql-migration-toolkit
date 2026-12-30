@@ -39,6 +39,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 import java.util.function.Function;
@@ -194,19 +195,19 @@ class DsqlSinkNetworkTypeBindTest {
   /** One executed statement row: its SQL and its binds, in placeholder order. */
   record Executed(String sql, List<Bind> binds) {}
 
-  private static final Pattern TABLE = Pattern.compile("(?:INTO|FROM) \"([^\"]+)\"\\.\"([^\"]+)\"");
+  private static final Pattern TABLE = Pattern.compile("(?:INTO|FROM|UPDATE) \"([^\"]+)\"\\.\"([^\"]+)\"");
   private static final Pattern INSERT_COLUMNS = Pattern.compile("\\(([^)]*)\\) VALUES");
   private static final Pattern COMPARED = Pattern.compile("\"([^\"]+)\" = \\?");
 
   /**
    * Aurora DSQL, as far as binding goes: the catalog read answers {@link #columns} (or throws
    * {@link #catalogFailure}); a write whose bind type its column does not take is rejected
-   * (42804 on an INSERT, 42883 on a DELETE's compare), else kept until COMMIT.
+   * (42804 on an INSERT, 42883 on the compare of a DELETE or an UPDATE), else kept until COMMIT.
    * {@link #reject} can refuse a row for another reason.
    */
   static final class FakeDsql {
     // {schema.table: {column: data_type}}, in column order; numeric(p,s) reads back as numeric
-    // with its precision and scale.
+    // with its precision and scale, and "timestamp without time zone(3)" with its digits.
     final Map<String, Map<String, String>> columns = new HashMap<>();
     final List<String> calls = new ArrayList<>(); // catalog / write / commit / rollback
     final List<Executed> committed = new ArrayList<>();
@@ -260,11 +261,11 @@ class DsqlSinkNetworkTypeBindTest {
         String column = i < bound.size() ? bound.get(i) : null;
         String type = types.get(column);
         String bind = bindType(b);
-        boolean delete = row.sql().startsWith("DELETE");
-        if (type == null || bind == null || takes(type, bind, delete)) {
+        boolean compared = !row.sql().startsWith("INSERT");
+        if (type == null || bind == null || takes(type, bind, compared)) {
           continue;
         }
-        throw delete
+        throw compared
             ? new SQLException("operator does not exist: " + type + " = " + bind, "42883")
             : new SQLException(
                 "column \"" + column + "\" is of type " + type + " but expression is of type "
@@ -293,6 +294,8 @@ class DsqlSinkNetworkTypeBindTest {
         case "Integer" -> "integer";
         case "Long" -> "bigint";
         case "BigDecimal" -> "numeric";
+        case "Float" -> "real";
+        case "Double" -> "double precision";
         case "Boolean" -> "boolean";
         case "LocalTime" -> "time without time zone";
         case "LocalDate" -> "date";
@@ -305,26 +308,37 @@ class DsqlSinkNetworkTypeBindTest {
     }
 
     private static String family(String type) {
-      return switch (type.replaceAll("\\(.*", "")) {
+      String name = type.replaceAll("\\(.*", "");
+      return switch (name) {
         case "text", "character varying", "character" -> "character";
         case "smallint", "integer", "bigint", "numeric", "real", "double precision" -> "number";
         case "json", "jsonb" -> "json";
-        default -> type;
+        case "time" -> "time without time zone"; // as a PGobject names it
+        case "timestamptz" -> "timestamp with time zone";
+        default -> name;
       };
     }
+
+    // Aurora DSQL casts and compares each of these with the others.
+    private static final Set<String> DATED =
+        Set.of("date", "timestamp without time zone", "timestamp with time zone");
 
     /** An assignment casts anything to a character column; a compare casts nothing to one. */
     private static boolean takes(String column, String bind, boolean compare) {
       return family(column).equals(family(bind))
-          || (!compare && family(column).equals("character"));
+          || (!compare && family(column).equals("character"))
+          || (DATED.contains(family(column)) && DATED.contains(family(bind)));
     }
 
-    /** {@code numeric(10,2)} as information_schema.columns reports it. */
+    /** The type as the sink's catalog read returns it: its name, precision and digits. */
     private static Object[] catalogRow(String column, String type) {
-      Matcher m = Pattern.compile("numeric\\((\\d+),(\\d+)\\)").matcher(type);
+      Matcher m = Pattern.compile("(.*)\\((?:(\\d+),)?(\\d+)\\)").matcher(type);
       return m.matches()
           ? new Object[] {
-            column, "numeric", Integer.valueOf(m.group(1)), Integer.valueOf(m.group(2))
+            column,
+            m.group(1),
+            m.group(2) == null ? null : Integer.valueOf(m.group(2)),
+            Integer.valueOf(m.group(3))
           }
           : new Object[] {column, type, null, null};
     }
@@ -457,15 +471,16 @@ class DsqlSinkNetworkTypeBindTest {
 
   /**
    * The real catalog read (loadTargetTypes) over the double; a re-keyed table's unique index on
-   * its source key not valid yet (so a delete keeps the exact composite key); CloudWatch
-   * stubbed.
+   * its source key not valid yet (so a delete keeps the exact composite key) unless a test says
+   * so; CloudWatch stubbed.
    */
   static final class Task extends DsqlSinkTask {
     final RecordingSinkTaskContext ctx = new RecordingSinkTaskContext();
+    boolean sourceKeyIndexValid;
 
     @Override
     boolean loadSourceKeyIndex(String schema, String table, List<String> columns) {
-      return false;
+      return sourceKeyIndexValid;
     }
 
     @Override
@@ -897,7 +912,7 @@ class DsqlSinkNetworkTypeBindTest {
     Map<String, ValueFit.TargetType> types =
         Map.of("ip", ValueFit.TargetType.fromCatalog("inet", null, null));
     List<DsqlSinkTask.Applicable> out =
-        DsqlSinkTask.withMoveDeletes(List.of(new DsqlSinkTask.Applicable(null, move, types)));
+        DsqlSinkTask.withMoveDeletes(List.of(new DsqlSinkTask.Applicable(null, move, types, null)));
     assertEquals(2, out.size());
     assertTrue(out.get(0).event().isDelete());
     assertSame(types, out.get(0).types());

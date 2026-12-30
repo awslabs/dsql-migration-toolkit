@@ -308,7 +308,8 @@ class ValueRangeTest {
             + "table_name = ?",
         ValueRange.CATALOG_SQL);
     assertEquals(
-        "SELECT column_name, data_type, numeric_precision, numeric_scale "
+        "SELECT column_name, data_type, numeric_precision, "
+            + "COALESCE(numeric_scale, datetime_precision) "
             + "FROM information_schema.columns WHERE table_schema = ? AND table_name = ?",
         ValueFit.CATALOG_SQL);
   }

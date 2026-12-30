@@ -1127,6 +1127,57 @@ class DebeziumEventsTest {
   }
 
   @Test
+  void aNumericKeyWithItsOwnScaleMovesWhenThatChanges() {
+    // The source plugin sends a numeric so when its column holds text, where 1.5 and 1.50 are two
+    // keys: taken as one, the row under '1.5' stayed.
+    Schema number =
+        SchemaBuilder.struct()
+            .name(DebeziumTypeConverter.VARIABLE_SCALE_DECIMAL)
+            .field("scale", Schema.INT32_SCHEMA)
+            .field("value", Schema.OPTIONAL_BYTES_SCHEMA)
+            .field("text", Schema.OPTIONAL_STRING_SCHEMA)
+            .build();
+    Schema row =
+        SchemaBuilder.struct()
+            .name("Row")
+            .field("lead", number)
+            .field("id", Schema.INT64_SCHEMA)
+            .optional()
+            .build();
+    Schema env =
+        SchemaBuilder.struct()
+            .name("Envelope")
+            .field("op", Schema.STRING_SCHEMA)
+            .field("before", row)
+            .field("after", row)
+            .field("source", SOURCE)
+            .build();
+    java.math.BigDecimal old = new java.math.BigDecimal("1.5");
+    for (String now : List.of("1.5", "1.50")) {
+      List<Struct> images = new java.util.ArrayList<>();
+      for (java.math.BigDecimal lead : List.of(old, new java.math.BigDecimal(now))) {
+        Struct value =
+            new Struct(number)
+                .put("scale", lead.scale())
+                .put("value", lead.unscaledValue().toByteArray());
+        images.add(new Struct(row).put("lead", value).put("id", 2L));
+      }
+      Struct change =
+          new Struct(env)
+              .put("op", "u")
+              .put("before", images.get(0))
+              .put("after", images.get(1))
+              .put("source", source("orders"));
+      ChangeEvent event =
+          DebeziumEvents.parse(
+              record(new Struct(SRC_KEY).put("id", 2L), change, "dsqlcdc.app.orders"), REKEYED);
+      assertEquals(now.equals("1.50"), event.isMove());
+      assertEquals(
+          now.equals("1.50") ? List.of(old, 2L) : null, event.movedFromPkValues());
+    }
+  }
+
+  @Test
   void updateWithoutABeforeImageHasAnUnknownOldKey() {
     // PostgreSQL REPLICA IDENTITY DEFAULT sends no old tuple for an UPDATE that leaves the
     // source key alone: whether lead changed cannot be told. It stays an upsert by the

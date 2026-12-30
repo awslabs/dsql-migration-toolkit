@@ -240,7 +240,7 @@ final class DebeziumTypeConverter {
    * timezone-independent (unlike {@code new java.sql.Time(millis)}, which would
    * interpret the millis in the JVM's local zone).
    */
-  private static Object microsToTime(long micros) {
+  static Object microsToTime(long micros) {
     if (micros == 86_400L * MICROS_PER_SECOND) {
       // PostgreSQL's time holds 24:00:00 exactly; LocalTime cannot.
       return pgObject("time", "24:00:00");
@@ -304,7 +304,7 @@ final class DebeziumTypeConverter {
     }
     if (value instanceof PGobject pg) {
       return switch (pg.getType()) {
-        case "time", "date", "timestamp", "timestamptz" -> pg.getValue();
+        case "time", "date", "timestamp", "timestamptz", "numeric" -> pg.getValue();
         case "interval" -> CLOCK_INTERVAL.matcher(pg.getValue()).matches() ? pg.getValue() : null;
         default -> null;
       };
@@ -438,8 +438,17 @@ final class DebeziumTypeConverter {
    * {@code bit(n)} reconstructs exactly; an unbounded {@code bit varying} value whose actual
    * bit-length is shorter than the declared length may carry extra leading zeros (Debezium's
    * byte encoding does not preserve the per-value length) -- a documented best-effort residual.
+   * The source plugin's own converter sends a {@code bit varying} as its digits, which are kept.
    */
   static Object pgBitString(Object value, Schema schema) {
+    if (value instanceof String digits) {
+      for (int i = 0; i < digits.length(); i++) {
+        if (digits.charAt(i) != '0' && digits.charAt(i) != '1') {
+          throw new IllegalArgumentException("the source connector could not read the bit string");
+        }
+      }
+      return digits;
+    }
     if (!(value instanceof byte[])) {
       return value; // not the expected bytes form -> bind as-is (fails loudly if wrong)
     }
@@ -1068,6 +1077,24 @@ final class DebeziumTypeConverter {
   }
 
   /**
+   * Whether {@code schema} is the source plugin's own form of a PostgreSQL {@code numeric} without
+   * a precision: Debezium's struct with a {@code text} field. Its number keeps the scale that
+   * PostgreSQL prints ({@code 1.50}), which Debezium's own form drops.
+   */
+  static boolean isDecimalWithOwnScale(Schema schema) {
+    return VARIABLE_SCALE_DECIMAL.equals(schema.name()) && schema.field("text") != null;
+  }
+
+  /**
+   * What stands in such a struct in place of a number: {@code NaN}, {@code Infinity},
+   * {@code -Infinity}, or Debezium's placeholder of an unchanged out-of-line value. {@code null}
+   * for a number and for any other struct.
+   */
+  static String decimalText(Struct struct) {
+    return isDecimalWithOwnScale(struct.schema()) ? struct.getString("text") : null;
+  }
+
+  /**
    * Decode a Debezium {@code io.debezium.data.VariableScaleDecimal} (a {@link Struct}
    * {@code {scale INT32, value BYTES}}) to a {@link BigDecimal}. This is how an
    * UNCONSTRAINED PostgreSQL {@code numeric} is encoded under
@@ -1075,11 +1102,19 @@ final class DebeziumTypeConverter {
    * two's-complement big-endian unscaled integer, so {@code new BigInteger(bytes)} with
    * the scale reconstructs it exactly (mirrors the Full Load {@code Decimal}). An
    * unexpected shape is bound as-is so it fails loudly to the DLQ rather than writing a
-   * wrong value.
+   * wrong value. A numeric that is no number arrives as {@link #decimalText}.
    */
   private static Object variableScaleDecimal(Object value) {
     if (value instanceof Struct) {
       Struct struct = (Struct) value;
+      String text = decimalText(struct);
+      if (text != null) {
+        return switch (text) {
+          case "NaN", "Infinity", "-Infinity" -> pgObject("numeric", text);
+          default ->
+              throw new IllegalArgumentException("the source connector could not read the number");
+        };
+      }
       Object scale = struct.get("scale");
       Object unscaled = struct.get("value");
       if (scale instanceof Number && unscaled instanceof byte[]) {

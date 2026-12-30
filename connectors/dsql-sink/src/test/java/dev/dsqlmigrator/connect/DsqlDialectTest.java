@@ -36,6 +36,19 @@ class DsqlDialectTest {
   }
 
   @Test
+  void resetGivesARowItsColumnsDefaults() {
+    assertEquals(
+        "UPDATE \"app\".\"orders\" SET \"note\" = DEFAULT, \"doc\" = DEFAULT"
+            + " WHERE \"region\" = ? AND \"id\" = ?",
+        DsqlDialect.resetSql(
+            "app.orders", List.of("region", "id"), List.of("note", "doc")));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> DsqlDialect.resetSql("t", List.of(), List.of("a")));
+    assertThrows(IllegalArgumentException.class, () -> DsqlDialect.deleteSql("t", List.of()));
+  }
+
+  @Test
   void deleteUnlessSparesARowAlreadyHoldingTheValues() {
     assertEquals(
         "DELETE FROM \"app\".\"orders\" WHERE \"id\" = ? AND NOT (\"lead\" = ?)",

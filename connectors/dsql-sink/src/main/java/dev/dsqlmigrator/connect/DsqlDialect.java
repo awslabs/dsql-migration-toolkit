@@ -85,11 +85,25 @@ final class DsqlDialect {
 
   /** Build {@code DELETE FROM t WHERE pk1 = ? AND pk2 = ?}. */
   static String deleteSql(String table, List<String> pkColumns) {
+    return "DELETE FROM " + quoteQualified(table) + where(pkColumns);
+  }
+
+  /**
+   * Build {@code UPDATE t SET c1 = DEFAULT WHERE pk1 = ?}: the row matched by the key then has in
+   * {@code columns} what an INSERT that leaves them out gives it.
+   */
+  static String resetSql(String table, List<String> pkColumns, List<String> columns) {
+    List<String> defaults = columns.stream().map(c -> quoteIdent(c) + " = DEFAULT").toList();
+    return "UPDATE " + quoteQualified(table) + " SET " + String.join(", ", defaults)
+        + where(pkColumns);
+  }
+
+  private static String where(List<String> pkColumns) {
     if (pkColumns.isEmpty()) {
-      throw new IllegalArgumentException("delete requires at least one pk column");
+      throw new IllegalArgumentException("a change of one row requires at least one pk column");
     }
     List<String> conditions = pkColumns.stream().map(c -> quoteIdent(c) + " = ?").toList();
-    return "DELETE FROM " + quoteQualified(table) + " WHERE " + String.join(" AND ", conditions);
+    return " WHERE " + String.join(" AND ", conditions);
   }
 
   /**
