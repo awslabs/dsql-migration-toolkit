@@ -7,7 +7,6 @@ each fix."""
 from __future__ import annotations
 
 import re
-import tomllib
 from pathlib import Path
 
 import pytest
@@ -22,10 +21,6 @@ def _text(language: str) -> str:
     return (_ROOT / _CHANGELOG[language]).read_text(encoding="utf-8")
 
 
-def _versions(language: str) -> "list[str]":
-    return re.findall(r"^## (v\d+\.\d+\.\d+)$", _text(language), re.MULTILINE)
-
-
 def _entry(language: str) -> str:
     return _text(language).split("## v0.1.612\n", 1)[1].split("## v0.1.611\n", 1)[0]
 
@@ -35,17 +30,14 @@ def _bullets(language: str) -> "list[list[str]]":
 
 
 @pytest.mark.parametrize("language", ("en", "ko", "ja"))
-def test_the_entry_is_on_top_and_the_languages_match(language: str) -> None:
-    assert _versions(language)[:2] == ["v0.1.612", "v0.1.611"]
+def test_the_entry_follows_0_1_613_and_the_languages_match(language: str) -> None:
+    versions = re.findall(r"^## (v\d+\.\d+\.\d+)$", _text(language), re.MULTILINE)
+    assert versions.index("v0.1.612") == versions.index("v0.1.613") + 1
+    assert versions.index("v0.1.611") == versions.index("v0.1.612") + 1
     assert [len(section) for section in _bullets(language)] == [9, 3, 2, 4]
     # The same bullets need the new CDC plugins in each language.
     needs_v63 = [["v63" in bullet for bullet in section] for section in _bullets(language)]
     assert needs_v63 == [["v63" in bullet for bullet in section] for section in _bullets("en")]
-
-
-def test_the_entry_on_top_is_pyprojects_version() -> None:
-    pyproject = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert _versions("en")[0] == f"v{pyproject['project']['version']}"
 
 
 @pytest.mark.parametrize("language", ("en", "ko", "ja"))

@@ -5,6 +5,27 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.613
+
+This release (2026-12-31) sends a source password from AWS Secrets Manager only to a database in your AWS account.
+
+### Changed
+
+- **A source password from AWS Secrets Manager goes only to the endpoint of an RDS or Aurora DB instance or cluster in the AWS account that the tool uses, or to a tunnel on `localhost`.** Before, the tool accepted any RDS or Aurora endpoint. The CDC steps follow the same rule.
+- **When the tool refuses a host, the message says why,** such as a missing permission.
+
+### Fixed
+
+- **The tool reads the Region from the endpoint of a China Region, and from a host in upper case.** Before, it could look for a secret that you entered by name in the wrong Region.
+
+### Upgrade notes
+
+- **From v0.1.608 or later, only the image changes.** From v0.1.607 or earlier, update the app stack as the v0.1.608 notes say.
+- **If you use a secret for a source in another AWS account or behind RDS Proxy,** type the user name and password instead.
+- **If you run the tool locally and use a secret,** your AWS identity now also needs `rds:DescribeDBInstances` and `rds:DescribeDBClusters`. The app stack already grants them.
+- **If your network has only VPC endpoints and you use a secret,** add an endpoint for `rds`.
+- **CDC: the plugins stay v63.** CDC infrastructure that is already deployed keeps its source host.
+
 ## v0.1.612
 
 This release (2026-12-31) makes CDC store the same values as Full Load in MySQL `JSON` columns and in more PostgreSQL columns, and makes the checksum read a text as Aurora DSQL does. The CDC plugins for the source and the sink are now v63.
