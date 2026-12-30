@@ -123,7 +123,7 @@ value-compared**에 보여 줍니다.
 | 소스 | 빠지는 타입 |
 |---|---|
 | MySQL | `FLOAT`, `DOUBLE`, `JSON` |
-| MySQL, 타깃 타입을 바꾼 경우 | `json`, `jsonb`, `interval`, 부동소수점 타입으로 바꾼 텍스트, `ENUM`, `SET` 컬럼. 부동소수점 타입으로 바꾼 숫자 컬럼. 정수 타입이나 `boolean`으로 바꾸지 않은 `FLOAT`, `DOUBLE` 컬럼. `jsonb`나 `text`로 바꾸지 않은 `JSON` 컬럼 |
+| MySQL, 타깃 타입을 바꾼 경우 | `json`, `jsonb`, `interval`, 부동소수점 타입으로 바꾼 텍스트, `ENUM`, `SET` 컬럼. 부동소수점 타입으로 바꾼 숫자 컬럼. 정수 타입이나 `boolean`으로 바꾸지 않은 `FLOAT`, `DOUBLE` 컬럼. `jsonb`, `text`, `varchar`, `char`로 바꾸지 않은 `JSON` 컬럼 |
 | PostgreSQL | `json` (`jsonb`와 부동소수점 타입은 비교합니다) |
 | PostgreSQL, 타깃 타입을 바꾼 경우 | `json`으로 바꾼 컬럼. 부동소수점 타입으로 바꾼 `money` 컬럼. `numeric`, `boolean`, 부동소수점 타입으로 바꾼 `bit(n)` 컬럼(n이 2 이상). 숫자 타입으로 바꾼 `bit varying(n)` 컬럼 |
 

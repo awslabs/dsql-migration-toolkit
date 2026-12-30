@@ -98,7 +98,7 @@ Validation が比較するのは行で、インデックスは比較しません
 | ソース | 対象外の型 |
 |---|---|
 | MySQL | `FLOAT`、`DOUBLE`、`JSON` |
-| MySQL で、ターゲットの型を変更した場合 | `json`、`jsonb`、`interval`、浮動小数点型に変更したテキスト、`ENUM`、`SET` の列。浮動小数点型に変更した数値の列。整数型または `boolean` 以外の型に変更した `FLOAT` と `DOUBLE` の列。`jsonb` または `text` 以外の型に変更した `JSON` の列 |
+| MySQL で、ターゲットの型を変更した場合 | `json`、`jsonb`、`interval`、浮動小数点型に変更したテキスト、`ENUM`、`SET` の列。浮動小数点型に変更した数値の列。整数型または `boolean` 以外の型に変更した `FLOAT` と `DOUBLE` の列。`jsonb`、`text`、`varchar`、`char` 以外の型に変更した `JSON` の列 |
 | PostgreSQL | `json` (`jsonb` と浮動小数点型は比較します) |
 | PostgreSQL で、ターゲットの型を変更した場合 | `json` に変更した列。浮動小数点型に変更した `money` の列。`numeric`、`boolean`、浮動小数点型に変更した `bit(n)` の列 (n が 2 以上)。数値型に変更した `bit varying(n)` の列 |
 
