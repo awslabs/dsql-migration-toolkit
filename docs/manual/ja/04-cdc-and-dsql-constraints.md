@@ -512,6 +512,17 @@ Start CDC は、コネクタを作成する前に、publication、レプリケ�
 > [!IMPORTANT]
 > 同じソースから複数の移行を行う場合は、移行ごとに異なる CDC スタック名を付けてください。スロットの名前は、CDC スタック名から決まります。
 
+### そのほかの Start CDC のメッセージ
+
+次のメッセージが表示された場合、Start CDC は何も変更せずに止まります。
+
+| メッセージ | 対処 |
+|---|---|
+| *A table needs a Kafka topic with one partition* | [新しい型に値が収まりきらない主キー](06-limitations.md#新しい型に値が収まりきらない主キー) を持つテーブルのトピックに、パーティションが 2 つ以上あります。CDC インフラをデプロイした後に、型を変更したか、テーブルを追加した場合です。**Delete CDC infrastructure** を選択し、もう一度デプロイします。または、Schema Conversion で列を変換後の型に戻して適用し、**Drop & reload** でテーブルをロードし直します。 |
+| *The column types on Aurora DSQL could not be read* | もう一度 **Start CDC** を選択します。再び失敗する場合は、Connect ステップでターゲットへの接続をテストします。 |
+| *The MySQL version of the source could not be read* | Connect ステップでソースへの接続をテストしてから、もう一度 **Start CDC** を選択します。 |
+| *Too many key columns to send as text* (PostgreSQL) | Aurora DSQL で `text` として格納する `bit varying` と `numeric` の主キーの列が多すぎて、列名が CDC の設定に収まりません。このようなテーブルの選択を減らすか、Schema Conversion で一部の列の型を変更してテーブルを作り直します。 |
+
 ## 4.4 sink がデータパスで DSQL の制約を処理する方法
 
 Aurora DSQL の制約のほとんどは、sink が代わりに処理します。次の表に、利用者が気づく可能性のある動作をまとめます。
@@ -568,9 +579,9 @@ CDC が書き込む変更には、ソースのトリガーが行った処理が�
 
 CDC の書き込みで起動する有効なトリガーがあると、Start CDC のダイアログがそれぞれについて警告します (*N enabled triggers on tables CDC writes*)。トリガーを無効にする文も表示されます。Retry CDC ではダイアログが開かないため、警告はアクティビティログに書き込まれます。
 
-### 古い sink プラグインの CDC インフラ
+### 古い CDC プラグインの CDC インフラ
 
-ツールをアップグレードしても、CDC インフラは、デプロイしたときの sink プラグインを使い続けます。その場合、CDC ステップに *This CDC infrastructure runs an older sink plugin* と表示されます。
+ツールをアップグレードしても、CDC インフラは、デプロイしたときの CDC プラグイン (ソースコネクタと sink) を使い続けます。その場合、CDC ステップに *This CDC infrastructure runs older CDC plugins* と表示されます。
 
 現在のプラグインにするには、**Delete CDC infrastructure** を選択し、もう一度デプロイします。以前のバージョンとの違いと、削除による影響は、[§6.2](06-limitations.md#以前のバージョンでデプロイした-cdc-インフラ) にあります。
 
@@ -588,9 +599,9 @@ Aurora DSQL で `inet`、`cidr`、`macaddr`、`macaddr8` のいずれかにな�
 
 #### 型を変更した列
 
-古い sink プラグインの CDC インフラは、次の列に書き込めません。
+古い CDC プラグインの CDC インフラは、次の列に書き込めません。
 
-| 列 | sink プラグイン | dead letter になる変更 |
+| 列 | CDC プラグイン | dead letter になる変更 |
 |---|---|---|
 | Schema Conversion で型を `uuid`、`jsonb`、`date`、`numeric` などに変更したテキストの列 | v61 より前 | テーブルのすべての挿入と更新 |
 | `TIME` や `INT` などの別の型から `text` に変更した主キーの列 | v61 より前 | すべての削除 |
@@ -623,7 +634,7 @@ Aurora DSQL は、**1 MiB を超える単一の値** を拒否します。サイ
 サイズが原因で拒否された行は、特大の値として dead letter になります。ほかの変更は流れ続けます。
 
 > [!WARNING]
-> 変更イベントがこれほど大きくなる可能性のある列は、CDC インフラをデプロイする **前に** 除外してください。MySQL の `UPDATE` は、変更前と変更後の行を両方運びます。そのため、約 2 MiB の値でも、変更イベントが 4 MiB になることがあります。`REPLICA IDENTITY FULL` を設定した PostgreSQL のテーブルでも同じです。
+> 変更イベントがこれほど大きくなる可能性のある列は、CDC インフラをデプロイする **前に** 除外してください。MySQL の `UPDATE` は、変更前と変更後の行を両方運びます。そのため、約 2 MiB の値でも、変更イベントが 4 MiB になることがあります。`REPLICA IDENTITY FULL` を設定した PostgreSQL のテーブルでも同じです。MySQL の `JSON` の値は、MySQL が出力するテキストのサイズで計算します。格納されている値より大きくなることがあります。
 
 **大きな列を除外するには**
 

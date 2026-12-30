@@ -643,9 +643,8 @@ Evaluation은 이런 테이블을 MANUAL로 분류합니다. `_bin`이나 `_cs` 
 | — | CDC가 Full Load와 똑같이 옮깁니다. |
 | *NULL로 도착* | CDC가 컬럼의 값을 받지 못합니다. insert는 NULL이나 컬럼의 기본값을 씁니다. update는 이전 값을 그대로 둡니다. 컬럼이 기본값 없는 `NOT NULL`이면 이런 변경은 실패합니다. |
 | *dead letter로 보냄* | 이 컬럼을 설정하는 변경은 모두 따로 빼 두며 타깃에 도달하지 않습니다. |
-| *바뀐 값으로 도착* | CDC가 Full Load와 다른 값을 씁니다. |
 
-검증 방법 중 CHECKSUM만 *NULL로 도착*과 *바뀐 값으로 도착*의 차이를 찾아냅니다. 우회 방법은
+검증 방법 중 CHECKSUM만 *NULL로 도착*의 차이를 찾아냅니다. 우회 방법은
 [4장](04-cdc-and-dsql-constraints.md)과 [§6.2](06-limitations.md#62-마이그레이션-프로세스-한계)를 참고하세요.
 
 #### 정수
@@ -759,17 +758,16 @@ Aurora DSQL에서 이런 행을 업데이트하세요.
 | PostgreSQL 타입 | Aurora DSQL 타입 | 분류 | CDC | 알아 둘 점 |
 |---|---|---|---|---|
 | `inet`, `cidr`, `macaddr`, `macaddr8` | `inet`, `cidr`, `macaddr`, `macaddr8` | AUTO | — | 같은 타입이며 연산자, 함수, 인덱스도 그대로 쓸 수 있습니다. `inet` 키 컬럼은 `inet`으로 두세요. CDC를 쓴다면 [CDC를 쓸 때의 네트워크 주소](#cdc를-쓸-때의-네트워크-주소)를 참고하세요. |
-| `bit(n)` (`bit`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | 비트 문자열(`'10101010'`)로 유지됩니다. 비트 연산자는 더 이상 쓸 수 없습니다. |
-| `bit varying(n)` (`varbit(n)`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | 바뀐 값으로 도착 | `bit(n)`과 같습니다. CDC는 n보다 짧은 값의 앞에 n자리까지 0을 채웁니다. `bit varying(1)` 값은 `true`나 `false`로 씁니다. |
-| `bit varying` (`varbit`), 길이 없음 | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | dead letter로 보냄 | `bit(n)`과 같습니다. |
+| `bit(n)` (`bit`), `bit varying(n)` (`varbit(n)`), `bit varying` (`varbit`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | 비트 문자열(`'10101010'`)로 유지됩니다. 비트 연산자는 더 이상 쓸 수 없습니다. |
 | `tsvector`, `tsquery` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL로 도착 | 전문 검색 연산자와 인덱스는 더 이상 쓸 수 없습니다. |
 
 ##### CDC를 쓸 때의 네트워크 주소
 
 네트워크 주소 컬럼을 스트리밍하려면 0.1.592 이상 버전이 배포한 CDC 인프라가 필요합니다.
 
-**`inet` 기본 키는 문제가 될 수 있습니다.** 타깃의 키가 `text`이거나 키의 타입이 `inet`의 도메인이면, CDC가
-기존 행을 찾지 못할 수 있습니다. 그러면 update가 같은 행을 하나 더 만들고, delete는 행을 지우지 못합니다.
+**Aurora DSQL에 `text`로 저장된 `inet` 기본 키에는 더 새로운 인프라가 필요합니다.** 0.1.602 이상 버전이
+배포한 인프라여야 하고, 키의 타입이 `inet`의 도메인이면 0.1.612 이상이어야 합니다. 더 오래된 인프라에서는
+update가 같은 행을 하나 더 만들고, delete는 행을 지우지 못합니다.
 
 0.1.591 이하 버전은 `inet` 키를 `text`로 만들었습니다. 이런 키가 있으면 Start CDC가 알려 줍니다(*An inet
 primary key is stored as text on Aurora DSQL*).
@@ -778,7 +776,7 @@ primary key is stored as text on Aurora DSQL*).
 [PostgreSQL 관련 사항](06-limitations.md#postgresql-관련-사항)에 있습니다.
 
 - 키를 `inet`으로 해서 테이블을 다시 만듭니다([최종 상태](#최종-상태)).
-- 키가 `text`라면, 0.1.602 이상 버전이 배포한 CDC 인프라를 씁니다.
+- CDC 인프라를 삭제하고 다시 배포합니다.
 
 #### 배열
 

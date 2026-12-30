@@ -668,11 +668,9 @@ converted column, and this column says where CDC differs. Evaluation reports suc
 | — | CDC carries the column as Full Load does. |
 | *Arrives NULL* | CDC does not receive the column's value. An insert writes NULL or the column's default. An update leaves the old value. If the column is `NOT NULL` with no default, those changes fail. |
 | *Dead-lettered* | Every change that sets the column is set aside and does not reach the target. |
-| *Arrives altered* | CDC writes a different value than Full Load does. |
 
-Of the validation methods, only CHECKSUM finds *Arrives NULL* and *Arrives altered* differences. For
-workarounds, see [Chapter 4](04-cdc-and-dsql-constraints.md) and
-[§6.2](06-limitations.md#62-migration-process-limits).
+Of the validation methods, only CHECKSUM finds *Arrives NULL* differences. For workarounds, see
+[Chapter 4](04-cdc-and-dsql-constraints.md) and [§6.2](06-limitations.md#62-migration-process-limits).
 
 #### Integers
 
@@ -789,18 +787,16 @@ The following cases need more attention:
 | PostgreSQL type | Aurora DSQL type | Classification | CDC | What to know |
 |---|---|---|---|---|
 | `inet`, `cidr`, `macaddr`, `macaddr8` | `inet`, `cidr`, `macaddr`, `macaddr8` | AUTO | — | The same type, with its operators, functions and indexes. Keep an `inet` key column as `inet`. For CDC, see [Network addresses](#network-addresses-with-cdc). |
-| `bit(n)` (`bit`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | Kept as the bit string (`'10101010'`). Bit operators no longer apply. |
-| `bit varying(n)` (`varbit(n)`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | Arrives altered | As for `bit(n)`. CDC pads a value shorter than n with leading zeros, up to n. It writes a `bit varying(1)` value as `true` or `false`. |
-| `bit varying` (`varbit`), with no length | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | Dead-lettered | As for `bit(n)`. |
+| `bit(n)` (`bit`), `bit varying(n)` (`varbit(n)`), `bit varying` (`varbit`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | Kept as the bit string (`'10101010'`). Bit operators no longer apply. |
 | `tsvector`, `tsquery` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | Arrives NULL | Full-text search operators and indexes no longer apply. |
 
 ##### Network addresses with CDC
 
 To stream network-address columns, you need CDC infrastructure deployed by version 0.1.592 or later.
 
-**An `inet` primary key can be a problem.** CDC can fail to find its rows when the target key is held
-as `text`, or when its type is a domain over `inet`. Then an update inserts a second copy of the row,
-and a delete leaves the row in place.
+**An `inet` primary key that Aurora DSQL holds as `text` needs newer infrastructure:** deployed by
+version 0.1.602 or later, or by 0.1.612 or later when the key's type is a domain over `inet`. On older
+infrastructure, an update inserts a second copy of the row, and a delete leaves the row in place.
 
 Version 0.1.591 or earlier created `inet` keys as `text`. Start CDC tells you about such a key (*An
 inet primary key is stored as text on Aurora DSQL*).
@@ -809,7 +805,7 @@ To fix such a key, do one of the following. [PostgreSQL
 specifics](06-limitations.md#postgresql-specifics) gives the full steps.
 
 - Re-create the table with the key as `inet` ([The end state](#the-end-state)).
-- For a key held as `text`, use CDC infrastructure deployed by version 0.1.602 or later.
+- Delete the CDC infrastructure and deploy it again.
 
 #### Arrays
 
