@@ -409,7 +409,7 @@ def _unread_rows(
         total = 0
         result = source_connection.execute(  # type: ignore[call-arg]
             text(build_mysql_unread_rows_sql(table, where_sql)), dict(params),
-            execution_options={"stream_results": True, "max_row_buffer": 100},
+            execution_options={"stream_results": True, "max_row_buffer": 10},
         )
         try:
             rows = ({"row": row[0]} for row in result if row[0] is not None)

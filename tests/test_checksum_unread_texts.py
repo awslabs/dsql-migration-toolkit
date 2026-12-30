@@ -248,7 +248,7 @@ def test_the_second_statement_reads_the_page_of_the_first() -> None:
     assert first.endswith(" FROM `app`.`t`" + order)
     assert after.endswith(" FROM `app`.`t` WHERE `id` > :last" + order)
     # The texts of a page can be larger than memory: they are streamed.
-    assert all(o == {"stream_results": True, "max_row_buffer": 100} for _s, _p, o in seconds)
+    assert all(o == {"stream_results": True, "max_row_buffer": 10} for _s, _p, o in seconds)
 
 
 def test_the_second_statement_of_a_composite_key_has_the_cursor_of_its_page(monkeypatch) -> None:  # noqa: ANN001
