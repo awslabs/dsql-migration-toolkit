@@ -58,7 +58,7 @@ def test_the_one_row_transaction_is_commit_one_at_both_of_its_sites() -> None:
     assert "commitOne(a);" in _body(src, "private void applyRecordByRecord(")
     assert "commitOne(hold.head);" in _body(src, "private void resolveDueHolds()")
     chunk = re.sub(r"\s+", " ", _body(src, "private void applyChunk(List<Applicable> chunk)"))
-    assert "retried( () -> { Connection conn = connection(); applyChunkBatched(conn, chunk);" in (
+    assert "retried( () -> { Connection conn = connection(); applyChunkBatched(conn, own);" in (
         chunk
     ), chunk
     for reader, load in (
