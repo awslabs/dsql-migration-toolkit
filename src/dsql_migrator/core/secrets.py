@@ -232,6 +232,11 @@ SECRET_HOST_REFUSED = (
     "A password from AWS Secrets Manager is sent only to the endpoint of an RDS or Aurora DB "
     "instance or cluster in the AWS account that this tool uses, or to a tunnel on localhost."
 )
+_ANOTHER_LOGIN = "choose Username & password on the Connect step."
+# The end of a refusal of a host that is not one of these.
+SECRET_HOST_REMEDY = (
+    f"Enter the endpoint of such an instance or cluster as the Host, or {_ANOTHER_LOGIN}"
+)
 
 
 def _is_loopback(name: str) -> bool:
@@ -264,7 +269,7 @@ def secret_host_refusal(
     if _is_loopback(name):
         return None
     if not _RDS_NAME.fullmatch(name):
-        return f"{SECRET_HOST_REFUSED} '{host or ''}' is neither."
+        return f"{SECRET_HOST_REFUSED} '{host or ''}' is neither. {SECRET_HOST_REMEDY}"
     region = parse_rds_region(name)
     try:
         client = build_session(aws_profile, session_factory=session_factory).client(
@@ -276,20 +281,27 @@ def secret_host_refusal(
         return f"{SECRET_HOST_REFUSED} This tool could not check '{host}': {_lookup_error(exc)}"
     return (
         f"{SECRET_HOST_REFUSED} That account has no DB instance or cluster with the endpoint "
-        f"'{host}' in {region}."
+        f"'{host}' in {region}. {SECRET_HOST_REMEDY}"
     )
 
 
 def _lookup_error(exc: Exception) -> str:
-    """Why the RDS API gave no answer, without the ARN of the caller."""
+    """Why the RDS API gave no answer, without the ARN of the caller, and what to do."""
     response = getattr(exc, "response", None)
     code = (response.get("Error") or {}).get("Code") if isinstance(response, dict) else None
-    if code in ("AccessDenied", "AccessDeniedException"):
+    # A profile that assumes a role can be denied that first, by another API.
+    asked_rds = str(getattr(exc, "operation_name", "")).startswith("DescribeDB")
+    if asked_rds and code in ("AccessDenied", "AccessDeniedException"):
         return (
-            "its AWS identity needs rds:DescribeDBInstances and rds:DescribeDBClusters."
+            "its AWS identity needs rds:DescribeDBInstances and rds:DescribeDBClusters. Add "
+            f"them, or {_ANOTHER_LOGIN}"
         )
     first = (str(exc) or type(exc).__name__).splitlines()[0]
-    return f"{re.sub(r'arn:[^ ]+', '(ARN)', first).rstrip('.')}."
+    return (
+        f"{re.sub(r'arn:[^ ]+', '(ARN)', first).rstrip('.')}. Try again. If it fails again, "
+        "check the tool's AWS credentials and that its network reaches the RDS API (with VPC "
+        f"endpoints only, it needs one for rds), or {_ANOTHER_LOGIN}"
+    )
 
 
 def same_server(one: tuple, other: tuple) -> bool:
@@ -701,6 +713,7 @@ __all__ = [
     "SecretResolutionError",
     "SecretProvisionError",
     "SECRET_HOST_REFUSED",
+    "SECRET_HOST_REMEDY",
     "secret_host_refusal",
     "login_may_go_to",
     "same_server",

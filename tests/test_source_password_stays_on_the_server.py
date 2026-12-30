@@ -48,6 +48,10 @@ _INSTANCE = "shop.abc123.us-east-1.rds.amazonaws.com"
 _CHINA = "shop.abc123.rds.cn-north-1.amazonaws.com.cn"
 _OTHER_ACCOUNT = "shop.xyz789.us-east-1.rds.amazonaws.com"  # the same identifier
 _ARN = "arn:aws:secretsmanager:us-east-1:111122223333:secret:shop-AbCdEf"
+_ANOTHER_LOGIN = f"or choose {connect.AUTH_METHOD_PASSWORD} on the Connect step."
+_ANOTHER_HOST = (
+    f"Enter the endpoint of such an instance or cluster as the Host, {_ANOTHER_LOGIN}"
+)
 _TYPED = SecretValue("Typed-Password")
 _READ = SecretValue("Secret-Password")
 _ENV = SecretValue("Env-Password")
@@ -284,6 +288,7 @@ def test_an_rds_name_that_the_account_does_not_have_is_refused(account, host) ->
     refusal = secret_host_refusal(host, None)
     assert refusal.startswith(SECRET_HOST_REFUSED)
     assert "no DB instance or cluster" in refusal and f"'{host}'" in refusal
+    assert refusal.endswith(_ANOTHER_HOST)
     assert host.split(".")[-4] in refusal  # the Region it was looked for in
 
 
@@ -327,28 +332,41 @@ def test_an_rds_name_that_the_account_does_not_have_is_refused(account, host) ->
     "db.us-east-1.rd\u017f.amazonaws.com",
 ])
 def test_any_other_host_is_refused_without_an_aws_call(account, host) -> None:
-    assert secret_host_refusal(host, None).startswith(SECRET_HOST_REFUSED)
+    refusal = secret_host_refusal(host, None)
+    assert refusal.startswith(SECRET_HOST_REFUSED) and refusal.endswith(_ANOTHER_HOST)
     assert account.clients == []
 
 
 @pytest.mark.parametrize("error, said", [
     (
         client_error("AccessDenied", message="User: arn:aws:sts::111122223333:role/app is not"),
-        "needs rds:DescribeDBInstances and rds:DescribeDBClusters.",
+        "needs rds:DescribeDBInstances and rds:DescribeDBClusters. Add them, or",
     ),
+    # Raised before RDS is asked: the two permissions would not help.
+    (
+        client_error("AccessDenied", "AssumeRole", "arn:aws:iam::1:x is not authorized"),
+        "(AccessDenied) when calling the AssumeRole operation: (ARN) is not authorized. Try again.",
+    ),
+    (client_error("Throttling", message="Rate exceeded"), "Rate exceeded. Try again."),
     (client_error("ExpiredToken", message="The token of arn:aws:iam::1:x is old.\nmore"),
-     "(ExpiredToken) when calling the DescribeDBInstances operation: The token of (ARN) is old."),
+     "(ExpiredToken) when calling the DescribeDBInstances operation: The token of (ARN) is old. Try again."),
     (ConnectTimeoutError(endpoint_url="https://rds.us-east-1.amazonaws.com/"),
-     'Connect timeout on endpoint URL: "https://rds.us-east-1.amazonaws.com/".'),
-    (NoCredentialsError(), "Unable to locate credentials."),
-    (TimeoutError(), "TimeoutError."),
+     'Connect timeout on endpoint URL: "https://rds.us-east-1.amazonaws.com/". Try again.'),
+    (NoCredentialsError(), "Unable to locate credentials. Try again."),
+    (TimeoutError(), "TimeoutError. Try again."),
 ])
 @pytest.mark.parametrize("host", [_INSTANCE, _RDS, _CUSTOM])
 def test_a_host_that_could_not_be_checked_is_refused(account, host, error, said) -> None:
     account.error = error
     refusal = secret_host_refusal(host, None)
     assert refusal.startswith(f"{SECRET_HOST_REFUSED} This tool could not check '{host}': ")
-    assert refusal.endswith(said) and "arn:" not in refusal and "\n" not in refusal
+    assert f"{said} " in refusal
+    assert "arn:" not in refusal and "\n" not in refusal
+    # The host may be right, so the text does not ask for another one.
+    assert "as the Host" not in refusal and refusal.endswith(_ANOTHER_LOGIN)
+    asks_for_permissions = "needs rds:" in refusal
+    assert asks_for_permissions is ("needs rds:" in said)
+    assert ("it needs one for rds" in refusal) is not asks_for_permissions
 
 
 def test_a_profile_that_does_not_exist_is_a_refusal_too() -> None:
@@ -356,7 +374,7 @@ def test_a_profile_that_does_not_exist_is_a_refusal_too() -> None:
         raise ValueError("The config profile (gone) could not be found")
 
     refusal = secret_host_refusal(_INSTANCE, "gone", session_factory=no_profile)
-    assert refusal.endswith("The config profile (gone) could not be found.")
+    assert "The config profile (gone) could not be found. Try again." in refusal
 
 
 @pytest.mark.parametrize("host, said", [
@@ -370,7 +388,7 @@ def test_connect_refuses_another_host_before_it_reads_the_secret(account, host, 
     page.test()
     assert page.resolved == [] and page.tested == []
     assert page.said().startswith(SECRET_HOST_REFUSED) and said in page.said()
-    assert page.said().endswith(f"or choose {connect.AUTH_METHOD_PASSWORD}.")
+    assert page.said().endswith(_ANOTHER_HOST)
     assert page.state.source_config is None and page.state.source_password is None
 
 
@@ -624,7 +642,7 @@ def test_the_slot_clean_up_sends_each_password_only_where_it_belongs(
     assert {client[0] for client in account.clients} <= {"work"}
     if not used:
         assert f"no password that was entered for the source '{host}'" in logs[-1]
-        assert SECRET_HOST_REFUSED in logs[-1]
+        assert SECRET_HOST_REFUSED in logs[-1] and "as the Host" not in logs[-1]
 
 
 def test_the_slot_clean_up_sends_nothing_when_the_host_cannot_be_checked(
@@ -646,6 +664,7 @@ def test_the_slot_clean_up_sends_nothing_when_the_host_cannot_be_checked(
         source_identity=(_INSTANCE, 5432, "app"),
     )
     assert "needs rds:DescribeDBInstances and rds:DescribeDBClusters. " in logs[-1]
+    assert "pg_drop_replication_slot" in logs[-1]
 
 
 @pytest.mark.parametrize("password", [_TYPED, _READ, _ENV])

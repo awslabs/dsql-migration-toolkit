@@ -1122,9 +1122,7 @@ def build_connect_page(
                     def _read_secret() -> tuple:
                         refusal = secret_host_refusal(host_value, aws_profile)
                         if refusal:
-                            raise SecretResolutionError(
-                                f"{refusal} Correct this, or choose {AUTH_METHOD_PASSWORD}."
-                            )
+                            raise SecretResolutionError(refusal)
                         return secret_resolver(secret_id, aws_profile, region=secret_region)
 
                     try:

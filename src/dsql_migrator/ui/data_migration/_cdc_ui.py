@@ -11322,14 +11322,7 @@ def _resolve_cdc_source_secret(
         # Connect refuses such a host too; a session saved by an earlier version may hold one.
         refusal = secret_host_refusal(login.host, aws_profile)
         if refusal:
-            return _CdcSourceSecret(
-                ok=False,
-                error=(
-                    f"{refusal} Correct this, and test the source connection again on the "
-                    "Connect step, or test it there with a user name and password."
-                ),
-                error_type="negative",
-            )
+            return _CdcSourceSecret(ok=False, error=refusal, error_type="negative")
         return _CdcSourceSecret(
             ok=True,
             arn=login.secret_id,

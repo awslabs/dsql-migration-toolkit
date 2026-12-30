@@ -2064,6 +2064,7 @@ def _drop_pg_source_replication(
     try:
         from dsql_migrator.core.models import SourceConnectionConfig, SourceType
         from dsql_migrator.core.secrets import (
+            SECRET_HOST_REMEDY,
             SecretResolutionError,
             cdc_source_secret_name,
             login_may_go_to,
@@ -2087,8 +2088,9 @@ def _drop_pg_source_replication(
         elif refusal := secret_host_refusal(host, aws_profile):
             # Not the tool's own secret either: the stack is gone, so another deployment can
             # have written its login there since.
+            why = refusal.removesuffix(SECRET_HOST_REMEDY).rstrip()  # the host is the stack's
             raise SecretResolutionError(
-                f"this session has no password that was entered for the source '{host}'. {refusal}"
+                f"this session has no password that was entered for the source '{host}'. {why}"
             )
         else:
             # The tool-managed secret is only created for a username/password source. For a
