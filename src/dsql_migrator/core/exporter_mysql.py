@@ -140,7 +140,7 @@ def value_fit_rule(
 
 
 # The text a PostgreSQL boolean accepts, in lower case without the spaces around it. Aurora DSQL
-# reads what the CDC sink sends by it, so Full Load and the CHECKSUM do too
+# reads what the CDC sink sends by it, so Full Load does too
 # (tests/fixtures/boolean_text_contract.tsv).
 BOOLEAN_TEXT: "dict[str, bool]" = {
     **dict.fromkeys(("t", "tr", "tru", "true", "y", "ye", "yes", "on", "1"), True),

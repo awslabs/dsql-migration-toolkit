@@ -8,7 +8,7 @@ right, or the column is left out and named. No pair may give a statement that th
 refuses: one such column left the whole table without a checksum.
 
 The statements themselves were run on MySQL 5.7, 8.0 and 8.4 and on PostgreSQL 13 and 16;
-here their shape is pinned, and the patterns that read a MySQL text are run on its spellings.
+here their shape is pinned.
 """
 
 from __future__ import annotations
@@ -328,93 +328,20 @@ _TARGET_OF_TEXT = {
 
 @pytest.mark.parametrize("source", ["varchar(60)", "longtext", "enum('7','007')", "set('7','8')"])
 @pytest.mark.parametrize("applied", sorted(_TARGET_OF_TEXT))
-def test_a_mysql_text_is_read_by_its_characters_and_never_becomes_null(
+def test_a_mysql_text_is_used_as_written_or_left_to_aurora_dsql(
     source: str, applied: str
 ) -> None:
     """An ENUM and a SET too: as a number they are a position and a bit mask."""
     on_source, on_target = _mysql(source, applied)
     assert on_target == _TARGET_OF_TEXT[applied]
-    if applied == "boolean":
-        assert on_source.endswith(f"ELSE {_RAW} END")
+    # NULL: Aurora DSQL is asked how it reads the text (test_checksum_unread_texts.py).
+    if applied in ("macaddr", "bytea", "boolean"):
+        assert on_source == "NULL"
         return
     assert "`c`" not in on_source.replace(_RAW, "")
-    if applied == "macaddr":
-        return
-    assert on_source.endswith(f"ELSE {_RAW} END")
-    # What MySQL cannot read stays the text itself.
-    if applied not in ("bytea", "numeric"):
-        assert f", {_RAW}) ELSE {_RAW} END" in on_source
     # MySQL 8.0 gives up on a pattern over megabytes of text: the length is checked first.
-    if applied != "bytea":
-        assert on_source.startswith(f"CASE WHEN LENGTH({_RAW}) <= 1000 AND ")
-
-
-def _pattern(applied: str) -> "re.Pattern[str]":
-    """The pattern that decides whether a text is rewritten: the last one of the expression,
-    or, for an address, the first."""
-    source, _target = _mysql("varchar(60)", applied)
-    # Each one is anchored at its start; the date's own YYYYMMDD test comes before it.
-    patterns = [p for p in re.findall(r"REGEXP '([^']*)'", source)]
-    return re.compile(patterns[0] if applied in ("inet", "cidr") else max(patterns, key=len))
-
-
-@pytest.mark.parametrize(
-    ("applied", "read", "kept"),
-    [
-        ("integer", ["7", "007", "+7", "-7", "-0", " 7", "7 ", "\t7", "7\n"],
-         ["", "7.0", "1e3", "0x1F", "1_000", "- 7", "7 7", "abc"]),
-        ("numeric(12,2)", ["1.50", ".5", "1.", "1e3", "-1.5E-3", " +7 ", "007"],
-         ["NaN", "Infinity", "", ".", "1,000", "1e", "1.2.3", "0x1F"]),
-        ("date", ["2024-01-02", "2024-1-2", "2024-01-02 03:04", "2024-01-02T03:04:05.120+09:00"],
-         ["infinity", "JAN 2, 2024", "01-02-2024", "0044-03-15 BC", "2024-01-02 3 PM", "EPOCH"]),
-        ("timestamp",
-         ["2024-01-02", "2024-01-02 3:04", "2024-01-02T03:04:05Z", "2024-01-02 03:04:05.1234567",
-          "2024-01-02 03:04:05 +0900", "2024-01-02 03:04:05-03:30", "2024-01-02 03:04:05+09"],
-         ["-infinity", "2024-01-02 03:04:05 AMERICA-NEW_YORK", "2024-01-02+09", "2024-01-02 03",
-          "0044-03-15 00:00:00 BC", "2024-01-02 03:04:05+9", "12024-01-02 03:04:05"]),
-        ("time", ["12:30", "1:02:03", "24:00:00", "12:30:45.5", "123045", "12:30Z", "12:30+09"],
-         ["12:30 PM", "2024-01-02 03:04:05", "ALLBALLS", "12", "12:3"]),
-        ("inet", ["1.2.3.4", "1.2.3.4/32", "2001:DB8::/32", "::1"], ["", "/8", "1.2.3.4/", "a/b/c"]),
-    ],
-)
-def test_the_usual_spellings_of_a_mysql_text_are_read_and_others_are_kept(
-    applied: str, read: "list[str]", kept: "list[str]"
-) -> None:
-    pattern = _pattern(applied)
-    for value in read:
-        assert pattern.search(value), value
-    for value in kept:
-        assert not pattern.search(value), value
-
-
-def test_a_mysql_text_with_an_offset_is_compared_as_the_instant() -> None:
-    with_offset, _ = _mysql("varchar(60)", "timestamptz")
-    without, _ = _mysql("varchar(60)", "timestamp")
-    assert "HOUR_MINUTE" in with_offset
-    # timestamp ignores the offset, as PostgreSQL does.
-    assert "HOUR_MINUTE" not in without
-
-
-def test_the_offset_of_a_mysql_time_text_is_cut_off_before_it_is_read() -> None:
-    """MySQL reads '10:11:12 -05' as days and hours: 05:00:00."""
-    source, _ = _mysql("varchar(60)", "time")
-    clock = f"UPPER(TRIM({_RAW}))"
-    for end in "+-Z ":
-        clock = f"SUBSTRING_INDEX({clock}, '{end}', 1)"
-    assert f"CAST({clock} AS TIME(6))" in source
-    assert f"CAST(UPPER(TRIM({_RAW})) AS TIME" not in source
-
-
-@pytest.mark.parametrize("applied", ["timestamp", "timestamptz", "time"])
-def test_a_longer_fraction_of_a_mysql_text_is_rounded_as_the_target_rounds_it(applied) -> None:  # noqa: ANN001
-    """PostgreSQL reads '.2735765' as .273576, a double rounded half to even. A MySQL cast gives
-    .273577, and cuts a TIME's fraction after its 7th digit."""
-    source, _ = _mysql("varchar(60)", applied)
-    as_type = "TIME" if applied == "time" else "DATETIME"
-    assert re.search(
-        rf"IF\(LENGTH\(SUBSTRING\(.*\)\) > 6, CAST\(.* AS {as_type}\) \+ "
-        r"INTERVAL ROUND\(CONCAT\('0\.', .*\) \* 1e6\) MICROSECOND, "
-        rf"CAST\(.* AS {as_type}\(6\)\)\)", source)
+    assert on_source.startswith(f"CASE WHEN LENGTH({_RAW}) <= 1000 AND ")
+    assert on_source.endswith(" END") and " ELSE " not in on_source
 
 
 def test_a_mysql_text_key_on_a_time_is_read_as_text() -> None:

@@ -1,9 +1,9 @@
 # What a text column changed to boolean holds on Aurora DSQL: Aurora DSQL's own reading of the
 # text, which PostgreSQL's boolean input defines (any case, spaces around it, a unique prefix of
 # true, false, yes, no, on and off, or 1 and 0). The CDC sink, and Full Load from PostgreSQL,
-# send the text untyped, so Aurora DSQL reads it. Full Load from MySQL
-# (core/exporter_mysql.boolean_value) and the CHECKSUM's MySQL side (core/validation_sql) follow
-# this table. Tab-separated; '-' is refused. tests/test_text_into_boolean.py reads it.
+# send the text untyped, so Aurora DSQL reads it, and the CHECKSUM asks Aurora DSQL. Full Load
+# from MySQL (core/exporter_mysql.boolean_value) follows this table. Tab-separated; '-' is
+# refused. tests/test_text_into_boolean.py reads it.
 text	stored
 1	true
 0	false
