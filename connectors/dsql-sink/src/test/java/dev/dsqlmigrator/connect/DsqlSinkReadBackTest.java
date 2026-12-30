@@ -20,6 +20,7 @@ import java.lang.reflect.Proxy;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -54,10 +55,13 @@ class DsqlSinkReadBackTest {
 
   private static final Schema TIMESTAMP =
       SchemaBuilder.string().name(DebeziumTypeConverter.ZONED_TIMESTAMP).build();
+  private static final Schema MILLIS =
+      SchemaBuilder.int64().name(DebeziumTypeConverter.TIMESTAMP_MS).build();
 
   /**
-   * A source row: {@code id} is a timestamp, or the number of a table with an exact key. {@code
-   * lead} is the leading key column of a re-keyed table, else {@code null}.
+   * A source row: {@code id} is a timestamptz, a timestamp(3) ({@link Instant}), or the number of a
+   * table with an exact key. {@code lead} is the leading key column of a re-keyed table, else
+   * {@code null}.
    */
   private record Row(Long lead, Object id, String v) {
     Row(Object id, String v) {
@@ -69,9 +73,12 @@ class DsqlSinkReadBackTest {
       if (lead != null) {
         schema.field("lead", Schema.INT64_SCHEMA);
       }
-      schema.field("id", id instanceof String ? TIMESTAMP : Schema.INT64_SCHEMA);
+      schema.field(
+          "id",
+          id instanceof String ? TIMESTAMP : id instanceof Instant ? MILLIS : Schema.INT64_SCHEMA);
       schema.field("v", Schema.OPTIONAL_STRING_SCHEMA);
-      Struct image = new Struct(schema.build()).put("id", id).put("v", v);
+      Object value = id instanceof Instant at ? (Object) at.toEpochMilli() : id;
+      Struct image = new Struct(schema.build()).put("id", value).put("v", v);
       return lead == null ? image : image.put("lead", lead);
     }
   }
@@ -299,10 +306,9 @@ class DsqlSinkReadBackTest {
       if (typesUnknown) {
         return null;
       }
-      String id = table.equals(PLAIN) ? "bigint" : "date";
       return Map.of(
           "lead", ValueFit.TargetType.fromCatalog("bigint", null, null),
-          "id", ValueFit.TargetType.fromCatalog(id, null, null),
+          "id", typesOfId.getOrDefault(table, ValueFit.TargetType.fromCatalog("date", null, null)),
           "v", ValueFit.TargetType.fromCatalog(typeOfV, null, null));
     }
 
@@ -348,6 +354,8 @@ class DsqlSinkReadBackTest {
 
   private String targetKeys = "";
   private String typeOfV = "text";
+  private final Map<String, ValueFit.TargetType> typesOfId =
+      new HashMap<>(Map.of(PLAIN, ValueFit.TargetType.fromCatalog("bigint", null, null)));
   private boolean typesUnknown;
 
   /** The rewinds that {@code task} has asked for. */
@@ -564,6 +572,67 @@ class DsqlSinkReadBackTest {
     assertEquals(Map.of(P, 501L), connect.committed);
   }
 
+  @ParameterizedTest
+  @ValueSource(ints = {3, 2})
+  void aTimestampKeyWithTheDigitsOfTheSourceIsNotReadBack(int digits) throws Exception {
+    typesOfId.put(
+        DAYS, ValueFit.TargetType.fromCatalog("timestamp without time zone", null, digits));
+    partitionFrom(D, 500L);
+    Row row = new Row(Instant.parse("2024-01-05T12:00:00.123Z"), "a");
+    produce(D, null, row);
+    produce(D, row, null);
+    Task task = start(100);
+    connect.drain(100);
+    assertEquals(digits == 3 ? List.of() : List.of("days-0:0"), rewinds(task));
+    assertEquals(Map.of(D, 502L), connect.committed);
+    assertEquals(Map.of(), dsql.rows.get(DAYS));
+  }
+
+  /** A timestamptz(3) key: a change does not tell how many digits the source keeps. */
+  private void daysWithDigits() {
+    typesOfId.put(DAYS, ValueFit.TargetType.fromCatalog("timestamp with time zone", null, 3));
+  }
+
+  @Test
+  void aTableWhoseKeysLoseNothingIsReadBackOnlyForADelete() throws Exception {
+    daysWithDigits();
+    partitionFrom(D, 0L);
+    produce(D, null, new Row(at(5, 0), "a"));
+    produce(D, null, new Row("2024-01-05T12:00:00.0001Z", "b")); // the row of a, for a while
+    start(100);
+    pollAndCommit(1);
+    connect.crash();
+    produce(D, null, new Row(at(6, 0), "c"));
+    produce(D, new Row(at(6, 0), "c"), new Row(at(6, 0), "d"));
+    Task task = start(100);
+    pollAndCommit(2);
+    assertEquals(List.of(), task.ctx.calls);
+    assertEquals(0, task.lastWriters.size());
+    assertEquals(Map.of(D, 4L), connect.committed);
+    produce(D, new Row(at(5, 0), "a"), null);
+    connect.drain(100);
+    assertEquals(List.of("days-0:0"), rewinds(task));
+    assertEquals(
+        Map.of("2024-01-05 12:00:00+00", "b", "2024-01-06 12:00:00+00", "d"), dsql.rows.get(DAYS));
+  }
+
+  @Test
+  void aMoveThatKeepsTheSourceKeyIsReadBackForToo() throws Exception {
+    targetKeys = "shop\\.days:lead,id";
+    daysWithDigits();
+    partitionFrom(D, 0L);
+    produce(D, null, new Row(5L, at(7, 0), "a"));
+    produce(D, null, new Row(5L, "2024-01-07T12:00:00.0001Z", "b"));
+    start(100);
+    pollAndCommit(1);
+    connect.crash();
+    produce(D, new Row(5L, at(7, 0), "a"), new Row(6L, at(7, 0), "a"));
+    assertEquals(List.of("days-0:0"), rewinds(drained(start(100))));
+    assertEquals(
+        Map.of("5,2024-01-07 12:00:00+00", "b", "6,2024-01-07 12:00:00+00", "a"),
+        dsql.rows.get(DAYS));
+  }
+
   // --- With a held partition ---------------------------------------------------------------------------
 
   @Test
@@ -611,6 +680,29 @@ class DsqlSinkReadBackTest {
     assertEquals(
         Map.of("2024-01-05", "a", "infinity", "taken", "-infinity", "b", "2024-01-06", "c"),
         dsql.rows.get(DAYS));
+  }
+
+  @Test
+  void anOlderImageThatADeleteInTheSamePutReplacesIsNotHeld() throws Exception {
+    daysWithDigits();
+    dsql.unique.add(DAYS);
+    partitionFrom(D, 0L);
+    produce(D, null, new Row(at(4, 0), "x"));
+    produce(D, null, new Row(at(5, 0), "a"));
+    produceMove(D, new Row(at(5, 0), "a"), new Row(at(6, 0), "a"));
+    connect.maxPerPartition = 1;
+    start(100);
+    pollAndCommit(1);
+    connect.maxPerPartition = 100;
+    connect.poll();
+    connect.crash(); // all are applied, only the first is committed
+    assertEquals(Map.of(D, 1L), connect.committed);
+    Task task = start(100);
+    connect.drain(100);
+    assertEquals(List.of("days-0:0"), rewinds(task));
+    assertEquals(List.of(), dlq.names());
+    assertEquals(
+        Map.of("2024-01-04 12:00:00+00", "x", "2024-01-06 12:00:00+00", "a"), dsql.rows.get(DAYS));
   }
 
   @Test
@@ -676,10 +768,19 @@ class DsqlSinkReadBackTest {
     return "v" + serial++;
   }
 
-  /** A source key of {@code day} that no other row has had. */
-  private String on(int day) {
+  /**
+   * A source key of {@code day} that no other of {@code rows} has. For a timestamptz(0) column it
+   * loses the fraction of a second, or nothing.
+   */
+  private String on(int day, TreeMap<Integer, Row> rows, boolean wholeSeconds, Random random) {
     serial++;
-    return at(day, serial);
+    if (!wholeSeconds) {
+      return at(day, serial);
+    }
+    boolean taken = rows.values().stream().anyMatch(row -> row.id().equals(at(day, 0)));
+    return taken || random.nextBoolean()
+        ? at(day, 0).replace("Z", String.format(".%06dZ", serial))
+        : at(day, 0);
   }
 
   /**
@@ -687,6 +788,7 @@ class DsqlSinkReadBackTest {
    * it, each day has at most one.
    */
   private void changeDays(TopicPartition tp, TreeMap<Integer, Row> rows, Random random) {
+    boolean wholeSeconds = typesOfId.containsKey(tp.topic().substring("dsqlcdc.shop.".length()));
     int kind = random.nextInt(8);
     if (kind < 4 && !rows.isEmpty()) {
       // Move every row to the next day or the day before, in any order.
@@ -700,7 +802,7 @@ class DsqlSinkReadBackTest {
       Map<Integer, Row> moved = new HashMap<>();
       for (int day : days) {
         Row old = rows.get(day);
-        Row now = new Row(on(day + by), old.v());
+        Row now = new Row(on(day + by, rows, wholeSeconds, random), old.v());
         produceMove(tp, old, now);
         moved.put(day + by, now);
       }
@@ -711,7 +813,7 @@ class DsqlSinkReadBackTest {
     int day = 2 + random.nextInt(29);
     Row old = rows.get(day);
     if (kind < 6) { // a new row comes, and the one that had its day goes
-      Row now = new Row(on(day), value());
+      Row now = new Row(on(day, rows, wholeSeconds, random), value());
       produce(tp, null, now);
       if (old != null) {
         produce(tp, old, null);
@@ -761,12 +863,18 @@ class DsqlSinkReadBackTest {
     if (random.nextBoolean()) {
       dsql.unique.add(MORE_DAYS);
     }
+    boolean wholeSeconds = random.nextBoolean();
+    if (wholeSeconds) {
+      typesOfId.put(
+          MORE_DAYS, ValueFit.TargetType.fromCatalog("timestamp with time zone", null, 0));
+    }
+    String time = wholeSeconds ? " 12:00:00+00" : "";
     int loaded = random.nextInt(12);
     for (int day = 10; day < 10 + loaded; day++) { // by Full Load
-      days.put(day, new Row(on(day), value()));
+      days.put(day, new Row(on(day, days, false, random), value()));
       dsql.seed(DAYS, date(day), days.get(day).v());
-      moreDays.put(day, new Row(on(day), value()));
-      dsql.seed(MORE_DAYS, date(day), moreDays.get(day).v());
+      moreDays.put(day, new Row(on(day, moreDays, wholeSeconds, random), value()));
+      dsql.seed(MORE_DAYS, date(day) + time, moreDays.get(day).v());
     }
     int batchSize = 1 + random.nextInt(random.nextBoolean() ? 5 : 100);
     start(batchSize).lastWritersKept = 60;
@@ -814,7 +922,7 @@ class DsqlSinkReadBackTest {
     connect.drain(2_000);
     Map<String, Map<String, String>> expected = new TreeMap<>();
     days.forEach((day, row) -> put(expected, DAYS, date(day), row.v()));
-    moreDays.forEach((day, row) -> put(expected, MORE_DAYS, date(day), row.v()));
+    moreDays.forEach((day, row) -> put(expected, MORE_DAYS, date(day) + time, row.v()));
     plain.forEach((id, row) -> put(expected, PLAIN, id.toString(), row.v()));
     dsql.rows.values().removeIf(Map::isEmpty);
     // A unique index can dead-letter an older image that a restart repeats (holdOrReport).

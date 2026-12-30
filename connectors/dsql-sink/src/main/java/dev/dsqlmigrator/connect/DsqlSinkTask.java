@@ -224,8 +224,9 @@ public class DsqlSinkTask extends SinkTask {
   /** The source row that wrote a row last, as a {@link #rowHash}, and the partition it came from. */
   record Writer(TopicPartition partition, long sourceRow) {}
 
-  // For each row of a table whose key rounds (sourceRow), by its rowHash, the source row that
-  // wrote it last: the lastWritersKept used last. In memory, per task; readBacks fills it again.
+  // For each row of a table whose key can round (sourceRow), by its rowHash, the source row that
+  // wrote it last: the lastWritersKept used last, of all these tables together. In memory, per
+  // task; readBacks fills it.
   final Map<Long, Writer> lastWriters =
       new java.util.LinkedHashMap<>(16, 0.75f, true) {
         @Override
@@ -236,10 +237,12 @@ public class DsqlSinkTask extends SinkTask {
   int lastWritersKept = 1_000_000; // about 100 bytes each; a test sets less
 
   /**
-   * One partition of a table whose key rounds. Such a table's topic has one partition, which holds
-   * every change of the table in order. So when the first change that this task gets is not the
-   * oldest, the task first reads changes before it again, and only remembers who wrote each row
-   * ({@link #lastWriters}): Aurora DSQL has them.
+   * One partition of a table whose key can round. It holds every change of its rows in order: the
+   * topic of a table whose key does round has one partition. Who wrote each row last ({@link
+   * #lastWriters}) matters only when the task deletes one. So in the first put with a delete, or
+   * with a key that loses something, the task leaves the partition's changes and first reads those
+   * before them again, only to remember who wrote each row: Aurora DSQL has them. A task that gets
+   * the oldest change remembers from there.
    */
   private static final class ReadBack {
     enum Step {
@@ -263,7 +266,7 @@ public class DsqlSinkTask extends SinkTask {
     }
   }
 
-  // By partition, once it has had a change of such a table: empty for a task without one.
+  // By partition, once its rows are remembered: empty for a task without such a table.
   private final Map<TopicPartition, ReadBack> readBacks = new HashMap<>();
 
   // What each column of a table can hold (ValueRange), read only for a row Aurora DSQL refused
@@ -703,6 +706,7 @@ public class DsqlSinkTask extends SinkTask {
     List<SinkRecord> refused = new ArrayList<>(0);
     List<Applicable> appliedBefore = new ArrayList<>(0);
     Map<TopicPartition, List<SinkRecord>> lookedAhead = null;
+    Set<TopicPartition> deleting = null; // the partitions with a delete in this put (ReadBack)
     for (SinkRecord record : records) {
       ReadBack readBack = readBacks.isEmpty() ? null : readBacks.get(partitionOf(record));
       boolean known = false; // Aurora DSQL has this change: it is read back, and never reported
@@ -740,15 +744,24 @@ public class DsqlSinkTask extends SinkTask {
       try {
         event = DebeziumEvents.parse(record, targetKeys);
         if (!event.isDelete() || config.deleteEnabled()) {
-          sourceRow = sourceRow(event, now);
+          sourceRow = sourceRow(record, event, now);
+          ChangeEvent sent = asFullLoadSends(record, event, now);
           if (sourceRow != null && readBack == null) {
-            readBack = new ReadBack(partitionOf(record), event.table(), record.kafkaOffset());
-            readBacks.put(readBack.partition, readBack);
-            if (readBack.step == ReadBack.Step.ASKED) {
-              continue;
+            if (deleting == null) {
+              deleting = partitionsWithADelete(records);
+            }
+            if (record.kafkaOffset() == 0
+                || deleting.contains(partitionOf(record))
+                || event.isMove()
+                || sent.pkValues() != event.pkValues()) { // one list when no value changes
+              readBack = new ReadBack(partitionOf(record), event.table(), record.kafkaOffset());
+              readBacks.put(readBack.partition, readBack);
+              if (readBack.step == ReadBack.Step.ASKED) {
+                continue;
+              }
             }
           }
-          event = asFullLoadSends(record, event, now);
+          event = sent;
         }
       } catch (DataException e) {
         if (!known) {
@@ -1175,7 +1188,8 @@ public class DsqlSinkTask extends SinkTask {
   }
 
   private void noteWriter(Applicable a, Map<Long, Writer> written) {
-    if (a.sourceRow() == null) {
+    ReadBack readBack = a.sourceRow() == null ? null : readBacks.get(partitionOf(a.record()));
+    if (readBack == null) {
       return;
     }
     ChangeEvent event = a.event();
@@ -1186,8 +1200,7 @@ public class DsqlSinkTask extends SinkTask {
     if (event.isDelete()) {
       return;
     }
-    TopicPartition partition = readBacks.get(partitionOf(a.record())).partition; // one object for all
-    Writer writer = new Writer(partition, a.sourceRow());
+    Writer writer = new Writer(readBack.partition, a.sourceRow()); // one partition object for all
     written.put(rowHash(event.table(), event.pkValues()), writer);
     if (event.hasSourceKey()) { // a delete can be by the source key alone (sourceKeySwitch)
       written.put(rowHash(event.table(), event.sourceKeyValues()), writer);
@@ -1199,14 +1212,14 @@ public class DsqlSinkTask extends SinkTask {
     written.forEach((row, writer) -> lastWriters.compute(row, (same, before) -> writer));
   }
 
-  /** The INFO line when a table's earlier changes are read back. Package-private for tests. */
-  static final String READ_BACK_START =
-      "Table {}: its key keeps less than the source's, so the sink has to know which source row "
+  /** The INFO line when a table's earlier changes are read back. */
+  private static final String READ_BACK_START =
+      "Table {}: its key can keep less than the source's, so the sink has to know which source row "
           + "wrote each row last. It reads partition {} back from offset {}, applies nothing of it "
           + "before offset {}, and commits no offset meanwhile.";
 
-  /** The INFO line when it is done. Package-private for tests. */
-  static final String READ_BACK_DONE =
+  /** The INFO line when it is done. */
+  private static final String READ_BACK_DONE =
       "Table {}: partition {} is read back to offset {} after {} s; {} rows are remembered.";
 
   /**
@@ -1327,6 +1340,16 @@ public class DsqlSinkTask extends SinkTask {
    * a failed try threw before G25). Package-private for tests.
    */
   static final long UNIQUE_HOLD_TRY_FAILED_LOG_NANOS = TimeUnit.SECONDS.toNanos(60);
+
+  private static Set<TopicPartition> partitionsWithADelete(Collection<SinkRecord> records) {
+    Set<TopicPartition> out = new HashSet<>();
+    for (SinkRecord record : records) {
+      if (DebeziumEvents.isDelete(record)) {
+        out.add(partitionOf(record));
+      }
+    }
+    return out;
+  }
 
   private static TopicPartition partitionOf(SinkRecord record) {
     return new TopicPartition(record.topic(), record.kafkaPartition());
@@ -1574,7 +1597,8 @@ public class DsqlSinkTask extends SinkTask {
   private Applicable parsed(SinkRecord record) {
     ChangeEvent event = DebeziumEvents.parse(record, targetKeys);
     return new Applicable(
-        record, asFullLoadSends(record, event, putNanos), Map.of(), sourceRow(event, putNanos));
+        record, asFullLoadSends(record, event, putNanos), Map.of(),
+        sourceRow(record, event, putNanos));
   }
 
   /**
@@ -2417,15 +2441,21 @@ public class DsqlSinkTask extends SinkTask {
   /**
    * The source row of {@code event}, as {@link DebeziumEvents#parse} returns it: the {@link
    * #rowHash} of its own key. {@code null} in a table where two of them cannot have one stored key.
+   * A change tells how many digits of a second the source keeps only for a timestamp of at most 3,
+   * which has a type of its own: any other key of fewer than 6 counts as one that can round.
    */
-  private Long sourceRow(ChangeEvent event, long nowNanos) {
+  private Long sourceRow(SinkRecord record, ChangeEvent event, long nowNanos) {
     boolean rekeyed = event.hasSourceKey();
     List<String> columns = rekeyed ? event.sourceKeyColumns() : event.pkColumns();
     List<Object> key = rekeyed ? event.sourceKeyValues() : event.pkValues();
     Map<String, ValueFit.TargetType> types = targetTypes.get(event.table(), nowNanos);
     for (int i = 0; i < columns.size(); i++) {
       ValueFit.TargetType type = types.get(ValueRange.storedName(columns.get(i)));
-      if (type != null && ValueFit.rounds(key.get(i), type)) {
+      if (type != null
+          && ValueFit.rounds(key.get(i), type)
+          && !(type.scale() >= 3
+              && DebeziumTypeConverter.TIMESTAMP_MS.equals(
+                  afterFieldType(record, columns.get(i))))) {
         return rowHash(event.table(), key);
       }
     }

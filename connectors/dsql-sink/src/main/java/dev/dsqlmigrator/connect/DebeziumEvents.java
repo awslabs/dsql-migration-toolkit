@@ -878,6 +878,11 @@ final class DebeziumEvents {
         : Engine.OTHER;
   }
 
+  /** Whether {@code record} is the delete of a row, told without parsing it. */
+  static boolean isDelete(SinkRecord record) {
+    return record.value() instanceof Struct envelope && "d".equals(optString(envelope, "op"));
+  }
+
   private static String optString(Struct struct, String field) {
     if (struct.schema().field(field) == null) {
       return null;
