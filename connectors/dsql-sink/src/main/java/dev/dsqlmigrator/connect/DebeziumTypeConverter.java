@@ -318,7 +318,7 @@ final class DebeziumTypeConverter {
     }
     if (value instanceof PGobject pg) {
       return switch (pg.getType()) {
-        case "time", "date", "timestamp", "timestamptz", "numeric" -> pg.getValue();
+        case "time", "date", "timestamp", "timestamptz", "numeric", "json" -> pg.getValue();
         case "interval" -> CLOCK_INTERVAL.matcher(pg.getValue()).matches() ? pg.getValue() : null;
         default -> null;
       };

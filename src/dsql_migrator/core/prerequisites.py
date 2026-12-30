@@ -1997,6 +1997,10 @@ class PrerequisiteChecker:
                             (applied_ddls or {}).get(table.name) or "",
                             plugin_tier="",
                         )
+                    ) or any(
+                        column.needs_newer_plugin
+                        for table in tables
+                        for column in (facts.unchanged_large_values or {}).get(table.name) or ()
                     ):
                         judged_tier = plugin_tier
             # MySQL's binlog/GTID rows are NOT listed for a PostgreSQL source, in either

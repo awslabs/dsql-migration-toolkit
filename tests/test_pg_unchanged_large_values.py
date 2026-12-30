@@ -128,12 +128,12 @@ class _Rows:
 class _Source:
     """Answers the catalog read with ``columns`` and each sample read with ``sampled``.
     ``key_unread``: the connector cannot look a row of the table up by its primary key;
-    ``only_bits``: a bit varying one, which it can when it sends it as text."""
+    ``from_v63``: one before v63 cannot, by a bit varying one or by one named in quotes."""
 
     def __init__(
-        self, columns=(), sampled=(), fail_sample=False, key_unread=False, only_bits=False
+        self, columns=(), sampled=(), fail_sample=False, key_unread=False, from_v63=False
     ) -> None:
-        self.columns = [(*c, key_unread or only_bits, only_bits) for c in columns]
+        self.columns = [(*c, key_unread or from_v63, from_v63) for c in columns]
         self.sampled, self.fail_sample = sampled, fail_sample
         self.statements: list[str] = []
 
@@ -334,7 +334,7 @@ _BIT_KEYED = TableDef(
 def test_a_bit_varying_key_costs_a_large_value_unless_it_is_sent_as_text(
     held, plugin_tier, named
 ) -> None:
-    facts = _probe(_Source([_BODY, _DOC], sampled=(True,), only_bits=True))
+    facts = _probe(_Source([_BODY, _DOC], sampled=(True,), from_v63=True))
     assert [c.column for c in facts.unchanged_large_values["app.items"]] == ["body", "doc"]
     ddl = held and (
         f'CREATE TABLE "app"."items" ("id" BIGINT, "flags" {held}, "body" TEXT, "doc" BYTEA)')
@@ -346,18 +346,100 @@ def test_a_bit_varying_key_costs_a_large_value_unless_it_is_sent_as_text(
     assert [name for name in ("body", "doc") if f"`{name}` (" in row.detail] == named
 
 
+@pytest.mark.parametrize("held, status", [("TEXT", None), ("INTEGER", PrerequisiteStatus.WARN)])
+@pytest.mark.parametrize("array", [_TAGS, _UUIDS])
+def test_a_bit_varying_key_costs_an_array_sent_as_text_too(array, held, status) -> None:
+    table = _BIT_KEYED.model_copy(update={"columns": [
+        *_BIT_KEYED.columns[:2],
+        ColumnDef(name=array[1], mysql_type=array[2], nullable=False)]})
+    facts = _probe(_Source([array], sampled=(True,), from_v63=True))
+    row = check_columns_replicable(
+        table, replace(facts, cdc_uncarryable_columns={}), plugin_tier="v63", applied_ddl=(
+            f'CREATE TABLE "app"."items" ("id" BIGINT, "flags" {held}, "{array[1]}" TEXT)'))
+    assert (row and row.status) is status
+    assert row is None or "refuses the whole UPDATE" in row.detail
+
+
 def test_a_key_with_another_such_type_costs_it_in_any_case() -> None:
     (column,) = _probe(
         _Source([_BODY], sampled=(True,), key_unread=True)).unchanged_large_values["app.items"]
-    assert not column.needs_text_key
+    assert not column.needs_newer_plugin
     # So does a name that the connector misreads, whatever the key.
-    source = _Source([_BODY, _NAME], sampled=(True, True), only_bits=True)
+    source = _Source([_BODY, _NAME], sampled=(True, True), from_v63=True)
     assert not any(
-        c.needs_text_key for c in _probe(source).unchanged_large_values["app.items"])
+        c.needs_newer_plugin for c in _probe(source).unchanged_large_values["app.items"])
+
+
+_QUOTED_KEY = TableDef(
+    name="app.items", primary_key=["orderId"],
+    columns=[ColumnDef(name="orderId", mysql_type="bigint", nullable=False),
+             ColumnDef(name="body", mysql_type="text", nullable=False),
+             ColumnDef(name="doc", mysql_type="bytea")],
+)
+_REDEPLOY = "elete the CDC infrastructure, re-run these checks and deploy it again"
+
+
+def _quoted_key_row(*columns, plugin_tier="v62", table=_QUOTED_KEY, applied_ddl="", **facts):
+    probed = _probe(_Source(columns, sampled=(True,), from_v63=True))
+    return check_columns_replicable(
+        table, replace(probed, cdc_uncarryable_columns={}, **facts), applied_ddl=applied_ddl,
+        plugin_tier=plugin_tier)
+
+
+_LONG_TEXT = (*_BODY[:6], True, *_BODY[7:])
+
+
+@pytest.mark.parametrize("older", ["v62", ""])
+def test_a_key_named_in_quotes_costs_a_large_value_before_v63_only(older) -> None:
+    assert _quoted_key_row(_LONG_TEXT, plugin_tier="v63") is None
+    row = _quoted_key_row(_LONG_TEXT, plugin_tier=older)
+    assert row.status is PrerequisiteStatus.WARN and "refuses the whole UPDATE" in row.detail
+    assert "The deployed CDC plugins are older than this version's" in row.detail
+    assert row.remediation.startswith("D" + _REDEPLOY) and f"Or run {_FULL}" in row.remediation
+    # A nullable column keeps the value on Aurora DSQL, unless the primary key changes.
+    row = _quoted_key_row(_BODY, plugin_tier=older)
+    assert row.remediation.startswith("Nothing is needed if no UPDATE changes the primary key")
+    assert f"Otherwise, d{_REDEPLOY}" in row.remediation and f"Or run {_FULL}" in row.remediation
+    # The other way where the source cannot have REPLICA IDENTITY FULL.
+    row = _quoted_key_row(
+        _LONG_TEXT, plugin_tier=older, full_identity_refused={"app.items": True})
+    assert _REDEPLOY in row.remediation and "ALTER TABLE" not in row.remediation
+
+
+def test_newer_plugins_are_no_way_out_of_what_they_lose_too() -> None:
+    row = _quoted_key_row(_LONG_TEXT, _DOC)
+    assert "`body` (" in row.detail and "`doc` (" in row.detail
+    assert _REDEPLOY not in row.remediation and row.remediation.startswith(f"Run {_FULL}")
+    # Nor by a bit varying key that is not sent as text.
+    for held, way_out in (("TEXT", True), ("INTEGER", False)):
+        row = _quoted_key_row(_BODY, table=_BIT_KEYED, applied_ddl=(
+            f'CREATE TABLE "app"."items" ("id" BIGINT, "flags" {held}, "body" TEXT)'))
+        assert (_REDEPLOY in row.remediation) is way_out
+
+
+@pytest.mark.parametrize("from_v63", [True, False])
+def test_the_report_records_the_plugins_it_judged_such_a_key_for(from_v63) -> None:
+    from dsql_migrator.core.models import MigrationMode, SourceType
+    from dsql_migrator.core.prerequisites import PrerequisiteChecker, PrerequisiteCheckRequest
+    from tests.test_prerequisites import _FakeMsk, _FakeSource, _FakeTarget, _pg_facts_healthy
+
+    probed = _probe(_Source(
+        [_LONG_TEXT], sampled=(True,), from_v63=from_v63, key_unread=not from_v63))
+    facts = replace(_pg_facts_healthy(), unchanged_large_values=probed.unchanged_large_values)
+    for tier in ("v62", "v63"):
+        report = PrerequisiteChecker(
+            source_probe=_FakeSource(cdc_facts=facts),
+            target_probe=_FakeTarget(existing={"app.items"}), msk_probe=_FakeMsk(),
+        ).check(
+            PrerequisiteCheckRequest(
+                mode=MigrationMode.CDC, tables=["app.items"], source_type=SourceType.POSTGRES),
+            tables=[_QUOTED_KEY], plugin_tier=tier,
+        )
+        assert report.plugin_tier == (tier if from_v63 else None)
 
 
 @pytest.mark.parametrize("probe, lost", [
-    (dict(), False), (dict(only_bits=True), False), (dict(key_unread=True), True),
+    (dict(), False), (dict(from_v63=True), False), (dict(key_unread=True), True),
 ])
 def test_an_array_sent_as_text_is_lost_only_where_the_row_is_not_found_again(probe, lost) -> None:
     source = _Source([_NULLABLE, (*_UUIDS[:1], "참조", *_UUIDS[2:])], **probe)
@@ -397,15 +479,18 @@ def test_the_catalog_read_asks_the_type_of_each_primary_key_column() -> None:
     sql = _PG_CDC_UNCHANGED_LARGE_VALUES_SQL
     for condition in (
         "i.indisprimary",
-        "kt.typname IN ('timestamp', 'date', 'time', 'bit', 'varbit')",
-        "bool_and(kt.typname = 'varbit' AND plain.found) AS only_bits",
-        # The look-up's name=?::type has neither quotes nor a schema.
-        "pg_catalog.pg_type_is_visible(t.oid)",
-        "(k.attname::text || t.typname::text) ~ '^[a-z_][a-z0-9_$]*$'",
-        "w.catcode IN ('R', 'T')",
-        "NOT plain.found OR kt.typname IN",
+        "kt.typname NOT IN ('timestamp', 'date', 'time', 'bit', 'bytea', 'hstore')",
         # A numeric with a precision works, and a domain has its own.
-        "kt.typname = 'numeric' AND COALESCE(dom.typmod, k.atttypmod) = -1",
+        "kt.typname <> 'numeric' OR COALESCE(dom.typmod, k.atttypmod) <> -1",
+        # The look-up's "name"=?::"type" has no schema.
+        "pg_catalog.pg_type_is_visible(t.oid)",
+        "k.attname::text !~ '[^\\x01-\\x7F]'",
+        "bool_and(finds.quoted) AS from_v63",
+        # Before v63 it has no quotes either.
+        "k.attname::text ~ '^[a-z_][a-z0-9_$]*$'",
+        "w.catcode IN ('R', 'T')",
+        "pg_catalog.quote_ident(t.typname::text) = t.typname::text",
+        "NOT (finds.quoted AND finds.unquoted AND kt.typname <> 'varbit')",
         "names.non_ascii OR key.unread",
     ):
         assert condition in sql, condition
