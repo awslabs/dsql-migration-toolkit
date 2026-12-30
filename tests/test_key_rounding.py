@@ -11,21 +11,36 @@ comparison: a DELETE of such a row found nothing before plugin v63.
 
 from __future__ import annotations
 
+import asyncio
+from types import SimpleNamespace
+
 import pytest
 
-from dsql_migrator.core.key_rounding import rounded_keys
+from dsql_migrator.core.cdc import (
+    CDC_ENV_TOPIC_PARTITIONS,
+    CDC_PARAMETER_BYTE_LIMIT,
+    cdc_scaling_params,
+    compute_cdc_partition_plan,
+    one_partition_refusal,
+)
+from dsql_migrator.core.cdc_kafka_prep import parse_partitions_map
+from dsql_migrator.core.key_rounding import one_partition_tables, rounded_keys
 from dsql_migrator.core.models import (
     ColumnDef,
     MigrationMode,
     PrerequisiteCheckId,
     PrerequisiteCheckRequest,
     PrerequisiteStatus,
+    SourceInventory,
     SourceType,
     TableDef,
 )
 from dsql_migrator.core.prerequisites import PrerequisiteChecker, check_rounded_key
+from dsql_migrator.ui.data_migration import DataMigrationState, _cdc_ui
+from dsql_migrator.ui.data_migration._models import cdc_table_list_refusal
 
 _TITLE = "The primary key keeps its whole value on Aurora DSQL"
+_REFUSED = "A table needs a Kafka topic with one partition"
 
 
 def _table(source: str, *, key: bool = True, name: str = "app.items", **column) -> TableDef:
@@ -127,7 +142,203 @@ def test_schema_conversions_own_types_are_never_reported(source_type, sources) -
 
 
 # ---------------------------------------------------------------------------
-# 2. The prerequisite check
+# 2. One partition
+# ---------------------------------------------------------------------------
+
+
+def _nine(big: "dict[str, int]") -> "dict[str, int]":
+    return {**{f"app.t{i}": 1_000 for i in range(9)}, **big}
+
+
+def test_the_uniform_plan_gives_its_topic_one_partition() -> None:
+    plan = dict(cdc_scaling_params(["app.a", "app.b"], "pfx", one_partition=["app.b"], env={}))
+    assert (plan["TopicDefaultPartitions"], plan["SinkTopicPartitions"]) == ("4", "pfx.app.b:1")
+    assert plan["TopicCreationGroups"] == ""
+    assert parse_partitions_map(plan["SinkTopicPartitions"]) == {"pfx.app.b": 1}
+    # The operator's own number is for the other tables.
+    plan = dict(cdc_scaling_params(
+        ["app.a", "app.b"], "pfx", one_partition=["app.b"], env={CDC_ENV_TOPIC_PARTITIONS: "6"}))
+    assert (plan["TopicDefaultPartitions"], plan["SinkTopicPartitions"]) == ("6", "pfx.app.b:1")
+
+
+def test_no_map_when_every_topic_has_one_partition_or_no_table_needs_it() -> None:
+    names = list(_nine({}))
+    for asked in (dict(one_partition=names[:2]), dict(one_partition=["app.not_captured"]), {}):
+        plan = dict(cdc_scaling_params(names, "pfx", env={}, **asked))
+        assert (plan["TopicDefaultPartitions"], plan["SinkTopicPartitions"]) == ("1", ""), asked
+
+
+def test_a_large_table_leaves_the_groups_of_the_skewed_plan() -> None:
+    counts = _nine({"app.t0": 500_000, "app.t1": 500_000})
+    names = list(counts)
+    plan = dict(cdc_scaling_params(
+        names, "pfx", row_counts_by_table=counts, one_partition=["app.t0"], env={}))
+    partitions = parse_partitions_map(plan["SinkTopicPartitions"])
+    assert partitions["pfx.app.t0"] == 1 and partitions["pfx.app.t1"] > 1
+    groups = plan["TopicGroupInclude2"] + plan["TopicGroupInclude4"]
+    assert r"pfx\.app\.t1" in groups and r"pfx\.app\.t0" not in groups
+
+
+def test_the_only_large_table_leaves_no_empty_group() -> None:
+    counts = _nine({"app.t0": 5_000_000})
+    topics = {f"pfx.{name}": rows for name, rows in counts.items()}
+    assert compute_cdc_partition_plan(topics, one_partition={"pfx.app.t0"}, env={}) is None
+    plan = dict(cdc_scaling_params(
+        list(counts), "pfx", row_counts_by_table=counts, one_partition=["app.t0"], env={}))
+    assert plan["TopicCreationGroups"] == plan["TopicGroupInclude4"] == ""
+    assert plan["TopicDefaultPartitions"] == "1"
+
+
+def test_the_map_is_judged_against_the_limit_of_one_parameter(monkeypatch) -> None:
+    monkeypatch.setenv(CDC_ENV_TOPIC_PARTITIONS, "4")
+    # Each name fits the lists of names, and its ":1" is what no longer fits.
+    size = len("dsqlcdc.app.,") + 27
+    names = [f"app.{'t' * 24}{i:03}" for i in range((CDC_PARAMETER_BYTE_LIMIT + 1) // size)]
+    assert cdc_table_list_refusal(names, deploy=True) is None
+    fits = (CDC_PARAMETER_BYTE_LIMIT + 1) // (size + len(":1"))
+    assert fits < len(names)
+    assert cdc_table_list_refusal(names, deploy=True, one_partition=names[:fits]) is None
+    assert "(SinkTopicPartitions)" in cdc_table_list_refusal(
+        names, deploy=True, one_partition=names[:fits + 1])
+
+
+def test_the_tables_are_found_by_their_applied_ddl_and_their_key() -> None:
+    dated, whole, rekeyed = (_table("datetime", name=f"app.{n}", key=n != "rekeyed")
+                             for n in ("dated", "whole", "rekeyed"))
+    ddls = {"app.dated": _ddl("DATE"), "app.whole": _ddl("TIMESTAMP"), "app.rekeyed": _ddl("DATE")}
+    tables = [dated, whole, rekeyed]
+    assert one_partition_tables(tables, ddls, {}) == ["app.dated"]
+    assert one_partition_tables(tables, ddls, {"app.rekeyed": ["v"]}) == [
+        "app.dated", "app.rekeyed"]
+    assert one_partition_tables(tables, {}, {}) == []
+
+
+# ---------------------------------------------------------------------------
+# 3. Deploy CDC infrastructure and Start CDC
+# ---------------------------------------------------------------------------
+
+
+def test_the_refusal_reads_what_the_stack_gives_each_table() -> None:
+    def refused(**parameters) -> "str | None":
+        return one_partition_refusal(["app.b", "app.a"], parameters)
+
+    assert refused(TopicDefaultPartitions="1") is None
+    assert refused() is None
+    text = refused(TopicDefaultPartitions="4")
+    assert text.startswith("app.a, app.b have a key column")
+    assert "No connectors were changed" in text and "Drop & reload" in text
+    text = refused(TopicDefaultPartitions="4", SinkTopicPartitions="dsqlcdc.app.a:1")
+    assert "app.b" in text and "app.a" not in text and " has a key column" in text
+    assert refused(
+        TopicDefaultPartitions="4", SinkTopicPartitions="dsqlcdc.app.a:1,dsqlcdc.app.b:1") is None
+    # A table that the skewed plan gave more, on a stack with a prefix of its own.
+    text = refused(TopicPrefix="own", TopicDefaultPartitions="1", SinkTopicPartitions="own.app.b:2")
+    assert "app.b" in text and "app.a" not in text
+
+
+def _applied(target: str) -> "dict[str, SimpleNamespace]":
+    return {"app.items": SimpleNamespace(target_ddl=_ddl(target))}
+
+
+def _start(monkeypatch, *, target: str = "DATE", postgres: bool = False, **stack: str) -> dict:
+    """The Start CDC click of ``app.items``, whose key is a date and time on the source."""
+    from datetime import datetime, timezone
+
+    from tests.test_ui_data_migration import _run_start_cdc_capture
+
+    from dsql_migrator.core.models import Watermark
+
+    monkeypatch.setattr(_cdc_ui, "_apply_start_cdc_overlay", lambda *_a, **_k: None)
+    monkeypatch.setattr(_cdc_ui, "_pg_objects_gate_block", lambda *_a, **_k: None)
+    monkeypatch.setattr(_cdc_ui, "_live_source_text", lambda *a: a[3])
+    monkeypatch.setattr(
+        DataMigrationState, "applied_conversions", lambda _self: (_applied(target), True))
+    start = dict(wal_lsn="0/16B3748", slot_name="s") if postgres else dict(
+        binlog_file="mysql-bin.000042", binlog_position=120)
+    source = "timestamp without time zone" if postgres else "datetime(6)"
+    return _run_start_cdc_capture(
+        monkeypatch, catch=True, inventory=SourceInventory(tables=[_table(source)]),
+        source_type=SourceType.POSTGRES if postgres else SourceType.MYSQL,
+        selected=["app.items"],
+        job_watermark=Watermark(
+            snapshot_timestamp=datetime(2026, 1, 2, tzinfo=timezone.utc), **start),
+        describe_params={"DeploySink": "false", "MskBootstrapServers": "",
+                         "EngineType": "postgres" if postgres else "mysql", **stack})
+
+
+@pytest.mark.parametrize("postgres", [False, True])
+def test_start_cdc_refuses_a_stack_that_gives_the_table_more_partitions(
+    monkeypatch, postgres
+) -> None:
+    run = _start(monkeypatch, postgres=postgres, PluginVersion="v63", TopicDefaultPartitions="4")
+    assert _REFUSED in str(run["error"])
+    assert "app.items" in str(run["error"])
+    assert run["kwargs"] == {}, "nothing was sent"
+
+
+@pytest.mark.parametrize("target, stack", [
+    ("DATE", dict(PluginVersion="v63", TopicDefaultPartitions="1")),
+    ("DATE", dict(PluginVersion="v63", TopicDefaultPartitions="4",
+                  SinkTopicPartitions="dsqlcdc.app.items:1")),
+    ("TIMESTAMP(6)", dict(PluginVersion="v63", TopicDefaultPartitions="4")),
+    # Older plugins do not find such a row at all, and the prerequisite check says so.
+    ("DATE", dict(PluginVersion="v62", TopicDefaultPartitions="4")),
+])
+def test_start_cdc_goes_on_otherwise(monkeypatch, target, stack) -> None:
+    run = _start(monkeypatch, target=target, **stack)
+    assert run["error"] is None and run["kwargs"], run["notices"]
+
+
+def test_deploy_gives_the_table_one_partition(monkeypatch) -> None:
+    import nicegui.run as nrun
+
+    import dsql_migrator.core.ec2_metadata as _em
+    from dsql_migrator.core.cdc import MskSeedAdmission
+
+    from tests.test_g12_table_set_after_load import _Jobs
+    from tests.test_g131_table_list_warning import _deploy_ready
+
+    class _Stop(Exception):
+        pass
+
+    sent: dict = {}
+
+    def _dispatch(*_a, **kw):
+        sent.update(kw)
+        raise _Stop()
+
+    async def _io_bound(fn, *a, **k):
+        return fn(*a, **k)
+
+    monkeypatch.setattr(nrun, "io_bound", _io_bound)
+    monkeypatch.setattr(_cdc_ui, "_estimate_cdc_table_rows", lambda *_a: None)
+    monkeypatch.setattr(_em, "build_ec2_client", lambda *_a, **_k: object())
+    monkeypatch.setattr(_em, "verify_subnet_egress", lambda *_a, **_k: (True, ""))
+    monkeypatch.setattr(_cdc_ui, "_cdc_target_region",
+                        lambda *_a, **_k: (SimpleNamespace(region="us-east-1"), "us-east-1"))
+    monkeypatch.setattr(_cdc_ui, "_cdc_infra_prefill", lambda *_a, **_k: {
+        "vpc_id": "vpc-app", "dsql_cluster_arn": "arn:aws:dsql:us-east-1:1:cluster/c",
+        "connector_subnet_ids": "subnet-a,subnet-b"})
+    monkeypatch.setattr(_cdc_ui, "_resolve_cdc_source_secret", lambda *_a, **_k: SimpleNamespace(
+        ok=True, arn="arn:secret", name="sec", error=None, error_type=None))
+    monkeypatch.setattr(_cdc_ui, "_msk_seed_admission", lambda *_a, **_k: MskSeedAdmission())
+    monkeypatch.setattr(_cdc_ui, "dispatch_cdc_infra_params", _dispatch)
+    monkeypatch.setattr(
+        DataMigrationState, "applied_conversions", lambda _self: (_applied("DATE"), True))
+    inventory = SourceInventory(tables=[_table("datetime(6)"), _table("datetime(6)", name="app.b")])
+    with pytest.raises(_Stop):
+        asyncio.run(_cdc_ui._start_cdc_infra_deploy(
+            SimpleNamespace(notify=lambda *_a, **_k: None),
+            _deploy_ready(["app.items", "app.b"]), _Jobs({}), lambda: None, inventory=inventory,
+            session=SimpleNamespace(
+                aws_profile=None, target_config=SimpleNamespace(region="us-east-1"),
+                source_config=SimpleNamespace(source_type=SourceType.MYSQL, database="shop")),
+        ))
+    assert sent["one_partition"] == ["app.items"]
+
+
+# ---------------------------------------------------------------------------
+# 4. The prerequisite check
 # ---------------------------------------------------------------------------
 
 

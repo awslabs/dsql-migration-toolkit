@@ -1132,7 +1132,8 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #     inet held as text is written as the type itself is.
 #   * a key column whose Aurora DSQL type keeps less of the value than the source (a timestamp
 #     in a date column, more decimal places than a numeric keeps) finds its row for an UPDATE
-#     and a DELETE.
+#     and a DELETE. Deploy gives the topic of a table whose key type was changed so one
+#     partition, and Start CDC refuses a stack that gives it more (core.key_rounding).
 #   The converter runs only when Start CDC sets the template parameter SourceValueConverter,
 #   which it does for a stack whose PluginVersion is v63 or later (core.cdc choose_source_text):
 #   an older stack keeps its source configuration. SourceTextColumns names the PostgreSQL

@@ -43,6 +43,7 @@ from enum import Enum
 from typing import (
     TYPE_CHECKING,
     Callable,
+    Container,
     Iterable,
     Literal,
     Mapping,
@@ -942,6 +943,7 @@ class CdcPartitionPlan:
 def compute_cdc_partition_plan(
     row_counts_by_topic: Mapping[str, int],
     *,
+    one_partition: "Container[str]" = (),
     env: Optional[Mapping[str, str]] = None,
 ) -> Optional[CdcPartitionPlan]:
     """Allocate Kafka topic partitions proportional to per-table size, or ``None``.
@@ -950,7 +952,8 @@ def compute_cdc_partition_plan(
     row count (scan-free ``information_schema`` estimates are fine -- only the
     RELATIVE sizes matter). Returns a :class:`CdcPartitionPlan` when a hot table is
     worth elevating, else ``None`` so the caller falls back to the uniform
-    :func:`compute_cdc_scaling_defaults`. Pure. Returns ``None`` (uniform) when:
+    :func:`compute_cdc_scaling_defaults`. A topic of ``one_partition`` keeps 1, whatever its
+    size. Pure. Returns ``None`` (uniform) when:
 
     * an explicit ``DSQL_MIGRATOR_CDC_TOPIC_PARTITIONS`` override is set (the
       operator asked for a fixed uniform count);
@@ -978,7 +981,7 @@ def compute_cdc_partition_plan(
         excess = (rows / total_rows) / fair_share  # 1.0 == an average-sized table
         partitions = 1
         for min_excess, tier in _CDC_TIER_THRESHOLDS:  # highest tier first
-            if excess >= min_excess:
+            if excess >= min_excess and topic not in one_partition:
                 partitions = tier
                 elevated = True
                 break
@@ -2578,6 +2581,32 @@ def source_text_size_refusal(params: "CdcStackParams") -> "Optional[str]":
     )
 
 
+def one_partition_refusal(
+    tables: "Iterable[str]", stack_parameters: "Mapping[str, object]"
+) -> "Optional[str]":
+    """Why CDC must not start on the stack whose live parameters are ``stack_parameters``, or
+    ``None``: it gives one of ``tables`` (core.key_rounding ``one_partition_tables``) a topic
+    with more than one partition. Pure."""
+    from dsql_migrator.core.cdc_kafka_prep import parse_partitions_map
+
+    lead = stack_parameters.get("TopicPrefix") or CDC_DEFAULT_TOPIC_PREFIX
+    planned = parse_partitions_map(str(stack_parameters.get("SinkTopicPartitions") or ""))
+    default = int(str(stack_parameters.get("TopicDefaultPartitions") or 1))
+    split = [table for table in tables if planned.get(f"{lead}.{table}", default) > 1]
+    if not split:
+        return None
+    one = len(split) == 1
+    return (
+        f"{_bounded_names(split)} {'has' if one else 'have'} a key column whose type on Aurora "
+        "DSQL keeps less of the source's value (a timestamp changed to date, for example). Only "
+        "a Kafka topic with one partition keeps the changes of such a table in order. The "
+        f"deployed CDC infrastructure gives {'it' if one else 'them'} more than one, so CDC "
+        f"could lose rows. No connectors were changed. {_PLUGIN_REDEPLOY} Or set the key column "
+        "back to the converted type in Schema Conversion, apply it and load the table with Drop "
+        "& reload. Then Start CDC."
+    )
+
+
 def _bounded_names(names: "Sequence[str]") -> str:
     shown = sorted(names)[:5]
     more = len(names) - len(shown)
@@ -3757,6 +3786,7 @@ def cdc_scaling_params(
     topic_prefix: str,
     *,
     row_counts_by_table: Optional[Mapping[str, int]] = None,
+    one_partition: "Iterable[str]" = (),
     env: Optional[Mapping[str, str]] = None,
 ) -> list[tuple[str, str]]:
     """Build the (partition/parallelism) CFN parameters for a CDC deploy.
@@ -3768,8 +3798,10 @@ def cdc_scaling_params(
     tables go into elevated ``topic.creation`` groups and the default drops to 1;
     otherwise it falls back to the uniform :func:`compute_cdc_scaling_defaults`
     (empty groups). ``topics`` are table names (``db.table``); the group include
-    regexes use the real topic names (``<topic_prefix>.<db>.<table>``). Pure.
+    regexes use the real topic names (``<topic_prefix>.<db>.<table>``). The topic of a table of
+    ``one_partition`` (core.key_rounding) gets 1 partition in either plan. Pure.
     """
+    single = {f"{topic_prefix}.{table}" for table in set(topics).intersection(one_partition)}
     plan = None
     if row_counts_by_table:
         counts_by_topic = {
@@ -3777,7 +3809,7 @@ def cdc_scaling_params(
             for table, count in row_counts_by_table.items()
             if table in set(topics)
         }
-        plan = compute_cdc_partition_plan(counts_by_topic, env=env)
+        plan = compute_cdc_partition_plan(counts_by_topic, one_partition=single, env=env)
 
     if plan is not None:
         by_tier = {group.partitions: group for group in plan.groups}
@@ -3806,9 +3838,11 @@ def cdc_scaling_params(
         ("TopicCreationGroups", ""),
         ("TopicGroupInclude2", ""),
         ("TopicGroupInclude4", ""),
-        # Uniform plan: every topic gets TopicDefaultPartitions, so no per-topic map
-        # is needed (the seeder falls back to the flat count).
-        ("SinkTopicPartitions", ""),
+        # Uniform plan: every topic gets TopicDefaultPartitions (the seeder falls back to the
+        # flat count), so the per-topic map names only the topics that must have fewer.
+        ("SinkTopicPartitions",
+         ",".join(f"{topic}:1" for topic in sorted(single))
+         if scaling.partitions_per_topic > 1 else ""),
     ]
 
 
@@ -4057,6 +4091,8 @@ def build_cdc_infra_params(
     # even load falls back to the uniform partition default. Set at create because
     # partition counts are fixed for the life of the topic.
     row_counts_by_table: Optional[Mapping[str, int]] = None,
+    # Tables whose topic gets one partition whatever their size (core.key_rounding).
+    one_partition: "Iterable[str]" = (),
     # Sink connector MSK Connect compute (operator-tunable; 1/2/4/8). Carried on the
     # create path too so a fresh stack records the operator's value from the start,
     # rather than only picking it up at the first Start CDC.
@@ -4090,7 +4126,8 @@ def build_cdc_infra_params(
     """
     scaling = compute_cdc_scaling_defaults(len(sink_config.topics))
     scaling_params = cdc_scaling_params(
-        sink_config.topics, topic_prefix, row_counts_by_table=row_counts_by_table
+        sink_config.topics, topic_prefix, row_counts_by_table=row_counts_by_table,
+        one_partition=one_partition,
     )
     filled: list[tuple[str, str]] = [
         # VPC / networking

@@ -2715,14 +2715,17 @@ def _cdc_table_lists(names: "Sequence[str]") -> "list[tuple[str, str]]":
 
 
 def _cdc_deploy_lists(
-    names: "Sequence[str]", row_counts_by_table: "Optional[Mapping[str, int]]"
+    names: "Sequence[str]",
+    row_counts_by_table: "Optional[Mapping[str, int]]",
+    one_partition: "Iterable[str]" = (),
 ) -> "list[tuple[str, str]]":
-    """The deploy's per-table lists: the two above plus the size plan the deploy computes
-    from ``row_counts_by_table`` (``core.cdc.cdc_scaling_params``)."""
+    """The deploy's per-table lists: the two above plus the partition plan the deploy computes
+    from ``row_counts_by_table`` and ``one_partition`` (``core.cdc.cdc_scaling_params``)."""
     from dsql_migrator.core.cdc import CDC_DEFAULT_TOPIC_PREFIX, cdc_scaling_params
 
     return _cdc_table_lists(names) + cdc_scaling_params(
-        names, CDC_DEFAULT_TOPIC_PREFIX, row_counts_by_table=row_counts_by_table
+        names, CDC_DEFAULT_TOPIC_PREFIX, row_counts_by_table=row_counts_by_table,
+        one_partition=one_partition,
     )
 
 
@@ -2731,15 +2734,17 @@ def cdc_table_list_refusal(
     *,
     deploy: bool,
     row_counts_by_table: "Optional[Mapping[str, int]]" = None,
+    one_partition: "Iterable[str]" = (),
 ) -> "Optional[str]":
     """Why one CDC pipeline cannot capture these tables, or ``None``. Pure.
 
     The per-table lists the cdc-stack parameter builders send for ``table_names``, judged by
     ``core.cdc.list_parameter_size_refusal``: TableIncludeList and SinkTopics (Deploy CDC
-    infrastructure and Start CDC) and, with ``deploy``, the size plan the deploy computes from
-    ``row_counts_by_table`` -- SinkTopicPartitions / TopicGroupInclude2 / TopicGroupInclude4
-    for a skewed capture, none for an even or absent size signal (the uniform plan) -- exactly
-    as the builders do (a Start keeps the deployed ones). Where the row estimates the deploy
+    infrastructure and Start CDC) and, with ``deploy``, the partition plan the deploy computes
+    from ``row_counts_by_table`` and ``one_partition`` -- SinkTopicPartitions /
+    TopicGroupInclude2 / TopicGroupInclude4 for a skewed capture, else SinkTopicPartitions for
+    the tables of ``one_partition`` alone, when the others get more -- exactly as the builders
+    do (a Start keeps the deployed ones). Where the row estimates the deploy
     will plan from are not known yet, :func:`cdc_partition_map_worst_case` says what its
     largest plan needs. Each caller appends :func:`table_picker_remedy` (a deploy before a
     Full load + CDC load, :func:`cdc_pre_load_table_list_routes`).
@@ -2748,7 +2753,9 @@ def cdc_table_list_refusal(
 
     names = list(table_names)
     return list_parameter_size_refusal(
-        _cdc_deploy_lists(names, row_counts_by_table) if deploy else _cdc_table_lists(names)
+        _cdc_deploy_lists(names, row_counts_by_table, one_partition)
+        if deploy
+        else _cdc_table_lists(names)
     )
 
 

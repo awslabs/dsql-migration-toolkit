@@ -593,9 +593,11 @@ Parameters:
       deploy in parallel. Debezium's topic.creation groups (above) only apply to
       topics Debezium itself creates, but the seeder now creates them first, so the
       seeder must reproduce the size-proportional counts here (topic partitions are
-      immutable). Empty = the seeder uses the flat TopicDefaultPartitions for every
-      topic (uniform plan). The tool derives this from compute_cdc_partition_plan's
-      partitions_by_topic.
+      immutable). A topic not named here gets TopicDefaultPartitions (uniform plan: empty,
+      or only the topics that must have 1). The tool derives this from
+      compute_cdc_partition_plan's partitions_by_topic, and gives 1 to a table with a key
+      column whose Aurora DSQL type keeps less of the source's value: only one partition
+      keeps the changes of such a row in order.
 
   ColumnExcludeList:
     Type: String

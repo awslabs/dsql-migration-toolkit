@@ -71,6 +71,7 @@ from dsql_migrator.core.cdc import (
     choose_source_text,
     mysql_snapshot_mode,
     mysql_value_converter,
+    one_partition_refusal,
     plugin_writes_source_text,
     source_text_size_refusal,
     start_point_check_due,
@@ -112,6 +113,7 @@ from dsql_migrator.core.cdc_postgres import (
     source_text_candidates,
     source_text_columns,
 )
+from dsql_migrator.core.key_rounding import one_partition_tables
 from dsql_migrator.core.models import (
     LoadStatusView,
     MigrationMode,
@@ -3518,7 +3520,7 @@ def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
                          "document over 64 KB can be set aside), a date or time, or a BINARY or "
                          "BIT value, or that holds a double that is whole or from 10,000,000 up")
         cases.append("a key column changed to a type that keeps less of its value, such as a "
-                     "timestamp key changed to date (every delete)")
+                     "timestamp key changed to date (a deleted row can stay)")
     if not cases:
         return ""
     text = (
@@ -5318,7 +5320,11 @@ def _deploy_block_notice(
             ),
         )
     names, counts = _deploy_table_names_and_counts(migration_state, job_manager, inventory)
-    refusal = cdc_table_list_refusal(names, deploy=True, row_counts_by_table=counts)
+    captured = _deploy_captured_tables(migration_state, job_manager, inventory)
+    refusal = cdc_table_list_refusal(
+        names, deploy=True, row_counts_by_table=counts,
+        one_partition=_one_partition_tables(migration_state, captured),
+    )
     if refusal:
         return (
             CDC_TABLE_LIST_HEADER,
@@ -5331,8 +5337,7 @@ def _deploy_block_notice(
             _deploy_topic_name_refused(refusal, migration_state, job_manager, session),
         )
     refusal = _deploy_long_name_refused(
-        migration_state, job_manager, session,
-        _deploy_captured_tables(migration_state, job_manager, inventory), capture,
+        migration_state, job_manager, session, captured, capture
     )
     if refusal:
         return CDC_LONG_NAME_HEADER, refusal
@@ -5347,6 +5352,17 @@ def _deploy_table_names_and_counts(migration_state, job_manager, inventory):
     _wm = _cdc_watermark(_job, migration_state)
     captured = _cdc_tables_for_config(migration_state, inventory, _wm)
     return [t.name for t in captured], _cdc_row_counts_from_watermark(_wm, captured)
+
+
+def _one_partition_tables(migration_state, tables) -> "list[str]":
+    """The tables of ``tables`` whose CDC topic must have one partition (core.key_rounding), by
+    the applied DDL. Pure apart from the state reads."""
+    applied = applied_conversions_of(migration_state) or {}
+    return one_partition_tables(
+        tables,
+        {name: getattr(conversion, "target_ddl", None) for name, conversion in applied.items()},
+        _cdc_scoped_message_key_columns(migration_state, tables),
+    )
 
 
 def _deploy_partition_map_warning(migration_state, job_manager, inventory):
@@ -10984,6 +11000,21 @@ def _start_cdc_deploy(
                 detail=_seen_refusal,
             )
             raise RuntimeError(f"Start CDC blocked: {_seen_refusal}")
+        # These plugins delete a row by its rounded key, so a table with such a key needs one
+        # partition. Older ones do not find that row, and only the prerequisite check says so.
+        _split_refusal = (
+            one_partition_refusal(
+                _one_partition_tables(migration_state, tables_for_config), _pre_params
+            )
+            if plugin_writes_source_text((_pre_params or {}).get("PluginVersion"))
+            else None
+        )
+        if _split_refusal:
+            raise _start_refusal(
+                migration_state,
+                ("error", "", "A table needs a Kafka topic with one partition", _split_refusal),
+                getattr(handle, "job_id", None),
+            )
         # MySQL: the gtid_mode the GTID start check read (G20), recorded on the stack by the
         # pass that creates the connectors; None when the check did not run or could not
         # read it (the stack then keeps its record).
@@ -11396,7 +11427,8 @@ async def _start_cdc_infra_deploy(
             await run.io_bound(_estimate_cdc_table_rows, session, _captured_names)
         )
         _tables_refusal = cdc_table_list_refusal(
-            _captured_names, deploy=True, row_counts_by_table=_deploy_row_counts
+            _captured_names, deploy=True, row_counts_by_table=_deploy_row_counts,
+            one_partition=_one_partition_tables(migration_state, _captured),
         )
     if _tables_refusal:
         ui.notify(  # type: ignore[attr-defined]
@@ -11680,6 +11712,7 @@ async def _start_cdc_infra_deploy(
         stack_name=migration_state.cdc_stack_name,
         topic_prefix=CDC_DEFAULT_TOPIC_PREFIX,
         row_counts_by_table=row_counts_by_table,
+        one_partition=_one_partition_tables(migration_state, tables_for_config),
         sink_mcu_count=_sink_mcu_count(),
         seed_mode=_cfg.cdc_seed_mode,
         host_subnet_cidr=_admission.cidr,
