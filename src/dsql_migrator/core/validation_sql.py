@@ -736,6 +736,12 @@ def _mysql_checksum_expr(column: "ColumnDef", *, key: bool = False) -> Optional[
         # A YEAR likewise: the zero year prints as "0000", while Full Load and CDC store the
         # number 0, whatever the target type.
         return f"CAST({ident} + 0 AS CHAR)"
+    if _type_base(column.mysql_type) == "json":
+        # As Full Load sends it (exporter_mysql.json_text). CHAR(92) needs no sql_mode.
+        return (
+            f"REPLACE(CAST({ident} AS CHAR), CHAR(10 USING utf8mb4), "
+            "CONCAT(CHAR(92 USING utf8mb4), 'n'))"
+        )
     return f"CAST({value} AS CHAR)"
 
 

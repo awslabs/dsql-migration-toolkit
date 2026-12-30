@@ -505,7 +505,8 @@ def test_mysql_text_edited_to_jsonb_is_left_out_and_named(source_type: str) -> N
 
 
 def test_mysql_json_edited_to_jsonb_is_still_compared() -> None:
-    assert _edited("json", "jsonb", False) == (_CHAR, _TEXT)
+    source, target = _edited("json", "jsonb", False)
+    assert source.startswith(f"REPLACE({_CHAR}, ") and target == _TEXT  # with \n for a line break
 
 
 def test_a_text_edited_to_uuid_is_compared_without_case_dashes_and_braces() -> None:

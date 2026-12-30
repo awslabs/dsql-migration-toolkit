@@ -301,6 +301,13 @@ def _float_function(mysql_type: str, kind: str) -> Optional[Callable[[float], ob
     return None
 
 
+def json_text(value: object) -> object:
+    """MySQL's text ``value`` of a JSON document, with \\n for a raw line break. MySQL 5.7 prints
+    one inside the base64 text of a binary value over 57 bytes, where JSON allows none; MySQL 8
+    and CDC write \\n."""
+    return value.replace("\n", "\\n") if isinstance(value, str) else value
+
+
 class NotAUuid(bytes):
     """A binary value for a ``uuid`` column that is not 16 bytes. Not an error here, which would
     fail the table: the importer refuses its row alone."""
@@ -327,6 +334,7 @@ class ValueConverter:
     - ``numeric`` from a ``FLOAT`` or ``DOUBLE``, text from a ``FLOAT``: the shortest decimal
       of the number,
     - ``uuid`` from a binary column: :class:`uuid.UUID` (see :func:`uuid_value`),
+    - a JSON document: MySQL's text of it (see :func:`json_text`),
     - everything else: the value unchanged.
     """
 
@@ -387,6 +395,12 @@ class ValueConverter:
             for column in table.columns
             if self._kinds[column.name] == "uuid" and _target_kind(column.mysql_type) == "bytea"
         )
+        self._json_columns: frozenset[str] = frozenset(
+            column.name
+            for column in table.columns
+            if column.mysql_type.strip().lower() == "json"
+            and self._kinds[column.name] in {"json", "jsonb"} | _CHARACTER_TARGET_KINDS
+        )
         # Source MySQL DATE / DATETIME / TIMESTAMP columns (G150): PyMySQL returns a zero
         # date ('0000-00-00', '2020-00-15'), a day the month does not have ('2020-02-31')
         # and the zero TIMESTAMP as a str, which Aurora DSQL rejects (22008). Each is
@@ -415,6 +429,7 @@ class ValueConverter:
             and name not in self._duration_columns
             and name not in self._float_columns
             and name not in self._binary_uuid_columns
+            and name not in self._json_columns
             and name not in self._zero_dates
         )
         # Every other column's conversion, resolved once for the table: what convert_value
@@ -455,6 +470,8 @@ class ValueConverter:
             return slow
         if column_name in self._binary_uuid_columns:
             return uuid_value
+        if column_name in self._json_columns:
+            return json_text
         kind = self._kinds.get(column_name)
         if kind == "boolean":
             def boolean(value: object) -> object:
@@ -528,6 +545,8 @@ class ValueConverter:
             return self._float_columns[column_name](value)
         if column_name in self._binary_uuid_columns:
             return uuid_value(value)
+        if column_name in self._json_columns:
+            return json_text(value)
         kind = self._kinds.get(column_name)
         if kind == "boolean":
             return boolean_value(column_name, value)
@@ -643,6 +662,7 @@ __all__ = [
     "boolean_value",
     "duration_text",
     "float4_text",
+    "json_text",
     "shortest_decimal",
     "uuid_value",
     "value_fit_rule",
