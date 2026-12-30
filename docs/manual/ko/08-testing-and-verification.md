@@ -56,6 +56,7 @@ _언어: [English](../en/08-testing-and-verification.md) | **한국어** | [日�
 - **오류 없이 반올림되는 두 가지 숫자.** 하나는 소수 자릿수가 더 적은 `numeric` 컬럼에 들어가는 `FLOAT`나
   `DOUBLE` 값입니다. 다른 하나는 기본값인 `numeric(18,6)` 컬럼에 들어가는, 정밀도를 지정하지 않은 PostgreSQL `numeric`
   값입니다([§6.2](06-limitations.md#aurora-dsql이-담을-수-없는-값)).
+- **직접 고른 타입에서 오류 없이 빠지는 값의 일부.** 예를 들어 `date` 컬럼에서는 시각이 없어집니다.
 
 ### 적재와 쓰기
 

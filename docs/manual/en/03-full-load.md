@@ -456,7 +456,8 @@ narrower type in Schema Conversion.
 > [!IMPORTANT]
 > Two kinds of number are still rounded without an error: a `FLOAT` or `DOUBLE` value in a
 > `numeric` column that keeps fewer decimal places, and a PostgreSQL `numeric` without a precision
-> in a default `numeric(18,6)` column.
+> in a default `numeric(18,6)` column. A type that you chose can also drop part of a value without an
+> error, such as the time of day in a `date` column.
 
 ### The run-level verdict
 
