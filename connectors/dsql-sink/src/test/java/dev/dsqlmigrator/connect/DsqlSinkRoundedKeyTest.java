@@ -92,6 +92,9 @@ class DsqlSinkRoundedKeyTest {
       case "int" -> new Col(name, Schema.INT32_SCHEMA, Integer.valueOf(text));
       case "bigint" -> new Col(name, Schema.INT64_SCHEMA, Long.valueOf(text));
       case "text" -> new Col(name, Schema.OPTIONAL_STRING_SCHEMA, text);
+      case "boolean" -> new Col(name, Schema.BOOLEAN_SCHEMA, Boolean.valueOf(text));
+      case "bytes" ->
+          new Col(name, Schema.BYTES_SCHEMA, java.util.HexFormat.of().parseHex(text));
       case "float" -> new Col(name, Schema.FLOAT32_SCHEMA, Float.valueOf(text));
       case "double" -> new Col(name, Schema.FLOAT64_SCHEMA, Double.valueOf(text));
       case "decimal" -> {
@@ -313,9 +316,12 @@ class DsqlSinkRoundedKeyTest {
     List<Col> now = new ArrayList<>(newKey);
     now.add(col("v", "text", DebeziumEvents.TOAST_UNAVAILABLE_PLACEHOLDER));
     return List.of(
-        NewKeyTest.named(
-            change("postgresql", "d", oldKey, old, null), struct("Key", newKey)),
-        change("postgresql", "c", newKey, null, now));
+        KeyChangeTest.named(
+            change("postgresql", "d", oldKey, old, null), KeyChange.NEW_KEY,
+            struct("Key", newKey)),
+        KeyChangeTest.named(
+            change("postgresql", "c", newKey, null, now), KeyChange.OLD_KEY,
+            struct("Key", oldKey)));
   }
 
   @ParameterizedTest
@@ -327,6 +333,7 @@ class DsqlSinkRoundedKeyTest {
             + "|2024-01-07 13:45:08+00",
         "time|27907654321|27907999999|time without time zone(0)|07:45:08",
         "number|1.2345671|1.2345672|numeric|1.234567",
+        "double|1.501|1.502|numeric(10,2)|1.50", // Connect cuts both to a float
       })
   void theRowOfAnUnchangedStoredKeyStays(
       String type, String first, String second, String target, String stored) throws Exception {
@@ -350,21 +357,84 @@ class DsqlSinkRoundedKeyTest {
     assertEquals(List.of("DELETE 7, " + stored, "INSERT 8, " + stored), written());
   }
 
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "boolean|boolean|true",
+        "bytes|bytea|ab01",
+        "decimal|numeric(10,2)|12.00",
+        "decimal|numeric(10,2)|12.50", // Connect cuts the timestamp too, to about two minutes
+        "text|text|urn:sensor:1",
+      })
+  void anyColumnBesideTheRoundedOneLeavesTheRow(String type, String target, String value)
+      throws Exception {
+    Col w = col("w", type, value);
+    Col morning = col("id", "datetime", "1704621600000000");
+    items("w", target, "id", "date", "v", "text");
+    task(null)
+        .put(
+            keyChange(
+                List.of(w, morning), List.of(w, col("id", "datetime", "1704625200000000"))));
+    assertEquals(1, dsql.committed.size(), dsql.committed::toString);
+    assertTrue(dsql.committed.get(0).sql().startsWith("INSERT"));
+  }
+
   @Test
-  void theRowOfAChangedOrUnreadStoredKeyIsDeleted() throws Exception {
+  void theRowOfAChangedStoredKeyIsDeleted() throws Exception {
     items("id", "date", "v", "text");
     Col sunday = col("id", "datetime", "1704635107654321");
     task(null).put(keyChange(List.of(sunday), List.of(col("id", "datetime", "1704807907654321"))));
     assertEquals(List.of("DELETE 2024-01-07", "INSERT 2024-01-09"), written());
-    items("id", "numeric(10,2)", "v", "text"); // a DOUBLE does not come through the header
+    items("id", "numeric(10,2)", "v", "text");
     task(null)
-        .put(keyChange(List.of(col("id", "double", "1.5")), List.of(col("id", "double", "1.501"))));
-    assertEquals(List.of("DELETE 1.50", "INSERT 1.50"), written());
-    items("id", "text", "v", "text");
+        .put(keyChange(List.of(col("id", "double", "1.5")), List.of(col("id", "double", "2.5"))));
+    assertEquals(List.of("DELETE 1.50", "INSERT 2.50"), written());
+    // Between 1.5049999 and 1.5050001 in the header: 1.50 or 1.51.
+    task(null)
+        .put(keyChange(List.of(col("id", "double", "1.501")), List.of(col("id", "double", "1.505"))));
+    assertEquals(List.of("DELETE 1.50", "INSERT 1.51"), written());
+    items("id", "text", "v", "text"); // rounds nothing
     task(null).put(keyChange(List.of(sunday), List.of(col("id", "datetime", "1704635107999999"))));
     assertEquals(
         List.of("DELETE 2024-01-07 13:45:07.654321", "INSERT 2024-01-07 13:45:07.999999"),
         written());
+  }
+
+  @Test
+  void aDefaultNumericsDeleteIsByTheNumberThatWasSentWhenTheNewKeyIsNotKnown() throws Exception {
+    // The insert may have written the same row before, from another partition.
+    Col before = col("id", "number", "1.2345671");
+    Col after = col("id", "number", "1.2345672");
+    items("w", "numeric(10,2)", "id", "numeric", "v", "text");
+    Col cut = col("w", "decimal", "12345678.91"); // known only between two floats
+    task(null).put(keyChange(List.of(cut, before), List.of(cut, after)));
+    assertEquals(
+        List.of("DELETE 12345678.91, 1.2345671", "INSERT 12345678.91, 1.234567"), written());
+    items("w", "text", "id", "numeric", "v", "text");
+    Col w = col("w", "text", "a\"b"); // does not come through the header
+    task(null).put(keyChange(List.of(w, before), List.of(w, after)));
+    assertEquals(List.of("DELETE a\"b, 1.2345671", "INSERT a\"b, 1.234567"), written());
+    // A re-keyed table's old row would keep the insert out, by the unique index on its source key.
+    items("lead", "bigint", "w", "text", "id", "numeric", "v", "text");
+    task("shop\\.items:lead,w,id")
+        .put(
+            List.of(
+                KeyChangeTest.named(
+                    change(
+                        "postgresql", "d", List.of(w, before),
+                        List.of(col("lead", "bigint", "5"), w, before, col("v", "text", "x")),
+                        null),
+                    KeyChange.NEW_KEY, struct("Key", List.of(w, after)))));
+    assertEquals(List.of("DELETE 5, a\"b, 1.234567"), written());
+    // An edited type has one partition: the delete comes first and takes its own row.
+    items("w", "text", "id", "date", "v", "text");
+    List<SinkRecord> change =
+        keyChange(
+            List.of(w, col("id", "datetime", "1704635107654321")),
+            List.of(w, col("id", "datetime", "1704635107999999")));
+    task(null).put(change);
+    assertEquals(List.of("DELETE a\"b, 2024-01-07", "INSERT a\"b, 2024-01-07"), written());
   }
 
   @Test
@@ -455,7 +525,8 @@ class DsqlSinkRoundedKeyTest {
     SinkRecord delete =
         change("postgresql", "d", List.of(id), List.of(lead, id, col("v", "text", "a")), null);
     Struct newKey = struct("Key", List.of(col("id", "datetime", "1704635107999999")));
-    task("shop\\.items:lead,id").put(List.of(NewKeyTest.named(delete, newKey)));
+    task("shop\\.items:lead,id")
+        .put(List.of(KeyChangeTest.named(delete, KeyChange.NEW_KEY, newKey)));
     assertEquals(List.of("DELETE 5, 2024-01-07"), written());
   }
 }

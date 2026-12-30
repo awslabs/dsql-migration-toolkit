@@ -47,6 +47,7 @@ import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.errors.ConnectException;
 import org.apache.kafka.connect.errors.DataException;
 import org.apache.kafka.connect.errors.RetriableException;
+import org.apache.kafka.connect.header.ConnectHeaders;
 import org.apache.kafka.connect.sink.ErrantRecordReporter;
 import org.apache.kafka.connect.sink.SinkRecord;
 import org.apache.kafka.connect.sink.SinkTask;
@@ -2191,8 +2192,21 @@ public class DsqlSinkTask extends SinkTask {
           return form;
         });
     // As a move, its delete would take the row and with it each value that the image leaves out.
-    return sent.isMove() && byContent(sent.movedFromPkValues()).equals(byContent(sent.pkValues()))
-        ? sent.withMovedFrom(null)
+    if (sent.isMove() && byContent(sent.movedFromPkValues()).equals(byContent(sent.pkValues()))) {
+      return sent.withMovedFrom(null);
+    }
+    // The table of a default numeric key can have several partitions, where the insert of a
+    // primary-key change can be applied before this delete. When that insert may have written this
+    // very row, the delete is by the number as it was sent, which finds no row that was rounded.
+    return event.isDelete()
+            && !event.hasSourceKey()
+            && KeyChange.isOne(record)
+            && keepsStoredKey(record, sent, nowNanos) == null
+        ? sent.mapValues(
+            (column, value) ->
+                isDefaultNumeric(record, types, column, value)
+                    ? event.pkValues().get(event.pkColumns().indexOf(column))
+                    : value)
         : sent;
   }
 
@@ -2206,37 +2220,75 @@ public class DsqlSinkTask extends SinkTask {
     if (type == null) {
       return value;
     }
-    return type.defaultNumeric()
-            && value instanceof BigDecimal number
-            && isVariableScaleSource(record, column)
-        ? ValueFit.atScale(number, type)
+    return isDefaultNumeric(record, types, column, value)
+        ? ValueFit.atScale((BigDecimal) value, type)
         : ValueFit.stored(value, type);
   }
 
+  private static boolean isDefaultNumeric(
+      SinkRecord record, Map<String, ValueFit.TargetType> types, String column, Object value) {
+    ValueFit.TargetType type = types.get(ValueRange.storedName(column));
+    return type != null
+        && type.defaultNumeric()
+        && value instanceof BigDecimal
+        && isVariableScaleSource(record, column);
+  }
+
+  /** The key of {@code event}'s source row, to compare. */
+  private static List<Object> rowKey(ChangeEvent event) {
+    return byContent(event.hasSourceKey() ? event.sourceKeyValues() : event.pkValues());
+  }
+
   /**
-   * True for the delete of a primary-key change whose new key ({@link NewKey}) the target stores
-   * as the old one ({@link #storedKey}): the insert that follows updates that row. Deleted, the
-   * row would lose each large value that the insert leaves out, and the row itself when the insert
-   * is applied first, from another partition. A re-keyed table's delete is applied as ever: the
-   * header does not name the column that leads its key. {@code event} is {@code record}'s, from
-   * {@link #asFullLoadSends}.
+   * True for the delete of a primary-key change that leaves the stored key as it was: the insert
+   * that follows updates that row. Deleted, the row would lose each large value that the insert
+   * leaves out, and the row itself when the insert is applied first, from another partition. A
+   * re-keyed table's delete is applied as ever: the header does not name the column that leads its
+   * key. {@code event} is {@code record}'s, from {@link #asFullLoadSends}.
    */
   private boolean keepsItsRow(SinkRecord record, ChangeEvent event, long nowNanos) {
-    Struct newKey = event.isDelete() && !event.hasSourceKey() ? NewKey.of(record) : null;
-    if (newKey == null) {
-      return false;
+    return event.isDelete()
+        && !event.hasSourceKey()
+        && Boolean.TRUE.equals(keepsStoredKey(record, event, nowNanos));
+  }
+
+  /**
+   * Whether the target stores the other key of {@code record}'s primary-key change ({@link
+   * KeyChange}) as {@code event}'s own, or {@code null} when the record is no such change or its
+   * header does not tell.
+   */
+  private Boolean keepsStoredKey(SinkRecord record, ChangeEvent event, long nowNanos) {
+    List<Struct> other = KeyChange.otherKey(record);
+    if (other == null) {
+      return null;
     }
+    List<Object> key = rowKey(event);
+    List<Object> least;
+    List<Object> greatest;
+    try {
+      least = storedKeyOf(record, other.get(0), nowNanos);
+      greatest = storedKeyOf(record, other.get(1), nowNanos);
+    } catch (DataException e) {
+      return null;
+    }
+    if (key.equals(least) && key.equals(greatest)) {
+      return true;
+    }
+    for (int i = 0; i < key.size(); i++) {
+      if (least.get(i).equals(greatest.get(i)) && !least.get(i).equals(key.get(i))) {
+        return false;
+      }
+    }
+    return null;
+  }
+
+  /** {@code key} as the target stores it, were it the key of {@code record}. */
+  private List<Object> storedKeyOf(SinkRecord record, Struct key, long nowNanos) {
     SinkRecord renamed =
         record.newRecord(
-            record.topic(), record.kafkaPartition(), record.keySchema(), newKey,
-            record.valueSchema(), record.value(), record.timestamp());
-    try {
-      ChangeEvent moved =
-          asFullLoadSends(renamed, DebeziumEvents.parse(renamed, targetKeys), nowNanos);
-      return byContent(moved.pkValues()).equals(byContent(event.pkValues()));
-    } catch (DataException e) {
-      return false;
-    }
+            record.topic(), record.kafkaPartition(), record.keySchema(), key,
+            record.valueSchema(), record.value(), record.timestamp(), new ConnectHeaders());
+    return rowKey(asFullLoadSends(renamed, DebeziumEvents.parse(renamed, targetKeys), nowNanos));
   }
 
   /** {@link #asFullLoadSends} for the types of a MySQL source. */
