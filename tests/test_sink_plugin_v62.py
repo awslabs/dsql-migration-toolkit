@@ -38,9 +38,11 @@ from dsql_migrator.core.models import (
 )
 from dsql_migrator.core.prerequisites import PrerequisiteChecker
 from dsql_migrator.core.prerequisites_postgres import (
+    UNCARRYABLE_COLUMN_ARRIVES_NULL as LOST,
     UNCARRYABLE_COLUMN_ARRIVES_WRONG as WRONG,
     UNCARRYABLE_ROW_DEAD_LETTERS as REFUSED,
     PostgresCdcFacts,
+    UncarryableCdcColumn,
     altered_columns_of,
     check_columns_replicable,
     check_postgres_cdc_prerequisites,
@@ -330,16 +332,17 @@ _FORMS = [
     ("numeric", "TEXT", None, WRONG, WRONG),
     ("numeric(10,2)", "TEXT", None, None, None),
     ("numeric", "NUMERIC(20,4)", None, None, None),
-    # Another value than Full Load's, or refused, on every version.
-    ("integer[]", "TEXT", WRONG, WRONG, WRONG),
-    ("text[]", "VARCHAR(100)", WRONG, WRONG, WRONG),
+    ("integer[]", "TEXT", None, WRONG, WRONG),
+    ("text[]", "VARCHAR(100)", None, WRONG, WRONG),
     ("text[]", "JSONB", None, None, None),
+    ("interval", "TIME", REFUSED, REFUSED, REFUSED),
+    ("interval(3)", "INTERVAL", None, None, None),
+    # Another value than Full Load's, or refused, on every version. Money: when the source does
+    # not print it as -$1,234.50.
     ("money", "TEXT", WRONG, WRONG, WRONG),
     ("money", "NUMERIC(20,2)", None, None, None),
     ("time with time zone", "TEXT", WRONG, WRONG, WRONG),
     ("time(3) with time zone", "TIME", WRONG, WRONG, WRONG),
-    ("interval", "TIME", REFUSED, REFUSED, REFUSED),
-    ("interval(3)", "INTERVAL", None, None, None),
 ]
 
 
@@ -350,8 +353,8 @@ def test_each_source_and_target_type(source, target, v63, v62, older) -> None:
 
 @pytest.mark.parametrize("base, target, v63, v62", [
     # The event of a domain's value names the domain, not the type it is built on. Since v63 the
-    # source sends that type too, but not of an hstore.
-    ("hstore", "TEXT", WRONG, WRONG),
+    # source sends that type too.
+    ("hstore", "TEXT", None, WRONG),
     ("bit(1)", "TEXT", None, WRONG),
     ("character(5)", "TEXT", None, WRONG),
     ("inet", "TEXT", None, WRONG),
@@ -362,10 +365,17 @@ def test_each_source_and_target_type(source, target, v63, v62, older) -> None:
     ("numeric", "TEXT", None, WRONG),
     ("bit varying(8)", "TEXT", None, WRONG),
     ("bit varying", "TEXT", None, REFUSED),
+    ("integer[]", "TEXT", None, WRONG),
 ])
 def test_a_domain_is_judged_by_its_base_type(base, target, v63, v62) -> None:
     table = _table("app.d1", **_domain(base))
     assert _verdicts(table, _ddl(target))[:2] == (v63, v62)
+
+
+def test_money_that_the_source_prints_in_dollars_is_written_as_full_load_does() -> None:
+    assert _verdicts(_table("money", money_in_dollars=True), _ddl("TEXT")) == (None, WRONG, WRONG)
+    price = _table("app.price", **_domain("money"), money_in_dollars=True)
+    assert _verdicts(price, _ddl("VARCHAR(30)")) == (None, WRONG, WRONG)
 
 
 def test_what_is_not_judged() -> None:
@@ -387,8 +397,7 @@ def test_evaluation_names_only_what_this_version_changes() -> None:
     assert uncarryable_columns_of(_table("bit(1)")) == []
     assert uncarryable_columns_of(_table("app.flag", **_domain("bit(1)"))) == []
     assert uncarryable_columns_of(_table("bit varying")) == []
-    (column,) = uncarryable_columns_of(_table("app.settings", **_domain("hstore")))
-    assert (column.column, column.reason) == ("v", WRONG)
+    assert uncarryable_columns_of(_table("app.settings", **_domain("hstore"))) == []
 
 
 _REDEPLOY = (
@@ -439,6 +448,29 @@ def test_such_a_key_column_holds_the_table(source, target, tier, redeploy) -> No
     assert "that is the same on both paths (`v` " in result.remediation
     assert f"{_RETYPE}." in result.remediation
     assert "then re-run the checks" not in result.remediation.partition(" Or ")[2]
+
+
+@pytest.mark.parametrize("declared, reason", [
+    ("bytea[]", REFUSED), ("interval[]", LOST), ("app.d1[]", LOST),
+])
+@pytest.mark.parametrize("key", [True, False])
+def test_an_array_that_cdc_cannot_carry_is_carried_as_text(declared, reason, key) -> None:
+    # What the probe found by the source type, whatever the type on Aurora DSQL.
+    facts = PostgresCdcFacts(cdc_uncarryable_columns={
+        "app.items": [UncarryableCdcColumn("v", declared, reason, nullable=not key)]})
+
+    def result(target: str, tier: str):  # noqa: ANN202
+        return check_columns_replicable(
+            _table(declared, key=key), facts, applied_ddl=_ddl(target), plugin_tier=tier)
+
+    assert result("TEXT", "v63") is None
+    older = result("TEXT", "v62")
+    assert older.required is key
+    assert f"`v` ({declared}, text on Aurora DSQL)" in older.detail
+    assert _REDEPLOY in older.remediation and "same on both paths" not in older.remediation
+    # As jsonb it is what it was.
+    as_jsonb = result("JSONB", "v63")
+    assert as_jsonb.required is key and _REDEPLOY not in as_jsonb.remediation
 
 
 @pytest.mark.parametrize("key", [True, False])

@@ -1357,7 +1357,7 @@ def _fix_named_at_start(plan, inputs, *, is_pg: bool) -> "list[str]":
     from dsql_migrator.core.cdc import plugin_writes_source_text
     from dsql_migrator.core.cdc_schema_evolve import RenameColumnStep
     from dsql_migrator.core.models import ColumnDef
-    from dsql_migrator.core.prerequisites_postgres import SOURCE_TEXT_FORMS, _source_form
+    from dsql_migrator.core.prerequisites_postgres import can_be_sent_as_text
 
     if not is_pg or (inputs.sink_plugin and not plugin_writes_source_text(inputs.sink_plugin)):
         return []
@@ -1367,10 +1367,10 @@ def _fix_named_at_start(plan, inputs, *, is_pg: bool) -> "list[str]":
         step.column
         for step in plan.steps
         if isinstance(step, RenameColumnStep)
-        and _source_form(
+        and can_be_sent_as_text(
             known.get(step.old) or known.get(step.column)
             or ColumnDef(name=step.column, mysql_type=step.source_type)
-        ) in SOURCE_TEXT_FORMS
+        )
     ]
 
 

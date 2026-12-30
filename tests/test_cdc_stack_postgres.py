@@ -138,10 +138,11 @@ def test_postgres_source_connector_enables_reselect_post_processor() -> None:
         "Properties"
     ]["ConnectorConfiguration"]
     assert cfg["post.processors"] == "reselector"
-    assert (
-        cfg["reselector.type"]
-        == "io.debezium.processors.reselect.ReselectColumnsPostProcessor"
-    )
+    assert cfg["reselector.type"] == {"Fn::If": [
+        "UseSourceValueConverter",
+        "dev.dsqlmigrator.source.ReselectTextColumns",  # the same one, for arrays sent as text
+        "io.debezium.processors.reselect.ReselectColumnsPostProcessor",
+    ]}
     # Trigger on toasted (unavailable) values; do NOT reselect genuine NULLs (that would
     # discard a real SET col=NULL).
     assert cfg["reselector.reselect.unavailable.values"] == "true"

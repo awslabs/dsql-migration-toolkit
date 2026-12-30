@@ -2,29 +2,37 @@
 // SPDX-License-Identifier: Apache-2.0
 package dev.dsqlmigrator.source;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import io.debezium.data.SpecialValueDecimal;
 import io.debezium.spi.converter.CustomConverter;
 import io.debezium.spi.converter.RelationalColumn;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.sql.Types;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Properties;
 import java.util.regex.Pattern;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
+import org.postgresql.util.HStoreConverter;
 
 /**
  * Sends what Debezium's own conversion of a PostgreSQL value drops and Full Load writes: the
  * length of a {@code bit varying}, the zeros at the end of a {@code numeric} without a precision,
- * and the base type of a domain over {@code bit(1)}, {@code char(n)} or {@code inet}. A domain is
- * judged by its base type, which Debezium gives as the native type.
+ * the text of an array and of a {@code money} value, and the base type of a domain over
+ * {@code bit(1)}, {@code char(n)}, {@code inet} or {@code hstore}. A domain is judged by its base
+ * type, which Debezium gives as the native type.
  *
  * <p>Setting {@code text.columns}: a regular expression of {@code schema.table.column} for the
- * {@code bit varying} and {@code numeric} columns that Aurora DSQL holds as text, varchar or char.
- * Every other one stays as Debezium sends it: as a key, B'010' and B'10' are one integer, but two
- * record keys here, so a DELETE of one and an INSERT of the other would go to two partitions and
- * could be applied in the wrong order.
+ * {@code bit varying}, {@code numeric}, array and {@code money} columns, and the ones of a domain
+ * over {@code hstore}, that Aurora DSQL holds as text, varchar or char. Every other one stays as
+ * Debezium sends it: as a key, B'010' and B'10' are one integer, but two record keys here, so a
+ * DELETE of one and an INSERT of the other would go to two partitions and could be applied in the
+ * wrong order.
  *
  * <p>No conversion throws: Debezium would write NULL, or stop the task for a key or a NOT NULL
  * column. A value that is not expected is sent as text, which the sink refuses.
@@ -33,16 +41,20 @@ public final class PostgresValueConverter
     implements CustomConverter<SchemaBuilder, RelationalColumn> {
 
   // pg_type.oid of the built-in types, the same in every PostgreSQL.
+  private static final int MONEY = 790;
   private static final int INET = 869;
   private static final int BPCHAR = 1042;
   private static final int BIT = 1560;
   private static final int VARBIT = 1562;
   private static final int NUMERIC = 1700;
+  // An extension's type has an oid of its own in each database, from this one on.
+  private static final int FIRST_EXTENSION_TYPE = 16384;
   // The length of a numeric without a precision in a change of the table's definition
   // (https://github.com/pgjdbc/pgjdbc/issues/2275). It is 0 when the task starts.
   private static final int NO_PRECISION = 131089;
 
   private static final String BITS = "io.debezium.data.Bits";
+  private static final String JSON = "io.debezium.data.Json";
   private static final String VARIABLE_SCALE_DECIMAL = "io.debezium.data.VariableScaleDecimal";
   private static final String SOURCE_TYPE = "__debezium.source.column.type";
   private static final String UNAVAILABLE = "__debezium_unavailable_value";
@@ -51,6 +63,8 @@ public final class PostgresValueConverter
   // converter, whose bytes this column's schema refuses: the task stops.
   private static final String UNAVAILABLE_JSON =
       "{\"" + UNAVAILABLE + "\":\"" + UNAVAILABLE + "\"}";
+
+  private static final ObjectMapper MAPPER = new ObjectMapper();
 
   private Pattern textColumns;
 
@@ -88,17 +102,31 @@ public final class PostgresValueConverter
       }
       case BPCHAR -> domainAsText(column, "bpchar", "BPCHAR", registration);
       case INET -> domainAsText(column, "inet", "INET", registration);
-      default -> { }
+      case MONEY -> {
+        if (isListed(column)) {
+          registration.register(SchemaBuilder.string(), value -> text(column, dollars(value)));
+        }
+      }
+      default -> {
+        if (column.jdbcType() == Types.ARRAY) {
+          if (isListed(column)) {
+            // The large value that an UPDATE left unchanged: see ReselectTextColumns.
+            registration.register(SchemaBuilder.string(), value -> text(column, value));
+          }
+        } else if (column.nativeType() >= FIRST_EXTENSION_TYPE && isListed(column)) {
+          registration.register(
+              SchemaBuilder.string().name(JSON).version(1).parameter(SOURCE_TYPE, "HSTORE"),
+              value -> hstore(column, value));
+        }
+      }
     }
   }
 
   private static void domainAsText(RelationalColumn column, String base, String sourceType,
       ConverterRegistration<SchemaBuilder> registration) {
     if (!base.equals(column.typeName())) {
-      registration.register(
-          SchemaBuilder.string().parameter(SOURCE_TYPE, sourceType),
-          value -> value == null ? (column.isOptional() ? null : "")
-              : isUnavailable(value) ? UNAVAILABLE : value.toString());
+      registration.register(SchemaBuilder.string().parameter(SOURCE_TYPE, sourceType),
+          value -> text(column, value));
     }
   }
 
@@ -134,6 +162,40 @@ public final class PostgresValueConverter
 
   // A before image that has the key columns only holds null in a NOT NULL column. Connect refuses
   // that, so each conversion gives a value there, as Debezium's own do.
+
+  private static String text(RelationalColumn column, Object value) {
+    if (value == null) {
+      return column.isOptional() ? null : "";
+    }
+    return isUnavailable(value) ? UNAVAILABLE : value.toString();
+  }
+
+  /** A money value as PostgreSQL prints it with lc_monetary C or en_US. A snapshot has a Double. */
+  private static Object dollars(Object value) {
+    if (!(value instanceof BigDecimal || value instanceof Double)) {
+      return value;
+    }
+    BigDecimal number = new BigDecimal(value.toString());
+    return (number.signum() < 0 ? "-$" : "$") + String.format(Locale.ROOT, "%,.2f", number.abs());
+  }
+
+  /** What Debezium sends for a column of the type hstore itself: the sink makes its text. */
+  private static String hstore(RelationalColumn column, Object value) {
+    if (value == null) {
+      return column.isOptional() ? null : "{}";
+    }
+    if (isUnavailable(value)) {
+      return UNAVAILABLE_JSON;
+    }
+    String text = value instanceof byte[] utf8
+        ? new String(utf8, StandardCharsets.UTF_8) : value.toString();
+    try {
+      return MAPPER.writeValueAsString(
+          value instanceof Map ? value : HStoreConverter.fromString(text)); // a Map in a snapshot
+    } catch (JsonProcessingException | RuntimeException e) {
+      return text;
+    }
+  }
 
   private static Object digits(RelationalColumn column, Schema schema, Object value) {
     if (value == null) {

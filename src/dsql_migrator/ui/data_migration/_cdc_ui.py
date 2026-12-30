@@ -1173,16 +1173,16 @@ def _source_text_left_out_note(tables, left_out: "Sequence[str]") -> str:
     )
     if lost:
         note += (
-            " Every insert and update with a value in one of these bit varying columns without a "
-            "length goes to the dead-letter queue, so its row is missing or old on Aurora DSQL: "
+            " Every insert and update with a value in one of these columns goes to the "
+            "dead-letter queue, so its row is missing or old on Aurora DSQL: "
             f"{', '.join(lost)}. To avoid that, delete the CDC infrastructure, exclude these "
             "columns in Exclude tables & columns (after a Full Load, with Change & reload), then "
             "deploy it again and Start CDC."
         )
     if other:
         note += (
-            " CDC writes these columns in another form than Full Load, and Validation reports "
-            f"the difference: {', '.join(other)}."
+            " CDC writes these columns in another form than Full Load, or as NULL, and Validation "
+            f"reports the difference: {', '.join(other)}."
         )
     return note
 
@@ -3560,7 +3560,9 @@ def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
                          "column has no length)")
             cases.append("a numeric column without a precision stored as text (it writes 1.5 for "
                          "1.50)")
-            cases.append("a column of a domain over bit(1), char(n) or inet stored as text")
+            cases.append("an array or a money column stored as text (it writes [1, 2] for {1,2} "
+                         "and 1234.50 for $1,234.50; some arrays arrive as NULL or are set aside)")
+            cases.append("a column of a domain over bit(1), char(n), inet or hstore stored as text")
         else:
             cases.append("a JSON column that SQL built (with JSON_OBJECT, for example) from an "
                          "unsigned integer (one from 2,147,483,648 up can become negative, and a "

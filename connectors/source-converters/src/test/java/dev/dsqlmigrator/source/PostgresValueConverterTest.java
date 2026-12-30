@@ -11,7 +11,9 @@ import io.debezium.data.SpecialValueDecimal;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.sql.Types;
 import java.util.List;
+import java.util.Map;
 import java.util.OptionalInt;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.Struct;
@@ -21,11 +23,13 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 class PostgresValueConverterTest {
 
+  private static final int MONEY = 790;
   private static final int INET = 869;
   private static final int BPCHAR = 1042;
   private static final int BIT = 1560;
   private static final int VARBIT = 1562;
   private static final int NUMERIC = 1700;
+  private static final int HSTORE = 16392; // another one in each database
   private static final String SOURCE_TYPE = "__debezium.source.column.type";
   private static final String UNAVAILABLE = "__debezium_unavailable_value";
 
@@ -34,6 +38,11 @@ class PostgresValueConverterTest {
     return new TestColumn("shop.orders", "v", nativeType, typeName,
         length == null ? OptionalInt.empty() : OptionalInt.of(length),
         scale == null ? OptionalInt.empty() : OptionalInt.of(scale), optional);
+  }
+
+  private static TestColumn array(int nativeType, String typeName, boolean optional) {
+    return new TestColumn("shop.orders", "v", Types.ARRAY, nativeType, typeName,
+        OptionalInt.empty(), OptionalInt.empty(), optional);
   }
 
   private static TestColumn.Registered listed(TestColumn column) {
@@ -118,6 +127,56 @@ class PostgresValueConverterTest {
     assertNumber("0", listed(column(NUMERIC, "numeric", 0, null, false)).convert(null));
   }
 
+  // ------------------------------------------------------------------ arrays
+
+  /** Debezium's PgArray: its text is the server's. */
+  private static Object pgArray(String text) {
+    return new Object() {
+      @Override
+      public String toString() {
+        return text;
+      }
+    };
+  }
+
+  @Test
+  void aListedArrayIsSentAsTheTextOfTheServer() {
+    for (TestColumn column : List.of(array(1007, "_int4", true), array(1231, "_numeric", true),
+        array(1007, "scores", true), array(16500, "_mood", true))) {
+      TestColumn.Registered made = listed(column);
+      assertEquals(Schema.Type.STRING, made.builder.type());
+      assertNull(made.builder.name());
+      for (String text : List.of("{1,NULL}", "{}", "[0:1]={1,2}", "{{1.50,2},{NaN,4}}",
+          "{\"a,b\",\"q\\\"\",\"NULL\",\"\"}")) {
+        assertEquals(text, made.convert(pgArray(text)));
+      }
+      assertNull(made.convert(null));
+      assertEquals(UNAVAILABLE, made.convert(new Object())); // ReselectTextColumns reads it again
+      assertNull(notListed(column));
+    }
+    assertEquals("", listed(array(1007, "_int4", false)).convert(null));
+  }
+
+  // ------------------------------------------------------------------ money
+
+  @Test
+  void aListedMoneyIsSentAsTheServerPrintsIt() {
+    for (TestColumn column : List.of(
+        column(MONEY, "money", null, null, true), column(MONEY, "price", null, null, true))) {
+      TestColumn.Registered made = listed(column);
+      for (String[] value : new String[][] {{"1234.50", "$1,234.50"}, {"-1234.50", "-$1,234.50"},
+          {"0.00", "$0.00"}, {"-0.05", "-$0.05"}, {"999", "$999.00"},
+          {"92233720368547758.07", "$92,233,720,368,547,758.07"},
+          {"-92233720368547758.08", "-$92,233,720,368,547,758.08"}}) {
+        assertEquals(value[1], made.convert(new BigDecimal(value[0])));
+      }
+      assertEquals("-$1,234.50", made.convert(-1234.5)); // in a snapshot
+      assertNull(made.convert(null));
+      assertNull(notListed(column));
+    }
+    assertEquals("", listed(column(MONEY, "money", null, null, false)).convert(null));
+  }
+
   // ------------------------------------------------------------------ the list
 
   /** After ALTER TABLE, pgoutput's decoder gives one sign-extended character for each byte. */
@@ -160,6 +219,21 @@ class PostgresValueConverterTest {
   }
 
   @Test
+  void aListedDomainOverHstoreIsSentAsAnHstoreIs() {
+    TestColumn.Registered made = listed(column(HSTORE, "tags", null, null, true));
+    assertEquals("io.debezium.data.Json", made.builder.name());
+    assertEquals("HSTORE", made.builder.parameters().get(SOURCE_TYPE));
+    assertEquals("{\"a\":\"q\\\"\",\"b\":null}", made.convert(
+        "\"a\"=>\"q\\\"\", \"b\"=>NULL".getBytes(StandardCharsets.UTF_8)));
+    assertEquals("{}", made.convert(""));
+    assertEquals("{\"a\":\"1\"}", made.convert(Map.of("a", "1"))); // in a snapshot
+    assertEquals("{\"" + UNAVAILABLE + "\":\"" + UNAVAILABLE + "\"}", made.convert(new Object()));
+    assertNull(made.convert(null));
+    assertEquals("{}", listed(column(HSTORE, "tags", null, null, false)).convert(null));
+    assertNull(notListed(column(HSTORE, "tags", null, null, true)));
+  }
+
+  @Test
   void aKeyOnlyBeforeImageOfANotNullDomainHasAValue() {
     assertEquals("", notListed(column(BPCHAR, "code", 10, null, false)).convert(null));
     assertEquals(false, notListed(column(BIT, "flag", 1, null, false)).convert(null));
@@ -181,7 +255,9 @@ class PostgresValueConverterTest {
     Object[] odd = {5, List.of(1), true, new byte[] {2}, new byte[0], "x"};
     for (TestColumn column : List.of(column(VARBIT, "varbit", 8, null, true),
         column(NUMERIC, "numeric", 0, null, true), column(BPCHAR, "code", 10, null, true),
-        column(INET, "address", null, null, true), column(BIT, "flag", 1, null, true))) {
+        column(INET, "address", null, null, true), column(BIT, "flag", 1, null, true),
+        column(MONEY, "money", null, null, true), column(HSTORE, "tags", null, null, true),
+        array(1007, "_int4", true))) {
       TestColumn.Registered made = listed(column);
       for (Object value : odd) {
         assertNotNull(made.convert(value));

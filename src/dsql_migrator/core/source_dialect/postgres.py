@@ -795,6 +795,8 @@ def _pg_enrich_columns(connection: object, enrich_db: str, tables: list) -> None
                 "    WHERE dep.classid = 'pg_attrdef'::regclass AND dep.objid = ad.oid "
                 "      AND dep.refclassid = 'pg_proc'::regclass "
                 "      AND pn.nspname <> 'pg_catalog') END AS default_function_names "
+                # How this session prints money (lc_monetary), as the Full Load's does.
+                ", (-1234.5)::numeric::money::text = '-$1,234.50' AS money_in_dollars "
                 "FROM pg_attribute a "
                 "JOIN pg_type t ON t.oid = a.atttypid "
                 "JOIN pg_class c ON c.oid = a.attrelid "
@@ -822,6 +824,7 @@ def _pg_enrich_columns(connection: object, enrich_db: str, tables: list) -> None
                     zip(row.get("default_functions") or (), row.get("default_function_names") or ())
                 ),
                 row.get("inner_domains"), row.get("domain_not_null"),
+                row.get("money_in_dollars"),
             )
             for row in rows
         }
@@ -870,6 +873,9 @@ def _pg_enrich_columns(connection: object, enrich_db: str, tables: list) -> None
                     column.inner_domains = tuple(str(name) for name in reversed(resolved[9]))
                 if len(resolved) > 10 and resolved[10]:
                     column.domain_not_null = True
+                if len(resolved) > 11 and resolved[11]:
+                    column.money_in_dollars = (
+                        column.base_type or column.mysql_type) == "money"
                 # The type's KIND and, for an enum, its labels. Both are read from the
                 # pg_type join that was already there; only the values were missing.
                 if len(resolved) > 6 and resolved[6]:
@@ -2652,6 +2658,8 @@ class PostgresSourceDialect(SourceDialect):
                     nullable=not bool(r[6]),
                     left_out=left_out_when_unchanged(**kind),
                     needs_text_key=name in looked_up and bool(rows[0][11]) and not misread,
+                    lost_as_text=(key_unread and not rows[0][11]) or bool(misread)
+                    or not name.isascii(),
                 )
                 if name in looked_up:
                     asked[name] = () if key_unread or name in misread else misread

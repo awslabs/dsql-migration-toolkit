@@ -310,8 +310,9 @@ Parameters:
     MaxLength: 4096
     Description: >
       PostgreSQL source only: a regular expression over schema.table.column that matches the
-      bit varying columns and the numeric columns without a precision that Aurora DSQL holds
-      as text, varchar or char. Used with SourceValueConverter postgres. Set by Start CDC.
+      bit varying, array and money columns, the numeric columns without a precision and the
+      columns of a domain over hstore that Aurora DSQL holds as text, varchar or char. Used
+      with SourceValueConverter postgres. Set by Start CDC.
 
   SourceRequireTls:
     Type: String
@@ -2265,8 +2266,9 @@ Resources:
           Fn::Join: ["", ["${secretsManager:", Ref: SourceSecretName, ":username}"]]
         database.password:
           Fn::Join: ["", ["${secretsManager:", Ref: SourceSecretName, ":password}"]]
-        # Sends the columns SourceTextColumns names as PostgreSQL's own text, and the source
-        # type of a domain over bit(1), char(n) or inet with its values.
+        # Sends the columns SourceTextColumns names as PostgreSQL's own text (a domain over
+        # hstore as an hstore is sent), and the source type of a domain over bit(1), char(n) or
+        # inet with its values.
         converters:
           Fn::If: [UseSourceValueConverter, dsqltext, Ref: AWS::NoValue]
         dsqltext.type:
@@ -2418,14 +2420,16 @@ Resources:
         # read-only) before the event is emitted. It does so only where Debezium can put the
         # placeholder in the column:
         #   * read again: every string type (text, varchar, json, jsonb, citext, hstore, ...)
-        #     and text[], varchar[], json[], jsonb[], integer[], bigint[] and date[].
+        #     and text[], varchar[], json[], jsonb[], integer[], bigint[] and date[]. Every array
+        #     that SourceTextColumns names, too: ReselectTextColumns is the same post-processor,
+        #     and puts the array's text there, which Debezium's own converter would not.
         #     Not in a table whose primary key has a timestamp, date, time or bit column, or a
         #     numeric without a precision: that SELECT fails, and these columns are left out
         #     like the next ones.
-        #   * bytea, uuid[] and the columns SourceTextColumns names: the sink recognizes the
-        #     placeholder and leaves the column out, so Aurora DSQL keeps the value. It
-        #     refuses the row when the column is NOT NULL, and an UPDATE of the primary key
-        #     inserts a new row, with NULL there.
+        #   * bytea, uuid[] and the bit varying and numeric columns SourceTextColumns names: the
+        #     sink recognizes the placeholder and leaves the column out, so Aurora DSQL keeps the
+        #     value. It refuses the row when the column is NOT NULL, and an UPDATE of the primary
+        #     key inserts a new row, with NULL there.
         #   * every other array (real[], numeric(p,s)[], ...), a domain over an array,
         #     PostGIS geometry and geography, and any other numeric: the column arrives NULL. If
         #     it is NOT NULL, the connector stops.
@@ -2435,7 +2439,15 @@ Resources:
         # carries the full before/after image in the binlog, so its source connector
         # deliberately omits this.
         post.processors: reselector
-        reselector.type: io.debezium.processors.reselect.ReselectColumnsPostProcessor
+        reselector.type:
+          Fn::If:
+            - UseSourceValueConverter
+            - dev.dsqlmigrator.source.ReselectTextColumns
+            - io.debezium.processors.reselect.ReselectColumnsPostProcessor
+        # After five runs of a statement the driver takes some arrays in binary form, and makes
+        # another text of them than the server ("1.0" for 1).
+        driver.binaryTransfer:
+          Fn::If: [UseSourceValueConverter, "false", Ref: AWS::NoValue]
         reselector.reselect.unavailable.values: "true"
         reselector.reselect.null.values: "false"
         # key.converter/value.converter come from WorkerConfiguration (single

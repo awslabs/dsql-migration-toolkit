@@ -296,6 +296,15 @@ class ColumnDef(BaseModel):
             "the source refuses a NULL in it. Left out of the payload while False."
         ),
     )
+    money_in_dollars: bool = Field(
+        default=False,
+        exclude_if=lambda v: not v,
+        description=(
+            "True for a PostgreSQL money column, also through a domain, of a source that prints "
+            "money as ``-$1,234.50`` (lc_monetary C or en_US): the only form in which the CDC "
+            "source connector can send it as text. Left out of the payload while False."
+        ),
+    )
     comment: Optional[str] = Field(
         default=None,
         description=(

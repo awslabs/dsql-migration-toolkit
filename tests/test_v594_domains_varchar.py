@@ -471,6 +471,23 @@ def test_the_manual_gives_a_chains_other_option_with_every_check(lang, needles) 
         assert needle in flat, (lang, needle)
 
 
+def test_the_enrich_query_reads_how_the_source_prints_money() -> None:
+    def read(dollars: bool) -> "dict[str, bool]":
+        connection = _EnrichConnection([
+            _row("m", "money", money_in_dollars=dollars), _row("t", "text", money_in_dollars=dollars),
+            _row("d", "app.price", typkind="d", base_typ="money", money_in_dollars=dollars),
+        ])
+        table = TableDef(name="t", primary_key=[], columns=[
+            ColumnDef(name=name, mysql_type="x") for name in ("m", "t", "d")])
+        _pg_enrich_columns(connection, "app", [table])
+        assert "(-1234.5)::numeric::money::text = '-$1,234.50' AS money_in_dollars" in connection.sql
+        return {c.name: c.money_in_dollars for c in table.columns}
+
+    assert read(True) == {"m": True, "t": False, "d": True}
+    assert not any(read(False).values())
+    assert "money_in_dollars" not in ColumnDef(name="m", mysql_type="money").model_dump()
+
+
 # ---------------------------------------------------------------------------
 # Test 18: the new fields stay out of the payload while empty
 # ---------------------------------------------------------------------------

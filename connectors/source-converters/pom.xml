@@ -21,6 +21,8 @@
     <!-- The same sources give the same jar with the same JDK and Maven. -->
     <project.build.outputTimestamp>2026-01-01T00:00:00Z</project.build.outputTimestamp>
     <debezium.version>2.7.4.Final</debezium.version>
+    <!-- The driver in the PostgreSQL plugin. -->
+    <postgresql.version>42.6.1</postgresql.version>
     <kafka.version>3.7.0</kafka.version>
     <junit.version>5.10.2</junit.version>
   </properties>
@@ -36,6 +38,12 @@
       <groupId>io.debezium</groupId>
       <artifactId>debezium-core</artifactId>
       <version>${debezium.version}</version>
+      <scope>provided</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.postgresql</groupId>
+      <artifactId>postgresql</artifactId>
+      <version>${postgresql.version}</version>
       <scope>provided</scope>
     </dependency>
     <dependency>
