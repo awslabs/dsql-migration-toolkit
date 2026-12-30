@@ -471,15 +471,16 @@ class DsqlSinkNetworkTypeBindTest {
 
   /**
    * The real catalog read (loadTargetTypes) over the double; a re-keyed table's unique index on
-   * its source key not valid yet (so a delete keeps the exact composite key); CloudWatch
-   * stubbed.
+   * its source key not valid yet (so a delete keeps the exact composite key) unless a test says
+   * so; CloudWatch stubbed.
    */
   static final class Task extends DsqlSinkTask {
     final RecordingSinkTaskContext ctx = new RecordingSinkTaskContext();
+    boolean sourceKeyIndexValid;
 
     @Override
     boolean loadSourceKeyIndex(String schema, String table, List<String> columns) {
-      return false;
+      return sourceKeyIndexValid;
     }
 
     @Override
@@ -911,7 +912,7 @@ class DsqlSinkNetworkTypeBindTest {
     Map<String, ValueFit.TargetType> types =
         Map.of("ip", ValueFit.TargetType.fromCatalog("inet", null, null));
     List<DsqlSinkTask.Applicable> out =
-        DsqlSinkTask.withMoveDeletes(List.of(new DsqlSinkTask.Applicable(null, move, types)));
+        DsqlSinkTask.withMoveDeletes(List.of(new DsqlSinkTask.Applicable(null, move, types, null)));
     assertEquals(2, out.size());
     assertTrue(out.get(0).event().isDelete());
     assertSame(types, out.get(0).types());

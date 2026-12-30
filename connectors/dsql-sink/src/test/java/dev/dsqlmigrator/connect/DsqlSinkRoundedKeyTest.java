@@ -494,6 +494,152 @@ class DsqlSinkRoundedKeyTest {
         TimestampType.NO_TIMESTAMP_TYPE, r.headers());
   }
 
+  // --- Source rows that have one stored key for a while -------------------------------------------------
+
+  private static final long DAY = 86_400_000_000L;
+  private static final long SUNDAY = 1704635107654321L; // 2024-01-07
+
+  private static Col day(String name, long micros) {
+    return col(name, "datetime", String.valueOf(micros));
+  }
+
+  /** An UPDATE that moves the row {@code v} to the next day: a delete and an insert. */
+  private List<SinkRecord> toTheNextDay(List<Col> lead, long at, String v) {
+    Col old = day("id", at);
+    Col now = day("id", at + DAY);
+    List<Col> before = new ArrayList<>(lead);
+    before.addAll(List.of(old, col("v", "text", v)));
+    List<Col> after = new ArrayList<>(lead);
+    after.addAll(List.of(now, col("v", "text", v)));
+    return List.of(
+        KeyChangeTest.named(
+            change("postgresql", "d", List.of(old), before, null), KeyChange.NEW_KEY,
+            struct("Key", List.of(now))),
+        KeyChangeTest.named(
+            change("postgresql", "c", List.of(now), null, after), KeyChange.OLD_KEY,
+            struct("Key", List.of(old))));
+  }
+
+  /** Three days' rows, a second apart from day to day, each moved to the next day in one UPDATE. */
+  private List<SinkRecord> threeDaysMoved(List<Col> lead) {
+    List<SinkRecord> records = new ArrayList<>(toTheNextDay(lead, SUNDAY, "a"));
+    records.addAll(toTheNextDay(lead, SUNDAY + DAY + 1_000_000, "b"));
+    records.addAll(toTheNextDay(lead, SUNDAY + 2 * DAY + 2_000_000, "c"));
+    return records;
+  }
+
+  @Test
+  void aRowThatAnotherSourceRowHasWrittenStays() throws Exception {
+    // The second delete is of the row that the first insert has just replaced.
+    items("id", "date", "v", "text");
+    List<String> moved =
+        List.of(
+            "DELETE 2024-01-07", "INSERT 2024-01-08, a", "INSERT 2024-01-09, b",
+            "INSERT 2024-01-10, c");
+    task(null).put(threeDaysMoved(List.of()));
+    assertEquals(moved, written());
+    DsqlSinkNetworkTypeBindTest.Task task = task(null);
+    for (SinkRecord record : threeDaysMoved(List.of())) {
+      task.put(List.of(record));
+    }
+    assertEquals(moved, written());
+    // The day's new row comes first, then the old one goes, and later the new one.
+    task = task(null);
+    task.put(List.of(insert("mysql", day("id", SUNDAY + 5), "new")));
+    task.put(List.of(delete("mysql", day("id", SUNDAY))));
+    assertEquals(List.of("INSERT 2024-01-07, new"), written());
+    task.put(List.of(delete("mysql", day("id", SUNDAY + 5))));
+    assertEquals(List.of("DELETE 2024-01-07"), written());
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false,'DELETE 5, 2024-01-07'", "true,DELETE 2024-01-07"})
+  void aRowOfARekeyedTableThatAnotherSourceRowHasWrittenStays(boolean index, String first)
+      throws Exception {
+    items("lead", "bigint", "id", "date", "v", "text");
+    DsqlSinkNetworkTypeBindTest.Task task = task("shop\\.items:lead,id");
+    task.sourceKeyIndexValid = index; // valid: a delete is by the source key alone
+    task.put(threeDaysMoved(List.of(col("lead", "bigint", "5"))));
+    assertEquals(
+        List.of(
+            first, "INSERT 5, 2024-01-08, a", "INSERT 5, 2024-01-09, b",
+            "INSERT 5, 2024-01-10, c"),
+        written());
+    // By the source key alone, a late delete would match the row with another lead.
+    Col six = col("lead", "bigint", "6");
+    Col at = day("id", SUNDAY + 5);
+    task.put(
+        List.of(
+            change("postgresql", "c", List.of(at), null, List.of(six, at, col("v", "text", "d")))));
+    Col old = day("id", SUNDAY);
+    task.put(
+        List.of(
+            change(
+                "postgresql", "d", List.of(old),
+                List.of(col("lead", "bigint", "5"), old, col("v", "text", "a")), null)));
+    assertEquals(
+        index
+            ? List.of("INSERT 6, 2024-01-07, d")
+            : List.of("INSERT 6, 2024-01-07, d", "DELETE 5, 2024-01-07"),
+        written());
+  }
+
+  @Test
+  void aRowThatAnotherSourceRowCouldNotWriteIsDeleted() throws Exception {
+    // The refused row makes the task write the batch row by row.
+    items("id", "date", "v", "text");
+    dsql.reject =
+        e ->
+            "refused".equals(e.binds().get(e.binds().size() - 1).value())
+                ? new SQLException("violates a check constraint", "23514")
+                : null;
+    task(null)
+        .put(
+            List.of(
+                insert("mysql", day("id", SUNDAY + 5), "refused"),
+                delete("mysql", day("id", SUNDAY)),
+                insert("mysql", day("id", SUNDAY + DAY + 5), "new"),
+                delete("mysql", day("id", SUNDAY + DAY))));
+    assertEquals(1, dlq.causes.size());
+    dlq.causes.clear();
+    assertEquals(List.of("DELETE 2024-01-07", "INSERT 2024-01-08, new"), written());
+  }
+
+  @Test
+  void aTaskForgetsWhoWroteARowOfAPartitionItLoses() throws Exception {
+    // Another task writes the rows then, and this one may get the partition back.
+    items("id", "date", "v", "text");
+    DsqlSinkNetworkTypeBindTest.Task task = task(null);
+    task.put(List.of(insert("mysql", day("id", SUNDAY + 5), "new")));
+    task.close(List.of(new org.apache.kafka.common.TopicPartition("dsqlcdc.shop.items", 0)));
+    task.put(List.of(delete("mysql", day("id", SUNDAY))));
+    assertEquals(List.of("INSERT 2024-01-07, new", "DELETE 2024-01-07"), written());
+  }
+
+  @Test
+  void onlyRoundedKeysAreRememberedAndNotWithoutALimit() throws Exception {
+    DsqlSinkNetworkTypeBindTest.Task task;
+    for (Map.Entry<Col, String> exact :
+        List.of(
+            Map.entry(day("id", SUNDAY), "timestamp without time zone"),
+            Map.entry(col("id", "time", "27907654321"), "time without time zone"),
+            Map.entry(col("id", "float", "1.1"), "real"),
+            Map.entry(col("id", "bigint", "1"), "bigint"))) {
+      items("id", exact.getValue(), "v", "text");
+      task = task(null);
+      task.put(List.of(insert("mysql", exact.getKey(), "x")));
+      assertEquals(0, task.writers.size(), exact.getValue());
+    }
+    task = task(null);
+    items("id", "timestamp without time zone(3)", "v", "text");
+    List<SinkRecord> records = new ArrayList<>();
+    for (int i = 0; i < DsqlSinkTask.WRITERS_KEPT + 10; i++) {
+      records.add(insert("mysql", day("id", SUNDAY + i * 1_000L), "x"));
+    }
+    task.put(records);
+    assertEquals(DsqlSinkTask.WRITERS_KEPT, task.writers.size());
+  }
+
   // --- Re-keyed tables ------------------------------------------------------------------------------
 
   private SinkRecord leadChange(Col oldLead, Col newLead) {

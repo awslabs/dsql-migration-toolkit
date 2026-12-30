@@ -249,6 +249,9 @@ final class ValueFit {
    * A value that the column refuses, or holds as it is, is returned as it is.
    */
   static Object stored(Object value, TargetType type) {
+    if (!rounds(value, type)) {
+      return value;
+    }
     if (value instanceof OffsetDateTime at) {
       LocalDateTime utc = at.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime();
       Object stored = stored(utc, type);
@@ -261,29 +264,38 @@ final class ValueFit {
       if ("date".equals(type.sqlName())) {
         return at.toLocalDate();
       }
-      if (!type.sqlName().startsWith("timestamp")) {
-        return value;
-      }
       long micros = ChronoUnit.MICROS.between(POSTGRES_EPOCH, at);
       long rounded = roundMicros(micros, type.scale());
       return rounded == micros ? value : POSTGRES_EPOCH.plus(rounded, ChronoUnit.MICROS);
     }
-    if (value instanceof LocalTime time && "time".equals(type.sqlName())) {
+    if (value instanceof LocalTime time) {
       long micros = time.toNanoOfDay() / 1_000;
       long rounded = roundMicros(micros, type.scale());
       return rounded == micros ? value : DebeziumTypeConverter.microsToTime(rounded);
     }
-    if (!(value instanceof Number number)) {
-      return value;
-    }
+    Number number = (Number) value;
     if ("real".equals(type.sqlName())) {
       return nearestReal(number);
     }
-    return type.kind() == Kind.NUMERIC
-            && (value instanceof Double || value instanceof Float)
-            && Double.isFinite(number.doubleValue())
+    return Double.isFinite(number.doubleValue())
         ? atScale(new BigDecimal(DebeziumTypeConverter.shortestDecimalText(number)), type)
         : value;
+  }
+
+  /** Whether a column of {@code type} can store two values like {@code value} as one. */
+  static boolean rounds(Object value, TargetType type) {
+    String name = type.sqlName();
+    if (value instanceof LocalDateTime || value instanceof OffsetDateTime) {
+      return "date".equals(name)
+          || (name.startsWith("timestamp") && type.scale() < MICROSECOND_DIGITS);
+    }
+    if (value instanceof LocalTime) {
+      return "time".equals(name) && type.scale() < MICROSECOND_DIGITS;
+    }
+    if ("real".equals(name)) {
+      return value instanceof Number && !(value instanceof Float);
+    }
+    return type.kind() == Kind.NUMERIC && (value instanceof Double || value instanceof Float);
   }
 
   /** {@code value} as a numeric column of {@code type} stores it. */
