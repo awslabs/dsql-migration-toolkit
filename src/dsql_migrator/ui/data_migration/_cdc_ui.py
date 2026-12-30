@@ -3563,6 +3563,7 @@ def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
             cases.append("an array or a money column stored as text (it writes [1, 2] for {1,2} "
                          "and 1234.50 for $1,234.50; some arrays arrive as NULL or are set aside)")
             cases.append("a column of a domain over bit(1), char(n), inet or hstore stored as text")
+            cases.append("an interval column changed to time (every insert and update)")
         else:
             cases.append("a JSON column that SQL built (with JSON_OBJECT, for example) from an "
                          "unsigned integer (one from 2,147,483,648 up can become negative, and a "

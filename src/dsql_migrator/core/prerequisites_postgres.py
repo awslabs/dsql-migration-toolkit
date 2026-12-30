@@ -500,7 +500,7 @@ _ALTERED_FORMS = (
      "numeric(23,4)"),
     ({"timetz"}, _CHARACTER_TYPES | {"time"}, UNCARRYABLE_COLUMN_ARRIVES_WRONG, (None, None),
      "time with time zone"),
-    ({"interval"}, {"time"}, UNCARRYABLE_ROW_DEAD_LETTERS, (None, None), "interval"),
+    ({"interval"}, {"time"}, UNCARRYABLE_ROW_DEAD_LETTERS, (_V63, _V63), "interval"),
 )
 # Judged as text with no applied type: what Schema Conversion makes of a bit string, and the
 # usual choice for an hstore, which Aurora DSQL does not have.

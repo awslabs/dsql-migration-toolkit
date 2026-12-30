@@ -335,7 +335,7 @@ _FORMS = [
     ("integer[]", "TEXT", None, WRONG, WRONG),
     ("text[]", "VARCHAR(100)", None, WRONG, WRONG),
     ("text[]", "JSONB", None, None, None),
-    ("interval", "TIME", REFUSED, REFUSED, REFUSED),
+    ("interval", "TIME", None, REFUSED, REFUSED),
     ("interval(3)", "INTERVAL", None, None, None),
     # Another value than Full Load's, or refused, on every version. Money: when the source does
     # not print it as -$1,234.50.

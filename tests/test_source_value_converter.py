@@ -185,7 +185,7 @@ def test_the_tier_of_a_plugin_version(deployed, tier) -> None:
                            "a numeric column without a precision stored as text",
                            "an array or a money column stored as text",
                            "a column of a domain over bit(1), char(n), inet or hstore stored as "
-                           "text")),
+                           "text", "an interval column changed to time")),
 ])
 def test_a_v62_stack_is_told_what_a_redeploy_changes(monkeypatch, source_type, cases) -> None:
     (hit,) = _advisories(monkeypatch, "v62", source_type)
