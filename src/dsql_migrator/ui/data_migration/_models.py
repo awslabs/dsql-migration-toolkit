@@ -3132,12 +3132,13 @@ def split_inet_key_entries(
     plugin ``sink_plugin``. Pure.
 
     From core.cdc ``INET_NETMASK_MIN_PLUGIN_VERSION`` on, CDC writes a key whose own type is
-    inet as Full Load does: ``told`` (information only). A key whose type is a domain over
-    inet is still written without its netmask, so it stays ``warned``, as every key is on an
-    older or unknown plugin; ``redeploy`` then says that deploying CDC infrastructure again
-    would fix at least one of them."""
-    from dsql_migrator.core.cdc import plugin_writes_inet_netmask
+    inet as Full Load does: ``told`` (information only). So does a key whose type is a domain
+    over inet from ``SOURCE_TEXT_MIN_PLUGIN_VERSION`` on. Every other key is ``warned``, and
+    ``redeploy`` says that there is one: deploying CDC infrastructure again fixes it."""
+    from dsql_migrator.core.cdc import plugin_writes_inet_netmask, plugin_writes_source_text
 
+    if plugin_writes_source_text(sink_plugin):
+        return [], list(entries), False
     tables = {t.name: t for t in getattr(inventory, "tables", None) or ()}
     own = [
         entry for entry in entries
@@ -3147,8 +3148,9 @@ def split_inet_key_entries(
         )
     ]
     if not plugin_writes_inet_netmask(sink_plugin):
-        return list(entries), [], bool(own)
-    return [entry for entry in entries if entry not in own], own, False
+        return list(entries), [], bool(entries)
+    warned = [entry for entry in entries if entry not in own]
+    return warned, own, bool(warned)
 
 
 def cdc_inet_key_columns(table_names: "Sequence[str]", *, inventory) -> "dict[str, list[str]]":

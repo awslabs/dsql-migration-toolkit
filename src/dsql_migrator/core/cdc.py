@@ -2234,7 +2234,8 @@ NETWORK_TYPE_MIN_PLUGIN_VERSION = "v58"
 NETWORK_COLUMN_TYPES = frozenset({"inet", "cidr", "macaddr", "macaddr8"})
 # The sink plugin version that writes a PostgreSQL inet value into a character column as Full
 # Load does, a single host with its netmask (1.2.3.4/32): the stack's PostgreSQL source sends
-# it the column's source type (datatype.propagate.source.type -- not for a domain over inet).
+# it the column's source type (datatype.propagate.source.type; for a domain over inet the
+# source sends it from SOURCE_TEXT_MIN_PLUGIN_VERSION on).
 # An older sink writes 1.2.3.4, so it does not find a row Full Load wrote by such a key
 # (:func:`plugin_writes_inet_netmask`).
 INET_NETMASK_MIN_PLUGIN_VERSION = "v60"
@@ -3234,10 +3235,9 @@ def inet_text_key_warning(
     ``"ddl"`` (the applied DDL the load creates it from) or ``"mixed"`` (some keys each).
     Without it, for Start CDC (its section and its dialog), after the load.
 
-    ``redeploy``: the deployed sink plugin is older than
-    :data:`INET_NETMASK_MIN_PLUGIN_VERSION` and a key's own type is inet, so the body also
+    ``redeploy``: the deployed plugins are too old for a key of ``entries``, so the body also
     names the other way out, which keeps the key as text: CDC infrastructure deployed again
-    with this version. That does not help a domain over inet, which the body says.
+    with this version.
 
     ``cdc_only`` (after the load): this tool's Full Load wrote the rows and CDC only starts
     CDC, which copies every row again, so each gets its second copy at once; its reload needs
@@ -3279,8 +3279,7 @@ def inet_text_key_warning(
     if redeploy:
         body += (
             " Or keep it as text and, before you start CDC, Delete CDC infrastructure and "
-            "deploy it again with this version of the tool: CDC then writes the netmask too, "
-            "except for a column whose type is a domain over inet."
+            "deploy it again with this version of the tool: CDC then writes the netmask too."
         )
     return CDC_INET_TEXT_KEY_HEADER, body
 
