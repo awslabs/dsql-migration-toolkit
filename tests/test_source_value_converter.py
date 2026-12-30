@@ -626,6 +626,9 @@ def test_a_renamed_column_sent_as_text_needs_a_new_start(old_type, plugin, is_pg
         sink_plugin=plugin)
     found = fix._fix_named_at_start(plan, inputs, is_pg=is_pg)
     assert found == (["bits"] if named else [])
+    # After Step 1 is run again, the inventory has the new name.
+    again = inputs._replace(baseline=_table("public.orders", {"bits": spec}))
+    assert fix._fix_named_at_start(plan, again, is_pg=is_pg) == found
     text = fix._fix_runbook(
         plan, migration_type=MigrationType.CDC_ONLY, named_at_start=found)
     assert ("holds bits as text, also choose Stop CDC, then Start CDC after Step 1" in text) is named

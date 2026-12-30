@@ -1368,7 +1368,8 @@ def _fix_named_at_start(plan, inputs, *, is_pg: bool) -> "list[str]":
         for step in plan.steps
         if isinstance(step, RenameColumnStep)
         and _source_form(
-            known.get(step.old) or ColumnDef(name=step.column, mysql_type=step.source_type)
+            known.get(step.old) or known.get(step.column)
+            or ColumnDef(name=step.column, mysql_type=step.source_type)
         ) in SOURCE_TEXT_FORMS
     ]
 
