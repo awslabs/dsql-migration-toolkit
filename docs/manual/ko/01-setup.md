@@ -83,7 +83,7 @@ Aurora DSQL 클러스터가 필요합니다. 도구가 대신 만들어 주지�
 | `dsql:DbConnectAdmin` | 기본 사용자인 `admin`으로 Aurora DSQL에 연결 |
 | `dsql:DbConnect` | 다른 데이터베이스 사용자로 Aurora DSQL에 연결 |
 | `dsql:GetCluster` | 클러스터 이름 표시, CDC 인프라 배포 |
-| `secretsmanager:GetSecretValue` | AWS Secrets Manager에서 소스의 사용자 이름과 비밀번호 읽기(선택 사항) |
+| `secretsmanager:GetSecretValue`, `rds:DescribeDBInstances`, `rds:DescribeDBClusters` | AWS Secrets Manager에서 소스의 사용자 이름과 비밀번호 읽기(선택 사항). 세 권한이 모두 필요합니다. |
 | `bedrock:InvokeModel`과 `bedrock:InvokeModelWithResponseStream` | AI 어시스트(선택 사항). 두 권한이 모두 필요합니다. |
 | [FAQ Q29](11-customer-faq.md#f-cut-over-롤백--운영)에 나열된 CDC 권한 | CDC 인프라 배포, 시작, 삭제. CDC를 쓰는 마이그레이션에만 필요합니다. |
 
@@ -262,10 +262,11 @@ Full load + CDC를 쓸 계획이라면 Full Load를 시작하기 전에 소스�
 | **Authentication** | **Username & password** 또는 **AWS Secrets Manager**. 소스에는 IAM 인증을 지원하지 않습니다. |
 
 **AWS Secrets Manager**를 선택했다면 `username`과 `password`가 들어 있는 시크릿의 ARN이나 이름을 입력하세요.
-호스트와 포트는 직접 입력해야 합니다. 호스트는 RDS나 Aurora 엔드포인트(`.rds.amazonaws.com`으로 끝나는
-이름)이거나, 터널을 쓴다면 `localhost`여야 합니다. 도구는 시크릿의 비밀번호를 다른 곳으로 보내지 않습니다.
-AWS에 배포한 도구는 스택의 `SourceSecretArn` 파라미터에 지정한 시크릿만 읽을 수 있습니다. 이 값은 배포할 때
-`--set SourceSecretArn=<시크릿 ARN>`으로 지정합니다.
+호스트와 포트는 직접 입력해야 합니다. 호스트는 도구가 쓰는 AWS 계정에 있는 RDS나 Aurora의 DB 인스턴스 또는
+클러스터의 엔드포인트이거나, 터널을 쓴다면 `localhost`여야 합니다. 도구는 시크릿의 비밀번호를 다른 곳으로 보내지
+않습니다. 다른 AWS 계정에 있는 소스나 RDS Proxy를 거치는 소스처럼 그 밖의 소스에는 사용자 이름과 비밀번호를
+직접 입력하세요. AWS에 배포한 도구는 스택의 `SourceSecretArn` 파라미터에 지정한 시크릿만 읽을 수 있습니다.
+이 값은 배포할 때 `--set SourceSecretArn=<시크릿 ARN>`으로 지정합니다.
 
 이 화면으로 돌아오면 **Password** 필드가 비어 있습니다. 도구는 비밀번호를 브라우저로 다시 보내지 않습니다.
 호스트, 포트, 사용자 이름이 같으면 비워 두어도 앞서 입력한 비밀번호를 씁니다.

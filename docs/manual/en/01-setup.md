@@ -88,7 +88,7 @@ You need an Aurora DSQL cluster, which the tool does not create for you. See
 | `dsql:DbConnectAdmin` | Connecting to Aurora DSQL as `admin`, the default user |
 | `dsql:DbConnect` | Connecting to Aurora DSQL as another database user |
 | `dsql:GetCluster` | Showing the cluster's name, and deploying the CDC infrastructure |
-| `secretsmanager:GetSecretValue` | Reading the source user name and password from AWS Secrets Manager (optional) |
+| `secretsmanager:GetSecretValue`, `rds:DescribeDBInstances` and `rds:DescribeDBClusters` | Reading the source user name and password from AWS Secrets Manager (optional). It needs all three. |
 | `bedrock:InvokeModel` and `bedrock:InvokeModelWithResponseStream` | AI assist (optional). It needs both. |
 | The CDC permissions listed in [FAQ Q29](11-customer-faq.md#f-cut-over-rollback--operations) | Deploying, starting and deleting the CDC infrastructure. Only a migration with CDC needs them. |
 
@@ -276,10 +276,11 @@ If you plan to use Full load + CDC, also prepare the source
 | **Authentication** | **Username & password**, or **AWS Secrets Manager**. IAM authentication is not supported for a source. |
 
 With **AWS Secrets Manager**, enter the ARN or name of a secret that holds `username` and
-`password`. You still enter the host and port yourself. The host must be an RDS or Aurora
-endpoint (a name that ends in `.rds.amazonaws.com`), or `localhost` for a tunnel: the tool sends
-the password of a secret nowhere else. A tool deployed on AWS can read only the secret named in
-its stack's `SourceSecretArn` parameter. To set it, deploy with
+`password`. You still enter the host and port yourself. The host must be the endpoint of an RDS or
+Aurora DB instance or cluster in the AWS account that the tool uses, or `localhost` for a tunnel:
+the tool sends the password of a secret nowhere else. For any other source, such as one in another
+AWS account or behind RDS Proxy, type the user name and password instead. A tool deployed on AWS
+can read only the secret named in its stack's `SourceSecretArn` parameter. To set it, deploy with
 `--set SourceSecretArn=<secret ARN>`.
 
 When you return to this page, the **Password** field is empty, because the tool never sends a

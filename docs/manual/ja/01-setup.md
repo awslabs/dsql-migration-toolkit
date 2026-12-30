@@ -70,7 +70,7 @@ Aurora DSQL クラスターが必要です。ツールはクラスターを作�
 | `dsql:DbConnectAdmin` | 既定のユーザーである `admin` として Aurora DSQL に接続する |
 | `dsql:DbConnect` | ほかのデータベースユーザーとして Aurora DSQL に接続する |
 | `dsql:GetCluster` | クラスターの名前を表示する。CDC インフラをデプロイする |
-| `secretsmanager:GetSecretValue` | ソースのユーザー名とパスワードを AWS Secrets Manager から読み取る (任意) |
+| `secretsmanager:GetSecretValue`、`rds:DescribeDBInstances`、`rds:DescribeDBClusters` | ソースのユーザー名とパスワードを AWS Secrets Manager から読み取る (任意)。3 つとも必要です。 |
 | `bedrock:InvokeModel` と `bedrock:InvokeModelWithResponseStream` | AI アシストを使う (任意)。両方とも必要です。 |
 | [FAQ の Q29](11-customer-faq.md#f-切り替えロールバック運用) にある CDC 用の権限 | CDC インフラをデプロイ、開始、削除する。CDC を使う移行にだけ必要です。 |
 
@@ -216,7 +216,7 @@ Full load + CDC を使う予定なら、Full Load を開始する前にソース
 | **Database** | **MySQL:** 空のままにすると、すべてのデータベースを評価します。1 つだけ指定することもできます。**PostgreSQL:** 移行するデータベースを 1 つ指定します。スキーマ名ではありません。空の場合は、ユーザーの既定のデータベースになります。 |
 | **Authentication** | **Username & password** または **AWS Secrets Manager**。ソースの IAM 認証はサポートしていません。 |
 
-**AWS Secrets Manager** を選んだ場合は、`username` と `password` を含むシークレットの ARN または名前を入力します。ホストとポートは、この場合も自分で入力します。ホストには、RDS または Aurora のエンドポイント (`.rds.amazonaws.com` で終わる名前) を入力します。トンネルを使う場合は `localhost` も使えます。ツールは、シークレットのパスワードをほかの場所には送りません。AWS にデプロイしたツールが読み取れるのは、スタックの `SourceSecretArn` パラメータに指定したシークレットだけです。このパラメータは、`--set SourceSecretArn=<シークレット ARN>` を付けてデプロイすると設定できます。
+**AWS Secrets Manager** を選んだ場合は、`username` と `password` を含むシークレットの ARN または名前を入力します。ホストとポートは、この場合も自分で入力します。ホストには、ツールが使う AWS アカウントにある RDS または Aurora の DB インスタンスかクラスターのエンドポイントを入力します。トンネルを使う場合は `localhost` も使えます。ツールは、シークレットのパスワードをほかの場所には送りません。別の AWS アカウントにあるソースや RDS Proxy を経由するソースなど、それ以外のソースでは、代わりにユーザー名とパスワードを入力してください。AWS にデプロイしたツールが読み取れるのは、スタックの `SourceSecretArn` パラメータに指定したシークレットだけです。このパラメータは、`--set SourceSecretArn=<シークレット ARN>` を付けてデプロイすると設定できます。
 
 この画面に戻ると、**Password** フィールドは空です。ツールはパスワードをブラウザに送り返しません。ホスト、ポート、ユーザー名が同じなら、空のままでも、前に入力したパスワードを使います。
 

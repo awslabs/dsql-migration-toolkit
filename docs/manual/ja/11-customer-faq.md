@@ -490,7 +490,7 @@ CDC を使う移行では、次の順に進めます。
 | 用途 | IAM 権限 |
 |---|---|
 | Aurora DSQL (常に必要) | `dsql:DbConnect`、`dsql:DbConnectAdmin`、`dsql:GetCluster` |
-| Secrets Manager にあるソースのパスワード | `secretsmanager:GetSecretValue` |
+| Secrets Manager にあるソースのパスワード | `secretsmanager:GetSecretValue`、`rds:DescribeDBInstances`、`rds:DescribeDBClusters` |
 | AI アシスト | `bedrock:InvokeModel`、`bedrock:InvokeModelWithResponseStream` |
 | CDC | CDC 用の幅広い権限 (下の一覧を参照) |
 

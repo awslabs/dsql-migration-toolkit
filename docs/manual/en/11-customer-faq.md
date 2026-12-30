@@ -645,7 +645,7 @@ This table lists the permissions for each feature. A Full Load needs none of the
 | For | IAM permissions |
 |---|---|
 | Aurora DSQL (always) | `dsql:DbConnect`, `dsql:DbConnectAdmin`, `dsql:GetCluster` |
-| A source password in Secrets Manager | `secretsmanager:GetSecretValue` |
+| A source password in Secrets Manager | `secretsmanager:GetSecretValue`, `rds:DescribeDBInstances`, `rds:DescribeDBClusters` |
 | AI assist | `bedrock:InvokeModel`, `bedrock:InvokeModelWithResponseStream` |
 | CDC | The broad CDC set, listed below |
 

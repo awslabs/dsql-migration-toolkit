@@ -609,7 +609,7 @@ Cut over 당일에는 이 도구의 CDC를 멈춘 다음 복제 도구를 시작
 | 용도 | IAM 권한 |
 |---|---|
 | Aurora DSQL (항상) | `dsql:DbConnect`, `dsql:DbConnectAdmin`, `dsql:GetCluster` |
-| Secrets Manager에 있는 소스 비밀번호 | `secretsmanager:GetSecretValue` |
+| Secrets Manager에 있는 소스 비밀번호 | `secretsmanager:GetSecretValue`, `rds:DescribeDBInstances`, `rds:DescribeDBClusters` |
 | AI 어시스트 | `bedrock:InvokeModel`, `bedrock:InvokeModelWithResponseStream` |
 | CDC | 아래에 나열한, 범위가 넓은 CDC 권한 |
 
