@@ -550,6 +550,18 @@ def _bits_held_as_text(table: TableDef, applied_ddl: str = "") -> "set[str]":
     return {c.name for c in columns if held_as_text(c, applied.get(c.name))}
 
 
+def _bit_key_sent_as_text(table: TableDef, applied_ddl: str, plugin_tier: str) -> bool:
+    """Whether the source connector of ``plugin_tier`` sends each bit varying column of the
+    primary key as text, as it does for one that Aurora DSQL holds as text. Pure."""
+    from dsql_migrator.core.converter import parse_target_column_types
+
+    applied = parse_target_column_types(applied_ddl) if applied_ddl else {}
+    return _plugin_at_least(plugin_tier, _V63) and all(
+        held_as_text(column, applied.get(column.name)) for column in table.columns
+        if column.name in table.primary_key and _source_form(column) in SOURCE_TEXT_FORMS
+    )
+
+
 def altered_columns_of(
     table: TableDef, applied_ddl: str = "", *, plugin_tier: str = SOURCE_TEXT_MIN_PLUGIN_VERSION
 ) -> "list[UncarryableCdcColumn]":
@@ -652,6 +664,8 @@ class UnchangedLargeValueColumn:
     # For a NOT NULL column, and one that the connector fails to look up: whether one of the rows
     # read keeps its value outside the row. None: not looked for, or not read.
     stored: Optional[bool] = None
+    # Lost only while the connector does not send the bit varying primary key as text.
+    needs_text_key: bool = False
 
     @property
     def stops_connector(self) -> bool:
@@ -1731,6 +1745,7 @@ def check_columns_replicable(
         c
         for c in (facts.unchanged_large_values or {}).get(table.name) or ()
         if c.column not in skip and c.column not in never
+        and not (c.needs_text_key and _bit_key_sent_as_text(table, applied_ddl, plugin_tier))
     ]
     if not probed:
         if not large:

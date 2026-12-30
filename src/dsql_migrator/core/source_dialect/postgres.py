@@ -559,12 +559,14 @@ _PG_CDC_UNCARRYABLE_COLUMNS_SQL = (
 # name with a character outside ASCII, or that has ``key.unread``: a primary key column of a type,
 # or of a domain over it, by which the bundled connector cannot look the row up again ("Failed to
 # re-select row"; run with each type, and timestamptz, numeric(p,s), integer, string, uuid and
-# inet keys work). The types of the columns decide whether that matters. ``columns``: every
-# stored column, whose sizes _pg_kept_outside_sql adds up. Catalog-only, and one round trip:
-# pg_relation_size reads the TOAST table's file size, not its rows. A partitioned table is
-# judged by its partitions, whose own identity and storage count. ``a.attstorage``: 'p' is
-# never stored out of line, and 'm' only when the row does not fit a page, so its size alone
-# proves nothing (``moved_out``). A generated column is not published.
+# inet keys work). A bit varying one works when the connector sends it as text, which only the
+# target's type tells (``key.only_bits``: no other type fails). The types of the columns decide
+# whether that matters. ``columns``: every stored column, whose sizes _pg_kept_outside_sql adds
+# up. Catalog-only, and one round trip: pg_relation_size reads the TOAST table's file size, not
+# its rows. A partitioned table is judged by its partitions, whose own identity and storage
+# count. ``a.attstorage``: 'p' is never stored out of line, and 'm' only when the row does not
+# fit a page, so its size alone proves nothing (``moved_out``). A generated column is not
+# published.
 _PG_CDC_UNCHANGED_LARGE_VALUES_SQL = (
     "SELECT n.nspname || '.' || c.relname AS qname, a.attname AS col, "
     "pg_catalog.format_type(a.atttypid, a.atttypmod) AS declared_type, "
@@ -575,7 +577,8 @@ _PG_CDC_UNCHANGED_LARGE_VALUES_SQL = (
     "(a.attstorage IN ('x', 'e')) AS moved_out, "
     "c.relkind AS relkind, "
     "names.stored AS columns, "
-    "key.unread AS key_unread "
+    "key.unread AS key_unread, "
+    "key.only_bits AS key_only_bits "
     "FROM pg_catalog.pg_attribute a "
     "JOIN pg_catalog.pg_class c ON c.oid = a.attrelid "
     "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
@@ -587,14 +590,14 @@ _PG_CDC_UNCHANGED_LARGE_VALUES_SQL = (
     "  FROM pg_catalog.pg_attribute o "
     "  WHERE o.attrelid = c.oid AND o.attnum > 0 AND NOT o.attisdropped) names "
     "CROSS JOIN LATERAL ("
-    "  SELECT count(*) > 0 AS unread "
+    "  SELECT count(*) > 0 AS unread, bool_and(kt.typname = 'varbit') AS only_bits "
     "  FROM pg_catalog.pg_index i "
     "  JOIN pg_catalog.pg_attribute k ON k.attrelid = i.indrelid AND k.attnum = ANY(i.indkey) "
     "  JOIN pg_catalog.pg_type t ON t.oid = k.atttypid "
     + _PG_DOMAIN_CHAIN_LATERAL
     + "  JOIN pg_catalog.pg_type kt ON kt.oid = COALESCE(dom.base_oid, t.oid) "
     "  WHERE i.indrelid = c.oid AND i.indisprimary "
-    "    AND (kt.typname IN ('timestamp', 'date', 'time', 'bit') "
+    "    AND (kt.typname IN ('timestamp', 'date', 'time', 'bit', 'varbit') "
     "         OR (kt.typname = 'numeric' AND COALESCE(dom.typmod, k.atttypmod) = -1))) key "
     + _PG_DOMAIN_CHAIN_LATERAL
     + "JOIN pg_catalog.pg_type bt "
@@ -2648,6 +2651,7 @@ class PostgresSourceDialect(SourceDialect):
                     declared_type=str(r[2]),
                     nullable=not bool(r[6]),
                     left_out=left_out_when_unchanged(**kind),
+                    needs_text_key=name in looked_up and bool(rows[0][11]) and not misread,
                 )
                 if name in looked_up:
                     asked[name] = () if key_unread or name in misread else misread

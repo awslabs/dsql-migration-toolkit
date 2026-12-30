@@ -127,10 +127,13 @@ class _Rows:
 
 class _Source:
     """Answers the catalog read with ``columns`` and each sample read with ``sampled``.
-    ``key_unread``: the connector cannot look a row of the table up by its primary key."""
+    ``key_unread``: the connector cannot look a row of the table up by its primary key;
+    ``only_bits``: a bit varying one, which it can when it sends it as text."""
 
-    def __init__(self, columns=(), sampled=(), fail_sample=False, key_unread=False) -> None:
-        self.columns = [(*c, key_unread) for c in columns]
+    def __init__(
+        self, columns=(), sampled=(), fail_sample=False, key_unread=False, only_bits=False
+    ) -> None:
+        self.columns = [(*c, key_unread or only_bits, only_bits) for c in columns]
         self.sampled, self.fail_sample = sampled, fail_sample
         self.statements: list[str] = []
 
@@ -315,11 +318,50 @@ def test_a_looked_up_type_without_a_large_value_is_not_reported() -> None:
     assert column.column == "doc"
 
 
+_BIT_KEYED = TableDef(
+    name="app.items", primary_key=["id", "flags"],
+    columns=[ColumnDef(name="id", mysql_type="bigint", nullable=False),
+             ColumnDef(name="flags", mysql_type="bit varying(8)", nullable=False),
+             ColumnDef(name="body", mysql_type="text"), ColumnDef(name="doc", mysql_type="bytea")],
+)
+
+
+@pytest.mark.parametrize("held, plugin_tier, named", [
+    (None, "v63", ["doc"]), ("TEXT", "v63", ["doc"]), ("VARCHAR(8)", "v63", ["doc"]),
+    # Sent as bytes, which the look-up cannot compare with the key.
+    ("INTEGER", "v63", ["body", "doc"]), (None, "v62", ["body", "doc"]),
+])
+def test_a_bit_varying_key_costs_a_large_value_unless_it_is_sent_as_text(
+    held, plugin_tier, named
+) -> None:
+    facts = _probe(_Source([_BODY, _DOC], sampled=(True,), only_bits=True))
+    assert [c.column for c in facts.unchanged_large_values["app.items"]] == ["body", "doc"]
+    ddl = held and (
+        f'CREATE TABLE "app"."items" ("id" BIGINT, "flags" {held}, "body" TEXT, "doc" BYTEA)')
+    row = check_columns_replicable(
+        _BIT_KEYED, replace(facts, cdc_uncarryable_columns={}), applied_ddl=ddl or "",
+        plugin_tier=plugin_tier)
+    kept = "Aurora DSQL keeps the value, unless the UPDATE changes the primary key"
+    assert kept in row.detail
+    assert [name for name in ("body", "doc") if f"`{name}` (" in row.detail] == named
+
+
+def test_a_key_with_another_such_type_costs_it_in_any_case() -> None:
+    (column,) = _probe(
+        _Source([_BODY], sampled=(True,), key_unread=True)).unchanged_large_values["app.items"]
+    assert not column.needs_text_key
+    # So does a name that the connector misreads, whatever the key.
+    source = _Source([_BODY, _NAME], sampled=(True, True), only_bits=True)
+    assert not any(
+        c.needs_text_key for c in _probe(source).unchanged_large_values["app.items"])
+
+
 def test_the_catalog_read_asks_the_type_of_each_primary_key_column() -> None:
     sql = _PG_CDC_UNCHANGED_LARGE_VALUES_SQL
     for condition in (
         "i.indisprimary",
-        "kt.typname IN ('timestamp', 'date', 'time', 'bit')",
+        "kt.typname IN ('timestamp', 'date', 'time', 'bit', 'varbit')",
+        "bool_and(kt.typname = 'varbit') AS only_bits",
         # A numeric with a precision works, and a domain has its own.
         "kt.typname = 'numeric' AND COALESCE(dom.typmod, k.atttypmod) = -1",
         "names.non_ascii OR key.unread",
