@@ -5,6 +5,37 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.612
+
+This release (2026-12-30) makes CDC store the same MySQL `JSON` values and PostgreSQL bit strings and numbers as Full Load, and makes the checksum read a text as Aurora DSQL does. The CDC plugins, for the source and the sink, are now v63.
+
+### Fixed
+
+- **CDC writes a MySQL `JSON` document in the text that MySQL prints** (v63). Dates, times, binary values and some numbers had another form. An unsigned integer could become negative, or send a document over 64 KB to the dead-letter queue.
+- **CDC keeps the length of a PostgreSQL `bit varying` value** (v63). It added zeros in front, and a column without a length went to the dead-letter queue.
+- **CDC writes more PostgreSQL columns that you changed to `text` as Full Load does** (v63): a `numeric` without a precision, with the zeros at its end, and a domain over `bit(1)`, `char(n)` or `inet`.
+- **CDC deletes a row whose primary key column you changed to a type that keeps less,** such as `DATETIME` to `date` (v63). Before, the row could stay on Aurora DSQL.
+- **An empty PostgreSQL bit string for an integer column no longer stops CDC** (v63). Only its row goes to the dead-letter queue.
+- **The checksum reads a MySQL text as Aurora DSQL does.** `Jan 2, 2024` in a `date` column no longer shows as a difference. This was a known issue of v0.1.611.
+- **Full Load from MySQL 5.7 loads a `JSON` document with a binary value over 57 bytes.** `json` and `jsonb` columns refused the row, and `text` columns stored an invalid document.
+
+### Added
+
+- **A CDC prerequisite check names the primary key columns whose new type keeps less of the value.** Two source rows can then be one row on Aurora DSQL. CDC gives such a table a Kafka topic with one partition.
+- **The CDC prerequisite checks also name large PostgreSQL text and JSON values that an `UPDATE` can lose** because of the type of the primary key.
+
+### Known issues
+
+- **CDC still writes a few PostgreSQL types in another form when you change them,** such as `money`, arrays and `time with time zone`. [Section 6.2](docs/manual/en/06-limitations.md#columns-that-cdc-writes-differently-from-full-load) of the manual lists them.
+- **An `UPDATE` that moves many rows onto each other's keys can lose rows** when the key's new type keeps less and the sink connector restarts in the middle. Run Validation with CHECKSUM after it.
+
+### Upgrade notes
+
+- **From v0.1.608 or later, only the image changes.** From v0.1.607 or earlier, update the app stack as the v0.1.608 notes say.
+- **CDC: to use plugins v63, choose Delete CDC infrastructure and deploy it again.** Older plugins work, but have the problems marked v63.
+- **Reload the tables with a column that a fix above names,** above all when it is in the primary key: rows in the old form stay beside the new ones.
+- **An image older than v0.1.612 cannot start CDC infrastructure that v0.1.612 deployed or started.** Stop CDC and Delete CDC infrastructure work.
+
 ## v0.1.611
 
 This release fixes values that were stored changed without an error, and makes Full Load, CDC and the checksum agree on columns whose type you changed. The CDC sink plugin is now v62.
