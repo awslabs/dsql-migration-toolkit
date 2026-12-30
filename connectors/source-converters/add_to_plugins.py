@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Build this module (Maven, with its tests) and put its jar into both source plugin ZIPs.
 
-Run it after a change of the Java sources. The jar is appended as the last entry, beside
-Debezium's own jars, or replaces the one of the last run. No byte before it changes, so the
-repository does not grow by another copy of the ZIPs. A deployed CDC stack takes the new ZIPs
-only when PLUGIN_VERSION in src/dsql_migrator/core/s3_provision.py is raised too.
+Run it only after a change of this module: another JDK or Maven gives another jar for the same
+sources. The jar is appended as the last entry, beside Debezium's own jars, or replaces the one of
+the last run. No byte before it changes, so the repository does not grow by another copy of the
+ZIPs. A deployed CDC stack takes the new ZIPs only when PLUGIN_VERSION in
+src/dsql_migrator/core/s3_provision.py is raised too.
 """
 import hashlib
 import io
@@ -29,7 +30,7 @@ def sources_sha256(root: Path = MODULE / "src/main/java") -> str:
 
 
 def _entry(name: str) -> zipfile.ZipInfo:
-    """A stored entry that has the same bytes on every machine."""
+    """A stored entry without the time and the machine it was written on."""
     entry = zipfile.ZipInfo(name, (2026, 1, 1, 0, 0, 0))
     entry.external_attr = 0o644 << 16
     entry.create_system = 3
