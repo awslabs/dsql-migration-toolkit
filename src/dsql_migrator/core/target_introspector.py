@@ -1186,7 +1186,7 @@ def target_network_columns(
 # base type, one over another domain as USER-DEFINED). Bound to the schemas, table names and column names asked for; the exact
 # (schema, table, column) triples are kept from the rows.
 COLUMN_TYPES_QUERY = (
-    "SELECT table_schema, table_name, column_name, data_type "
+    "SELECT table_schema, table_name, column_name, data_type, datetime_precision "
     "FROM information_schema.columns "
     "WHERE table_schema = ANY(%(schemas)s) AND table_name = ANY(%(tables)s) "
     "AND column_name = ANY(%(columns)s)"
@@ -1194,14 +1194,18 @@ COLUMN_TYPES_QUERY = (
 
 
 def target_column_types(
-    columns: "Mapping[str, Sequence[str]]", *, connection_factory: Callable[[], Any]
+    columns: "Mapping[str, Sequence[str]]",
+    *,
+    connection_factory: Callable[[], Any],
+    with_precision: bool = False,
 ) -> "dict[str, dict[str, str]]":
     """``{schema.table: {column: data_type}}`` of the ``columns`` asked for (``{schema.table:
     [column, ...]}``, a name split at its first '.') that Aurora DSQL holds, read now (read-
     only); a table or column it does not hold is absent, and a name without a schema is not
     read. ONE catalog query over one connection (none when nothing is asked for), bounded by
     the columns so named. Each name is matched in its stored form (:func:`pg_stored_name`)
-    and the answer is keyed by the names asked for.
+    and the answer is keyed by the names asked for. ``with_precision`` adds the digits of a second
+    that a type keeps: ``timestamp without time zone(0)``.
 
     Start CDC's inet-key warning reads it (``_cdc_ui._live_inet_text_key_notice``): the
     catalog Evaluation read may predate a Drop & reload that re-created a table from Schema
@@ -1237,11 +1241,12 @@ def target_column_types(
     finally:
         _safe_close(connection)
     found: dict[str, dict[str, str]] = {}
-    for schema, table, column, data_type in rows:
+    for schema, table, column, data_type, precision in rows:
+        kept = f"({precision})" if with_precision and precision is not None else ""
         for asked_table, asked_column in wanted.get((str(schema), str(table)), {}).get(
             str(column), ()
         ):
-            found.setdefault(asked_table, {})[asked_column] = str(data_type)
+            found.setdefault(asked_table, {})[asked_column] = f"{data_type}{kept}"
     return found
 
 

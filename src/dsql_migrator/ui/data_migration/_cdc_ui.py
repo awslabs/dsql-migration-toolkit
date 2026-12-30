@@ -1100,8 +1100,9 @@ _SOURCE_TEXT_ACTION = "columns sent as text"
 def _with_source_text(migration_state, session, tables, params, *, live_types=None):
     """``(params, columns left out)`` with the source value converter for the captured
     ``tables`` (core.cdc ``with_source_text``); ``params`` as it is while the MySQL version is
-    not known. ``live_types``: the target's column types as Start CDC just read them. Without
-    them the applied DDL decides, then the last catalog read. Pure apart from the state reads."""
+    not known. ``live_types``: the target's column types as Start CDC just read them. For a
+    column that is not in them the applied DDL decides, then the last catalog read. Pure apart
+    from the state reads."""
     if _cdc_source_type(session) is not SourceType.POSTGRES:
         converter = mysql_value_converter(getattr(session, "source_server_version", None))
         return (with_source_text(params, converter) if converter else params), []
@@ -1121,6 +1122,25 @@ def _with_source_text(migration_state, session, tables, params, *, live_types=No
         _cdc_scoped_message_key_columns(migration_state, tables),
     )
     return with_source_text(params, SOURCE_VALUE_CONVERTER_POSTGRES, columns), left_out
+
+
+def _live_decided_types(migration_state, session, tables) -> "dict[str, dict[str, str]]":
+    """``{table: {column: type}}``, as Aurora DSQL has them now, of the columns of ``tables``
+    whose type decides how CDC runs: the key columns (core.key_rounding) and those the source
+    connector can send as text. BLOCKING, one catalog query. Raises when the target cannot be
+    read."""
+    from dsql_migrator.core.prerequisites_postgres import change_key_columns
+    from dsql_migrator.core.target_introspector import target_column_types
+
+    keys = _cdc_scoped_message_key_columns(migration_state, tables)
+    asked = {
+        table.name: change_key_columns(table, keys.get(table.name) or ()) for table in tables
+    }
+    for name, columns in source_text_candidates(tables).items():
+        asked[name] = [*asked[name], *columns]
+    return target_column_types(
+        asked, connection_factory=_cdc_fk_connection_factory(session), with_precision=True
+    )
 
 
 def _source_text_left_out_note(tables, left_out: "Sequence[str]") -> str:
@@ -1152,13 +1172,14 @@ def _source_text_left_out_note(tables, left_out: "Sequence[str]") -> str:
     return note
 
 
-def _live_source_text(migration_state, session, tables, params, stack_params, job_id):
+def _live_source_text(
+    migration_state, session, tables, params, stack_params, job_id, live_types
+):
     """``params`` with the source value converter as this Start sends it to the stack whose
-    parameters are ``stack_params``. BLOCKING, on the job's worker thread before anything
-    changes, and only for plugins that have the converter.
+    parameters are ``stack_params``. On the job's worker thread before anything changes, and
+    only for plugins that have the converter.
 
-    PostgreSQL: one catalog query on Aurora DSQL for the type of each column the source can
-    send as text. If it fails, the applied DDL decides and the activity log says so. MySQL:
+    PostgreSQL: by ``live_types`` (:func:`_live_decided_types`). MySQL: BLOCKING,
     ``SELECT VERSION()`` when the session does not know the version. If that fails, a stack
     keeps the setting it has, and one without it is not started (:func:`_start_refusal`)."""
     if not plugin_writes_source_text((stack_params or {}).get("PluginVersion")):
@@ -1185,24 +1206,6 @@ def _live_source_text(migration_state, session, tables, params, stack_params, jo
             ),
             job_id,
         )
-    from dsql_migrator.core.target_introspector import target_column_types
-
-    asked = source_text_candidates(tables)
-    connect = _cdc_fk_connection_factory(session) if asked else None
-    live_types = None
-    if connect is not None:
-        try:
-            live_types = target_column_types(asked, connection_factory=connect)
-        except Exception as exc:  # noqa: BLE001 - the applied DDL decides; say so
-            _log_cdc_event(
-                _SOURCE_TEXT_ACTION,
-                status=ActivityStatus.WARNING,
-                detail=(
-                    f"could not read the target's column types ({type(exc).__name__}), so the "
-                    "applied DDL decided which bit varying and numeric columns the source "
-                    "connector sends as text"
-                ),
-            )
     params, left_out = _with_source_text(
         migration_state, session, tables, params, live_types=live_types
     )
@@ -1245,7 +1248,7 @@ def _cdc_start_connector_params(
     stack that carries ``"true"``, so the file never has the ``"false"``. The source value
     converter is in these parameters whatever the plugins: ``run_cdc_start`` and the preview
     drop it for plugins that do not have it (``choose_source_text``), and Start's worker reads
-    the target's column types for it again (:func:`_live_source_text`).
+    the target's column types for it (:func:`_live_decided_types`).
     Everything that decides the parameters is resolved here --
     the engine, the start coordinate (MySQL: the ``seed`` Start offers the seeder;
     PostgreSQL: the job ``watermark``), the resume signal, the captured tables' key map, the
@@ -5378,15 +5381,36 @@ def _deploy_table_names_and_counts(migration_state, job_manager, inventory):
     return [t.name for t in captured], _cdc_row_counts_from_watermark(_wm, captured)
 
 
-def _one_partition_tables(migration_state, tables) -> "list[str]":
+def _one_partition_tables(migration_state, tables, live_types=None) -> "list[str]":
     """The tables of ``tables`` whose CDC topic must have one partition (core.key_rounding), by
-    the applied DDL. Pure apart from the state reads."""
+    ``live_types`` (:func:`_live_decided_types`), else by the applied DDL. Pure apart from the
+    state reads."""
     applied = applied_conversions_of(migration_state) or {}
     return one_partition_tables(
         tables,
         {name: getattr(conversion, "target_ddl", None) for name, conversion in applied.items()},
         _cdc_scoped_message_key_columns(migration_state, tables),
+        live_types,
     )
+
+
+def _deploy_one_partition_tables(migration_state, session, tables) -> "list[str]":
+    """:func:`_one_partition_tables` as Deploy CDC infrastructure plans the topics: by the types
+    on Aurora DSQL, which Start CDC judges the same topics by. BLOCKING. The applied DDL decides
+    when they cannot be read, and Start CDC reads them again."""
+    try:
+        live_types = _live_decided_types(migration_state, session, tables)
+    except Exception as exc:  # noqa: BLE001 - a deploy needs no target; say so
+        live_types = None
+        _log_cdc_event(
+            "topics with one partition",
+            status=ActivityStatus.WARNING,
+            detail=(
+                f"could not read the target's column types ({type(exc).__name__}), so the "
+                "applied DDL decided which tables get a Kafka topic with one partition"
+            ),
+        )
+    return _one_partition_tables(migration_state, tables, live_types)
 
 
 def _deploy_partition_map_warning(migration_state, job_manager, inventory):
@@ -11024,21 +11048,43 @@ def _start_cdc_deploy(
                 detail=_seen_refusal,
             )
             raise RuntimeError(f"Start CDC blocked: {_seen_refusal}")
-        # These plugins delete a row by its rounded key, so a table with such a key needs one
-        # partition. Older ones do not find that row, and only the prerequisite check says so.
-        _split_refusal = (
-            one_partition_refusal(
-                _one_partition_tables(migration_state, tables_for_config), _pre_params
+        _live_types = None
+        if plugin_writes_source_text((_pre_params or {}).get("PluginVersion")):
+            # The types on Aurora DSQL decide the columns the source connector sends as text and
+            # the topics that need one partition. A guess can lose rows (this session may not
+            # know a type that was changed elsewhere), so there is no Start without them.
+            try:
+                _live_types = _live_decided_types(migration_state, session, tables_for_config)
+            except Exception as exc:  # noqa: BLE001 - unreadable is not "as converted"
+                raise _start_refusal(
+                    migration_state,
+                    (
+                        "error",
+                        "",
+                        "The column types on Aurora DSQL could not be read",
+                        f"The read of the target's catalog failed ({type(exc).__name__}). The "
+                        "types decide how CDC sends some columns and which tables need a Kafka "
+                        "topic with one partition. Nothing was changed. Start CDC again. If the "
+                        "read fails again, test the target connection on the Connect screen.",
+                    ),
+                    getattr(handle, "job_id", None),
+                ) from exc
+            # These plugins delete a row by its rounded key, so a table with such a key needs
+            # one partition. Older ones do not find that row, and only the prerequisite check
+            # says so.
+            _split_refusal = one_partition_refusal(
+                _one_partition_tables(migration_state, tables_for_config, _live_types),
+                _pre_params,
             )
-            if plugin_writes_source_text((_pre_params or {}).get("PluginVersion"))
-            else None
-        )
-        if _split_refusal:
-            raise _start_refusal(
-                migration_state,
-                ("error", "", "A table needs a Kafka topic with one partition", _split_refusal),
-                getattr(handle, "job_id", None),
-            )
+            if _split_refusal:
+                raise _start_refusal(
+                    migration_state,
+                    (
+                        "error", "", "A table needs a Kafka topic with one partition",
+                        _split_refusal,
+                    ),
+                    getattr(handle, "job_id", None),
+                )
         # MySQL: the gtid_mode the GTID start check read (G20), recorded on the stack by the
         # pass that creates the connectors; None when the check did not run or could not
         # read it (the stack then keeps its record).
@@ -11049,7 +11095,7 @@ def _start_cdc_deploy(
             )
         _start_params = _live_source_text(
             migration_state, session, tables_for_config, params, _pre_params,
-            getattr(handle, "job_id", None),
+            getattr(handle, "job_id", None), _live_types,
         )
         # The column-exclusion overlay: every captured excluded column nullable with no
         # DEFAULT (recorded first) BEFORE any connector is created or changed, so every row
@@ -11421,6 +11467,7 @@ async def _start_cdc_infra_deploy(
     _captured = _cdc_tables_for_config(migration_state, inventory, _deploy_wm)
     _captured_names = [t.name for t in _captured]
     _deploy_row_counts = None
+    _one_partition: "list[str]" = []
     _tables_refusal = cdc_table_list_refusal(_captured_names, deploy=False)
     if not _tables_refusal:
         # A table name CDC cannot stream on the stack this deploy creates (the bundled sink
@@ -11450,9 +11497,12 @@ async def _start_cdc_infra_deploy(
         _deploy_row_counts = _cdc_row_counts_from_watermark(_deploy_wm, _captured) or (
             await run.io_bound(_estimate_cdc_table_rows, session, _captured_names)
         )
+        _one_partition = await run.io_bound(
+            _deploy_one_partition_tables, migration_state, session, _captured
+        )
         _tables_refusal = cdc_table_list_refusal(
             _captured_names, deploy=True, row_counts_by_table=_deploy_row_counts,
-            one_partition=_one_partition_tables(migration_state, _captured),
+            one_partition=_one_partition,
         )
     if _tables_refusal:
         ui.notify(  # type: ignore[attr-defined]
@@ -11736,7 +11786,7 @@ async def _start_cdc_infra_deploy(
         stack_name=migration_state.cdc_stack_name,
         topic_prefix=CDC_DEFAULT_TOPIC_PREFIX,
         row_counts_by_table=row_counts_by_table,
-        one_partition=_one_partition_tables(migration_state, tables_for_config),
+        one_partition=_one_partition,
         sink_mcu_count=_sink_mcu_count(),
         seed_mode=_cfg.cdc_seed_mode,
         host_subnet_cidr=_admission.cidr,

@@ -23,10 +23,17 @@ from dsql_migrator.core.models import TableDef
 _WIDER_THAN_REAL = frozenset({"int", "integer", "bigint", "decimal", "numeric", "double"})
 _MAX_SECOND_DIGITS = 6
 _MAX_REAL_BITS = 24
+# How information_schema spells a type that the applied DDL gives by another name.
+_CATALOG_NAMES = {
+    "timestamp without time zone": "timestamp",
+    "timestamp with time zone": "timestamptz",
+    "time without time zone": "time",
+    "numeric": "decimal",
+}
 
 
 class RoundedKey(NamedTuple):
-    """A key column, its source type, and its type in the applied DDL (``timestamp(0)``)."""
+    """A key column, its source type, and its type on Aurora DSQL (``timestamp(0)``)."""
 
     column: str
     source_type: str
@@ -34,20 +41,26 @@ class RoundedKey(NamedTuple):
 
 
 def rounded_keys(
-    table: TableDef, applied_ddl: str, key_columns: "Iterable[str]" = ()
+    table: TableDef,
+    applied_ddl: str,
+    key_columns: "Iterable[str]" = (),
+    live_types: "Optional[Mapping[str, str]]" = None,
 ) -> "list[RoundedKey]":
-    """The columns of the key CDC applies a change to ``table`` by whose type in ``applied_ddl``
-    keeps less than the source's. ``key_columns``: the target key of a re-keyed table."""
+    """The columns of the key CDC applies a change to ``table`` by whose type on Aurora DSQL
+    keeps less than the source's: the type in ``live_types`` (core.target_introspector
+    ``target_column_types`` with the precision), else in ``applied_ddl``. ``key_columns``: the
+    target key of a re-keyed table."""
     from dsql_migrator.core.converter import parse_target_declared_types
     from dsql_migrator.core.prerequisites_postgres import change_key_columns
 
     keys = change_key_columns(table, key_columns)
-    applied = parse_target_declared_types(applied_ddl) if keys and applied_ddl else {}
+    held = parse_target_declared_types(applied_ddl) if keys and applied_ddl else {}
+    held.update(live_types or {})
     return [
-        RoundedKey(column.name, column.mysql_type, applied[column.name])
+        RoundedKey(column.name, column.mysql_type, held[column.name])
         for column in table.columns
-        if column.name in keys and column.name in applied
-        and _rounds(column.base_type or column.mysql_type, applied[column.name])
+        if column.name in keys and column.name in held
+        and _rounds(column.base_type or column.mysql_type, held[column.name])
     ]
 
 
@@ -55,6 +68,7 @@ def one_partition_tables(
     tables: "Sequence[TableDef]",
     applied_ddls: "Mapping[str, str]",
     message_key_columns: "Mapping[str, Iterable[str]]",
+    live_types: "Optional[Mapping[str, Mapping[str, str]]]" = None,
 ) -> "list[str]":
     """The names of ``tables`` with a key of :func:`rounded_keys`. Two changes of one row on
     Aurora DSQL can have different source keys there, and Kafka keeps the order of different
@@ -62,7 +76,8 @@ def one_partition_tables(
     return [
         table.name for table in tables
         if rounded_keys(
-            table, applied_ddls.get(table.name) or "", message_key_columns.get(table.name) or ()
+            table, applied_ddls.get(table.name) or "", message_key_columns.get(table.name) or (),
+            (live_types or {}).get(table.name),
         )
     ]
 
@@ -70,6 +85,7 @@ def one_partition_tables(
 def _rounds(source_type: str, target_type: str) -> bool:
     source, digits = _spelled(source_type)
     target, kept = _spelled(target_type)
+    target = _CATALOG_NAMES.get(target, target)
     kind = source.partition(" ")[0]  # bigint unsigned, timestamp without time zone
     if target == "real" or (target == "float" and kept is not None and kept <= _MAX_REAL_BITS):
         return kind in _WIDER_THAN_REAL

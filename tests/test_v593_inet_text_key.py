@@ -734,8 +734,9 @@ def test_the_target_read_asks_for_the_key_columns_in_one_query() -> None:
         def fetchall(self):
             # The query's bounds are a superset: app.users.ip and other.hosts.ip match them
             # too, and are not kept.
-            return [("app", "hosts", "ip", "inet"), ("app", "users", "ip", "text"),
-                    ("other", "hosts", "ip", "text"), ("other", "users", "id", "bigint")]
+            return [("app", "hosts", "ip", "inet", None), ("app", "users", "ip", "text", None),
+                    ("other", "hosts", "ip", "text", None),
+                    ("other", "users", "id", "timestamp without time zone", 3)]
 
         def close(self):
             closed.append("cursor")
@@ -749,11 +750,14 @@ def test_the_target_read_asks_for_the_key_columns_in_one_query() -> None:
 
     asked = {"app.hosts": ["ip"], "other.users": ["id"], "bare": ["ip"], "app.none": []}
     assert target_column_types(asked, connection_factory=_Connection) == {
-        "app.hosts": {"ip": "inet"}, "other.users": {"id": "bigint"}}
+        "app.hosts": {"ip": "inet"}, "other.users": {"id": "timestamp without time zone"}}
     assert executed == [(COLUMN_TYPES_QUERY, {
         "schemas": ["app", "other"], "tables": ["hosts", "users"], "columns": ["id", "ip"]})]
     assert "information_schema.columns" in COLUMN_TYPES_QUERY
     assert closed == ["cursor", "connection"]
+    # A type of the same name can keep fewer digits of a second.
+    assert target_column_types(asked, connection_factory=_Connection, with_precision=True) == {
+        "app.hosts": {"ip": "inet"}, "other.users": {"id": "timestamp without time zone(3)"}}
     # Nothing to ask for: no connection at all.
     assert target_column_types({"bare": ["ip"]}, connection_factory=lambda: 1 / 0) == {}
 

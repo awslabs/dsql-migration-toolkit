@@ -91,7 +91,7 @@ class _CatalogCursor:
         elif "information_schema.columns" in statement and "ANY(" in statement:
             wanted = {k: {pg_stored_name(x) for x in v} for k, v in params.items()}
             self._rows = [
-                (s, t, c, spec[0])
+                (s, t, c, spec[0], None)
                 for (s, t), columns in tables.items()
                 for c, spec in columns.items()
                 if s in wanted["schemas"] and t in wanted["tables"] and c in wanted["columns"]

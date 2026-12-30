@@ -54,6 +54,29 @@ def _ddl(target: str) -> str:
     return f'CREATE TABLE "app"."items" ("id" BIGINT NOT NULL, "v" {target} NOT NULL)'
 
 
+# Each type below as information_schema has it, with its digits of a second.
+_IN_CATALOG = {
+    "DATE": "date(0)",
+    "TIMESTAMP": "timestamp without time zone(6)",
+    "TIMESTAMP(0)": "timestamp without time zone(0)",
+    "TIMESTAMP(3)": "timestamp without time zone(3)",
+    "TIMESTAMP(6)": "timestamp without time zone(6)",
+    "TIMESTAMP(0) WITH TIME ZONE": "timestamp with time zone(0)",
+    "TIMESTAMPTZ(3)": "timestamp with time zone(3)",
+    "TIMESTAMPTZ(6)": "timestamp with time zone(6)",
+    "TIME": "time without time zone(6)",
+    "TIME(0)": "time without time zone(0)",
+    "TIME(3)": "time without time zone(3)",
+    "TIME(0) WITH TIME ZONE": "time with time zone(0)",
+    "INTERVAL(0)": "interval(0)",
+    "REAL": "real", "FLOAT4": "real", "FLOAT(24)": "real",
+    "FLOAT(53)": "double precision", "DOUBLE PRECISION": "double precision",
+    "NUMERIC": "numeric", "NUMERIC(12,2)": "numeric", "NUMERIC(12,4)": "numeric",
+    "NUMERIC(18,6)": "numeric", "DECIMAL(18,6)": "numeric",
+    "TEXT": "text", "VARCHAR(5)": "character varying",
+}
+
+
 # ---------------------------------------------------------------------------
 # 1. Which pairs
 # ---------------------------------------------------------------------------
@@ -81,6 +104,7 @@ def _ddl(target: str) -> str:
 def test_a_key_whose_type_keeps_less(source, target) -> None:
     (found,) = rounded_keys(_table(source), _ddl(target))
     assert (found.column, found.source_type) == ("v", source)
+    assert rounded_keys(_table(source), "", (), {"v": _IN_CATALOG[target]})
 
 
 @pytest.mark.parametrize("source, target", [
@@ -102,6 +126,7 @@ def test_a_key_whose_type_keeps_less(source, target) -> None:
 ])
 def test_a_key_that_is_not_reported(source, target) -> None:
     assert rounded_keys(_table(source), _ddl(target)) == []
+    assert rounded_keys(_table(source), "", (), {"v": _IN_CATALOG[target]}) == []
 
 
 def test_only_a_column_of_the_key_counts() -> None:
@@ -213,6 +238,17 @@ def test_the_tables_are_found_by_their_applied_ddl_and_their_key() -> None:
     assert one_partition_tables(tables, {}, {}) == []
 
 
+def test_the_type_on_aurora_dsql_wins_over_the_applied_ddl() -> None:
+    table, live = _table("datetime(6)"), {"app.items": {"v": "date(0)"}}
+    for ddl in ("", _ddl("TIMESTAMP")):
+        assert one_partition_tables([table], {"app.items": ddl}, {}, live) == ["app.items"]
+    kept = {"app.items": {"id": "bigint", "v": "timestamp without time zone(6)"}}
+    assert one_partition_tables([table], {"app.items": _ddl("DATE")}, {}, kept) == []
+    # Aurora DSQL does not have the column yet.
+    absent = {"app.items": {"id": "bigint"}}
+    assert one_partition_tables([table], {"app.items": _ddl("DATE")}, {}, absent) == ["app.items"]
+
+
 # ---------------------------------------------------------------------------
 # 3. Deploy CDC infrastructure and Start CDC
 # ---------------------------------------------------------------------------
@@ -240,8 +276,22 @@ def _applied(target: str) -> "dict[str, SimpleNamespace]":
     return {"app.items": SimpleNamespace(target_ddl=_ddl(target))}
 
 
-def _start(monkeypatch, *, target: str = "DATE", postgres: bool = False, **stack: str) -> dict:
-    """The Start CDC click of ``app.items``, whose key is a date and time on the source."""
+def _reads(monkeypatch, live) -> None:
+    """The read of the target's column types gives ``live`` for the key, or raises it."""
+    def _read(*_a, **_k):
+        if isinstance(live, Exception):
+            raise live
+        return {"app.items": {"v": live}} if live else {}
+
+    monkeypatch.setattr(_cdc_ui, "_cdc_fk_connection_factory", lambda _session: object())
+    monkeypatch.setattr("dsql_migrator.core.target_introspector.target_column_types", _read)
+
+
+def _start(
+    monkeypatch, *, target: "str | None" = "DATE", live=None, postgres: bool = False, **stack: str
+) -> dict:
+    """The Start CDC click of ``app.items``, whose key is a date and time on the source.
+    ``target``: its type in the applied DDL. ``live``: on Aurora DSQL (:func:`_reads`)."""
     from datetime import datetime, timezone
 
     from tests.test_ui_data_migration import _run_start_cdc_capture
@@ -251,8 +301,10 @@ def _start(monkeypatch, *, target: str = "DATE", postgres: bool = False, **stack
     monkeypatch.setattr(_cdc_ui, "_apply_start_cdc_overlay", lambda *_a, **_k: None)
     monkeypatch.setattr(_cdc_ui, "_pg_objects_gate_block", lambda *_a, **_k: None)
     monkeypatch.setattr(_cdc_ui, "_live_source_text", lambda *a: a[3])
+    _reads(monkeypatch, live)
     monkeypatch.setattr(
-        DataMigrationState, "applied_conversions", lambda _self: (_applied(target), True))
+        DataMigrationState, "applied_conversions",
+        lambda _self: (_applied(target) if target else {}, True))
     start = dict(wal_lsn="0/16B3748", slot_name="s") if postgres else dict(
         binlog_file="mysql-bin.000042", binlog_position=120)
     source = "timestamp without time zone" if postgres else "datetime(6)"
@@ -289,7 +341,37 @@ def test_start_cdc_goes_on_otherwise(monkeypatch, target, stack) -> None:
     assert run["error"] is None and run["kwargs"], run["notices"]
 
 
-def test_deploy_gives_the_table_one_partition(monkeypatch) -> None:
+@pytest.mark.parametrize("target", [None, "TIMESTAMP(6)"])
+@pytest.mark.parametrize("live", ["date(0)", "timestamp without time zone(3)"])
+def test_start_cdc_judges_a_type_that_this_session_does_not_know(
+    monkeypatch, target, live
+) -> None:
+    stack = dict(PluginVersion="v63", TopicDefaultPartitions="4")
+    run = _start(monkeypatch, target=target, live=live, **stack)
+    assert _REFUSED in str(run["error"]) and run["kwargs"] == {}
+    run = _start(
+        monkeypatch, target=target, live=live, SinkTopicPartitions="dsqlcdc.app.items:1", **stack)
+    assert run["error"] is None and run["kwargs"], run["notices"]
+    # Loaded again since with a type that keeps the whole value.
+    run = _start(monkeypatch, target="DATE", live="timestamp without time zone(6)", **stack)
+    assert run["error"] is None and run["kwargs"], run["notices"]
+
+
+def test_start_cdc_does_not_guess_the_key_types(monkeypatch) -> None:
+    run = _start(monkeypatch, target=None, live=RuntimeError("gone"), PluginVersion="v63",
+                 TopicDefaultPartitions="4")
+    assert "The column types on Aurora DSQL could not be read" in str(run["error"])
+    assert run["kwargs"] == {}
+
+
+@pytest.mark.parametrize("target, live, one, warned", [
+    ("DATE", None, ["app.items"], False),  # not on Aurora DSQL yet
+    # A session that does not know the type: the topics that Start CDC then asks for.
+    ("TIMESTAMP", "date(0)", ["app.items"], False),
+    ("DATE", "timestamp without time zone(6)", [], False),
+    ("DATE", RuntimeError("gone"), ["app.items"], True),
+])
+def test_deploy_gives_the_table_one_partition(monkeypatch, target, live, one, warned) -> None:
     import nicegui.run as nrun
 
     import dsql_migrator.core.ec2_metadata as _em
@@ -302,6 +384,7 @@ def test_deploy_gives_the_table_one_partition(monkeypatch) -> None:
         pass
 
     sent: dict = {}
+    events: list = []
 
     def _dispatch(*_a, **kw):
         sent.update(kw)
@@ -324,7 +407,9 @@ def test_deploy_gives_the_table_one_partition(monkeypatch) -> None:
     monkeypatch.setattr(_cdc_ui, "_msk_seed_admission", lambda *_a, **_k: MskSeedAdmission())
     monkeypatch.setattr(_cdc_ui, "dispatch_cdc_infra_params", _dispatch)
     monkeypatch.setattr(
-        DataMigrationState, "applied_conversions", lambda _self: (_applied("DATE"), True))
+        DataMigrationState, "applied_conversions", lambda _self: (_applied(target), True))
+    _reads(monkeypatch, live)
+    monkeypatch.setattr(_cdc_ui, "_log_cdc_event", lambda action, **kw: events.append(kw["detail"]))
     inventory = SourceInventory(tables=[_table("datetime(6)"), _table("datetime(6)", name="app.b")])
     with pytest.raises(_Stop):
         asyncio.run(_cdc_ui._start_cdc_infra_deploy(
@@ -334,7 +419,9 @@ def test_deploy_gives_the_table_one_partition(monkeypatch) -> None:
                 aws_profile=None, target_config=SimpleNamespace(region="us-east-1"),
                 source_config=SimpleNamespace(source_type=SourceType.MYSQL, database="shop")),
         ))
-    assert sent["one_partition"] == ["app.items"]
+    assert sent["one_partition"] == one
+    assert ["(RuntimeError)" in detail and "applied DDL" in detail for detail in events] == (
+        [True] if warned else [])
 
 
 # ---------------------------------------------------------------------------

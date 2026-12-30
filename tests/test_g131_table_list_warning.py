@@ -477,8 +477,9 @@ def test_the_early_deploy_names_the_load_then_untick_route(monkeypatch) -> None:
 
 
 def _fake_nicegui(monkeypatch, estimates):
-    """``run.io_bound`` that answers only the source's row estimates, recording each call;
-    any other call (an AWS one) fails the test."""
+    """``run.io_bound`` that answers only the two reads the plan is made from (the source's row
+    estimates and the target's key types), recording each call; any other call (an AWS one)
+    fails the test."""
     from dsql_migrator.ui.data_migration import _cdc_ui
 
     calls: list = []
@@ -489,6 +490,8 @@ def _fake_nicegui(monkeypatch, estimates):
             calls.append(fn)
             if fn is _cdc_ui._estimate_cdc_table_rows:
                 return estimates
+            if fn is _cdc_ui._deploy_one_partition_tables:
+                return []
             raise AssertionError(f"no AWS call may run before the refusal: {fn}")
 
     fake = types.ModuleType("nicegui")
@@ -526,7 +529,7 @@ def test_skewed_estimates_read_at_the_click_refuse_before_any_aws_call(monkeypat
     ((text, tone),) = _click_deploy(_deploy_ready(names), _inventory(names))
     assert tone == "negative"
     assert "need 4,289 bytes in the CDC configuration (SinkTopicPartitions)" in text
-    assert calls == [_cdc_ui._estimate_cdc_table_rows]
+    assert calls == [_cdc_ui._estimate_cdc_table_rows, _cdc_ui._deploy_one_partition_tables]
 
 
 @pytest.mark.parametrize("estimates", ["even", None])
