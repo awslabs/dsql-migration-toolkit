@@ -2518,6 +2518,66 @@ def choose_rekey_routing(
     )
 
 
+# The cdc-stack parameters of the source value converter: which one the source connector runs
+# (mysql57, mysql80 or postgres), and the PostgreSQL columns it sends as text.
+CDC_SOURCE_VALUE_CONVERTER_PARAM = "SourceValueConverter"
+CDC_SOURCE_TEXT_COLUMNS_PARAM = "SourceTextColumns"
+SOURCE_VALUE_CONVERTER_POSTGRES = "postgres"
+
+
+def mysql_value_converter(server_version: object) -> "Optional[str]":
+    """The ``SourceValueConverter`` of a MySQL server whose ``VERSION()`` is
+    ``server_version``: ``mysql57`` up to 5.7, else ``mysql80``. ``None`` when it does not
+    start with a version number. Pure."""
+    found = re.match(r"\s*(\d+)\.\d+", str(server_version or ""))
+    if not found:
+        return None
+    return "mysql57" if int(found.group(1)) < 8 else "mysql80"
+
+
+def with_source_text(
+    params: "CdcStackParams", converter: str, text_columns: str = ""
+) -> "CdcStackParams":
+    """``params`` with the source value converter's two parameters set. Pure."""
+    values = {
+        CDC_SOURCE_VALUE_CONVERTER_PARAM: converter,
+        CDC_SOURCE_TEXT_COLUMNS_PARAM: text_columns,
+    }
+    kept = [(key, value) for key, value in params.filled if key not in values]
+    return params.model_copy(update={"filled": [*kept, *values.items()]})
+
+
+def choose_source_text(params: "CdcStackParams", plugin_version: object) -> "CdcStackParams":
+    """``params`` without the source value converter's parameters unless the deployed stack's
+    ``PluginVersion`` is ``plugin_version`` with the converter in its source plugin.
+
+    The version is all it takes: the plugin ZIP and PluginVersion are deployed together, and a
+    Start changes neither. Pure.
+    """
+    if plugin_writes_source_text(plugin_version):
+        return params
+    ours = (CDC_SOURCE_VALUE_CONVERTER_PARAM, CDC_SOURCE_TEXT_COLUMNS_PARAM)
+    kept = [(key, value) for key, value in params.filled if key not in ours]
+    return params.model_copy(update={"filled": kept}) if len(kept) < len(params.filled) else params
+
+
+def source_text_size_refusal(params: "CdcStackParams") -> "Optional[str]":
+    """Why Start CDC must not send ``SourceTextColumns``, or ``None``: it is over
+    CloudFormation's limit with the key columns alone, which cannot be left out (their changes
+    would not find the rows Full Load wrote). Pure."""
+    size = len(str(dict(params.filled).get(CDC_SOURCE_TEXT_COLUMNS_PARAM, "")).encode("utf-8"))
+    if size <= CDC_PARAMETER_BYTE_LIMIT:
+        return None
+    return (
+        "The primary key columns of type bit varying, or numeric without a precision, that "
+        f"Aurora DSQL holds as text need {size:,} bytes in the CDC configuration "
+        f"({CDC_SOURCE_TEXT_COLUMNS_PARAM}), over CloudFormation's "
+        f"{CDC_PARAMETER_BYTE_LIMIT:,}-byte limit for one parameter. No connectors were "
+        "changed. Select fewer of these tables, or change the type of some of these columns in "
+        "Schema Conversion (their Aurora DSQL tables must then be recreated), then Start CDC."
+    )
+
+
 def _bounded_names(names: "Sequence[str]") -> str:
     shown = sorted(names)[:5]
     more = len(names) - len(shown)

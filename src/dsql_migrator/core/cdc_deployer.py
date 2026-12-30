@@ -63,6 +63,7 @@ from dsql_migrator.core.cdc import (
     CDC_EXACT_TABLE_INCLUDE_PARAM,
     CDC_PLACEHOLDER_PREFIX,
     CDC_SOURCE_REQUIRE_TLS_PARAM,
+    CDC_SOURCE_VALUE_CONVERTER_PARAM,
     CDC_STACK_NAME_PREFIX,
     CDC_START_GTID_MODE_PARAM,
     CDC_WATERMARK_PARAM_KEYS,
@@ -70,6 +71,7 @@ from dsql_migrator.core.cdc import (
     CdcStackParams,
     apply_column_exclude_chooser,
     choose_rekey_routing,
+    choose_source_text,
     column_exclude_seen_refusal,
     build_watermark_params,
     legacy_column_exclude_key_conflicts,
@@ -79,6 +81,7 @@ from dsql_migrator.core.cdc import (
     normalize_start_gtid_mode,
     rekey_parameter_size_refusal,
     rekey_routing_log_lines,
+    source_text_size_refusal,
     topic_name_refusal,
     unseeded_start_refusal,
 )
@@ -1503,6 +1506,15 @@ def run_cdc_start(
         for _line in rekey_routing_log_lines(params, _routed, _plugin):
             driver.log(_line)
         params = _routed
+        # The source value converter is in the plugins from v63 on: an older stack is never
+        # sent its parameters, whoever built them.
+        params = choose_source_text(params, _plugin)
+        _converter = dict(params.filled).get(CDC_SOURCE_VALUE_CONVERTER_PARAM)
+        if _converter:
+            driver.log(
+                "The source connector sends values in the source database's own text "
+                f"({CDC_SOURCE_VALUE_CONVERTER_PARAM}={_converter})."
+            )
         driver.stage("discover_stack", "DONE")
 
         # 2. validate connector params
@@ -1512,7 +1524,7 @@ def run_cdc_start(
             raise CdcDeployError(f"Unfilled values in connector parameters: {bad}")
         # CloudFormation refuses a parameter value over 4,096 bytes, which would fail the
         # update mid-Start: refuse an oversized re-key value before anything is changed.
-        _rekey_refusal = rekey_parameter_size_refusal(params)
+        _rekey_refusal = rekey_parameter_size_refusal(params) or source_text_size_refusal(params)
         if _rekey_refusal:
             raise CdcDeployError(_rekey_refusal)
         # ...and so do the table lists, which grow with the capture.

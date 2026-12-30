@@ -294,6 +294,25 @@ Parameters:
       letter case, as on every stack started before this parameter existed. Set by
       Start CDC on a stack's first Start; kept by every later update.
 
+  SourceValueConverter:
+    Type: String
+    Default: ""
+    AllowedValues: ["", mysql57, mysql80, postgres]
+    Description: >
+      The converter in the source plugin that sends a value in the source database's own
+      text: mysql57 (MySQL 5.7), mysql80 (MySQL 8.0 and later) or postgres. Empty (default):
+      no converter. Set by Start CDC when PluginVersion is v63 or later: the plugin ZIPs of
+      an earlier version do not hold the converter, and the source connector would fail.
+
+  SourceTextColumns:
+    Type: String
+    Default: ""
+    MaxLength: 4096
+    Description: >
+      PostgreSQL source only: a regular expression over schema.table.column that matches the
+      bit varying columns and the numeric columns without a precision that Aurora DSQL holds
+      as text, varchar or char. Used with SourceValueConverter postgres. Set by Start CDC.
+
   SourceRequireTls:
     Type: String
     Default: "false"
@@ -754,6 +773,14 @@ Conditions:
   # stack started before the parameter existed -- the connector configuration is unchanged.
   UseExactTableIncludeList:
     Fn::Equals: [Ref: ExactTableIncludeList, "true"]
+
+  # The source connector loads the value converter in its plugin. Otherwise its keys are
+  # omitted (AWS::NoValue), as a plugin ZIP without the converter needs.
+  UseSourceValueConverter:
+    Fn::Not:
+      - Fn::Equals: [Ref: SourceValueConverter, ""]
+  SourceIsMySql57:
+    Fn::Equals: [Ref: SourceValueConverter, mysql57]
 
   # The source connector requires TLS. Otherwise the key is omitted (AWS::NoValue) and
   # Debezium's default stays (TLS when the source offers it): the config is unchanged.
@@ -1909,6 +1936,20 @@ Resources:
           Fn::Join: ["", ["${secretsManager:", Ref: SourceSecretName, ":username}"]]
         database.password:
           Fn::Join: ["", ["${secretsManager:", Ref: SourceSecretName, ":password}"]]
+        # Sends a JSON column as MySQL's own text. MySQL 5.7 prints some numbers in another
+        # form than later versions, so the converter needs the server's version.
+        converters:
+          Fn::If: [UseSourceValueConverter, dsqltext, Ref: AWS::NoValue]
+        dsqltext.type:
+          Fn::If:
+            - UseSourceValueConverter
+            - dev.dsqlmigrator.source.MySqlValueConverter
+            - Ref: AWS::NoValue
+        dsqltext.server.version:
+          Fn::If:
+            - UseSourceValueConverter
+            - Fn::If: [SourceIsMySql57, "5.7", "8.0"]
+            - Ref: AWS::NoValue
         database.ssl.mode:
           Fn::If: [RequireSourceTls, required, Ref: AWS::NoValue]
         database.server.id:
@@ -2222,6 +2263,17 @@ Resources:
           Fn::Join: ["", ["${secretsManager:", Ref: SourceSecretName, ":username}"]]
         database.password:
           Fn::Join: ["", ["${secretsManager:", Ref: SourceSecretName, ":password}"]]
+        # Sends the columns SourceTextColumns names as PostgreSQL's own text, and the source
+        # type of a domain over bit(1), char(n) or inet with its values.
+        converters:
+          Fn::If: [UseSourceValueConverter, dsqltext, Ref: AWS::NoValue]
+        dsqltext.type:
+          Fn::If:
+            - UseSourceValueConverter
+            - dev.dsqlmigrator.source.PostgresValueConverter
+            - Ref: AWS::NoValue
+        dsqltext.text.columns:
+          Fn::If: [UseSourceValueConverter, Ref: SourceTextColumns, Ref: AWS::NoValue]
         database.sslmode:
           Fn::If: [RequireSourceTls, require, Ref: AWS::NoValue]
         # PostgreSQL captures a single database (unlike MySQL's server-wide capture).
@@ -2322,7 +2374,8 @@ Resources:
         snapshot.mode:
           Ref: PgSnapshotMode
         # Deterministic encodings the custom DSQL sink relies on (match the Full Load
-        # write contract): unconstrained numeric -> BigDecimal, interval -> ISO-8601
+        # write contract): unconstrained numeric -> BigDecimal (the converter above sends the
+        # columns it is given as text), interval -> ISO-8601
         # string, bytea -> raw bytes, time/timestamp -> microseconds.
         decimal.handling.mode: precise
         interval.handling.mode: string
@@ -2330,7 +2383,8 @@ Resources:
         # sink can write into a text column what Full Load writes: an inet host address with
         # its netmask (plugin v60 or later), and since plugin v62 an hstore's own text, a
         # bit(1)'s digit and a char(n) without its padding. bpchar is char(n)'s name here; an
-        # hstore in a schema outside the search path is quoted. An older sink ignores it.
+        # hstore in a schema outside the search path is quoted. An older sink ignores it. A
+        # domain over one of these types gets it from the converter above.
         datatype.propagate.source.type: ".*\\.(inet|\"?hstore\"?|bit|bpchar)"
         binary.handling.mode: bytes
         time.precision.mode: adaptive_time_microseconds
@@ -2363,11 +2417,12 @@ Resources:
         # placeholder in the column:
         #   * read again: every string type (text, varchar, json, jsonb, citext, hstore, ...)
         #     and text[], varchar[], json[], jsonb[], integer[], bigint[] and date[].
-        #   * bytea and uuid[]: the sink recognizes the placeholder and leaves the column out,
-        #     so Aurora DSQL keeps the value. It refuses the row when the column is NOT NULL,
-        #     and an UPDATE of the primary key inserts a new row, with NULL there.
+        #   * bytea, uuid[] and the columns SourceTextColumns names: the sink recognizes the
+        #     placeholder and leaves the column out, so Aurora DSQL keeps the value. It
+        #     refuses the row when the column is NOT NULL, and an UPDATE of the primary key
+        #     inserts a new row, with NULL there.
         #   * every other array (real[], numeric(p,s)[], ...), a domain over an array,
-        #     PostGIS geometry and geography, and scalar numeric: the column arrives NULL. If
+        #     PostGIS geometry and geography, and any other numeric: the column arrives NULL. If
         #     it is NOT NULL, the connector stops.
         # Only REPLICA IDENTITY FULL on the source table, which the operator sets, carries
         # those values: the prerequisite check names the columns and the statement.

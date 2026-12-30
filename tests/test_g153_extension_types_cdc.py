@@ -152,7 +152,9 @@ def test_the_postgres_connector_omits_an_unknown_type_rather_than_sending_bytes(
     assert config["connector.class"] == "io.debezium.connector.postgresql.PostgresConnector"
     assert "include.unknown.datatypes" not in config
     assert "hstore.handling.mode" not in config
-    assert not any(key.startswith("converters") for key in config), "no custom converter"
+    # The one custom converter is off by default, and it takes no type the connector does not know.
+    assert config["converters"]["Fn::If"] == [
+        "UseSourceValueConverter", "dsqltext", {"Ref": "AWS::NoValue"}]
 
 
 # ---------------------------------------------------------------------------

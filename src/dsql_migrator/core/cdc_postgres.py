@@ -34,6 +34,7 @@ deploy-side foundation for it, alongside the live slot / publication lifecycle i
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Literal, Mapping, Optional, Sequence
 
@@ -42,6 +43,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from dsql_migrator.core.cdc import (
     CDC_DEFAULT_STACK_NAME,
     CDC_DEFAULT_TOPIC_PREFIX,
+    CDC_PARAMETER_BYTE_LIMIT,
     CdcInfraParams,
     CdcResumePoint,
     CdcStackParams,
@@ -592,6 +594,85 @@ def classify_slot_health(health: Optional[SlotHealth]) -> tuple[str, str, str]:
     )
 
 
+def source_text_candidates(tables: "Sequence[TableDef]") -> "dict[str, list[str]]":
+    """``{table: [column, ...]}`` of the columns the source connector can send as text
+    (``SourceTextColumns``): a bit varying and a numeric without a precision, also through a
+    domain. Pure."""
+    from dsql_migrator.core.prerequisites_postgres import SOURCE_TEXT_FORMS, _source_form
+
+    found = {
+        table.name: [
+            column.name for column in table.columns
+            if not column.generated and _source_form(column) in SOURCE_TEXT_FORMS
+        ]
+        for table in tables
+    }
+    return {name: columns for name, columns in found.items() if columns}
+
+
+def source_text_columns(
+    tables: "Sequence[TableDef]",
+    target_types: "Mapping[str, Mapping[str, str]]",
+    message_key_columns: "Optional[Mapping[str, Sequence[str]]]" = None,
+) -> "tuple[str, list[str]]":
+    """``(SourceTextColumns, columns left out)`` for the captured ``tables``: a regular
+    expression over ``schema.table.column`` of the :func:`source_text_candidates` that Aurora
+    DSQL holds as text, varchar or char.
+
+    ``target_types`` is ``{table: {column: type}}``; a bit varying that is not in it is text,
+    as Schema Conversion makes it. Any other column stays as Debezium sends it: two spellings
+    of one number are one record key that way, and two when they are sent as text.
+
+    The value holds the key columns first. The other columns of a table are left out when they
+    do not fit in one CloudFormation parameter, table by table in the order of their names;
+    the key columns never are, so with too many of them the value is over the limit
+    (:func:`~dsql_migrator.core.cdc.source_text_size_refusal`). Pure."""
+    from dsql_migrator.core.prerequisites_postgres import change_key_columns, held_as_text
+
+    wanted = source_text_candidates(tables)
+    keyed: dict[str, str] = {}
+    others: dict[str, tuple[str, list[str]]] = {}
+    for table in sorted(tables, key=lambda each: each.name):
+        types = target_types.get(table.name, {})
+        columns = sorted(
+            column.name for column in table.columns
+            if column.name in wanted.get(table.name, ())
+            and held_as_text(column, types.get(column.name))
+        )
+        if not columns:
+            continue
+        of_key = change_key_columns(table, (message_key_columns or {}).get(table.name, ()))
+        keys = [name for name in columns if name in of_key]
+        if keys:
+            keyed[table.name] = _source_text_entry(table.name, keys)
+        if len(keys) < len(columns):
+            others[table.name] = (
+                _source_text_entry(table.name, columns),
+                [name for name in columns if name not in keys],
+            )
+    size = len("^()$") + sum(len(entry) + 1 for entry in keyed.values()) - 1
+    left_out: list[str] = []
+    for name, (entry, columns) in others.items():
+        added = len(entry) - len(keyed[name]) if name in keyed else len(entry) + 1
+        if size + added <= CDC_PARAMETER_BYTE_LIMIT:
+            keyed[name] = entry
+            size += added
+        else:
+            left_out += [f"{name}.{column}" for column in columns]
+    value = f"^({'|'.join(keyed[name] for name in sorted(keyed))})$" if keyed else ""
+    return value, left_out
+
+
+def _source_text_entry(table: str, columns: "Sequence[str]") -> str:
+    return f"{_java_literal(table)}\\.({'|'.join(map(_java_literal, columns))})"
+
+
+def _java_literal(text: str) -> str:
+    """``text`` as a Java regular expression in ASCII, so that no step on the way to the
+    connector can change a letter."""
+    return re.sub(r"[^\x00-\x7f]", lambda m: f"\\x{{{ord(m[0]):x}}}", re.escape(text))
+
+
 __all__ = [
     "PG_DEFAULT_SOURCE_PORT",
     "PostgresSourceConfig",
@@ -603,4 +684,6 @@ __all__ = [
     "dispatch_source_config",
     "dispatch_cdc_stack_params",
     "dispatch_cdc_infra_params",
+    "source_text_candidates",
+    "source_text_columns",
 ]
