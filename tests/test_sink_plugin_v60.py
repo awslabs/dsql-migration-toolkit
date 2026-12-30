@@ -18,7 +18,7 @@ import pytest
 from dsql_migrator.core import cdc, s3_provision
 from dsql_migrator.core.models import SourceType
 
-_HEADER = "This CDC infrastructure runs an older sink plugin"
+_HEADER = "This CDC infrastructure runs older CDC plugins"
 
 
 def _advisories(monkeypatch, deployed, source_type) -> list:

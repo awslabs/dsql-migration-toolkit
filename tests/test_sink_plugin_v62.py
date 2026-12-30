@@ -3,6 +3,9 @@
 
 """Sink plugin v62: CDC writes a value the way Full Load does, and a driver failure costs one row.
 
+v63 moved past it (tests/test_source_value_converter.py), so what a tool that bundles v62 says is
+checked with the bundled version set back (``_bundled_v62``).
+
 The Java tests cover what the sink writes. Here:
 
 - the bump, its history note, and what a stack on an older plugin is told;
@@ -58,10 +61,18 @@ _NOTHING_FOUND = PostgresCdcFacts(cdc_uncarryable_columns={})
 # ---------------------------------------------------------------------------
 
 
-def test_the_bundled_sink_plugin_is_v62_with_its_history_note() -> None:
-    assert s3_provision.PLUGIN_VERSION == "v62"
+@pytest.fixture
+def _bundled_v62(monkeypatch):
+    """This tool as it bundled v62: the constants its older-plugin notice is told from."""
+    bumps = cdc.SINK_PLUGIN_BUMPS
+    monkeypatch.setattr(s3_provision, "PLUGIN_VERSION", "v62")
+    monkeypatch.setattr(cdc, "SINK_PLUGIN_BUMPS", bumps[: bumps.index(("v62", None)) + 1])
+    monkeypatch.setattr(cdc, "BUNDLED_WRITES_MIN_PLUGIN_VERSION", "v62")
+
+
+def test_the_v62_history_note() -> None:
     source = Path(s3_provision.__file__).read_text("utf-8")
-    note = source.split("\n# v62 (", 1)[1].split('PLUGIN_VERSION = "v62"', 1)[0]
+    note = source.split("\n# v62 (", 1)[1].split("\n# v63 (", 1)[0]
     note = " ".join(line.lstrip("# ") for line in note.splitlines())
     for fact in ("Connection.isValid", "not valid bytea input", "an ENUM or SET label",
                  "in a NO_BACKSLASH_ESCAPES session", "a JSON document has MySQL's spaces",
@@ -73,7 +84,7 @@ def test_the_bundled_sink_plugin_is_v62_with_its_history_note() -> None:
         assert fact in note, fact
 
 
-def test_an_older_plugin_does_not_write_as_v62_does() -> None:
+def test_an_older_plugin_does_not_write_as_v62_does(_bundled_v62) -> None:
     assert cdc.SINK_PLUGIN_BUMPS[-1] == ("v62", None)
     assert cdc.BUNDLED_WRITES_MIN_PLUGIN_VERSION == "v62"
     for deployed in ("v58", "v61", None, "", "latest"):
@@ -88,7 +99,9 @@ _BYTEA_STOP = "one value that is not valid there stops CDC for every table"
 
 
 @pytest.mark.parametrize("deployed, bytea", [("v60", False), ("v61", True)])
-def test_a_mysql_stack_is_told_when_the_redeploy_matters(monkeypatch, deployed, bytea) -> None:
+def test_a_mysql_stack_is_told_when_the_redeploy_matters(
+    monkeypatch, _bundled_v62, deployed, bytea
+) -> None:
     (hit,) = _advisories(monkeypatch, deployed, SourceType.MYSQL)
     assert hit["tone"] == "warning"
     body = hit["body"]
@@ -105,7 +118,7 @@ def test_a_mysql_stack_is_told_when_the_redeploy_matters(monkeypatch, deployed, 
         assert other_engine not in body
 
 
-def test_a_postgresql_stack_is_told_its_own_cases(monkeypatch) -> None:
+def test_a_postgresql_stack_is_told_its_own_cases(monkeypatch, _bundled_v62) -> None:
     (hit,) = _advisories(monkeypatch, "v61", SourceType.POSTGRES)
     assert hit["tone"] == "warning"
     for case in ("a column whose name has a character outside ASCII (every insert and update)",

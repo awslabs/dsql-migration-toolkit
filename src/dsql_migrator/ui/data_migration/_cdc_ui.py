@@ -3339,13 +3339,14 @@ def _render_cdc_start_action(
 
 
 def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
-    """The advisory's sentences on what sink plugin ``deployed`` writes differently from the
-    bundled one, for the source engine (:func:`_render_cdc_plugin_advisory`), or ``""`` when
+    """The advisory's sentences on what CDC plugins ``deployed`` write differently from the
+    bundled ones, for the source engine (:func:`_render_cdc_plugin_advisory`), or ``""`` when
     core.cdc knows of nothing. Pure."""
     from dsql_migrator.core.cdc import (
         plugin_writes_by_column_type,
         plugin_writes_full_load_forms,
         plugin_writes_inet_netmask,
+        plugin_writes_source_text,
     )
 
     cases = []
@@ -3384,11 +3385,25 @@ def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
             cases.append("a BINARY or VARBINARY column changed to uuid")
             if plugin_writes_by_column_type(deployed):
                 cases.append("a FLOAT key column changed to text (every delete)")
+    if not plugin_writes_source_text(deployed):
+        if postgres:
+            cases.append("a bit varying column stored as text (every insert and update when the "
+                         "column has no length)")
+            cases.append("a numeric column without a precision stored as text (it writes 1.5 for "
+                         "1.50)")
+            cases.append("a column of a domain over bit(1), char(n) or inet stored as text")
+        else:
+            cases.append("a JSON column that SQL built (with JSON_OBJECT, for example) from an "
+                         "unsigned integer (one from 2,147,483,648 up can become negative, and a "
+                         "document over 64 KB can be set aside), a date or time, or a BINARY or "
+                         "BIT value, or that holds a double that is whole or from 10,000,000 up")
+        cases.append("a key column changed to a type that keeps less of its value, such as a "
+                     "timestamp key changed to date (every delete)")
     if not cases:
         return ""
     text = (
-        f" It matters if a table has {'; '.join(cases)}: {deployed} sets such a change aside or "
-        "writes another value. It writes every other change the same way."
+        f" It matters if a table has {'; '.join(cases)}: {deployed} sets such a change aside, "
+        "writes another value or does not find the row. It writes every other change the same way."
     )
     if plugin_writes_by_column_type(deployed) and not plugin_writes_full_load_forms(deployed):
         text += (
@@ -3404,9 +3419,9 @@ def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
 
 
 def _render_cdc_plugin_advisory(ui, migration_state, session=None) -> None:
-    """Warn while the deployed cdc-stack runs an older sink plugin than this version bundles.
+    """Warn while the deployed cdc-stack runs older plugins than this version bundles.
 
-    Start CDC never re-registers the plugins, so such a stack keeps its sink -- and every
+    Start CDC never re-registers the plugins, so such a stack keeps them -- and every
     defect fixed since -- until Delete + Deploy CDC infrastructure. The version is the one
     the stack-phase probe read (no AWS call here); unknown says nothing. A stack whose
     plugin already writes every change as the bundled one does (only dead-letter reasons
@@ -3432,11 +3447,11 @@ def _render_cdc_plugin_advisory(ui, migration_state, session=None) -> None:
         render_notice(
             ui,
             tone="info",
-            header="This CDC infrastructure runs an older sink plugin",
+            header="This CDC infrastructure runs older CDC plugins",
             body=(
-                f"It was deployed with sink plugin {deployed}, and this version of the tool "
+                f"It was deployed with CDC plugins {deployed}, and this version of the tool "
                 f"bundles {PLUGIN_VERSION}. No action is needed: this pipeline writes every "
-                f"change the same way on {deployed}, and the sink changes since then only add "
+                f"change the same way on {deployed}, and the changes since then only add "
                 f"detail to dead-letter reasons ({'; '.join(changes)}). To pick them up "
                 "anyway, Delete CDC infrastructure and deploy it again, which registers "
                 f"{PLUGIN_VERSION}; CDC then starts again from its start point (on PostgreSQL "
@@ -3462,11 +3477,11 @@ def _render_cdc_plugin_advisory(ui, migration_state, session=None) -> None:
     render_notice(
         ui,
         tone="warning",
-        header="This CDC infrastructure runs an older sink plugin",
+        header="This CDC infrastructure runs older CDC plugins",
         body=(
-            f"It was deployed with sink plugin {deployed}, and this version of the tool "
-            f"bundles {PLUGIN_VERSION}. Start CDC keeps the plugin a stack was deployed "
-            f"with, so the sink fixes made since {deployed} do not reach this pipeline"
+            f"It was deployed with CDC plugins {deployed}, and this version of the tool "
+            f"bundles {PLUGIN_VERSION}. Start CDC keeps the plugins a stack was deployed "
+            f"with, so the fixes made since {deployed} do not reach this pipeline"
             f"{network} until you Delete CDC infrastructure and deploy it again, which "
             f"registers {PLUGIN_VERSION}.{matters} The Delete confirmation says what "
             "deleting also removes."

@@ -404,10 +404,10 @@ def test_a_v58_stack_gets_an_info_notice_that_says_no_action_is_needed(
 ) -> None:
     (hit,) = _advisories(monkeypatch, "v58")
     assert hit["tone"] == "info"
-    assert hit["header"] == "This CDC infrastructure runs an older sink plugin"
+    assert hit["header"] == "This CDC infrastructure runs older CDC plugins"
     body = hit["body"]
     assert body.startswith(
-        "It was deployed with sink plugin v58, and this version of the tool bundles v60. "
+        "It was deployed with CDC plugins v58, and this version of the tool bundles v60. "
         "No action is needed"
     )
     assert "names the column" in body
@@ -428,8 +428,8 @@ def test_an_older_stack_still_gets_the_warning(
 
 
 _V58_INFO_BODY = (
-    "It was deployed with sink plugin v58, and this version of the tool bundles v60. No action "
-    "is needed: this pipeline writes every change the same way on v58, and the sink changes "
+    "It was deployed with CDC plugins v58, and this version of the tool bundles v60. No action "
+    "is needed: this pipeline writes every change the same way on v58, and the changes "
     "since then only add detail to dead-letter reasons (a dead letter for a value its Aurora "
     "DSQL column cannot hold names the column; a dead letter for a row with both an "
     "out-of-range number and a too-long value names the columns of both). To pick them up "
@@ -458,9 +458,9 @@ def test_every_sink_plugin_bump_says_whether_an_older_stack_writes_the_same() ->
     src = (ROOT / "src" / "dsql_migrator" / "core" / "s3_provision.py").read_text("utf-8")
     for version in versions:
         assert f"\n# {version} (" in src, f"{version} has no history note"
-    # Today: v62 changed what the sink writes. v58 writes every change as v59 does; the words
+    # Today: v63 changed what the sink writes. v58 writes every change as v59 does; the words
     # are the notice's.
-    assert cdc.BUNDLED_WRITES_MIN_PLUGIN_VERSION == "v62"
+    assert cdc.BUNDLED_WRITES_MIN_PLUGIN_VERSION == "v63"
     assert cdc.dead_letter_changes_since("v58", "v59") == (
         "a dead letter for a value its Aurora DSQL column cannot hold names the column",
     )
@@ -483,7 +483,7 @@ def test_the_info_notice_is_told_from_the_bumps(
     (hit,) = _advisories(monkeypatch, "v60")
     assert hit["tone"] == "info"
     assert (
-        "the same way on v60, and the sink changes since then only add detail to dead-letter "
+        "the same way on v60, and the changes since then only add detail to dead-letter "
         "reasons (x is named). To pick them up anyway"
     ) in hit["body"]
     (hit,) = _advisories(monkeypatch, "v58")

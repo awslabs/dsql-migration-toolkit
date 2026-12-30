@@ -2254,6 +2254,12 @@ COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION = "v61"
 # dead-letters the change (:func:`plugin_writes_full_load_forms`, core.prerequisites_postgres
 # ``altered_columns_of``).
 FULL_LOAD_FORM_MIN_PLUGIN_VERSION = "v62"
+# The plugin version from which the source connectors can send a value in the source database's
+# own text (their ZIPs hold the converter that SourceValueConverter turns on) and the sink
+# writes it: a MySQL JSON column; a PostgreSQL bit varying, a numeric without a precision, and
+# a domain over bit(1), char(n) or inet, each held as text. Start CDC sends the setting to no
+# older stack: its source connector would fail on it (:func:`choose_source_text`).
+SOURCE_TEXT_MIN_PLUGIN_VERSION = "v63"
 # The sink plugin bumps from the newest one that changed what the sink writes up to the
 # bundled one, oldest first, with what a stack deployed with the version before each misses.
 # ``None``: the bump changed what the sink writes, so the CDC step's older-plugin notice warns
@@ -2271,6 +2277,7 @@ SINK_PLUGIN_BUMPS: "tuple[tuple[str, Optional[str]], ...]" = (
             "names the columns of both"),
     ("v61", None),  # writes a value by its column's type; keeps unchanged arrays and hstore
     ("v62", None),  # writes labels, JSON, hstore, bits, floats, char(n), uuid bytes as Full Load
+    ("v63", None),  # writes JSON, bit varying, numeric and domains in the source's own text
 )
 POSTGRES_WRITE_BUMPS = frozenset({"v60"})  # an inet value held as text gets its netmask
 # The oldest sink plugin version that writes every change as the bundled one does, whatever
@@ -2366,6 +2373,27 @@ def plugin_writes_full_load_forms(plugin_version: object) -> bool:
     ``False``. Pure.
     """
     return _plugin_at_least(plugin_version, FULL_LOAD_FORM_MIN_PLUGIN_VERSION)
+
+
+def plugin_writes_source_text(plugin_version: object) -> bool:
+    """Does a stack whose ``PluginVersion`` parameter is ``plugin_version`` have the source
+    value converter, and a sink that writes what it sends
+    (:data:`SOURCE_TEXT_MIN_PLUGIN_VERSION`)?
+
+    ``v<N>`` with N at least that version's. ``None``, ``""`` and any other shape are
+    ``False``. Pure.
+    """
+    return _plugin_at_least(plugin_version, SOURCE_TEXT_MIN_PLUGIN_VERSION)
+
+
+def plugin_value_tier(plugin_version: object) -> str:
+    """The newest of the two versions above that ``plugin_version`` reaches, or ``""``: what the
+    prerequisite checks' results depend on, and all they depend on. Pure."""
+    if plugin_writes_source_text(plugin_version):
+        return SOURCE_TEXT_MIN_PLUGIN_VERSION
+    if plugin_writes_full_load_forms(plugin_version):
+        return FULL_LOAD_FORM_MIN_PLUGIN_VERSION
+    return ""
 
 
 # The last item of an ``edited_type_warning`` entry for a MySQL binary column held as a uuid, and

@@ -1119,10 +1119,35 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #   Delete + Deploy CDC infrastructure (Start CDC does not re-register the plugin), which also
 #   restarts the stream from its start point (MySQL re-reads from the watermark; the PostgreSQL
 #   slot is recreated).
+# v63 (a value in the source database's own text): the sink ZIP's CONTENT changed, and both
+#   Debezium ZIPs hold one more jar, the source value converter (connectors/source-converters)
+#   --
+#   * MySQL: a JSON column is sent as MySQL's own text. v62 made it from the binary form in the
+#     binlog: an unsigned 32-bit integer from 2,147,483,648 up was stored as a negative number,
+#     and a document over 64 KB with an unsigned integer that SQL had put in was dead-lettered.
+#     Dates, times, BINARY and BIT values and some doubles had another form.
+#   * PostgreSQL: a bit varying held as text keeps its length (v62 padded it to whole bytes,
+#     and dead-lettered every row of a column without a length), and a numeric without a
+#     precision held as text keeps its last zeros and NaN. A domain over bit(1), char(n) or
+#     inet held as text is written as the type itself is.
+#   * a key column whose Aurora DSQL type keeps less of the value than the source (a timestamp
+#     in a date column, more decimal places than a numeric keeps) finds its row for an UPDATE
+#     and a DELETE.
+#   The converter runs only when Start CDC sets the template parameter SourceValueConverter,
+#   which it does for a stack whose PluginVersion is v63 or later (core.cdc choose_source_text):
+#   an older stack keeps its source configuration. SourceTextColumns names the PostgreSQL
+#   columns it sends as text. The worker configuration, seeder Lambda and the sink's version()
+#   string are unchanged. A stack on an older plugin is told by the Data Migration step
+#   (core.prerequisites_postgres altered_columns_of). Bumped because the ZIPs changed; the one
+#   PluginVersion names both source plugins and the sink. Picking up v63 needs Delete + Deploy
+#   CDC infrastructure (Start CDC does not re-register the plugins), which also restarts the
+#   stream from its start point (MySQL re-reads from the watermark; the PostgreSQL slot is
+#   recreated). A table with a bit varying or numeric key held as text that an older plugin's
+#   CDC wrote to is reloaded (Drop & reload) first.
 # Every bump also adds its row to core.cdc SINK_PLUGIN_BUMPS: whether a stack deployed with the
 # version before writes every change the same (only dead-letter text changed, and in which
 # words), which decides the CDC step's older-plugin notice. A test fails until it does.
-PLUGIN_VERSION = "v62"
+PLUGIN_VERSION = "v63"
 
 
 class S3ProvisionError(RuntimeError):
