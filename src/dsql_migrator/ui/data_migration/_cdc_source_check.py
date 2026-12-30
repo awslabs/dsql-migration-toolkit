@@ -113,6 +113,26 @@ def session_cdc_source(source_config) -> Optional[CdcSource]:
     )
 
 
+# The PostgreSQL connector puts the database name in its connection URL as it is. There these
+# characters are not part of a name: the connector asks for another database, or cannot connect.
+_NOT_IN_A_URL = "?%$+/\\"
+DATABASE_NAME_HEADER = "CDC cannot read a database with this name"
+
+
+def cdc_database_name_refusal(source: Optional[CdcSource]) -> Optional[str]:
+    """Why CDC cannot read the PostgreSQL database that ``source`` names; ``None`` when it can.
+    MySQL CDC reads the whole server, so its database is not used."""
+    if source is None or source.engine is SourceType.MYSQL:
+        return None
+    if not set(_NOT_IN_A_URL) & set(source.database):
+        return None
+    return (
+        "CDC cannot read a PostgreSQL database whose name contains one of these characters: "
+        f"{' '.join(_NOT_IN_A_URL)} (this one is '{source.database}'). Correct the name on the "
+        "Connect step, or migrate the database with Full load only."
+    )
+
+
 def cdc_source_difference(
     stack: Optional[CdcSource], session: Optional[CdcSource]
 ) -> Optional[str]:

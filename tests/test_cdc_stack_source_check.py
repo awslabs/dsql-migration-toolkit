@@ -34,7 +34,9 @@ from dsql_migrator.ui.data_migration import (
 )
 from dsql_migrator.ui.data_migration._cdc_source_check import (
     SAME_SOURCE_LABEL,
+    DATABASE_NAME_HEADER,
     CdcSource,
+    cdc_database_name_refusal,
     cdc_source_difference,
     cdc_stack_source,
     own_cdc_source_block,
@@ -217,6 +219,42 @@ def test_the_tools_own_secret_needs_no_check_of_the_host(monkeypatch) -> None:
     own = cdc_source_secret_name(DataMigrationState().cdc_stack_name)
     run = _start(monkeypatch, host="db.example", stack=_params("db.example", SourceSecretName=own))
     assert run["error"] is None and run["kwargs"] and account.clients == []
+
+
+# --- A PostgreSQL database name that is not one in a connection URL -------------------------
+
+
+@pytest.mark.parametrize("name", [
+    "app?x=1", "app%41", "a$b", "${user}", "a+b", "a/b", "a\\b",
+])
+def test_cdc_cannot_read_a_database_with_a_character_of_a_url_in_its_name(name) -> None:
+    for source in (session_cdc_source(_config(engine=PG, database=name)),
+                   cdc_stack_source(_params(engine="postgres", database=name)),
+                   cdc_stack_source(_params(engine="", database=name))):
+        refusal = cdc_database_name_refusal(source)
+        assert f"'{name}'" in refusal and "Full load only" in refusal
+    # MySQL CDC does not connect to one database.
+    assert cdc_database_name_refusal(session_cdc_source(_config(database=name))) is None
+
+
+@pytest.mark.parametrize("name", [
+    "app", "My-App_2.old", "a b", "a&b=c:d#e", "\uac00\ub098", "", None,
+])
+def test_cdc_reads_a_database_with_any_other_name(name) -> None:
+    assert cdc_database_name_refusal(session_cdc_source(_config(engine=PG, database=name))) is None
+    assert cdc_database_name_refusal(None) is None
+
+
+def test_start_does_not_connect_to_a_database_with_such_a_name(monkeypatch) -> None:
+    changed = _changed(monkeypatch)
+    for name, starts in (("app", True), ("app?x=1", False)):
+        run = udm._run_start_cdc_capture(
+            monkeypatch, source_type=PG, catch=True,
+            describe_params=_params(PROD, "5432", "postgres", name))
+        assert bool(run["kwargs"]) is starts and changed == ["overlay"]
+    pointer, text = str(run["error"]).split("\n", 1)
+    assert pointer.startswith(f"Start CDC blocked: {DATABASE_NAME_HEADER}.")
+    assert "'app?x=1'" in text and "deploy it again." in text
 
 
 def _probe(monkeypatch, state, session, stacks):
@@ -624,3 +662,24 @@ def test_a_deploy_with_a_secret_passes_it_with_its_own_rds_host_only(
         assert (created["SourceDbHostname"], created["SourceSecretArn"]) == (_RDS, _ARN)
     else:
         assert created == {} and said_why in said[-1] and "Connect step" in said[-1]
+
+
+@pytest.mark.parametrize("secret_id", [None, _ARN])
+@pytest.mark.parametrize("engine, name, deployed", [
+    (PG, "shop", True), (PG, "shop?x=1", False), (MYSQL, "shop?x=1", True),
+])
+def test_deploy_creates_nothing_for_a_database_that_cdc_cannot_read(
+    monkeypatch, engine, name, deployed, secret_id
+) -> None:
+    account = serve(monkeypatch, clusters=[(_RDS, None)])
+    created, saved, said = _deploy(
+        monkeypatch,
+        lambda session: session.set_source(
+            _config(_RDS, 5432, engine, name), SecretValue("pw"), secret_id=secret_id),
+    )
+    assert bool(created) is deployed
+    if deployed:
+        assert created.get("PgDatabaseName", "shop") == "shop"
+    else:
+        assert saved == [] and account.clients == []
+        assert f"'{name}'" in said[-1] and "Correct the name on the Connect step" in said[-1]

@@ -267,13 +267,16 @@ from dsql_migrator.ui.data_migration._cdc_cleanup import (
     resume_statuses,
 )
 from dsql_migrator.ui.data_migration._cdc_source_check import (
+    DATABASE_NAME_HEADER,
     CdcSource,
     attach_cdc_source_block,
+    cdc_database_name_refusal,
     cdc_source_block,
     cdc_stack_source,
     own_cdc_source_block,
     render_own_cdc_source,
     same_host,
+    session_cdc_source,
     split_attachable_by_source,
 )
 
@@ -11383,6 +11386,9 @@ def _connector_login_refusal(
         "The source and the secret of this CDC infrastructure were set when it was deployed. To "
         "change them, choose Delete CDC infrastructure and deploy it again."
     )
+    refusal = cdc_database_name_refusal(cdc_stack_source(stack_params))
+    if refusal is not None:
+        return DATABASE_NAME_HEADER, f"{refusal} {redeploy}"
     if app_owns_source_secret(stack_name, stack_params):
         return None
     host = str((stack_params or {}).get("SourceDbHostname") or "").strip()
@@ -11493,6 +11499,10 @@ async def _start_cdc_infra_deploy(
     # The source and its login together, once: another tab can connect the session to another
     # source during the AWS calls below, and a password must never go with another host.
     _login, _source = _CdcSourceLogin.of(session), getattr(session, "source_config", None)
+    _database_refusal = cdc_database_name_refusal(session_cdc_source(_source))
+    if _database_refusal:
+        ui.notify(_database_refusal, type="negative", position="top")  # type: ignore[attr-defined]
+        return
     # G16: every table of the Full Load's snapshot unticked -- an infrastructure sized for
     # no table. Refused before any AWS call (a watermark with counts and nothing captured;
     # the pre-load deploy with no watermark is unchanged). G17: the same when only tables
