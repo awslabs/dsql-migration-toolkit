@@ -656,3 +656,43 @@ def test_the_parameter_preview_has_what_start_would_send(
     (params,) = files
     values = [dict(params.filled).get(name) for name in _BOTH]
     assert values == (["mysql57", ""] if shown else [None, None])
+
+
+# ---------------------------------------------------------------------------
+# 7. The PostgreSQL end-to-end script
+# ---------------------------------------------------------------------------
+
+
+def test_the_end_to_end_script_sends_the_same_values(monkeypatch) -> None:
+    """The script's start-cdc stage alone, with doubles: the module reads .env on import."""
+    script = Path(__file__).resolve().parents[1] / "scripts" / "run_pg_cdc_e2e.py"
+    text = script.read_text(encoding="utf-8")
+    stage = text[text.index("def stage_start_cdc("):text.index("\ndef stage_cdc_check(")]
+    monkeypatch.setattr(
+        "dsql_migrator.core.target_introspector.target_column_types",
+        lambda asked, *, connection_factory: {"public.orders": {"flags": "text", "rate": "text"}})
+    sent: list = []
+    monkeypatch.setattr(
+        "dsql_migrator.core.cdc_deployer.run_cdc_start",
+        lambda _handle, **kwargs: sent.append(dict(kwargs["params"].filled)))
+    monkeypatch.setattr(
+        "dsql_migrator.core.cdc_postgres.dispatch_cdc_stack_params",
+        lambda *_a, **_k: _start_params())
+    monkeypatch.setattr(
+        "dsql_migrator.core.target_connection.DsqlConnector",
+        lambda *_a, **_k: SimpleNamespace(connect=None))
+    source = SimpleNamespace(message_key_columns={})
+    scope = {
+        "_build_pg_configs": lambda **_k: (source, None, [_ORDERS], None),
+        "_run_cdc_job": lambda _name, work, **_k: work(None),
+        "_args_excluded": lambda *_a: {}, "cfg": lambda _key, default="": default,
+        "STACK_NAME": STACK, "TEMPLATE": str(script), "log": lambda _line: None,
+        **{name: lambda: None for name in (
+            "_require_creds", "_deployer", "_target_config", "_source_config", "_profile",
+            "_password")},
+    }
+    exec(compile(stage, str(script), "exec"), scope)  # noqa: S102 - this repository's own file
+    scope["stage_start_cdc"](SimpleNamespace(yes=True, connector_timeout=1))
+    (values,) = sent
+    assert [values[name] for name in _BOTH] == [
+        "postgres", r"^(public\.orders\.(flags|rate))$"]
