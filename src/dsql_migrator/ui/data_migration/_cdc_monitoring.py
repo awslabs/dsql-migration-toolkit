@@ -184,6 +184,7 @@ from dsql_migrator.ui.data_migration._cdc_drift_fix import (  # noqa: F401
     _FIX_ADD_STEPS,
     _FIX_ADD_RUNBOOK,
     _fix_still_sent,
+    _fix_named_at_start,
     _fix_runbook,
     _FixInputs,
     _fix_inputs,
