@@ -157,6 +157,19 @@ class PostgresValueConverterTest {
     assertEquals("", listed(array(1007, "_int4", false)).convert(null));
   }
 
+  /** Reading it again would fail, and the other columns of the row would not be read either. */
+  @Test
+  void aListedArrayWithANameOutsideAsciiIsNotReadAgain() {
+    for (String name : List.of("값", "\uffea\uffb0\uff92")) { // the second one after ALTER TABLE
+      TestColumn.Registered made = new TestColumn("shop.orders", name, Types.ARRAY, 1007, "_int4",
+          OptionalInt.empty(), OptionalInt.empty(), true)
+          .with(new PostgresValueConverter(), "text.columns", "shop\\.orders\\.(\\x{ac12})");
+      assertEquals("{\"" + UNAVAILABLE + "\":\"" + UNAVAILABLE + "\"}", made.convert(new Object()));
+      assertEquals("{1}", made.convert(pgArray("{1}")));
+      assertNull(made.convert(null));
+    }
+  }
+
   // ------------------------------------------------------------------ money
 
   @Test

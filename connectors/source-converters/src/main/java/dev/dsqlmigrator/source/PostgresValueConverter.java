@@ -110,8 +110,12 @@ public final class PostgresValueConverter
       default -> {
         if (column.jdbcType() == Types.ARRAY) {
           if (isListed(column)) {
-            // The large value that an UPDATE left unchanged: see ReselectTextColumns.
-            registration.register(SchemaBuilder.string(), value -> text(column, value));
+            // The large value that an UPDATE left unchanged: see ReselectTextColumns. That SELECT
+            // fails for a name outside ASCII, for the other columns of the row too.
+            boolean unread = !column.name().chars().allMatch(c -> c < 128);
+            registration.register(SchemaBuilder.string(), value ->
+                unread && value != null && isUnavailable(value)
+                    ? UNAVAILABLE_JSON : text(column, value));
           }
         } else if (column.nativeType() >= FIRST_EXTENSION_TYPE && isListed(column)) {
           registration.register(
