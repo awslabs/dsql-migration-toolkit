@@ -534,9 +534,9 @@ this account?* in the security notes below.
 > during replacement. Your migrated data, the DSQL cluster, and a deployed
 > cdc-stack are unaffected and recovered on reconnect. A deployed cdc-stack keeps
 > the connector plugins it was deployed with: Start CDC never registers new ones, so
-> when the new image bundles a newer sink plugin, the CDC step says so (*This CDC
-> infrastructure runs an older sink plugin*), and only **Delete CDC infrastructure**
-> and a new deploy register it. The session state and the Full Load record are kept
+> when the new image bundles newer CDC plugins, the CDC step says so (*This CDC
+> infrastructure runs older CDC plugins*), and only **Delete CDC infrastructure**
+> and a new deploy register them. The session state and the Full Load record are kept
 > in the tool's managed S3 bucket (`sessions/` and `jobs/` prefixes; the template sets
 > `DSQL_MIGRATOR_SESSION_STATE_BUCKET` and `DSQL_MIGRATOR_JOB_STATE_BUCKET`), so the
 > same browser reconnects to the same step with its Evaluation result, schema choices,
@@ -568,6 +568,11 @@ this account?* in the security notes below.
 > older image's Start CDC stops because the earlier bucket does not exist and tells you to delete the
 > CDC infrastructure and deploy it again: do not, because deleting the CDC infrastructure
 > loses the position the stream has reached; run v0.1.589 or later instead.
+>
+> **An image older than v0.1.612 cannot start CDC infrastructure that v0.1.612 or later deployed
+> or started.** Start CDC fails with a CloudFormation error about parameters that do not exist in
+> the template (`SourceValueConverter`, `SourceTextColumns`), and changes nothing. **Stop CDC**
+> and **Delete CDC infrastructure** work. To start CDC, run v0.1.612 or later again.
 
 ## Enable AI-assisted conversion (optional)
 

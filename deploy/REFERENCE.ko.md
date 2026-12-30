@@ -494,8 +494,8 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 > 컨트롤 플레인은 **단일 태스크**로 실행되므로 교체 중 짧은 중단이 있습니다. 마이그레이션된 데이터,
 > DSQL 클러스터, 배포된 cdc-stack은 영향받지 않고 재연결 시 자동 복구됩니다. 배포된 cdc-stack은
 > 배포될 때의 커넥터 플러그인을 그대로 씁니다. Start CDC는 새 플러그인을 등록하지 않으므로, 새
-> 이미지에 더 새로운 싱크 플러그인이 들어 있으면 CDC 단계가 그렇게 알려 주고(*This CDC
-> infrastructure runs an older sink plugin*), **Delete CDC infrastructure** 후 다시 배포해야만
+> 이미지에 더 새로운 CDC 플러그인이 들어 있으면 CDC 단계가 그렇게 알려 주고(*This CDC
+> infrastructure runs older CDC plugins*), **Delete CDC infrastructure** 후 다시 배포해야만
 > 그 플러그인이 등록됩니다. 세션 상태와 Full Load 기록은 도구가 관리하는 S3 버킷(`sessions/`와
 > `jobs/` 접두사, 템플릿이 `DSQL_MIGRATOR_SESSION_STATE_BUCKET`과 `DSQL_MIGRATOR_JOB_STATE_BUCKET`을
 > 설정)에 보관되므로, 같은 브라우저로 재연결하면 Evaluation을 다시 실행하지 않고도 같은 단계로 돌아가
@@ -522,6 +522,11 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 > 롤포워드한 뒤에는 보이지 않습니다. 단일 EC2 호스트에서는 오래된 이미지의 Start CDC가 이전 버킷이 없어
 > 멈추고 CDC 인프라를 삭제한 뒤 다시 배포하라고 안내합니다: 그렇게 하지 마세요. CDC 인프라를 삭제하면
 > 스트림이 도달한 위치를 잃습니다. 대신 v0.1.589 이상을 실행하세요.
+>
+> **v0.1.612보다 오래된 이미지는 v0.1.612 이상이 배포했거나 시작한 CDC 인프라를 시작할 수 없습니다.**
+> 템플릿에 없는 파라미터(`SourceValueConverter`, `SourceTextColumns`)가 있다는 CloudFormation 오류로 Start
+> CDC가 실패하며, 아무것도 바뀌지 않습니다. **Stop CDC**와 **Delete CDC infrastructure**는 동작합니다.
+> CDC를 시작하려면 v0.1.612 이상을 다시 실행하세요.
 
 ## AI 어시스트 변환 활성화 (Optional)
 
