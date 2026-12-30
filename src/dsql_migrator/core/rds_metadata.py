@@ -11,9 +11,9 @@ source endpoint and looks the instance up via the RDS ``DescribeDBInstances``
 API (``DescribeDBClusters`` membership for an Aurora cluster endpoint), sharing
 the single ``boto3`` session/credential context (Requirements 9.5/9.7).
 
-Everything is **best effort**: a non-RDS host, a missing ``rds:DescribeDBInstances``
-permission, or any API error yields ``None`` so the diagram simply omits the
-instance size rather than failing. No credentials are read or logged here.
+Everything but :func:`account_has_endpoint` is **best effort**: a non-RDS host, a missing
+``rds:DescribeDBInstances`` permission, or any API error yields ``None`` so the diagram
+simply omits the instance size rather than failing. No credentials are read or logged here.
 """
 
 from __future__ import annotations
@@ -89,6 +89,55 @@ def parse_rds_region(endpoint: str) -> Optional[str]:
         return None
     region = parts[index - 1].strip()
     return region or None
+
+
+# The engines a source can have. RDS Custom ("custom-...") is none of them: its owner runs
+# the operating system too.
+_SOURCE_ENGINES = ("aurora", "mysql", "mariadb", "postgres")
+
+
+def account_has_endpoint(rds_client: object, endpoint: str) -> bool:
+    """Whether ``endpoint`` is the endpoint of a DB instance or cluster in the account and
+    Region of ``rds_client``.
+
+    The whole name is compared, because another account can use the same identifier. An RDS
+    Proxy or global writer endpoint is not found. An API error other than "not found" is
+    raised: it is not an answer."""
+    from botocore.exceptions import ClientError  # local import: like boto3 elsewhere
+
+    host = endpoint.rstrip(".").lower()
+    identifier, _, rest = host.partition(".")
+    try:
+        if rest.startswith("cluster-custom-"):
+            # Not named after its cluster.
+            pages = rds_client.get_paginator("describe_db_clusters").paginate()  # type: ignore[attr-defined]
+            found = [cluster for page in pages for cluster in page["DBClusters"]]
+        elif rest.startswith("cluster-"):
+            found = rds_client.describe_db_clusters(  # type: ignore[attr-defined]
+                DBClusterIdentifier=identifier
+            )["DBClusters"]
+        else:
+            found = rds_client.describe_db_instances(  # type: ignore[attr-defined]
+                DBInstanceIdentifier=identifier
+            )["DBInstances"]
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] in ("DBInstanceNotFound", "DBClusterNotFoundFault"):
+            return False
+        raise
+    return any(
+        host in _endpoints(database)
+        for database in found
+        if str(database.get("Engine")).startswith(_SOURCE_ENGINES)
+    )
+
+
+def _endpoints(database: dict) -> "list[str]":
+    """The endpoints of a DB instance or cluster, as the RDS API describes it."""
+    endpoint = database.get("Endpoint")  # a structure for an instance, a name for a cluster
+    if isinstance(endpoint, dict):
+        endpoint = endpoint.get("Address")
+    names = [endpoint, database.get("ReaderEndpoint"), *(database.get("CustomEndpoints") or ())]
+    return [name.lower() for name in names if name]
 
 
 def describe_source_instance(
@@ -325,6 +374,7 @@ __all__ = [
     "parse_db_identifier",
     "is_cluster_endpoint",
     "parse_rds_region",
+    "account_has_endpoint",
     "describe_source_instance",
     "fetch_source_network",
     "source_vpc_mismatch_warning",

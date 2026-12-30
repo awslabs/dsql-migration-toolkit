@@ -5,13 +5,22 @@
 
 Covers endpoint parsing (identifier, cluster detection, region) and the
 ``DescribeDBInstances`` lookup for instance and Aurora cluster endpoints,
-including the best-effort fallbacks (non-RDS host, not found, API error).
+including the best-effort fallbacks (non-RDS host, not found, API error), and
+whether an endpoint is one of the account's.
 """
 
 from __future__ import annotations
 
+import pytest
+from botocore.exceptions import ClientError
+from botocore.stub import Stubber
+
+from _fake_rds import FakeRds
+
+from dsql_migrator.core.aws_session import build_session
 from dsql_migrator.core.rds_metadata import (
     SourceInstanceInfo,
+    account_has_endpoint,
     describe_source_instance,
     fetch_source_security_group_id,
     is_cluster_endpoint,
@@ -49,6 +58,94 @@ def test_parse_rds_region() -> None:
     # DNS names have no case, and a database can be called "rds".
     assert parse_rds_region(_INSTANCE.upper()) == "us-east-1"
     assert parse_rds_region("rds.abc123.us-east-1.rds.amazonaws.com") == "us-east-1"
+
+
+_WRITER = "shop.cluster-abc123.us-east-1.rds.amazonaws.com"
+_READER = "shop.cluster-ro-abc123.us-east-1.rds.amazonaws.com"
+_CUSTOM = "reports.cluster-custom-abc123.us-east-1.rds.amazonaws.com"
+_FIRST = ("first.cluster-abc123.us-east-1.rds.amazonaws.com", None)
+
+
+def _has(endpoint: str, **account) -> bool:  # noqa: ANN003
+    rds = FakeRds(**{"instances": [_INSTANCE], "clusters": [_FIRST, (_WRITER, _READER, _CUSTOM)],
+                     **account})
+    return account_has_endpoint(
+        rds.session().client("rds", region_name="us-east-1"), endpoint)
+
+
+@pytest.mark.parametrize("endpoint", [
+    _INSTANCE, _WRITER, _READER, _CUSTOM, f"{_WRITER}.", _INSTANCE.upper(), _CUSTOM.upper(),
+])
+def test_an_endpoint_of_the_account_is_found(endpoint) -> None:
+    assert _has(endpoint)
+
+
+@pytest.mark.parametrize("endpoint", [
+    # The same identifiers in another account, or another Region.
+    "myinstance.xyz789.us-east-1.rds.amazonaws.com",
+    "shop.cluster-xyz789.us-east-1.rds.amazonaws.com",
+    "shop.cluster-ro-xyz789.us-east-1.rds.amazonaws.com",
+    "reports.cluster-custom-xyz789.us-east-1.rds.amazonaws.com",
+    "myinstance.abc123.eu-west-1.rds.amazonaws.com",
+    # No such identifier.
+    "other.abc123.us-east-1.rds.amazonaws.com",
+    "other.cluster-abc123.us-east-1.rds.amazonaws.com",
+    # Neither an instance nor a cluster, also with the name of one.
+    "myinstance.proxy-abc123.us-east-1.rds.amazonaws.com",
+    "myinstance.endpoint.proxy-abc123.us-east-1.rds.amazonaws.com",
+    "shop.global-abc123.global.rds.amazonaws.com",
+    "shop.shardgrp-abc123.us-east-1.rds.amazonaws.com",
+])
+def test_any_other_endpoint_is_not_found(endpoint) -> None:
+    assert not _has(endpoint)
+
+
+@pytest.mark.parametrize("engine, found", [
+    ("mysql", True), ("mariadb", True), ("postgres", True), ("aurora-postgresql", True),
+    ("custom-oracle-ee", False), ("custom-sqlserver-ee", False), ("custom-mysql", False),
+    ("oracle-ee", False), (None, False),
+])
+def test_only_an_engine_that_can_be_a_source_counts(engine, found) -> None:
+    assert _has(_INSTANCE, instances=[(_INSTANCE, engine)]) is found
+
+
+@pytest.mark.parametrize("operation, code, endpoint", [
+    ("describe_db_instances", "DBInstanceNotFound", _INSTANCE),
+    ("describe_db_clusters", "DBClusterNotFoundFault", _WRITER),
+])
+def test_only_not_found_is_an_answer(operation, code, endpoint) -> None:
+    # A real client on botocore's stub, which checks the arguments against the API.
+    rds = build_session(None).client("rds", region_name="us-east-1")
+    with Stubber(rds) as stub:
+        stub.add_client_error(operation, code)
+        assert account_has_endpoint(rds, endpoint) is False
+        stub.add_client_error(operation, "AccessDenied")
+        with pytest.raises(ClientError, match="AccessDenied"):
+            account_has_endpoint(rds, endpoint)
+
+
+def test_a_custom_endpoint_is_looked_for_on_every_page() -> None:
+    rds = build_session(None).client("rds", region_name="us-east-1")
+    with Stubber(rds) as stub:
+        stub.add_response(
+            "describe_db_clusters", {"DBClusters": [{"Engine": "aurora-mysql"}], "Marker": "m"}, {})
+        stub.add_response(
+            "describe_db_clusters",
+            {"DBClusters": [{"Engine": "aurora-mysql", "CustomEndpoints": [_CUSTOM]}]},
+            {"Marker": "m"},
+        )
+        assert account_has_endpoint(rds, _CUSTOM)
+        stub.assert_no_pending_responses()
+
+
+def test_an_instance_without_an_endpoint_yet_is_not_found() -> None:
+    rds = build_session(None).client("rds", region_name="us-east-1")
+    with Stubber(rds) as stub:
+        stub.add_response(
+            "describe_db_instances", {"DBInstances": [{"Engine": "mysql"}]},
+            {"DBInstanceIdentifier": "myinstance"},
+        )
+        assert not account_has_endpoint(rds, _INSTANCE)
 
 
 class _FakeRds:
