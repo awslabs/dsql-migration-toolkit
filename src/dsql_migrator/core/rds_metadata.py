@@ -75,13 +75,16 @@ def is_cluster_endpoint(endpoint: str) -> bool:
 def parse_rds_region(endpoint: str) -> Optional[str]:
     """Return the region from an ``*.rds.amazonaws.com`` endpoint, or ``None``.
 
-    The region is the label immediately preceding ``rds`` in
-    ``...<region>.rds.amazonaws.com``. Returns ``None`` for non-RDS hosts.
+    The region is the label immediately preceding the last ``rds`` in
+    ``...<region>.rds.amazonaws.com``, or the one after it in the China form
+    ``...rds.<region>.amazonaws.com.cn``. Returns ``None`` for non-RDS hosts.
     """
-    parts = (endpoint or "").split(".")
+    parts = (endpoint or "").lower().split(".")
     if "rds" not in parts:
         return None
-    index = parts.index("rds")
+    index = len(parts) - 1 - parts[::-1].index("rds")
+    if parts[index + 1 :] and parts[index + 1].startswith("cn-"):
+        return parts[index + 1]
     if index == 0:
         return None
     region = parts[index - 1].strip()

@@ -40,6 +40,15 @@ def test_parse_rds_region() -> None:
     assert parse_rds_region(_INSTANCE) == "us-east-1"
     assert parse_rds_region(_CLUSTER) == "us-east-1"
     assert parse_rds_region("db.internal.example.com") is None
+    assert parse_rds_region("rds.amazonaws.com") is None
+    # The two forms of the China Regions.
+    assert parse_rds_region("shop.abc123.rds.cn-north-1.amazonaws.com.cn") == "cn-north-1"
+    assert parse_rds_region("shop.abc123.cn-northwest-1.rds.amazonaws.com.cn") == (
+        "cn-northwest-1"
+    )
+    # DNS names have no case, and a database can be called "rds".
+    assert parse_rds_region(_INSTANCE.upper()) == "us-east-1"
+    assert parse_rds_region("rds.abc123.us-east-1.rds.amazonaws.com") == "us-east-1"
 
 
 class _FakeRds:
