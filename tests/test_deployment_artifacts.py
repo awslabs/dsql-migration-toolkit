@@ -2988,7 +2988,7 @@ def test_the_committed_sink_zip_contains_the_current_java_sources() -> None:
             "dev/dsqlmigrator/connect/DsqlSinkTask.class", b"deletesAnothersRow"
         ),
         "changes before a restart read back": (
-            "dev/dsqlmigrator/connect/DsqlSinkTask.class", b"back from offset {}, applies nothing"
+            "dev/dsqlmigrator/connect/DsqlSinkTask.class", b"its key can keep less than the source's"
         ),
         "interval within a day as a time": (
             "dev/dsqlmigrator/connect/DebeziumTypeConverter.class", b"timeOfDay"
