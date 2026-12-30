@@ -201,6 +201,7 @@ class DsqlSinkRoundedKeyTest {
         "zoned|2024-01-07T13:45:07.654321Z|timestamp without time zone(0)|2024-01-07 13:45:08+00",
         "time|27907654321|time without time zone(0)|07:45:08",
         "time|86399600000|time without time zone(0)|24:00:00",
+        "time|86400000000|time without time zone(0)|24:00:00",
         "double|1.005|numeric(10,2)|1.01",
         "double|-1.005|numeric(10,2)|-1.01",
         "float|123456.7|numeric(10,0)|123457",
@@ -545,6 +546,20 @@ class DsqlSinkRoundedKeyTest {
   }
 
   @Test
+  void theEndOfADayIsRememberedAsTheTimesThatRoundToIt() throws Exception {
+    items("id", "time without time zone(0)", "v", "text");
+    Col late = col("id", "time", "86399900000");
+    Col end = col("id", "time", "86400000000");
+    for (List<Col> times : List.of(List.of(late, end), List.of(end, late))) {
+      task(null)
+          .put(
+              List.of(
+                  insert("postgresql", times.get(0), "new"), delete("postgresql", times.get(1))));
+      assertEquals(List.of("INSERT 24:00:00, new"), written());
+    }
+  }
+
+  @Test
   void aTaskForgetsWhoWroteARowOfAPartitionItLoses() throws Exception {
     // Another task writes the rows then, and this one may get the partition back.
     items("id", "date", "v", "text");
@@ -562,6 +577,7 @@ class DsqlSinkRoundedKeyTest {
         List.of(
             Map.entry(day("id", SUNDAY), "timestamp without time zone"),
             Map.entry(col("id", "time", "27907654321"), "time without time zone"),
+            Map.entry(col("id", "time", "86400000000"), "time without time zone"),
             Map.entry(col("id", "float", "1.1"), "real"),
             Map.entry(col("id", "number", "1.1"), "numeric"),
             Map.entry(col("id", "bigint", "1"), "bigint"))) {
