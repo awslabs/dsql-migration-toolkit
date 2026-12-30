@@ -11,8 +11,9 @@ This release (2026-12-31) sends a source password from AWS Secrets Manager only 
 
 ### Changed
 
-- **A source password from AWS Secrets Manager goes only to the endpoint of an RDS or Aurora DB instance or cluster in the AWS account that the tool uses, or to a tunnel on `localhost`.** Before, the tool accepted any RDS or Aurora endpoint. The CDC steps follow the same rule.
-- **When the tool refuses a host, the message says why,** such as a missing permission.
+- **A source password from AWS Secrets Manager goes only to the endpoint of an RDS or Aurora DB instance or cluster in the AWS account that the tool uses, or to a tunnel on `localhost`.** Before, the tool accepted any RDS or Aurora endpoint. Deploy CDC infrastructure, Start CDC and Retry CDC follow the same rule.
+- **When the tool refuses a host for a secret, the message says why and what to do,** for example when a permission is missing.
+- **Deploy CDC infrastructure and Start CDC refuse a PostgreSQL database whose name contains `?`, `%`, `$`, `+`, `/` or `\`.** CDC cannot read it. Before, the connector failed.
 
 ### Fixed
 
@@ -21,10 +22,10 @@ This release (2026-12-31) sends a source password from AWS Secrets Manager only 
 ### Upgrade notes
 
 - **From v0.1.608 or later, only the image changes.** From v0.1.607 or earlier, update the app stack as the v0.1.608 notes say.
-- **If you use a secret for a source in another AWS account or behind RDS Proxy,** type the user name and password instead.
-- **If you run the tool locally and use a secret,** your AWS identity now also needs `rds:DescribeDBInstances` and `rds:DescribeDBClusters`. The app stack already grants them.
+- **If you use a secret for a source in another AWS account, behind RDS Proxy, or at the global writer endpoint of an Aurora global database,** type the user name and password instead.
+- **If you run the tool locally and use a secret with an RDS or Aurora endpoint,** your AWS identity now also needs `rds:DescribeDBInstances` and `rds:DescribeDBClusters`. The app stack already grants them.
 - **If your network has only VPC endpoints and you use a secret,** add an endpoint for `rds`.
-- **CDC: the plugins stay v63.** CDC infrastructure that is already deployed keeps its source host.
+- **CDC: the plugins stay v63, and running connectors keep running.** If your CDC infrastructure uses a secret for such a source, Start CDC and Retry CDC now refuse it. Then type the user name and password on Connect, choose **Delete CDC infrastructure**, and deploy it again.
 
 ## v0.1.612
 
