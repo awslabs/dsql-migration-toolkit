@@ -69,7 +69,7 @@ from dsql_migrator.core.source_dialect import postgres as pg_dialect_module
 from dsql_migrator.core.source_dialect.mysql import MYSQL_SERVER_SETTINGS
 from dsql_migrator.ui.connect import make_source_engine_factory
 
-PIN = "SET time_zone = '+00:00', sql_mode = 'ALLOW_INVALID_DATES'"
+PIN = "SET time_zone = '+00:00', sql_mode = 'ALLOW_INVALID_DATES', net_write_timeout = 600"
 # The session sql_mode the pin leaves: no flag that changes how SQL parses (G154).
 SESSION_MODE = "ALLOW_INVALID_DATES"
 # What an RDS / Aurora parameter group might set: MySQL 8.0's default plus ANSI_QUOTES and
@@ -259,11 +259,9 @@ def _config() -> SourceConnectionConfig:
 
 def test_the_shared_init_command_pins_utc_and_a_neutral_sql_mode_in_one_set() -> None:
     assert source_engine_kwargs()["connect_args"]["init_command"] == PIN
-    # A stream that opts into per-socket timeouts runs the same pins in the same SET, plus
-    # the server's wait for it (tests/test_full_load_scale_hygiene.py).
     stream = source_engine_kwargs(read_timeout_seconds=30)["connect_args"]["init_command"]
-    assert stream == f"{PIN}, net_write_timeout = 600"
-    assert PIN.count("SET") == 1  # one statement, both assignments
+    assert stream == PIN
+    assert PIN.count("SET") == 1  # one statement, every assignment
     assert not is_write_or_ddl(PIN)
     # The dialect hands every engine the same kwargs; PostgreSQL is untouched.
     assert dialect_for(SourceType.MYSQL).engine_kwargs()["connect_args"]["init_command"] == PIN
