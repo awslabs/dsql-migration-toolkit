@@ -540,12 +540,18 @@ def held_as_text(column: ColumnDef, target_type: Optional[str]) -> bool:
     return target in _CHARACTER_TYPES or target in ("character varying", "character")
 
 
+def set_aside_unless_text(column: ColumnDef) -> bool:
+    """Whether the sink sets aside each insert and update with a value in this column that the
+    source connector does not send as text: a bit varying without a length. Pure."""
+    return _source_form(column) == _UNBOUNDED_BITS
+
+
 def _bits_held_as_text(table: TableDef, applied_ddl: str = "") -> "set[str]":
     """The bit varying columns without a length that Aurora DSQL holds as text. The type alone
     says that CDC dead-letters them, and :func:`altered_columns_of` says for which plugins. Pure."""
     from dsql_migrator.core.converter import parse_target_column_types
 
-    columns = [c for c in table.columns if _source_form(c) == _UNBOUNDED_BITS]
+    columns = [c for c in table.columns if set_aside_unless_text(c)]
     applied = parse_target_column_types(applied_ddl) if columns and applied_ddl else {}
     return {c.name for c in columns if held_as_text(c, applied.get(c.name))}
 

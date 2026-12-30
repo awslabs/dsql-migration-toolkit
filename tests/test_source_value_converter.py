@@ -412,6 +412,28 @@ def test_a_full_list_leaves_out_the_columns_of_whole_tables_but_no_key() -> None
     assert source_text_size_refusal(params) is None
 
 
+def test_a_bit_varying_without_a_length_comes_before_every_other_non_key_column() -> None:
+    """CDC sets a row aside when such a column is not listed, and any other value is only
+    written in another form."""
+    tables = [
+        _table(f"public.t{i:02}", {
+            **{f"rate_{'x' * 40}_{j:02}": "numeric" for j in range(12)}, "zz": "bit varying",
+            "zz_domain": {"mysql_type": "public.flags", "type_kind": "domain",
+                          "base_type": "bit varying"},
+            "zz_long": "bit varying(65536)", "short": "bit varying(65535)"})
+        for i in range(24)
+    ]
+    held = {t.name: {c.name: "text" for c in t.columns} for t in tables}
+    value, left_out = source_text_columns(tables, held)
+    assert len(value) <= CDC_PARAMETER_BYTE_LIMIT
+    for table in tables:
+        for column in ("zz", "zz_domain", "zz_long"):
+            assert _matches(value, f"{table.name}.{column}")
+    # The rest of the room goes to whole tables, in the order of their names.
+    assert _matches(value, "public.t00.short") and "public.t23.short" in left_out
+    assert len(left_out) % 13 == 0 and not any(".zz" in name for name in left_out)
+
+
 def test_the_list_is_filled_up_to_the_last_byte() -> None:
     def fits(length: int) -> bool:
         table = _table("public.t", {"c" * length: "bit varying(8)"})
@@ -537,6 +559,18 @@ def test_the_columns_that_do_not_fit_are_named_in_both_logs(worker) -> None:
     for text in (logged, shown):
         assert "Validation reports the difference" in text
         assert text.count("public.t.flag_") == 90
+        assert "dead-letter" not in text
+
+
+def test_a_left_out_column_whose_rows_are_set_aside_is_named_with_the_way_out(worker) -> None:
+    names = [f"bits_{index:03d}_{'x' * 40}" for index in range(90)]
+    table = _table("public.t", {**dict.fromkeys(names, "bit varying"), "rate": "bit varying(8)"})
+    assert worker.run(tables=[table]) == ["postgres", r"^(public\.t\.(rate))$"]
+    (_at, note), = worker.run.state.get_cdc_deploy_log()
+    assert "with a value in one of these bit varying columns without a length goes to the " in note
+    assert "dead-letter queue" in note and note.count("public.t.bits_") == 90
+    assert "exclude these columns in Exclude tables & columns or capture fewer tables" in note
+    assert "another form" not in note  # nothing else was left out
 
 
 def test_too_many_key_columns_stop_the_start_with_the_reason_on_the_card(worker) -> None:

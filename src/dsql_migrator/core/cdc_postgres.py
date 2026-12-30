@@ -623,43 +623,42 @@ def source_text_columns(
     as Schema Conversion makes it. Any other column stays as Debezium sends it: two spellings
     of one number are one record key that way, and two when they are sent as text.
 
-    The value holds the key columns first. The other columns of a table are left out when they
-    do not fit in one CloudFormation parameter, table by table in the order of their names;
-    the key columns never are, so with too many of them the value is over the limit
+    The value holds the key columns first, then the bit varying columns without a length: a row
+    with a value in one that is not listed is set aside (core.prerequisites_postgres
+    ``set_aside_unless_text``). The columns of a table that do not fit in one CloudFormation
+    parameter are left out, table by table in the order of their names; the key columns never
+    are, so with too many of them the value is over the limit
     (:func:`~dsql_migrator.core.cdc.source_text_size_refusal`). Pure."""
-    from dsql_migrator.core.prerequisites_postgres import change_key_columns, held_as_text
+    from dsql_migrator.core.prerequisites_postgres import (
+        change_key_columns,
+        held_as_text,
+        set_aside_unless_text,
+    )
 
     wanted = source_text_candidates(tables)
-    keyed: dict[str, str] = {}
-    others: dict[str, tuple[str, list[str]]] = {}
-    for table in sorted(tables, key=lambda each: each.name):
+    groups: dict[tuple[int, str], list[str]] = {}
+    for table in tables:
         types = target_types.get(table.name, {})
-        columns = sorted(
-            column.name for column in table.columns
-            if column.name in wanted.get(table.name, ())
-            and held_as_text(column, types.get(column.name))
-        )
-        if not columns:
-            continue
+        candidates = set(wanted.get(table.name, ()))
         of_key = change_key_columns(table, (message_key_columns or {}).get(table.name, ()))
-        keys = [name for name in columns if name in of_key]
-        if keys:
-            keyed[table.name] = _source_text_entry(table.name, keys)
-        if len(keys) < len(columns):
-            others[table.name] = (
-                _source_text_entry(table.name, columns),
-                [name for name in columns if name not in keys],
-            )
-    size = len("^()$") + sum(len(entry) + 1 for entry in keyed.values()) - 1
+        for column in table.columns:
+            if column.name in candidates and held_as_text(column, types.get(column.name)):
+                rank = 0 if column.name in of_key else 1 if set_aside_unless_text(column) else 2
+                groups.setdefault((rank, table.name), []).append(column.name)
+    listed: dict[str, list[str]] = {}
+    entries: dict[str, str] = {}
+    size = len("^()$") - 1
     left_out: list[str] = []
-    for name, (entry, columns) in others.items():
-        added = len(entry) - len(keyed[name]) if name in keyed else len(entry) + 1
-        if size + added <= CDC_PARAMETER_BYTE_LIMIT:
-            keyed[name] = entry
-            size += added
-        else:
-            left_out += [f"{name}.{column}" for column in columns]
-    value = f"^({'|'.join(keyed[name] for name in sorted(keyed))})$" if keyed else ""
+    for (rank, name), columns in sorted(groups.items()):
+        together = sorted([*listed.get(name, ()), *columns])
+        entry = _source_text_entry(name, together)
+        added = len(entry) - len(entries[name]) if name in entries else len(entry) + 1
+        if rank and size + added > CDC_PARAMETER_BYTE_LIMIT:
+            left_out += [f"{name}.{column}" for column in sorted(columns)]
+            continue
+        listed[name], entries[name] = together, entry
+        size += added
+    value = f"^({'|'.join(entries[name] for name in sorted(entries))})$" if entries else ""
     return value, left_out
 
 

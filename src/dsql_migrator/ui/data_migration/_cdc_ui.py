@@ -1123,6 +1123,35 @@ def _with_source_text(migration_state, session, tables, params, *, live_types=No
     return with_source_text(params, SOURCE_VALUE_CONVERTER_POSTGRES, columns), left_out
 
 
+def _source_text_left_out_note(tables, left_out: "Sequence[str]") -> str:
+    """What CDC does with the columns that ``SourceTextColumns`` has no room for. Pure."""
+    from dsql_migrator.core.prerequisites_postgres import set_aside_unless_text
+
+    unwritten = {
+        f"{table.name}.{column.name}"
+        for table in tables for column in table.columns if set_aside_unless_text(column)
+    }
+    lost = [name for name in left_out if name in unwritten]
+    other = [name for name in left_out if name not in unwritten]
+    note = (
+        "The list of columns that the source connector sends as text is full "
+        f"({CDC_SOURCE_TEXT_COLUMNS_PARAM}, one CloudFormation parameter)."
+    )
+    if lost:
+        note += (
+            " Every insert and update with a value in one of these bit varying columns without a "
+            "length goes to the dead-letter queue, so its row is missing or old on Aurora DSQL: "
+            f"{', '.join(lost)}. To avoid that, stop CDC, then exclude these columns in Exclude "
+            "tables & columns or capture fewer tables."
+        )
+    if other:
+        note += (
+            " CDC writes these columns in another form than Full Load, and Validation reports "
+            f"the difference: {', '.join(other)}."
+        )
+    return note
+
+
 def _live_source_text(migration_state, session, tables, params, stack_params, job_id):
     """``params`` with the source value converter as this Start sends it to the stack whose
     parameters are ``stack_params``. BLOCKING, on the job's worker thread before anything
@@ -1178,12 +1207,7 @@ def _live_source_text(migration_state, session, tables, params, stack_params, jo
         migration_state, session, tables, params, live_types=live_types
     )
     if left_out:
-        note = (
-            "The list of columns that the source connector sends as text is full "
-            f"({CDC_SOURCE_TEXT_COLUMNS_PARAM}, one CloudFormation parameter). CDC writes these "
-            "columns in another form than Full Load, and Validation reports the difference: "
-            + ", ".join(left_out)
-        )
+        note = _source_text_left_out_note(tables, left_out)
         migration_state.append_cdc_deploy_log(datetime.now(timezone.utc), note)
         for line in _activity_lines(note):
             _log_cdc_event(_SOURCE_TEXT_ACTION, status=ActivityStatus.WARNING, detail=line)
