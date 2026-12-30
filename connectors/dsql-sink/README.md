@@ -162,9 +162,11 @@ handling DSQL's constraints directly:
   and `date[]`; and `hstore`. For any other array and for PostGIS values Debezium sends NULL,
   which the sink cannot tell from an `UPDATE` to NULL. An `UPDATE` of the primary key inserts a
   new row, where a column that is left out is NULL; the source connector looks up all of these
-  again first, except `bytea` and `uuid[]`. Debezium 2.7.4 cannot look a row up by a primary key
-  with a `timestamp`, `date`, `time` or `bit` column or a `numeric` without a precision, so in such
-  a table every one of these columns is left out.
+  again first, except `bytea` and `uuid[]`. Since plugin v63 it also looks up every array that it
+  sends as text (see below). Debezium 2.7.4 cannot look a row up by a primary key with a
+  `timestamp`, `date`, `time` or `bit` column, a `numeric` without a precision, or a column whose
+  name or type name needs quotes or a schema, so in such a table every one of these columns is
+  left out.
 - **PostgreSQL column names outside ASCII (plugin v62)** — Debezium 2.7.4 makes one character of
   each UTF-8 byte of a column name in a change (`é` arrives as `U+FFC3 U+FFA9`). The task puts
   the name together again. Before v62 every insert and update of such a table was refused
@@ -211,28 +213,40 @@ handling DSQL's constraints directly:
   the number its bits mean; and in a `text`, `varchar` or `char` column an `hstore` is its own
   text (`"a"=>"1"`, `HstoreText`), a `bit(1)` is `0` or `1`, and a `char(n)` has no padding in
   `text` and `varchar`. The last three need the source type that the CDC stack sends since v62, and
-  since v63 also for a domain over `bit(1)` or `char(n)`: without it, and for a domain over
-  `hstore`, they are written as Debezium sends them. For an array of text
+  since v63 also for a domain over `hstore`, `bit(1)` or `char(n)`: without it they are written as
+  Debezium sends them. For an array of text
   inside an array, Debezium sends the name of a Java object (`[Ljava.lang.String;@23355756`), so an
   array whose elements all look like that is dead-lettered.
-- **Bit strings and numbers in their own text (plugin v63)** — for a `bit varying`, and a `numeric`
-  without a precision, that a `text`, `varchar` or `char` column holds, the
+- **PostgreSQL values in their own text (plugin v63)** — for a `bit varying`, an array, `money` and a
+  `numeric` without a precision that a `text`, `varchar` or `char` column holds, the
   [source value converter](../source-converters/README.md) sends what Debezium's own form drops: the
-  length of the bit string (`B'010'`, not `10`), and the zeros at the end of the number (`1.50`),
-  `NaN` and the infinities. The task writes them as Full Load does. A key is looked up by the same
-  text, so an `UPDATE` of `1.5` to `1.50` changes the key there. An empty bit string for an integer
-  column is dead-lettered; before v63 it ended the task. Debezium's own forms are read as before.
+  length of the bit string (`B'010'`, not `10`), PostgreSQL's text of the array (`{1,2}`, not
+  `[1, 2]`), the sign and the commas of `money` (`$1,234.50`), and the zeros at the end of the number
+  (`1.50`), `NaN` and the infinities. The task writes them as Full Load does. A key is looked up by
+  the same text, so an `UPDATE` of `1.5` to `1.50` changes the key there. An empty bit string for an
+  integer column is dead-lettered; before v63 it ended the task. Debezium's own forms are read as
+  before.
+- **A PostgreSQL `interval` for a `time` column (plugin v63)** — an interval from 00:00:00 to 24:00:00
+  is written as that time. Any other one, such as `1 day` or `-1 hour`, is dead-lettered, as Full Load
+  quarantines it. Before v63 every interval was dead-lettered there.
 - **A key that its column rounds (plugin v63)** — Aurora DSQL rounds a value when it inserts a row,
   and never when it compares one. So the task rounds the key of a delete as the insert does
   (`ValueFit.stored`): a date and time for a `date`, a time or timestamp with fewer digits of the
   second, a number for a `real`, and a float for a `numeric(p,s)`. A number out of a `real`'s range
   is refused (`22003`). Two source rows can then have one stored key. The task remembers which source
   row wrote each stored key last, and skips a delete of a row that another source row has written
-  since. It keeps 1,000,000 such keys (two hashes each), only for tables with such a key, and forgets
-  them at a restart or a rebalance: an `UPDATE` that moves rows onto each other's keys can then lose
-  rows, so validate the table after one that was interrupted. Such a table needs a topic with one
-  partition. A `numeric` key without a precision is not rounded: a delete whose key has more than 6
-  decimals finds no row.
+  since. It keeps 1,000,000 such keys in memory (about 100 bytes each), for all such tables of the
+  task together. With more keys than that, an `UPDATE` that moves rows onto each other's keys can lose
+  rows, so validate the tables after it. Such a table needs a topic with one partition. A `numeric`
+  key without a precision is not rounded: a delete whose key has more than 6 decimals finds no row.
+- **Reading those keys back after a start (plugin v63)** — after a start or a rebalance, the task
+  reads the table's earlier changes again, up to 3,000,000 of them, at the first delete, change of a
+  key, or key that its column rounds. It writes and reports nothing of them. Meanwhile the table's new
+  changes wait, and the task commits no offset for any of its tables. The log has one INFO line at the
+  start (`its key can keep less than the source's`) and one at the end (`is read back to offset`). A
+  change does not say how many digits of a second the source keeps, so a key column that keeps fewer
+  than six counts as one that rounds. The exception is a timestamp of at most three digits in a column
+  that keeps three or more.
 - **Verified TLS (plugin v61)** — the connection to Aurora DSQL verifies the cluster's
   certificate and host name (`sslmode=verify-full`) against the Java runtime's trust store.
 - **The column a `22001` / `22003` refused (plugin v59)** — Aurora DSQL's
@@ -295,7 +309,7 @@ errors — it does **not** run this connector in-process. This connector is the
 | `DsqlSinkTask.java` | `SinkTask`: parse → batch (≤3,000) → OCC/`XX000`-retried upsert/delete → commit; IAM-token reconnect; a unique conflict (`23505`) held on its partition, for up to 5 min per held change (restarted after a transient failure of that task), until the earlier change that frees the value applies, released only when a put returns normally and counted as its table's lag meanwhile; failures re-thrown for the Connect DLQ |
 | `DebeziumEvents.java` | Maps a Debezium envelope `SinkRecord` to a `ChangeEvent` (record key = PK; `c/r/u`→upsert, `d`→delete; the target table is `source` db/schema + table, read back at its first '.', so a table name may hold a '.' but a change whose database or schema name holds one, or that has no `source.table`, is dead-lettered). A table listed in `target.key.columns` whose record is keyed on the SOURCE primary key is written by its composite key instead: an `UPDATE` of a composite-key column becomes delete-old + insert-new in one transaction, and a delete uses the exact composite key of its before-image (or the source key once its unique index is valid). `DsqlSinkTask` skips every tombstone before parsing |
 | `ChangeEvent.java` | Parsed change event (table, delete flag, columns/values, pk columns/values) |
-| `ValueFit.java` | The pre-write value-fit guard (a value its Aurora DSQL column would silently change, such as a number other than 0/1 for a boolean, a decimal or fraction the column would round, or a MySQL `TIME` duration for a `time`, is dead-lettered before any write) and the per-table column-type cache it shares with binding: a column that is neither a number, a boolean nor a time is never refused, and a string binds untyped for every column but a character one (`Kind.CHARACTER`). `stored` gives a key as its column rounds it |
+| `ValueFit.java` | The pre-write value-fit guard (a value its Aurora DSQL column would silently change, such as a number other than 0/1 for a boolean, a decimal or fraction the column would round, or a MySQL `TIME` or PostgreSQL `interval` outside 00:00:00 to 24:00:00 for a `time`, is dead-lettered before any write) and the per-table column-type cache it shares with binding: a column that is neither a number, a boolean nor a time is never refused, and a string binds untyped for every column but a character one (`Kind.CHARACTER`). `stored` gives a key as its column rounds it |
 | `ValueRange.java` | Which columns of a row refused with `22001` / `22003` cannot hold their value (mirrors `core/value_range.py`), the catalog read it judges by, and the dead-letter note naming them |
 | `DsqlDialect.java` | Pure DSQL SQL builders: identifier quoting, `INSERT ... ON CONFLICT` upsert, `DELETE` |
 | `Batches.java` | Partitions events into ≤`batch.size` chunks (rows weighted: a move counts 2) |
