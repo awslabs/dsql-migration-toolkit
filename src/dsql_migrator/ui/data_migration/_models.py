@@ -4591,14 +4591,15 @@ _OTHER_SINK_JUDGED = (
 
 
 def prereq_judged_other_sink(
-    report: Optional[PrerequisiteReport], older_sink: Optional[bool]
+    report: Optional[PrerequisiteReport], plugin_tier: Optional[str]
 ) -> Optional[str]:
-    """Why ``report`` must be run again: a column's result depends on the CDC sink plugin, and
-    the checks judged another one than ``older_sink`` says CDC has now (an Attach to a stack
-    with an older plugin, or a deploy after checks that did not know the stack). ``None`` when
-    it need not, or with ``older_sink`` ``None`` (not a CDC run). Pure."""
-    judged = getattr(report, "older_sink", None)
-    if judged is None or older_sink is None or judged is older_sink:
+    """Why ``report`` must be run again: a result depends on the CDC plugins, and the checks
+    judged plugins of another tier (core.cdc ``plugin_value_tier``) than ``plugin_tier``, which
+    CDC has now (an Attach to a stack with older plugins, or a deploy after checks that did not
+    know the stack). ``None`` when it need not, or with ``plugin_tier`` ``None`` (not a CDC
+    run). Pure."""
+    judged = getattr(report, "plugin_tier", None)
+    if judged is None or plugin_tier is None or judged == plugin_tier:
         return None
     return _OTHER_SINK_JUDGED
 
@@ -4607,7 +4608,7 @@ def cdc_prerequisite_block_header(
     report: Optional[PrerequisiteReport],
     *,
     cdc_checks_already_passed: bool = False,
-    older_sink: Optional[bool] = None,
+    plugin_tier: Optional[str] = None,
 ) -> str:
     """The notice header that matches :func:`cdc_prerequisite_block_reason`'s verdict.
 
@@ -4617,7 +4618,7 @@ def cdc_prerequisite_block_header(
     """
     if report is None and not cdc_checks_already_passed:
         return "Run the CDC prerequisite checks first"
-    if prereq_judged_other_sink(report, older_sink):
+    if prereq_judged_other_sink(report, plugin_tier):
         return "Run the CDC prerequisite checks again"
     return "A CDC prerequisite is failing"
 
@@ -4660,7 +4661,7 @@ def cdc_prerequisite_block_reason(
     report: Optional[PrerequisiteReport],
     *,
     cdc_checks_already_passed: bool = False,
-    older_sink: Optional[bool] = None,
+    plugin_tier: Optional[str] = None,
 ) -> Optional[str]:
     """Why the CDC lifecycle must not proceed, or ``None`` when it may.
 
@@ -4719,7 +4720,7 @@ def cdc_prerequisite_block_reason(
     STARTED once the CDC-superset checks passed), which is durable. A report that is
     present but failing still blocks -- that is a live signal. Pure/unit-testable.
 
-    ``older_sink`` is what :func:`prereq_judged_other_sink` compares the report with.
+    ``plugin_tier`` is what :func:`prereq_judged_other_sink` compares the report with.
     """
     if report is None:
         if cdc_checks_already_passed:
@@ -4735,7 +4736,7 @@ def cdc_prerequisite_block_reason(
             "PostgreSQL: wal_level=logical and the replication objects) before any "
             "billable infrastructure is created."
         )
-    other_sink = prereq_judged_other_sink(report, older_sink)
+    other_sink = prereq_judged_other_sink(report, plugin_tier)
     if other_sink:
         return other_sink
     # An unreachable source comes FIRST. The checker then reports the change-stream check

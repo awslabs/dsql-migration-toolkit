@@ -105,8 +105,7 @@ _CHAIN_BASES = [
     ("tsvector", (False, "tsvector", -1), UNCARRYABLE_COLUMN_ARRIVES_NULL),
     ("numeric[]", (True, "numeric", -1), UNCARRYABLE_ROW_DEAD_LETTERS),
     ("numeric(10,2)[]", (True, "numeric", 655366), None),
-    # (bit varying(5) is altered_columns_of's in both steps: the test below.)
-    ("bit varying", (False, "varbit", -1), UNCARRYABLE_ROW_DEAD_LETTERS),
+    # (A bit varying is altered_columns_of's in both steps: tests/test_sink_plugin_v62.py.)
     ("interval[]", (True, "interval", -1), UNCARRYABLE_COLUMN_ARRIVES_NULL),
     ("text", (False, "text", -1), None),
 ]

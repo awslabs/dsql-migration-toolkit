@@ -4331,7 +4331,7 @@ def _render_cdc_start_button(
         cdc_checks_already_passed=(
             getattr(migration_state, "prereq_gated_mode", None) is MigrationMode.CDC
         ),
-        older_sink=cdc_sink_is_older(migration_state, job_manager),
+        plugin_tier=cdc_plugin_tier(migration_state, job_manager),
     )
     if prereq_block:
         render_notice(
@@ -4343,7 +4343,7 @@ def _render_cdc_start_button(
                     getattr(migration_state, "prereq_gated_mode", None)
                     is MigrationMode.CDC
                 ),
-                older_sink=cdc_sink_is_older(migration_state, job_manager),
+                plugin_tier=cdc_plugin_tier(migration_state, job_manager),
             ),
             body=prereq_block,
         )
@@ -5040,7 +5040,7 @@ def _render_cdc_infra_deploy_action(
         cdc_checks_already_passed=(
             getattr(migration_state, "prereq_gated_mode", None) is MigrationMode.CDC
         ),
-        older_sink=cdc_sink_is_older(migration_state, job_manager),
+        plugin_tier=cdc_plugin_tier(migration_state, job_manager),
     )
     deploy_btn = ui.button(  # type: ignore[attr-defined]
         "Deploy CDC infrastructure", on_click=_confirm, icon="cloud_upload"
@@ -5059,7 +5059,7 @@ def _render_cdc_infra_deploy_action(
                     getattr(migration_state, "prereq_gated_mode", None)
                     is MigrationMode.CDC
                 ),
-                older_sink=cdc_sink_is_older(migration_state, job_manager),
+                plugin_tier=cdc_plugin_tier(migration_state, job_manager),
             ),
             body=_prereq_block,
         )
@@ -5346,23 +5346,26 @@ def _judged_sink_plugin(migration_state, *, deploy: bool) -> object:
     return getattr(migration_state, "cdc_deployed_plugin_version", None)
 
 
-def cdc_sink_is_older(migration_state, job_manager) -> bool:
-    """Do the prerequisite checks judge a sink plugin that does not write every value as Full
-    Load does (core.cdc ``plugin_writes_full_load_forms``)?
+def _cdc_plugin_in_use(migration_state, job_manager) -> object:
+    """The version of the CDC plugins this session's CDC runs, or will run.
 
-    The one of this session's stack, as probed; a version that is not known is older. This
-    version's own while the session has no stack, or one being created or deleted: a deploy
-    comes next. Another stack found in the account (``"adopt"``) does not count before an
-    Attach, because it can belong to another migration and would hold this one's deploy; after
-    the Attach it does (``_models.prereq_judged_other_sink``). Pure."""
-    from dsql_migrator.core.cdc import plugin_writes_full_load_forms
-
+    The one of this session's stack, as probed (``None``: not known). This version's own while
+    the session has no stack, or one being created or deleted: a deploy comes next. Another
+    stack found in the account (``"adopt"``) does not count before an Attach, because it can
+    belong to another migration and would hold this one's deploy; after the Attach it does
+    (``_models.prereq_judged_other_sink``). Pure."""
     deploys = cdc_infra_prep_state(migration_state, job_manager) in (
         "deploy", "deploying", "adopt"
     ) or cdc_stack_being_deleted(migration_state, job_manager)
-    return not plugin_writes_full_load_forms(
-        _judged_sink_plugin(migration_state, deploy=deploys)
-    )
+    return _judged_sink_plugin(migration_state, deploy=deploys)
+
+
+def cdc_plugin_tier(migration_state, job_manager) -> str:
+    """The tier (core.cdc ``plugin_value_tier``) the prerequisite checks judge
+    (:func:`_cdc_plugin_in_use`). Pure."""
+    from dsql_migrator.core.cdc import plugin_value_tier
+
+    return plugin_value_tier(_cdc_plugin_in_use(migration_state, job_manager))
 
 
 def _network_type_context(

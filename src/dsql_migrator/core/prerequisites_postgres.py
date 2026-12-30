@@ -23,6 +23,12 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Iterable, Mapping, Optional, Sequence
 
+from dsql_migrator.core.cdc import (
+    FULL_LOAD_FORM_MIN_PLUGIN_VERSION,
+    SOURCE_TEXT_MIN_PLUGIN_VERSION,
+    _plugin_at_least,
+    plugin_writes_full_load_forms,
+)
 from dsql_migrator.core.models import (
     ColumnDef,
     PrerequisiteCheckId,
@@ -418,7 +424,10 @@ def uncarryable_columns_of(table: TableDef) -> "list[UncarryableCdcColumn]":
     (:func:`altered_columns_of`).
     Pure."""
     found: list[UncarryableCdcColumn] = []
+    by_target = _bits_held_as_text(table)
     for column in table.columns:
+        if column.name in by_target:
+            continue
         declared, kind = _judged_type(column)
         is_array, base, typmod = _catalog_discriminators(declared)
         extension = cdc_drops_extension_type(column)
@@ -453,53 +462,67 @@ def uncarryable_columns_of(table: TableDef) -> "list[UncarryableCdcColumn]":
 # --- A column that CDC stores in another form than Full Load --------------------------------
 # Its value arrives, and the type the column has on Aurora DSQL decides what is stored. One row
 # for each case: the source types (_source_form), the applied types (as
-# parse_target_column_types spells them), what CDC does, for which columns a sink plugin of
-# core.cdc FULL_LOAD_FORM_MIN_PLUGIN_VERSION or later stores what Full Load stores ("own": not a
-# domain, whose event does not name the source type), and a type that is the same on both paths.
-# Each row was measured through both write paths.
+# parse_target_column_types spells them), what CDC does, the plugin version from which it
+# stores what Full Load stores -- of a column of the type itself, and of one whose type is a
+# domain over it (None: no version does) -- and a type that is the same on both paths. Each
+# row was measured through both write paths.
 _TEXT_TYPES = frozenset({"text", "varchar"})
 _CHARACTER_TYPES = _TEXT_TYPES | {"char", "bpchar"}
 _INTEGER_TYPES = frozenset({"smallint", "int", "bigint"})
 _DECIMAL_TYPES = frozenset({"decimal", "real", "double precision"})
 _NUMERIC_WITH_SCALE = "numeric(p,s)"
+_UNBOUNDED_BITS = "varbit without a length"
+_V62, _V63 = FULL_LOAD_FORM_MIN_PLUGIN_VERSION, SOURCE_TEXT_MIN_PLUGIN_VERSION
 _ALTERED_FORMS = (
-    ({"hstore"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "own", "jsonb"),
-    ({"bit(1)"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "own", "smallint"),
-    # Its event carries no length, so a shorter value is padded to the declared one.
-    ({"varbit(1)", "varbit"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "", ""),
-    ({"char"}, _TEXT_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "own", "char(n)"),
-    ({"bit(1)", "varbit(1)", "boolean"}, _DECIMAL_TYPES, UNCARRYABLE_ROW_DEAD_LETTERS, "all",
-     "smallint"),
-    ({"bit"}, _INTEGER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "all", "text"),
-    ({"varbit"}, _INTEGER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "all", ""),
-    ({"real"}, {"decimal"}, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "all", "real"),
-    ({"double precision"}, {"decimal"}, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "all",
+    ({"hstore"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, (_V62, None), "jsonb"),
+    ({"bit(1)"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, (_V62, _V63), "smallint"),
+    ({"varbit(1)", "varbit"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, (_V63, _V63),
+     ""),
+    ({_UNBOUNDED_BITS}, _CHARACTER_TYPES, UNCARRYABLE_ROW_DEAD_LETTERS, (_V63, _V63), ""),
+    ({"char"}, _TEXT_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, (_V62, _V63), "char(n)"),
+    ({"inet"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, (None, _V63), "inet"),
+    ({"bit(1)", "varbit(1)", "boolean"}, _DECIMAL_TYPES, UNCARRYABLE_ROW_DEAD_LETTERS,
+     (_V62, _V62), "smallint"),
+    ({"bit"}, _INTEGER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, (_V62, _V62), "text"),
+    ({"varbit"}, _INTEGER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, (_V62, _V62), ""),
+    ({"real"}, {"decimal"}, UNCARRYABLE_COLUMN_ARRIVES_WRONG, (_V62, _V62), "real"),
+    ({"double precision"}, {"decimal"}, UNCARRYABLE_COLUMN_ARRIVES_WRONG, (_V62, _V62),
      "double precision"),
-    ({"numeric"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "", _NUMERIC_WITH_SCALE),
-    ({"array"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "", "jsonb"),
-    ({"money"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "", "numeric(23,4)"),
-    ({"timetz"}, _CHARACTER_TYPES | {"time"}, UNCARRYABLE_COLUMN_ARRIVES_WRONG, "",
+    ({"numeric"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, (_V63, _V63),
+     _NUMERIC_WITH_SCALE),
+    ({"array"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, (None, None), "jsonb"),
+    ({"money"}, _CHARACTER_TYPES, UNCARRYABLE_COLUMN_ARRIVES_WRONG, (None, None),
+     "numeric(23,4)"),
+    ({"timetz"}, _CHARACTER_TYPES | {"time"}, UNCARRYABLE_COLUMN_ARRIVES_WRONG, (None, None),
      "time with time zone"),
-    ({"interval"}, {"time"}, UNCARRYABLE_ROW_DEAD_LETTERS, "", "interval"),
+    ({"interval"}, {"time"}, UNCARRYABLE_ROW_DEAD_LETTERS, (None, None), "interval"),
 )
 # Judged as text with no applied type: what Schema Conversion makes of a bit string, and the
 # usual choice for an hstore, which Aurora DSQL does not have.
-_TEXT_BY_DEFAULT = frozenset({"hstore", "bit(1)", "varbit(1)", "varbit"})
+_TEXT_BY_DEFAULT = frozenset({"hstore", "bit(1)", "varbit(1)", "varbit", _UNBOUNDED_BITS})
+# The forms the source connector sends as text for the columns SourceTextColumns names.
+SOURCE_TEXT_FORMS = frozenset({"varbit(1)", "varbit", _UNBOUNDED_BITS, "numeric"})
 _ALTERED_SOURCES = frozenset().union(*(row[0] for row in _ALTERED_FORMS))
 _SPELLED_TYPES = {"decimal": "numeric", "int": "integer", "timetz": "time with time zone"}
 
 
 def _source_form(column: ColumnDef) -> str:
     """``column``'s source type as :data:`_ALTERED_FORMS` names it, a domain's by its base type;
-    ``""`` for a user-defined type. A numeric with a precision is ``numeric(p,s)``. Pure."""
+    ``""`` for a user-defined type. A numeric with a precision is ``numeric(p,s)``. An inet
+    counts only through a domain: a plain one has a warning of its own (core.cdc
+    ``inet_text_key_warning``). Pure."""
     declared, kind = _judged_type(column)
     is_array, base, typmod = _catalog_discriminators(declared)
     if is_array:
         return "array"
     if kind in _USER_DEFINED_TYPE_KINDS:
         return ""
+    if base == "varbit" and not 0 <= typmod <= _MAX_STORABLE_BIT_LENGTH:
+        return _UNBOUNDED_BITS
     if base in ("bit", "varbit"):
         return f"{base}(1)" if typmod == 1 else base
+    if base == "inet" and column.type_kind != "domain":
+        return ""
     if base == "numeric":
         return "numeric" if typmod == -1 else "numeric(p,s)"
     if base in ("character", "bpchar"):
@@ -508,15 +531,31 @@ def _source_form(column: ColumnDef) -> str:
     return "hstore" if base.rpartition(".")[2] == "hstore" else base
 
 
+def held_as_text(column: ColumnDef, target_type: Optional[str]) -> bool:
+    """Whether Aurora DSQL holds ``column`` as text, varchar or char: by ``target_type`` (as
+    the applied DDL or information_schema spells it), else by the default conversion. Pure."""
+    target = target_type or ("text" if _source_form(column) in _TEXT_BY_DEFAULT else "")
+    return target in _CHARACTER_TYPES or target in ("character varying", "character")
+
+
+def _bits_held_as_text(table: TableDef, applied_ddl: str = "") -> "set[str]":
+    """The bit varying columns without a length that Aurora DSQL holds as text. The type alone
+    says that CDC dead-letters them, and :func:`altered_columns_of` says for which plugins. Pure."""
+    from dsql_migrator.core.converter import parse_target_column_types
+
+    columns = [c for c in table.columns if _source_form(c) == _UNBOUNDED_BITS]
+    applied = parse_target_column_types(applied_ddl) if columns and applied_ddl else {}
+    return {c.name for c in columns if held_as_text(c, applied.get(c.name))}
+
+
 def altered_columns_of(
-    table: TableDef, applied_ddl: str = "", *, older_sink: bool = False
+    table: TableDef, applied_ddl: str = "", *, plugin_tier: str = SOURCE_TEXT_MIN_PLUGIN_VERSION
 ) -> "list[UncarryableCdcColumn]":
     """The columns of ``table`` whose value CDC stores in another form than Full Load, or
     dead-letters, because of their type on Aurora DSQL (:data:`_ALTERED_FORMS`): the one
-    ``applied_ddl`` gives, else the default conversion's. ``older_sink``: the deployed CDC
-    infrastructure's sink plugin is older than core.cdc ``FULL_LOAD_FORM_MIN_PLUGIN_VERSION``.
-    A generated column is never sent. Pure; the DDL is read only for a table with such a
-    source type."""
+    ``applied_ddl`` gives, else the default conversion's. ``plugin_tier`` (core.cdc
+    ``plugin_value_tier``) is of the plugins CDC runs, or will run. A generated column is never
+    sent. Pure; the DDL is read only for a table with such a source type."""
     from dsql_migrator.core.converter import parse_target_column_types
     from dsql_migrator.core.validation_sql import _checksum_omits_column
 
@@ -528,11 +567,11 @@ def altered_columns_of(
     found: list[UncarryableCdcColumn] = []
     for column, form in forms:
         target = applied.get(column.name) or ("text" if form in _TEXT_BY_DEFAULT else "")
-        for sources, targets, reason, fixed, instead in _ALTERED_FORMS:
+        for sources, targets, reason, fixed_since, instead in _ALTERED_FORMS:
             if form not in sources or target not in targets:
                 continue
-            by_newer_sink = fixed == "all" or (fixed == "own" and column.type_kind != "domain")
-            if by_newer_sink and not older_sink:
+            since = fixed_since[column.type_kind == "domain"]
+            if since is not None and _plugin_at_least(plugin_tier, since):
                 break
             found.append(
                 UncarryableCdcColumn(
@@ -542,7 +581,7 @@ def altered_columns_of(
                     nullable=False if column.not_null_not_valid else column.nullable,
                     target_nullable=True if column.not_null_not_valid else None,
                     target_type=_SPELLED_TYPES.get(target, target),
-                    needs_newer_sink=by_newer_sink,
+                    needs_newer_plugin=since is not None,
                     same_type=instead,
                     unchecked=_checksum_omits_column(
                         column.model_copy(update={"target_type": target}), True
@@ -588,7 +627,7 @@ class UncarryableCdcColumn:
     # version would store the same, a type that is the same on both paths ("": none), and
     # whether the CHECKSUM leaves the column out.
     target_type: str = ""
-    needs_newer_sink: bool = False
+    needs_newer_plugin: bool = False
     same_type: str = ""
     unchecked: bool = False
 
@@ -1571,12 +1610,12 @@ def check_columns_replicable(
     excluded: "Iterable[str]" = (),
     key_columns: "Iterable[str]" = (),
     applied_ddl: str = "",
-    older_sink: bool = False,
+    plugin_tier: str = SOURCE_TEXT_MIN_PLUGIN_VERSION,
 ) -> Optional[PrerequisiteResult]:
     """WARN when a column's type cannot survive the CDC hop, NAMING each column and type.
 
     It also names a column that arrives, but that CDC stores in another form than Full Load
-    because of its type in ``applied_ddl`` (:func:`altered_columns_of`, which ``older_sink`` is
+    because of its type in ``applied_ddl`` (:func:`altered_columns_of`, which ``plugin_tier`` is
     for).
 
     Whether the target refuses a column left out of the change event is the TARGET's NULL
@@ -1650,7 +1689,7 @@ def check_columns_replicable(
     # Only columns this migration still writes: an excluded column is never captured.
     skip = set(excluded or ())
     altered = [
-        c for c in altered_columns_of(table, applied_ddl, older_sink=older_sink)
+        c for c in altered_columns_of(table, applied_ddl, plugin_tier=plugin_tier)
         if c.column not in skip
     ]
     per_table = facts.cdc_uncarryable_columns
@@ -1672,7 +1711,11 @@ def check_columns_replicable(
         )
     # The probe reads the SOURCE's NOT NULL; a NOT NULL added NOT VALID is created without
     # it on the target (G167), so what an insert there does is judged by the target's.
-    probed = [c for c in ((per_table or {}).get(table.name) or ()) if c.column not in skip]
+    by_target = _bits_held_as_text(table, applied_ddl)
+    probed = [
+        c for c in ((per_table or {}).get(table.name) or ())
+        if c.column not in skip and c.column not in by_target
+    ]
     if altered:
         known = {c.column for c in probed}
         order = {c.name: i for i, c in enumerate(table.columns)}
@@ -1862,7 +1905,7 @@ def check_column_names(
     *,
     key_columns: "Iterable[str]" = (),
     excluded: "Iterable[str]" = (),
-    older_sink: bool = False,
+    plugin_tier: str = SOURCE_TEXT_MIN_PLUGIN_VERSION,
 ) -> Optional[PrerequisiteResult]:
     """The columns whose NAME the bundled PostgreSQL source connector misreads; ``None`` for a
     table without one.
@@ -1870,13 +1913,13 @@ def check_column_names(
     * Two names that differ only in the case of ASCII letters: the connector looks a column up
       in lower case, and stops at the first change of the table. FAIL.
     * A name with a character outside ASCII (:func:`unread_name_columns`). The sink restores it
-      since plugin v62, so only a value column of an ``older_sink`` is a WARN. The record key
+      since plugin v62, so a value column is a WARN on an older ``plugin_tier`` only. The record key
       has no such column, whatever the sink: FAIL. And ``column.exclude.list`` does not match
       it, so an ``excluded`` one is captured: WARN.
 
     ``table`` has every column, the excluded ones too: leaving one out at capture changes none
     of this. Run against the bundled plugins. Pure."""
-    from dsql_migrator.core.cdc import FULL_LOAD_FORM_MIN_PLUGIN_VERSION, _cdc_ascii_fold
+    from dsql_migrator.core.cdc import _cdc_ascii_fold
 
     by_fold: dict[str, list[str]] = {}
     for column in table.columns:
@@ -1899,7 +1942,8 @@ def check_column_names(
             f"{_names(twins)} have the same name in lower case. The PostgreSQL source connector "
             "stops at the first change of this table, and CDC stops for every captured table."
         )
-    if keyed or (values and older_sink) or captured:
+    restored = plugin_writes_full_load_forms(plugin_tier)
+    if keyed or (values and not restored) or captured:
         detail.append(
             "The PostgreSQL source connector misreads a column name that has a character "
             "outside ASCII."
@@ -1922,7 +1966,7 @@ def check_column_names(
             "leave the table out of the selection and migrate it with Full load only. To "
             "exclude the column in Exclude tables & columns does not help."
         )
-    elif values and older_sink:
+    elif values and not restored:
         detail.append(
             "The deployed sink plugin is older than this version's and does not correct "
             f"{_names(values)}, so every insert and update of this table goes to the "
@@ -1930,8 +1974,7 @@ def check_column_names(
         )
         remedies.append(
             "Delete the CDC infrastructure, re-run these checks, and deploy it again with this "
-            f"version of the tool, whose sink ({FULL_LOAD_FORM_MIN_PLUGIN_VERSION}) writes "
-            "these columns."
+            "version of the tool, whose sink writes these columns."
         )
     elif captured:
         detail.append(
@@ -2139,12 +2182,12 @@ def _other_form_routes(
     """The ways out for columns :func:`altered_columns_of` found. One that does not help every
     column of ``columns`` is left out, unless ``each`` (it then names those it helps). Pure."""
     routes = []
-    newer = [c for c in columns if c.needs_newer_sink]
+    newer = [c for c in columns if c.needs_newer_plugin]
     if newer and (each or len(newer) == len(columns)):
         routes.append(
             "delete the CDC infrastructure, re-run the checks and deploy it again with this "
-            f"version of the tool, whose sink writes {_names([c.column for c in newer])} as Full "
-            "Load does"
+            f"version of the tool, whose CDC plugins write {_names([c.column for c in newer])} as "
+            "Full Load does"
         )
     retyped = [c for c in columns if c.same_type]
     if retyped and (each or len(retyped) == len(columns)):
@@ -2316,7 +2359,7 @@ def uncarryable_column_texts(
     )
     other_form = [c for c in found if c.target_type]
     remediation = (
-        ("Decide before you start CDC: " if any(c.needs_newer_sink for c in found)
+        ("Decide before you start CDC: " if any(c.needs_newer_plugin for c in found)
          else "Decide before the CDC infrastructure is created: ")
         + "".join(f"{route}, " for route in _other_form_routes(other_form, each=True))
         + numeric_route
@@ -2913,12 +2956,12 @@ def check_postgres_cdc_prerequisites(
     pending_tables: Sequence[str] = (),
     cdc_stack_started: bool = False,
     applied_ddls: "Optional[Mapping[str, str]]" = None,
-    older_sink: bool = False,
+    plugin_tier: str = SOURCE_TEXT_MIN_PLUGIN_VERSION,
 ) -> list[PrerequisiteResult]:
     """Run all PostgreSQL CDC readiness checks (global + per-table REPLICA IDENTITY).
 
     ``applied_ddls`` (table -> its applied target DDL) is what :func:`check_columns_replicable`
-    judges the target's NULL rule and each column's type by, with ``older_sink``
+    judges the target's NULL rule and each column's type by, with ``plugin_tier``
     (:func:`altered_columns_of`).
 
     ``provisions_replication`` defaults True -- "this run creates the objects itself" --
@@ -2963,7 +3006,7 @@ def check_postgres_cdc_prerequisites(
             table, facts, excluded=(excluded_columns or {}).get(table.name, ()),
             key_columns=_keys.get(table.name) or (),
             applied_ddl=(applied_ddls or {}).get(table.name) or "",
-            older_sink=older_sink)
+            plugin_tier=plugin_tier)
         if _columns is not None:
             results.append(_columns)
         _covers = check_replica_identity_covers_key(

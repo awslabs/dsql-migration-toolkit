@@ -45,6 +45,7 @@ if TYPE_CHECKING:
     from dsql_migrator.core.catalog_postgres import RowSecurityFacts
     from dsql_migrator.core.prerequisites_postgres import PostgresCdcFacts
 
+from dsql_migrator.core.cdc import SOURCE_TEXT_MIN_PLUGIN_VERSION
 from dsql_migrator.core.cdc_coords import gtid_mode_is_on
 from dsql_migrator.core.dsql_limits import DSQL_MAX_CHAR_LENGTH, DSQL_MAX_VARCHAR_LENGTH
 from dsql_migrator.core.models import (
@@ -1653,7 +1654,7 @@ class PrerequisiteChecker:
         lob_limit_types: Optional[Mapping[str, Mapping[str, str]]] = None,
         cdc_stack_started: bool = False,
         applied_ddls: Optional[Mapping[str, str]] = None,
-        older_sink: bool = False,
+        plugin_tier: str = SOURCE_TEXT_MIN_PLUGIN_VERSION,
         foreign_keys: "Sequence[ForeignKeyColumns]" = (),
     ) -> PrerequisiteReport:
         """Run all checks for ``request.mode`` over the resolved ``tables``.
@@ -1665,10 +1666,9 @@ class PrerequisiteChecker:
         column-replicable row judges each column's NULL rule and type on the target by, and
         :func:`check_date_key` the key's type.
 
-        ``older_sink`` (PostgreSQL CDC only): the CDC infrastructure is deployed, with a sink
-        plugin that does not write every value as Full Load does (core.cdc
-        ``plugin_writes_full_load_forms``), or it is not known. The report says so where a
-        column's result depends on it.
+        ``plugin_tier`` (CDC only): the tier (core.cdc ``plugin_value_tier``) of the plugins the
+        deployed CDC infrastructure runs, or of this version's when none is deployed. The
+        report keeps it when a result depends on it.
 
         ``cdc_stack_started`` (G25, PostgreSQL CDC only): the CDC stack's connectors were
         started before, as the caller's stack-phase cache reads it. Its publication/slot row
@@ -1855,7 +1855,7 @@ class PrerequisiteChecker:
             )
 
         # CDC-only checks (SKIP in Full Load).
-        judged_older_sink: Optional[bool] = None
+        judged_tier: Optional[str] = None
         if request.mode == MigrationMode.CDC:
             results.extend(
                 check_date_key(
@@ -1871,12 +1871,12 @@ class PrerequisiteChecker:
             # On the tables with their excluded columns: an exclusion changes no name.
             for table in tables:
                 if prerequisites_postgres.unread_name_columns(table):
-                    judged_older_sink = older_sink
+                    judged_tier = plugin_tier
                 named = prerequisites_postgres.check_column_names(
                     table,
                     key_columns=(request.message_key_columns or {}).get(table.name) or (),
                     excluded=exclusions.get(table.name) or (),
-                    older_sink=older_sink,
+                    plugin_tier=plugin_tier,
                 )
                 if named is not None:
                     results.append(named)
@@ -1966,20 +1966,20 @@ class PrerequisiteChecker:
                             excluded_columns=exclusions,
                             cdc_stack_started=cdc_stack_started,
                             applied_ddls=applied_ddls,
-                            older_sink=older_sink,
+                            plugin_tier=plugin_tier,
                         )
                     )
                     if any(
-                        column.needs_newer_sink
+                        column.needs_newer_plugin
                         and column.column not in (exclusions.get(table.name) or ())
                         for table in tables
                         for column in prerequisites_postgres.altered_columns_of(
                             effective[table.name],
                             (applied_ddls or {}).get(table.name) or "",
-                            older_sink=True,
+                            plugin_tier="",
                         )
                     ):
-                        judged_older_sink = older_sink
+                        judged_tier = plugin_tier
             # MySQL's binlog/GTID rows are NOT listed for a PostgreSQL source, in either
             # mode. They were kept as SKIPs to satisfy a mode-symmetry rule (a check id
             # present in the weaker mode but absent in the stronger one reads as an
@@ -2102,7 +2102,7 @@ class PrerequisiteChecker:
         report = PrerequisiteReport.build(
             request.mode, [r for r in results if r is not None]
         )
-        report.older_sink = judged_older_sink
+        report.plugin_tier = judged_tier
         return report
 
 

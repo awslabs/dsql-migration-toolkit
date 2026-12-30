@@ -1723,8 +1723,8 @@ class PrerequisiteReport(BaseModel):
     ``can_proceed`` is ``True`` iff no ``required`` check is ``FAIL`` (Property
     14). Use :meth:`build` to compute it from a list of results.
 
-    ``older_sink``: whether the checks judged a CDC sink plugin older than this version's,
-    where a column's result depends on it; ``None`` when none does.
+    ``plugin_tier``: the tier of the CDC plugins the checks judged (core.cdc
+    ``plugin_value_tier``), where a result depends on it; ``None`` when none does.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -1732,7 +1732,7 @@ class PrerequisiteReport(BaseModel):
     mode: MigrationMode
     results: list[PrerequisiteResult] = Field(default_factory=list)
     can_proceed: bool = False
-    older_sink: Optional[bool] = None
+    plugin_tier: Optional[str] = None
 
     @classmethod
     def build(
