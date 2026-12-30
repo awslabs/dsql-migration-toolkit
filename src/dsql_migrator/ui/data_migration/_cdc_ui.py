@@ -969,6 +969,7 @@ def _render_cdc_source_config_card(
         seed=seed,
         start_facts=mysql_start_facts(migration_state, seed, source_type),
         exclude_list=exclude_list,
+        uncaptured=cdc_uncaptured_columns(_capture),
     )
     params = choose_source_text(params, _cdc_plugin_in_use(migration_state, job_manager))
 
@@ -1097,15 +1098,28 @@ def _cdc_scoped_message_key_columns(migration_state, tables_for_config) -> dict:
 _SOURCE_TEXT_ACTION = "columns sent as text"
 
 
-def _with_source_text(migration_state, session, tables, params, *, live_types=None):
+def _with_source_text(
+    migration_state, session, tables, params, *, live_types=None, uncaptured=None
+):
     """``(params, columns left out)`` with the source value converter for the captured
     ``tables`` (core.cdc ``with_source_text``); ``params`` as it is while the MySQL version is
     not known. ``live_types``: the target's column types as Start CDC just read them. For a
-    column that is not in them the applied DDL decides, then the last catalog read. Pure apart
-    from the state reads."""
+    column that is not in them the applied DDL decides, then the last catalog read.
+    ``uncaptured``: the columns CDC does not send (:func:`cdc_uncaptured_columns`), which take
+    no room in the list; a key column always stays. Pure apart from the state reads."""
     if _cdc_source_type(session) is not SourceType.POSTGRES:
         converter = mysql_value_converter(getattr(session, "source_server_version", None))
         return (with_source_text(params, converter) if converter else params), []
+    from dsql_migrator.core.prerequisites_postgres import change_key_columns
+
+    keys = _cdc_scoped_message_key_columns(migration_state, tables)
+    sent = []
+    for table in tables:
+        unsent = set((uncaptured or {}).get(table.name) or ())
+        unsent -= set(change_key_columns(table, keys.get(table.name) or ()))
+        columns = [column for column in table.columns if column.name not in unsent]
+        sent.append(table.model_copy(update={"columns": columns}) if unsent else table)
+    tables = sent
     applied = applied_conversions_of(migration_state) or {}
     live_getter = getattr(migration_state, "live_target_column_types", None)
     known = (live_getter() if callable(live_getter) else None) or {}
@@ -1119,7 +1133,7 @@ def _with_source_text(migration_state, session, tables, params, *, live_types=No
             }
             for table in tables
         },
-        _cdc_scoped_message_key_columns(migration_state, tables),
+        keys,
     )
     return with_source_text(params, SOURCE_VALUE_CONVERTER_POSTGRES, columns), left_out
 
@@ -1161,8 +1175,9 @@ def _source_text_left_out_note(tables, left_out: "Sequence[str]") -> str:
         note += (
             " Every insert and update with a value in one of these bit varying columns without a "
             "length goes to the dead-letter queue, so its row is missing or old on Aurora DSQL: "
-            f"{', '.join(lost)}. To avoid that, stop CDC, then exclude these columns in Exclude "
-            "tables & columns or capture fewer tables."
+            f"{', '.join(lost)}. To avoid that, delete the CDC infrastructure, exclude these "
+            "columns in Exclude tables & columns (after a Full Load, with Change & reload), then "
+            "deploy it again and Start CDC."
         )
     if other:
         note += (
@@ -1173,7 +1188,7 @@ def _source_text_left_out_note(tables, left_out: "Sequence[str]") -> str:
 
 
 def _live_source_text(
-    migration_state, session, tables, params, stack_params, job_id, live_types
+    migration_state, session, tables, params, stack_params, job_id, live_types, uncaptured=None
 ):
     """``params`` with the source value converter as this Start sends it to the stack whose
     parameters are ``stack_params``. On the job's worker thread before anything changes, and
@@ -1207,7 +1222,7 @@ def _live_source_text(
             job_id,
         )
     params, left_out = _with_source_text(
-        migration_state, session, tables, params, live_types=live_types
+        migration_state, session, tables, params, live_types=live_types, uncaptured=uncaptured
     )
     if left_out:
         note = _source_text_left_out_note(tables, left_out)
@@ -1233,6 +1248,7 @@ def _cdc_start_connector_params(
     seed,
     start_facts,
     exclude_list,
+    uncaptured=None,
 ):
     """The ``(source_config, sink_config, params)`` a Start CDC builds -- ONE builder for the
     connector-configuration preview and Start CDC, so the preview's downloadable parameter
@@ -1258,6 +1274,8 @@ def _cdc_start_connector_params(
       (``_capture.sent``, which keeps a 0.1.561-form value a stack carries); Start sends the
       exact form (``_capture.value``) and ``run_cdc_start`` re-chooses it against the LIVE
       stack.
+    - ``uncaptured``: the columns that list leaves out, by table
+      (:func:`cdc_uncaptured_columns` of the same ``_capture``).
     - ``start_facts``: :func:`mysql_start_facts` for ``seed``; Start's worker re-judges the
       very facts the ``snapshot.mode`` was decided from.
 
@@ -1308,7 +1326,9 @@ def _cdc_start_connector_params(
         # preview shows the SinkMcuCount that Start then sends).
         sink_mcu_count=_sink_mcu_count(),
     )
-    params, _left_out = _with_source_text(migration_state, session, tables_for_config, params)
+    params, _left_out = _with_source_text(
+        migration_state, session, tables_for_config, params, uncaptured=uncaptured
+    )
     return source_config, sink_config, params
 
 
@@ -10571,6 +10591,7 @@ def _start_cdc_deploy(
         seed=seed,
         start_facts=_start_facts,
         exclude_list=exclude_list,
+        uncaptured=cdc_uncaptured_columns(_capture),
     )
     _sent_snapshot_mode = getattr(source_config, "snapshot_mode", None)
     target, region = _cdc_target_region(ui, session)
@@ -11099,7 +11120,7 @@ def _start_cdc_deploy(
             )
         _start_params = _live_source_text(
             migration_state, session, tables_for_config, params, _pre_params,
-            getattr(handle, "job_id", None), _live_types,
+            getattr(handle, "job_id", None), _live_types, cdc_uncaptured_columns(_capture),
         )
         # The column-exclusion overlay: every captured excluded column nullable with no
         # DEFAULT (recorded first) BEFORE any connector is created or changed, so every row

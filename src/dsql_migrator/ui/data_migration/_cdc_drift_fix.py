@@ -1350,8 +1350,32 @@ def _fix_still_sent(plan) -> "list[str]":
     return [h.column for h in plan.held if h.reason in sent]
 
 
-def _fix_runbook(plan, *, migration_type) -> Optional[str]:
-    """The ``info`` backfill runbook for the plan, or ``None`` (a refusal, or held only)."""
+def _fix_named_at_start(plan, inputs, *, is_pg: bool) -> "list[str]":
+    """The new names of the renamed columns that Start CDC names to the source connector when
+    Aurora DSQL holds them as text (core.cdc_postgres ``source_text_candidates``): the running
+    connector still has the old name. ``[]`` for plugins that have no such list. Pure."""
+    from dsql_migrator.core.cdc import plugin_writes_source_text
+    from dsql_migrator.core.cdc_schema_evolve import RenameColumnStep
+    from dsql_migrator.core.models import ColumnDef
+    from dsql_migrator.core.prerequisites_postgres import SOURCE_TEXT_FORMS, _source_form
+
+    if not is_pg or (inputs.sink_plugin and not plugin_writes_source_text(inputs.sink_plugin)):
+        return []
+    # The inventory's column first: it knows the base type of a domain.
+    known = {c.name: c for c in getattr(inputs.baseline, "columns", None) or ()}
+    return [
+        step.column
+        for step in plan.steps
+        if isinstance(step, RenameColumnStep)
+        and _source_form(
+            known.get(step.old) or ColumnDef(name=step.column, mysql_type=step.source_type)
+        ) in SOURCE_TEXT_FORMS
+    ]
+
+
+def _fix_runbook(plan, *, migration_type, named_at_start=()) -> Optional[str]:
+    """The ``info`` backfill runbook for the plan, or ``None`` (a refusal, or held only).
+    ``named_at_start``: :func:`_fix_named_at_start`."""
     from dsql_migrator.core.cdc_schema_evolve import AddColumnStep, RenameColumnStep
 
     if plan.refusal is not None:
@@ -1372,6 +1396,10 @@ def _fix_runbook(plan, *, migration_type) -> Optional[str]:
             ", and CDC only has no Full Load step to reload them from: correct them on "
             "Aurora DSQL by hand, re-run Step 1 (Evaluation) so Validation compares the new "
             "name, then run Validation (step 4) to confirm the table matches."
+        ) + (
+            f" If Aurora DSQL holds {_fix_names(named_at_start)} as text, also choose Stop CDC, "
+            "then Start CDC after Step 1. Until then, CDC sets its new values aside or writes "
+            "them in another form." if named_at_start else ""
         )
     if any(isinstance(s, AddColumnStep) for s in plan.steps) or (
         not plan.steps and not plan.held
@@ -1661,7 +1689,10 @@ async def _open_add_column_dialog(
             orphan = _fix_orphan_notice(plan, table)
             if orphan is not None:
                 render_notice(ui, tone="warning", header=orphan[0], body=orphan[1])
-            runbook = _fix_runbook(plan, migration_type=migration_type)
+            named_at_start = _fix_named_at_start(plan, inputs, is_pg=is_pg)
+            runbook = _fix_runbook(
+                plan, migration_type=migration_type, named_at_start=named_at_start
+            )
             if runbook is not None:
                 render_notice(
                     ui,
@@ -1747,7 +1778,12 @@ async def _open_add_column_dialog(
                     ui.notify(  # type: ignore[attr-defined]
                         f"Applied {len(applied)} statement(s) to {table}. {resumed}; re-run "
                         "Step 1 (Evaluation), and correct the rows already set aside on "
-                        "Aurora DSQL by hand: they are not replayed.",
+                        "Aurora DSQL by hand: they are not replayed."
+                        + (
+                            " Then Stop CDC and Start CDC if Aurora DSQL holds "
+                            f"{_fix_names(named_at_start)} as text."
+                            if named_at_start else ""
+                        ),
                         type=tone,
                     )
                 else:

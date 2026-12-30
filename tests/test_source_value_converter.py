@@ -306,7 +306,7 @@ def test_start_refuses_a_list_that_cloudformation_would_refuse() -> None:
     assert source_text_size_refusal(_params("postgres", largest)) is None
     refusal = source_text_size_refusal(_params("postgres", largest + "x"))
     assert "4,097 bytes" in refusal and "4,096-byte limit" in refusal
-    assert "Schema Conversion" in refusal and "Select fewer" in refusal
+    assert "Schema Conversion" in refusal and "Start over with fewer" in refusal
     with pytest.raises(CdcDeployError, match="4,096-byte limit"):
         _start("v63", state="stopped", converter="postgres", columns=largest + "x", external=True)
     # An older stack is not sent the list, so its size does not matter there.
@@ -487,13 +487,15 @@ def worker(monkeypatch):
     monkeypatch.setattr(
         _cdc_ui, "_log_cdc_event", lambda action, **kw: events.append((action, kw["detail"])))
 
-    def run(*, live=None, applied=None, tables=(_ORDERS,), stack=_V63):  # noqa: ANN001, ANN202
+    def run(  # noqa: ANN202
+        *, live=None, applied=None, tables=(_ORDERS,), stack=_V63, uncaptured=None  # noqa: ANN001
+    ):
         state = DataMigrationState()
         if applied:
             state.set_applied_conversions(applied, preserve_foreign_keys=True)
         params = _cdc_ui._live_source_text(
             state, _session(SourceType.POSTGRES), list(tables), _start_params(), stack, "job-1",
-            live)
+            live, uncaptured)
         run.state = state
         return [dict(params.filled).get(name) for name in _BOTH]
 
@@ -561,8 +563,72 @@ def test_a_left_out_column_whose_rows_are_set_aside_is_named_with_the_way_out(wo
     (_at, note), = worker.run.state.get_cdc_deploy_log()
     assert "with a value in one of these bit varying columns without a length goes to the " in note
     assert "dead-letter queue" in note and note.count("public.t.bits_") == 90
-    assert "exclude these columns in Exclude tables & columns or capture fewer tables" in note
+    # The exclusions are locked while the infrastructure exists, also after Stop CDC.
+    assert "delete the CDC infrastructure, exclude these columns in Exclude tables & columns" in note
     assert "another form" not in note  # nothing else was left out
+
+
+def test_an_excluded_column_takes_no_room_in_the_list(worker) -> None:
+    first, last = _wide("public.a", 60), _wide("public.z", 40)
+    names = {t.name: [c.name for c in t.columns[1:]] for t in (first, last)}
+
+    def listed(uncaptured):  # noqa: ANN001, ANN202
+        worker.events.clear()
+        value = worker.run(tables=[first, last], uncaptured=uncaptured)[1]
+        return [sum(_matches(value, f"{t}.{c}") for c in names[t]) for t in names]
+
+    assert listed(None) == [60, 0] and worker.events
+    assert listed({"public.a": frozenset(names["public.a"])}) == [0, 40] and not worker.events
+    assert listed({"public.z": frozenset(names["public.z"])}) == [60, 0] and not worker.events
+
+
+def test_an_excluded_key_column_stays_in_the_list(worker) -> None:
+    table = _wide("public.t", 2, key=1)
+    key, other = (c.name for c in table.columns if c.name.startswith("flag_"))
+    value = worker.run(tables=[table], uncaptured={"public.t": frozenset({key, other})})[1]
+    assert _matches(value, f"public.t.{key}") and not _matches(value, f"public.t.{other}")
+
+
+def test_the_preview_and_start_leave_out_the_excluded_columns(monkeypatch) -> None:
+    seen: list = []
+    monkeypatch.setattr(
+        _cdc_ui, "_with_source_text",
+        lambda _state, _session, _tables, params, **kw: seen.append(kw) or (params, []))
+    _cdc_ui._cdc_start_connector_params(
+        DataMigrationState(), _session(SourceType.POSTGRES), [_ORDERS], watermark=None, seed=None,
+        start_facts=None, exclude_list=None, uncaptured={"public.orders": frozenset({"flags"})})
+    assert seen == [{"uncaptured": {"public.orders": frozenset({"flags"})}}]
+    source = Path(_cdc_ui.__file__).read_text(encoding="utf-8")
+    both = "exclude_list=exclude_list,\n        uncaptured=cdc_uncaptured_columns(_capture),\n"
+    assert source.count(both) == 2
+    assert "_live_types, cdc_uncaptured_columns(_capture),\n" in source
+
+
+@pytest.mark.parametrize("old_type, plugin, is_pg, named", [
+    ("bit varying", "v63", True, True), ("numeric", None, True, True),
+    ("domain", "v63", True, True), ("numeric(12,2)", "v63", True, False),
+    ("text", "v63", True, False), ("bit varying", "v62", True, False),
+    ("bit varying", "v63", False, False),
+])
+def test_a_renamed_column_sent_as_text_needs_a_new_start(old_type, plugin, is_pg, named) -> None:
+    """The running source connector still has the old name in its list."""
+    from dsql_migrator.core.cdc_schema_evolve import AddColumnPlan, RenameColumnStep
+    from dsql_migrator.ui.data_migration import MigrationType
+    from dsql_migrator.ui.data_migration import _cdc_drift_fix as fix
+
+    spec = ({"mysql_type": "public.flags", "type_kind": "domain", "base_type": "bit varying"}
+            if old_type == "domain" else old_type)
+    plan = AddColumnPlan(table="public.orders", steps=(RenameColumnStep(
+        column="bits", old="flags", source_type=spec if isinstance(spec, str) else "public.flags",
+        ddl="ALTER", evidence="inventory"),))
+    inputs = fix._FixInputs(
+        baseline=_table("public.orders", {"flags": spec}) if old_type == "domain" else None,
+        sink_plugin=plugin)
+    found = fix._fix_named_at_start(plan, inputs, is_pg=is_pg)
+    assert found == (["bits"] if named else [])
+    text = fix._fix_runbook(
+        plan, migration_type=MigrationType.CDC_ONLY, named_at_start=found)
+    assert ("holds bits as text, also choose Stop CDC, then Start CDC after Step 1" in text) is named
 
 
 def test_too_many_key_columns_stop_the_start_with_the_reason_on_the_card(worker) -> None:

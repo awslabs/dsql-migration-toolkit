@@ -2576,8 +2576,9 @@ def source_text_size_refusal(params: "CdcStackParams") -> "Optional[str]":
         f"Aurora DSQL holds as text need {size:,} bytes in the CDC configuration "
         f"({CDC_SOURCE_TEXT_COLUMNS_PARAM}), over CloudFormation's "
         f"{CDC_PARAMETER_BYTE_LIMIT:,}-byte limit for one parameter. No connectors were "
-        "changed. Select fewer of these tables, or change the type of some of these columns in "
-        "Schema Conversion (their Aurora DSQL tables must then be recreated), then Start CDC."
+        "changed. Change the type of some of these columns in Schema Conversion (their Aurora "
+        "DSQL tables must then be recreated), then Start CDC. Or use Start over with fewer of "
+        "these tables."
     )
 
 
