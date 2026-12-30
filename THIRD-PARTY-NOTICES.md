@@ -30,7 +30,7 @@ copies of some of these — see "Offset-seeder Lambda" under bundled artifacts b
 
 ## Bundled connector artifacts (`connectors/plugins/`)
 
-Three deploy-critical artifacts are committed so the optional CDC pipeline can be
+Four deploy-critical artifacts are committed so the optional CDC pipeline can be
 deployed without a Java/Maven/Python build toolchain. Each bundled component
 retains its own license inside the artifact; the primary components are below.
 
@@ -72,6 +72,25 @@ retains its own license inside the artifact; the primary components are below.
 
 The Debezium distribution retains its upstream `LICENSE.txt` (Apache-2.0) inside
 `connectors/plugins/debezium-connector-mysql/`.
+
+### Debezium PostgreSQL source plugin (`debezium-postgres-plugin.zip`)
+
+| Component | Version | License | Upstream |
+|---|---|---|---|
+| Debezium (API, core, connector-postgres) | 2.7.4.Final | Apache-2.0 | https://github.com/debezium/debezium |
+| PostgreSQL JDBC Driver (pgjdbc) | 42.6.1 | BSD-2-Clause | https://github.com/pgjdbc/pgjdbc |
+| com.ongres SCRAM / stringprep (inside the pgjdbc jar) | 2.1 / 1.1 | BSD-2-Clause | https://github.com/ongres/scram |
+| protobuf-java | 3.25.5 | BSD-3-Clause | https://github.com/protocolbuffers/protobuf |
+| msk-config-providers | 0.4.0 | Apache-2.0 | https://github.com/aws-samples/msk-config-providers |
+
+The Debezium distribution retains its upstream `LICENSE.txt` (Apache-2.0) and
+`LICENSE-3rd-PARTIES.txt` inside the ZIP.
+
+### First-party jar in both source plugins (`dsql-source-converters.jar`)
+
+This project's own value converters for the two Debezium source connectors
+(Apache-2.0), built from `connectors/source-converters/`. The jar bundles no
+third-party code.
 
 ### Custom Aurora DSQL sink plugin (`dsql-sink-plugin.zip`)
 

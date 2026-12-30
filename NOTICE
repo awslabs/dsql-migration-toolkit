@@ -23,6 +23,20 @@ Bundled artifacts:
    debezium-mysql-plugin.zip; the upstream Apache-2.0 LICENSE.txt is retained
    inside the debezium-connector-mysql/ directory.)
 
+- Debezium (connector for PostgreSQL and its runtime), version 2.7.4.Final
+  License: Apache License 2.0
+  https://github.com/debezium/debezium
+  (shipped as connectors/plugins/debezium-postgres-plugin.zip; the upstream
+   LICENSE.txt and LICENSE-3rd-PARTIES.txt are retained inside the ZIP.)
+
+- PostgreSQL JDBC Driver (pgjdbc), version 42.6.1
+  License: BSD 2-Clause
+  https://github.com/pgjdbc/pgjdbc
+
+- protobuf-java, version 3.25.5
+  License: BSD 3-Clause
+  https://github.com/protocolbuffers/protobuf
+
 - ANTLR 4 Runtime, version 4.10.1
   License: BSD 3-Clause
   https://www.antlr.org/
