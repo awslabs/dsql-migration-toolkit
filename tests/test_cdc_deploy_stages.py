@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from _fake_rds import serve
+
 from dsql_migrator.core.cdc import (
     DebeziumSourceConfig,
     SinkConnectorConfig,
@@ -1249,6 +1251,7 @@ def test_delete_drops_pg_replication_slot_before_secret_cleanup(monkeypatch) -> 
 
     engine = _Eng()
     _patch_pg_teardown(monkeypatch, engine=engine)
+    serve(monkeypatch, instances=[(_PG_DELETE_PARAMS["SourceDbHostname"], "postgres")])
 
     handle = _FakeHandle()
     logs, on_log = _logs()
@@ -1288,6 +1291,7 @@ def test_delete_uses_deployed_slot_name_and_secret_fallback(monkeypatch) -> None
     engine = _Eng()
     monkeypatch.setattr(cdc_pg_slot, "build_pg_source_write_engine", lambda src, pw: engine)
     monkeypatch.setattr(secrets, "delete_source_secret", lambda **k: "absent")
+    serve(monkeypatch, instances=[(_PG_DELETE_PARAMS["SourceDbHostname"], "postgres")])
     resolved = []
 
     def _resolve(secret_id, prof, region=None):
@@ -1363,6 +1367,7 @@ def test_delete_pg_slot_drop_failure_is_loud_but_not_fatal(monkeypatch) -> None:
     def _boom(src, pw):
         raise RuntimeError("cannot reach source")
 
+    serve(monkeypatch, instances=[(_PG_DELETE_PARAMS["SourceDbHostname"], "postgres")])
     monkeypatch.setattr(cdc_pg_slot, "build_pg_source_write_engine", _boom)
     monkeypatch.setattr(
         secrets, "resolve_source_secret",
@@ -1385,6 +1390,7 @@ def test_delete_pg_slot_drop_failure_is_loud_but_not_fatal(monkeypatch) -> None:
     assert any(
         "WARNING" in m and "pg_drop_replication_slot" in m for m in logs
     ), logs
+    assert any("cannot reach source" in m for m in logs), logs
 
 
 def test_delete_pg_missing_host_skips_drop_gracefully(monkeypatch) -> None:
@@ -1438,6 +1444,7 @@ def test_delete_pg_no_credentials_skips_drop_gracefully(monkeypatch) -> None:
         ),
     )
     monkeypatch.setattr(secrets, "delete_source_secret", lambda **k: "absent")
+    serve(monkeypatch, instances=[(_PG_DELETE_PARAMS["SourceDbHostname"], "postgres")])
 
     handle = _FakeHandle()
     logs, on_log = _logs()
@@ -2401,6 +2408,8 @@ def test_the_teardown_slot_drop_uses_the_session_credentials_first(monkeypatch) 
         region="us-east-2",
         aws_profile=None,
         source_credentials=("app_user", "s3cret"),
+        # Entered for this server: no AWS call decides that it may go there.
+        source_identity=(_pg_teardown_params()["SourceDbHostname"], 5432, "app"),
     )
     assert ok is True
     assert used.get("dropped") is True
@@ -2444,6 +2453,7 @@ def test_the_teardown_reports_whether_the_slot_survived(monkeypatch) -> None:
 
     # Imported locally by the teardown, so patch the source module.
     monkeypatch.setattr(_secrets, "resolve_source_secret", _unreachable)
+    serve(monkeypatch, instances=[(_pg_teardown_params()["SourceDbHostname"], "postgres")])
 
     # No credentials and an unreachable secret -> the drop fails and says so.
     ok = cdc_deployer._drop_pg_source_replication(
@@ -2485,6 +2495,7 @@ def test_a_failed_secret_read_is_not_reported_as_the_secret_being_absent(monkeyp
     # attribute is inert -- patch the source module (proven: the first version of this test
     # silently exercised the real function).
     monkeypatch.setattr(_secrets, "resolve_source_secret", _resolve)
+    serve(monkeypatch, instances=[(_pg_teardown_params()["SourceDbHostname"], "postgres")])
     logs: list = []
 
     class _Driver:

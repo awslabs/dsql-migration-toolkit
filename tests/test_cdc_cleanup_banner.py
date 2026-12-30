@@ -640,17 +640,18 @@ def test_a_discovered_stacks_slot_is_dropped_once_its_source_is_connected(
         assert rig.runs[-1]["source_credentials"] is None
 
 
-@pytest.mark.parametrize("first_login_may_go", [False, True])
-def test_a_slot_on_another_name_of_the_source_can_be_dropped(rig, first_login_may_go) -> None:
+@pytest.mark.parametrize("stack_host", [
+    "db.corp.example", "db.cluster-abc.us-east-1.rds.amazonaws.com",
+])
+def test_a_slot_on_another_name_of_the_source_can_be_dropped(rig, stack_host) -> None:
     """The session was connected to the same database by another name at the delete."""
-    stack_host = (
-        "db.cluster-abc.us-east-1.rds.amazonaws.com" if first_login_may_go else "db.corp.example")
     job = rig.start_delete()
     rig.run(job, ("captured", {**PG_PARAMS, "SourceDbHostname": stack_host}), ("slot", False),
             ("secret", True))
     connect_first = f"on the Connect screen with the host '{stack_host}'"
-    # The password was typed for the other name, so it goes to an RDS endpoint only.
-    assert (connect_first in _text(rig.hooks.cdc_teardown_banner())) is not first_login_may_go
+    # The password was typed for the other name. Whether it may go to an RDS endpoint too is a
+    # question for AWS, which the page does not ask while it is drawn (tests/conftest.py).
+    assert connect_first in _text(rig.hooks.cdc_teardown_banner())
     config = rig.session.source_config
     rig.session.set_source(
         config.model_copy(update={"host": stack_host}), SecretValue("pw-for-that-name"),

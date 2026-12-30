@@ -11303,7 +11303,7 @@ class _CdcSourceSecret:
     error_type: str = "warning"
 
 def _resolve_cdc_source_secret(
-    login: "_CdcSourceLogin", *, stack_name: str
+    login: "_CdcSourceLogin", *, stack_name: str, aws_profile: Optional[str]
 ) -> _CdcSourceSecret:
     """Resolve the source-credentials secret the CDC connector reads from.
 
@@ -11312,20 +11312,21 @@ def _resolve_cdc_source_secret(
     - Source connected with username/password -> the tool's own secret, which the deploy
       job creates (no ARN yet), so the user never re-enters them.
 
-    Pure of any UI and AWS: returns a :class:`_CdcSourceSecret` the caller turns into a
-    notify + return on failure.
+    BLOCKING: the RDS API says whether the host may get the secret. Pure of any UI: returns
+    a :class:`_CdcSourceSecret` the caller turns into a notify + return on failure.
     """
     if login.secret_id:
         from dsql_migrator.core.s3_provision import extract_secret_name
-        from dsql_migrator.core.secrets import SECRET_HOST_REFUSED, host_may_get_secret
+        from dsql_migrator.core.secrets import secret_host_refusal
 
         # Connect refuses such a host too; a session saved by an earlier version may hold one.
-        if not host_may_get_secret(login.host):
+        refusal = secret_host_refusal(login.host, aws_profile)
+        if refusal:
             return _CdcSourceSecret(
                 ok=False,
                 error=(
-                    f"{SECRET_HOST_REFUSED} Test the source connection again on the Connect "
-                    "step with that endpoint, or with a user name and password."
+                    f"{refusal} Correct this, and test the source connection again on the "
+                    "Connect step, or test it there with a user name and password."
                 ),
                 error_type="negative",
             )
@@ -11425,7 +11426,8 @@ def _refresh_cdc_source_secret(
             "on the Connect step, then choose Stop CDC and Start CDC."
         )
     if not login_may_go_to(
-        stack_source.host, stack_source.port, entered_for=(login.host, login.port)
+        stack_source.host, stack_source.port, entered_for=(login.host, login.port),
+        aws_profile=aws_profile,
     ):
         return ActivityStatus.WARNING, (
             f"The CDC infrastructure connects to '{stack_source.host}' and this session to "
@@ -11677,7 +11679,10 @@ async def _start_cdc_infra_deploy(
     #     - SM auth on Connect -> reuse that secret's ARN/name.
     #     - username/password auth -> the job below keeps the in-memory credentials in
     #       a tool-managed secret, so the user never re-enters them.
-    secret = _resolve_cdc_source_secret(_login, stack_name=migration_state.cdc_stack_name)
+    secret = await run.io_bound(
+        _resolve_cdc_source_secret, _login, stack_name=migration_state.cdc_stack_name,
+        aws_profile=aws_profile,
+    )
     if not secret.ok:
         ui.notify(  # type: ignore[attr-defined]
             secret.error, type=secret.error_type, position="top"

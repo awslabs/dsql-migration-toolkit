@@ -32,7 +32,8 @@ import re
 from typing import Callable, Mapping, Optional
 
 from dsql_migrator.config import SecretValue
-from dsql_migrator.core.aws_session import SessionFactory, build_session
+from dsql_migrator.core.aws_session import SessionFactory, build_session, short_timeouts
+from dsql_migrator.core.rds_metadata import account_has_endpoint, parse_rds_region
 
 # A resolver maps (secret_id, aws_profile) -> (username, password). This is the
 # injection seam the Connect screen depends on; the default implementation is
@@ -219,36 +220,76 @@ def _friendly_error(secret_id: str, exc: Exception) -> str:
     )
 
 
-# An RDS / Aurora endpoint, RDS Proxy included. In the China Regions the Region follows
-# "rds". Only AWS creates names in these domains.
-_RDS_ENDPOINT = re.compile(
+# A name in an RDS domain, with its Region: there, only AWS creates names. In the China
+# Regions the Region can follow "rds".
+_REGION = r"[a-z]{2}(?:-[a-z]+)+-[0-9]+"
+_RDS_NAME = re.compile(
     r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
-    r"rds\.(?:amazonaws\.com|(?:cn-[a-z]+-[0-9]\.)?amazonaws\.com\.cn)\.?"
+    rf"(?:{_REGION}\.rds\.amazonaws\.com(?:\.cn)?|rds\.cn-[a-z]+-[0-9]\.amazonaws\.com\.cn)\.?"
 )
 
 SECRET_HOST_REFUSED = (
-    "A password from AWS Secrets Manager is sent only to an RDS or Aurora endpoint (a name "
-    "that ends in .rds.amazonaws.com) or to a tunnel on localhost."
+    "A password from AWS Secrets Manager is sent only to the endpoint of an RDS or Aurora DB "
+    "instance or cluster in the AWS account that this tool uses, or to a tunnel on localhost."
 )
 
 
-def host_may_get_secret(host: str) -> bool:
-    """Whether the password of a secret may be sent to ``host``.
-
-    The app reads a secret with its own AWS identity, and the user of the web page chooses
-    the host. A database login gives the server the password, so any other host would let
-    that user read a secret that their own identity may not read. Call this BEFORE the
-    secret is read, with the very host that is then connected to."""
-    name = (host or "").lower()
+def _is_loopback(name: str) -> bool:
     # Python reads anything after a "%" as an IPv6 scope, a "," and a second host too.
     if not name.isascii() or "%" in name:
         return False
-    if name == "localhost" or _RDS_ENDPOINT.fullmatch(name):
+    if name == "localhost":
         return True
     try:
         return ipaddress.ip_address(name).is_loopback
     except ValueError:
         return False
+
+
+def secret_host_refusal(
+    host: str,
+    aws_profile: Optional[str],
+    *,
+    session_factory: Optional[SessionFactory] = None,
+) -> Optional[str]:
+    """Why the password of a secret must not be sent to ``host``; ``None`` when it may.
+    BLOCKING: asks the RDS API. Never raises.
+
+    The app reads a secret with its own AWS identity, and the user of the web page chooses
+    the host. A database login gives the server the password, so it goes only to a database
+    that the RDS API names for the same identity (``aws_profile``). The name alone does not
+    say whose database it is. A host that could not be checked is refused. Call this BEFORE
+    the secret is read, with the very host that is then connected to."""
+    name = (host or "").lower()
+    if _is_loopback(name):
+        return None
+    if not _RDS_NAME.fullmatch(name):
+        return f"{SECRET_HOST_REFUSED} '{host or ''}' is neither."
+    region = parse_rds_region(name)
+    try:
+        client = build_session(aws_profile, session_factory=session_factory).client(
+            "rds", region_name=region, config=short_timeouts()
+        )
+        if account_has_endpoint(client, name):
+            return None
+    except Exception as exc:  # noqa: BLE001 - not confirmed is refused
+        return f"{SECRET_HOST_REFUSED} This tool could not check '{host}': {_lookup_error(exc)}"
+    return (
+        f"{SECRET_HOST_REFUSED} That account has no DB instance or cluster with the endpoint "
+        f"'{host}' in {region}."
+    )
+
+
+def _lookup_error(exc: Exception) -> str:
+    """Why the RDS API gave no answer, without the ARN of the caller."""
+    response = getattr(exc, "response", None)
+    code = (response.get("Error") or {}).get("Code") if isinstance(response, dict) else None
+    if code in ("AccessDenied", "AccessDeniedException"):
+        return (
+            "its AWS identity needs rds:DescribeDBInstances and rds:DescribeDBClusters."
+        )
+    first = (str(exc) or type(exc).__name__).splitlines()[0]
+    return f"{re.sub(r'arn:[^ ]+', '(ARN)', first).rstrip('.')}."
 
 
 def same_server(one: tuple, other: tuple) -> bool:
@@ -262,15 +303,20 @@ def same_server(one: tuple, other: tuple) -> bool:
 
 
 def login_may_go_to(
-    host: str, port: Optional[int], *, entered_for: "Optional[tuple]"
+    host: str,
+    port: Optional[int],
+    *,
+    entered_for: "Optional[tuple]",
+    aws_profile: Optional[str],
 ) -> bool:
-    """Whether the password that a session holds may be sent to ``host``.
+    """Whether the password that a session holds may be sent to ``host``. BLOCKING.
 
     Only to the server it was entered for (``entered_for``: its host and port, then anything),
-    or to one that may get a secret. For the CDC paths, where the host is that of a stack."""
-    return host_may_get_secret(host) or (
+    or to one that may get a secret (:func:`secret_host_refusal`). For the CDC paths, where the
+    host is that of a stack."""
+    return (
         bool(host) and entered_for is not None and same_server(entered_for, (host, port))
-    )
+    ) or secret_host_refusal(host, aws_profile) is None
 
 
 def resolve_source_secret(
@@ -655,7 +701,7 @@ __all__ = [
     "SecretResolutionError",
     "SecretProvisionError",
     "SECRET_HOST_REFUSED",
-    "host_may_get_secret",
+    "secret_host_refusal",
     "login_may_go_to",
     "same_server",
     "resolve_source_secret",

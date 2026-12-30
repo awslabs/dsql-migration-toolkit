@@ -93,3 +93,12 @@ class _Client:
 
 def client_error(code: str, operation: str = "DescribeDBInstances", message: str = "no"):  # noqa: ANN201
     return ClientError({"Error": {"Code": code, "Message": message}}, operation)
+
+
+def serve(monkeypatch, **account) -> FakeRds:  # noqa: ANN001, ANN003
+    """Every boto3 session of the app reaches this account."""
+    from dsql_migrator.core import aws_session
+
+    rds = FakeRds(**account)
+    monkeypatch.setattr(aws_session, "_default_session_factory", lambda: rds.session)
+    return rds

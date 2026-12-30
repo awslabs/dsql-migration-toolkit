@@ -445,11 +445,12 @@ def build_cdc_teardown_hooks(
         return running
 
     def _session_holds(record: dict) -> bool:
-        """Whether this session has a password for the slot's host that may go there: it is
-        connected as when the record was made, or to the source that the stack read."""
-        from dsql_migrator.core.secrets import login_may_go_to
+        """Whether this session has a password that was entered for the slot's host and port,
+        and is connected as when the record was made, or to the database that the stack read.
+
+        No AWS call: the page is drawn with this. The job decides where a password may go."""
+        from dsql_migrator.core.secrets import same_server
         from dsql_migrator.ui.data_migration._cdc_cleanup import cleanup_source
-        from dsql_migrator.ui.data_migration._cdc_source_check import same_host
         from dsql_migrator.ui.data_migration._cdc_ui import (
             _session_source_credentials,
             _session_source_identity,
@@ -460,15 +461,11 @@ def build_cdc_teardown_hooks(
         if identity is None or _session_source_credentials(session) is None:
             return False
         stack = cleanup_source(record)
-        if stack is None or not login_may_go_to(
-            stack.host, stack.port, entered_for=identity
-        ):
+        if stack is None or not same_server(identity, (stack.host, stack.port)):
             return False
         if record.get("source") is not None and identity == tuple(record["source"]):
             return True
-        return same_host(stack.host, identity[0]) and (
-            stack.port, stack.database
-        ) == (identity[1], identity[2] or "")
+        return stack.database == (identity[2] or "")
 
     def _cdc_teardown_done() -> Optional[dict]:
         """A finished-but-undismissed teardown for the completion banner, else ``None``."""

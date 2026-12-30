@@ -2066,9 +2066,9 @@ def _drop_pg_source_replication(
         from dsql_migrator.core.secrets import (
             SecretResolutionError,
             cdc_source_secret_name,
-            host_may_get_secret,
             login_may_go_to,
             resolve_source_secret,
+            secret_host_refusal,
         )
 
         # Credentials, cheapest and most reliable FIRST: the session's own source
@@ -2079,14 +2079,16 @@ def _drop_pg_source_replication(
         if (
             source_credentials
             and (source_credentials[1] or "").strip()
-            and login_may_go_to(host, port, entered_for=source_identity)
+            and login_may_go_to(
+                host, port, entered_for=source_identity, aws_profile=aws_profile
+            )
         ):
             username, password = source_credentials
-        elif not host_may_get_secret(host):
+        elif refusal := secret_host_refusal(host, aws_profile):
             # Not the tool's own secret either: the stack is gone, so another deployment can
             # have written its login there since.
             raise SecretResolutionError(
-                f"this session has no password that was entered for the source '{host}'"
+                f"this session has no password that was entered for the source '{host}'. {refusal}"
             )
         else:
             # The tool-managed secret is only created for a username/password source. For a

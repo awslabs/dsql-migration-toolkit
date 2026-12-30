@@ -2,18 +2,22 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Where the source password may go: never back to the browser, and one from Secrets Manager
-only to an RDS / Aurora endpoint. tests/test_g145_health_check_sessions.py reads what the real
-page sends."""
+only to an RDS / Aurora endpoint of the AWS account. tests/test_g145_health_check_sessions.py
+reads what the real page sends."""
 
 from __future__ import annotations
 
 import ast
 import asyncio
 import inspect
+import threading
 from types import SimpleNamespace
 
 import pytest
+from botocore.exceptions import ConnectTimeoutError, NoCredentialsError
 
+import test_ui_connect_ai_status
+from _fake_rds import client_error, serve
 from test_ui_connect_ai_status import _render, _walk
 
 from dsql_migrator.config import ConnectDefaults, SecretValue
@@ -29,8 +33,8 @@ from dsql_migrator.core.introspector import SourceIntrospector, source_url
 from dsql_migrator.core.models import ConnectionResult, SourceConnectionConfig, SourceType
 from dsql_migrator.core.secrets import (
     SECRET_HOST_REFUSED,
-    host_may_get_secret,
     login_may_go_to,
+    secret_host_refusal,
 )
 from dsql_migrator.ui import connect
 from dsql_migrator.ui.data_migration import DataMigrationState, _cdc_ui
@@ -38,6 +42,11 @@ from dsql_migrator.ui.data_migration._cdc_source_check import CdcSource
 from dsql_migrator.ui.session import SessionConnectionState
 
 _RDS = "shop.cluster-abc123.us-east-1.rds.amazonaws.com"
+_READER = "shop.cluster-ro-abc123.us-east-1.rds.amazonaws.com"
+_CUSTOM = "reports.cluster-custom-abc123.us-east-1.rds.amazonaws.com"
+_INSTANCE = "shop.abc123.us-east-1.rds.amazonaws.com"
+_CHINA = "shop.abc123.rds.cn-north-1.amazonaws.com.cn"
+_OTHER_ACCOUNT = "shop.xyz789.us-east-1.rds.amazonaws.com"  # the same identifier
 _ARN = "arn:aws:secretsmanager:us-east-1:111122223333:secret:shop-AbCdEf"
 _TYPED = SecretValue("Typed-Password")
 _READ = SecretValue("Secret-Password")
@@ -45,6 +54,17 @@ _ENV = SecretValue("Env-Password")
 _DEFAULTS = ConnectDefaults(
     source_host="env.example", source_port=3307, source_username="env", source_password=_ENV
 )
+
+
+@pytest.fixture
+def account(monkeypatch):  # noqa: ANN001, ANN201
+    """The AWS account of the app. Without it, tests/conftest.py refuses the RDS API."""
+    return serve(
+        monkeypatch,
+        instances=[_INSTANCE, _CHINA, ("custom.abc123.us-east-1.rds.amazonaws.com", "custom-oracle-ee")],
+        clusters=[("first.cluster-abc123.us-east-1.rds.amazonaws.com", None),
+                  (_RDS, _READER, _CUSTOM)],
+    )
 
 
 def _config(host: str = "db.example", **fields) -> SourceConnectionConfig:
@@ -57,6 +77,7 @@ class _Page:
     def __init__(self, setup=lambda state: None, *, success: bool = True, **kwargs) -> None:
         self.tested: list = []
         self.resolved: list = []
+        self.read_as: list = []
         self.during: list = []
 
         def tester(config, password):  # noqa: ANN001, ANN202
@@ -65,8 +86,9 @@ class _Page:
             self.on_test()
             return ConnectionResult(success=success, detail="done")
 
-        def resolver(secret_id, _profile, *, region=None):  # noqa: ANN001, ANN202
+        def resolver(secret_id, profile, *, region=None):  # noqa: ANN001, ANN202
             self.resolved.append((secret_id, region))
+            self.read_as.append(profile)
             self.on_resolve()
             return "app", _READ
 
@@ -220,23 +242,49 @@ def test_a_source_without_a_password_is_still_tested_without_one() -> None:
     assert [password for _config, password in page.tested] == [None]
 
 
-# --- A secret's password: only to RDS ------------------------------------------------------------
+# --- A secret's password: only to the account's RDS -----------------------------------------------
+
+
+@pytest.mark.parametrize("host, region", [
+    (_INSTANCE, "us-east-1"),
+    (_RDS, "us-east-1"),
+    (_READER, "us-east-1"),
+    (_CUSTOM, "us-east-1"),  # its cluster is on the second page
+    (_INSTANCE.upper(), "us-east-1"),
+    (f"{_RDS}.", "us-east-1"),
+    (_CHINA, "cn-north-1"),
+])
+def test_an_endpoint_of_the_account_may_get_a_secret(account, host, region) -> None:
+    assert secret_host_refusal(host, "work") is None
+    ((profile, asked_in, config),) = account.clients
+    assert (profile, asked_in) == ("work", region)
+    assert (config.connect_timeout, config.read_timeout) == (3, 10)
+    assert config.retries["total_max_attempts"] == 3
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "::1"])
+def test_a_tunnel_may_get_a_secret_without_an_aws_call(account, host) -> None:
+    assert secret_host_refusal(host, None) is None
+    assert account.clients == []
 
 
 @pytest.mark.parametrize("host", [
-    _RDS,
-    "shop.abc123.us-east-1.rds.amazonaws.com",
-    "SHOP.ABC123.US-EAST-1.RDS.AMAZONAWS.COM",
-    f"{_RDS}.",
-    "shop.proxy-abc123.eu-west-1.rds.amazonaws.com",
-    "shop.abc123.rds.cn-north-1.amazonaws.com.cn",
-    "shop.abc123.cn-northwest-1.rds.amazonaws.com.cn",
-    "localhost",
-    "127.0.0.1",
-    "::1",
+    _OTHER_ACCOUNT,
+    "shop.cluster-xyz789.us-east-1.rds.amazonaws.com",
+    "shop.cluster-ro-xyz789.us-east-1.rds.amazonaws.com",
+    "reports.cluster-custom-xyz789.us-east-1.rds.amazonaws.com",
+    "nothing.abc123.us-east-1.rds.amazonaws.com",
+    "shop.abc123.eu-west-1.rds.amazonaws.com",  # the account has it in us-east-1 only
+    "custom.abc123.us-east-1.rds.amazonaws.com",  # an engine that no source has
+    "shop.proxy-abc123.us-east-1.rds.amazonaws.com",
+    "shop.endpoint.proxy-abc123.us-east-1.rds.amazonaws.com",
+    "shop.us-east-1.rds.amazonaws.com",
 ])
-def test_an_rds_endpoint_or_a_tunnel_may_get_a_secret(host) -> None:
-    assert host_may_get_secret(host)
+def test_an_rds_name_that_the_account_does_not_have_is_refused(account, host) -> None:
+    refusal = secret_host_refusal(host, None)
+    assert refusal.startswith(SECRET_HOST_REFUSED)
+    assert "no DB instance or cluster" in refusal and f"'{host}'" in refusal
+    assert host.split(".")[-4] in refusal  # the Region it was looked for in
 
 
 @pytest.mark.parametrize("host", [
@@ -244,19 +292,25 @@ def test_an_rds_endpoint_or_a_tunnel_may_get_a_secret(host) -> None:
     None,
     "rds.amazonaws.com",
     ".rds.amazonaws.com",
+    "shop.rds.amazonaws.com",
+    "shop.s3.rds.amazonaws.com",
+    "shop.global-abc123.global.rds.amazonaws.com",
     "evil.example",
     "10.0.0.5",
     "0.0.0.0",
     "169.254.169.254",
     "db.rds.amazonaws.com.evil.example",
+    f"{_RDS}.other.example",
     "db.evilrds.amazonaws.com",
+    "db.us-east-1.otherrds.amazonaws.com",
     "db.rdsxamazonaws.com",
     "ec2-1-2-3-4.compute-1.amazonaws.com",
     "bucket.s3.amazonaws.com",
     "x.rds.evil.amazonaws.com.cn",
     f"evil.example,{_RDS}",
-    f"{_RDS},evil.example",
+    f"{_RDS}.other.example",
     f"{_RDS}\n",
+    f"{_RDS}..",
     f"{_RDS} host=evil.example",
     f"evil.example/{_RDS}",
     f"evil.example#{_RDS}",
@@ -270,23 +324,98 @@ def test_an_rds_endpoint_or_a_tunnel_may_get_a_secret(host) -> None:
     "::1%lo0",
     "localhost.evil.example",
     "db.rds.amazonaws.com\u3002evil.example",
-    "db.rdſ.amazonaws.com",
+    "db.us-east-1.rd\u017f.amazonaws.com",
 ])
-def test_any_other_host_may_not(host) -> None:
-    assert not host_may_get_secret(host)
+def test_any_other_host_is_refused_without_an_aws_call(account, host) -> None:
+    assert secret_host_refusal(host, None).startswith(SECRET_HOST_REFUSED)
+    assert account.clients == []
 
 
-def test_connect_refuses_another_host_before_it_reads_the_secret() -> None:
+@pytest.mark.parametrize("error, said", [
+    (
+        client_error("AccessDenied", message="User: arn:aws:sts::111122223333:role/app is not"),
+        "needs rds:DescribeDBInstances and rds:DescribeDBClusters.",
+    ),
+    (client_error("ExpiredToken", message="The token of arn:aws:iam::1:x is old.\nmore"),
+     "(ExpiredToken) when calling the DescribeDBInstances operation: The token of (ARN) is old."),
+    (ConnectTimeoutError(endpoint_url="https://rds.us-east-1.amazonaws.com/"),
+     'Connect timeout on endpoint URL: "https://rds.us-east-1.amazonaws.com/".'),
+    (NoCredentialsError(), "Unable to locate credentials."),
+    (TimeoutError(), "TimeoutError."),
+])
+@pytest.mark.parametrize("host", [_INSTANCE, _RDS, _CUSTOM])
+def test_a_host_that_could_not_be_checked_is_refused(account, host, error, said) -> None:
+    account.error = error
+    refusal = secret_host_refusal(host, None)
+    assert refusal.startswith(f"{SECRET_HOST_REFUSED} This tool could not check '{host}': ")
+    assert refusal.endswith(said) and "arn:" not in refusal and "\n" not in refusal
+
+
+def test_a_profile_that_does_not_exist_is_a_refusal_too() -> None:
+    def no_profile(**_kwargs):  # noqa: ANN003, ANN202
+        raise ValueError("The config profile (gone) could not be found")
+
+    refusal = secret_host_refusal(_INSTANCE, "gone", session_factory=no_profile)
+    assert refusal.endswith("The config profile (gone) could not be found.")
+
+
+@pytest.mark.parametrize("host, said", [
+    ("evil.example", "'evil.example' is neither."),
+    (_OTHER_ACCOUNT, f"with the endpoint '{_OTHER_ACCOUNT}' in us-east-1."),
+])
+def test_connect_refuses_another_host_before_it_reads_the_secret(account, host, said) -> None:
     page = _Page()
-    page.field("Host").set_value("evil.example")
+    page.field("Host").set_value(host)
     page.use_secret()
     page.test()
     assert page.resolved == [] and page.tested == []
-    assert page.said().startswith(SECRET_HOST_REFUSED)
+    assert page.said().startswith(SECRET_HOST_REFUSED) and said in page.said()
+    assert page.said().endswith(f"or choose {connect.AUTH_METHOD_PASSWORD}.")
     assert page.state.source_config is None and page.state.source_password is None
 
 
-def test_the_host_that_was_checked_is_the_host_that_is_connected_to() -> None:
+@pytest.mark.parametrize("error", [client_error("AccessDenied"), RuntimeError("unexpected")])
+def test_connect_does_not_read_the_secret_when_the_host_cannot_be_checked(account, error) -> None:
+    account.error = error
+    page = _Page()
+    page.field("Host").set_value(_RDS)
+    page.use_secret()
+    page.test()
+    assert page.resolved == [] and page.tested == []
+    assert "could not check" in page.said() and page.state.source_verified is False
+
+
+def test_connect_checks_the_host_as_the_identity_that_reads_the_secret(account) -> None:
+    page = _Page(lambda state: state.set_aws_profile("work"), profiles=("work", "other"))
+    page.field("Host").set_value(_RDS)
+    page.use_secret()
+    page.on_resolve = lambda: page.state.set_aws_profile("other")
+    page.test()
+    page.test()
+    assert [client[0] for client in account.clients] == page.read_as == ["work", "other"]
+
+
+def test_connect_asks_aws_off_the_event_loop_and_every_time(monkeypatch, account) -> None:
+    monkeypatch.setattr(test_ui_connect_ai_status, "_io_bound", asyncio.to_thread)
+    page = _Page()
+    page.field("Host").set_value(_RDS)
+    page.use_secret()
+    page.test()
+    page.test()
+    assert len(account.calls) == 2 and len(page.tested) == 2
+    assert threading.get_ident() not in account.threads
+
+
+def test_a_typed_password_needs_no_aws_call(account) -> None:
+    page = _Page()
+    page.field("Host").set_value(_OTHER_ACCOUNT)
+    page.field("Password").set_value("Typed-Password")
+    page.test()
+    assert [password for _config, password in page.tested] == ["Typed-Password"]
+    assert account.clients == []
+
+
+def test_the_host_that_was_checked_is_the_host_that_is_connected_to(account) -> None:
     page = _Page()
     page.field("Host").set_value(f" {_RDS} ")
     page.use_secret("shop")
@@ -310,7 +439,7 @@ def test_a_secret_never_stays_beside_a_host_of_another_login() -> None:
     assert page.during == [None] and page.state.source_secret_id is None
 
 
-def test_a_failed_test_keeps_the_way_to_sign_in() -> None:
+def test_a_failed_test_keeps_the_way_to_sign_in(account) -> None:
     page = _Page(success=False)
     page.field("Host").set_value(_RDS)
     page.use_secret()
@@ -374,21 +503,34 @@ def test_start_over_forgets_that_a_password_was_typed() -> None:
     ("", 5432, ("", 5432, None), False),
     ("::1%x,evil.example", 5432, ("::1", 5432, None), False),
     # The writer and the cluster endpoint are one database: RDS never shows a password.
-    (_RDS, 5432, ("other.abc123.us-east-1.rds.amazonaws.com", 5432, "app"), True),
+    (_RDS, 5432, (_INSTANCE, 5432, "app"), True),
+    (_OTHER_ACCOUNT, 5432, (_INSTANCE, 5432, "app"), False),
 ])
-def test_a_sessions_password_goes_only_to_its_own_server_or_to_rds(
-    host, port, entered_for, allowed
+def test_a_sessions_password_goes_only_to_its_own_server_or_to_the_accounts_rds(
+    account, host, port, entered_for, allowed
 ) -> None:
-    assert login_may_go_to(host, port, entered_for=entered_for) is allowed
+    assert login_may_go_to(
+        host, port, entered_for=entered_for, aws_profile="work"
+    ) is allowed
+    assert {client[0] for client in account.clients} <= {"work"}
 
 
-@pytest.mark.parametrize("host, ok", [(_RDS, True), ("evil.example", False), ("", False)])
-def test_a_deploy_gives_a_secret_only_to_an_rds_host(host, ok) -> None:
+def test_a_password_for_its_own_server_needs_no_aws_call(account) -> None:
+    # Also one in another account, where the lookup would refuse it.
+    assert login_may_go_to(
+        _OTHER_ACCOUNT, 5432, entered_for=(_OTHER_ACCOUNT, 5432), aws_profile=None)
+    assert account.clients == []
+
+
+@pytest.mark.parametrize("host, ok", [
+    (_RDS, True), (_OTHER_ACCOUNT, False), ("evil.example", False), ("", False),
+])
+def test_a_deploy_gives_a_secret_only_to_an_rds_host_of_the_account(account, host, ok) -> None:
     session = SimpleNamespace(
         source_secret_id=_ARN, source_config=SimpleNamespace(host=host, username="app")
     )
     secret = _cdc_ui._resolve_cdc_source_secret(  # noqa: SLF001
-        _cdc_ui._CdcSourceLogin.of(session), stack_name="s",  # noqa: SLF001
+        _cdc_ui._CdcSourceLogin.of(session), stack_name="s", aws_profile=None,  # noqa: SLF001
     )
     assert secret.ok is ok and bool(secret.arn) is ok
     if not ok:
@@ -399,10 +541,10 @@ _TOOL_SECRET = secrets_module.cdc_source_secret_name("s")
 
 
 @pytest.mark.parametrize("stack_host, written", [
-    ("db.example", True), (_RDS, True), ("evil.example", False),
+    ("db.example", True), (_RDS, True), ("evil.example", False), (_OTHER_ACCOUNT, False),
 ])
-def test_start_cdc_saves_a_login_only_for_its_own_server_or_rds(
-    monkeypatch, stack_host, written
+def test_start_cdc_saves_a_login_only_for_its_own_server_or_the_accounts_rds(
+    monkeypatch, account, stack_host, written
 ) -> None:
     # The user of the page can say that two host names are one database.
     saved = []
@@ -416,12 +558,13 @@ def test_start_cdc_saves_a_login_only_for_its_own_server_or_rds(
         _cdc_ui._CdcSourceLogin.of(session),  # noqa: SLF001
         stack_name="s",
         stack_source=CdcSource(SourceType.MYSQL, stack_host, 3306, "", _TOOL_SECRET),
-        aws_profile=None, region="us-east-1",
+        aws_profile="work", region="us-east-1",
     )
+    assert {client[0] for client in account.clients} <= {"work"}
     assert saved == (["Typed-Password"] if written else [])
     assert (status is ActivityStatus.INFO) is written
     if not written:
-        assert "'evil.example'" in text and "'db.example'" in text and "Password" not in text
+        assert f"'{stack_host}'" in text and "'db.example'" in text and "Password" not in text
 
 
 _LOGIN = ("app", "Session-Password")
@@ -436,13 +579,18 @@ _LOGIN = ("app", "Session-Password")
     # No password in the session: the one in Secrets Manager.
     (_RDS, None, None, _ARN, False, "Secret-Password"),
     (_RDS, None, None, _ARN, True, "Secret-Password"),
+    # An RDS endpoint of another account: only the password that was entered for it.
+    (_OTHER_ACCOUNT, _LOGIN, (_OTHER_ACCOUNT, 5432, "app"), _ARN, False, "Session-Password"),
+    (_OTHER_ACCOUNT, _LOGIN, (_RDS, 5432, "app"), _ARN, False, None),
+    (_OTHER_ACCOUNT, None, None, _ARN, True, None),
+    (_OTHER_ACCOUNT, None, None, _TOOL_SECRET, False, None),
     # The tool's own secret too: another deployment can have written it by now.
     ("pg.example", None, None, _TOOL_SECRET, False, None),
     ("evil.example", None, None, _TOOL_SECRET, True, None),
     ("evil.example", None, None, None, False, None),
 ])
 def test_the_slot_clean_up_sends_each_password_only_where_it_belongs(
-    monkeypatch, host, login, entered_for, stack_secret, leftover, used
+    monkeypatch, account, host, login, entered_for, stack_secret, leftover, used
 ) -> None:
     read, logins, logs = [], [], []
 
@@ -464,7 +612,7 @@ def test_the_slot_clean_up_sends_each_password_only_where_it_belongs(
         stack_name="s",
         stack_params=params,
         region="us-east-1",
-        aws_profile=None,
+        aws_profile="work",
         source_credentials=login,
         source_identity=entered_for,
         leftover=leftover,
@@ -473,8 +621,31 @@ def test_the_slot_clean_up_sends_each_password_only_where_it_belongs(
     assert logins == ([(host, used)] if used else [])
     assert bool(read) is (used == "Secret-Password")
     assert "pg_drop_replication_slot" in logs[-1] and ".." not in logs[-1]
+    assert {client[0] for client in account.clients} <= {"work"}
     if not used:
         assert f"no password that was entered for the source '{host}'" in logs[-1]
+        assert SECRET_HOST_REFUSED in logs[-1]
+
+
+def test_the_slot_clean_up_sends_nothing_when_the_host_cannot_be_checked(
+    monkeypatch, account
+) -> None:
+    account.error = client_error("AccessDenied")
+    logs = []
+    monkeypatch.setattr(
+        secrets_module, "resolve_source_secret", lambda *_a, **_k: pytest.fail("read a secret"))
+    monkeypatch.setattr(
+        cdc_pg_slot, "build_pg_source_write_engine", lambda *_a: pytest.fail("connected"))
+    assert not cdc_deployer._drop_pg_source_replication(  # noqa: SLF001
+        SimpleNamespace(log=logs.append),
+        stack_name="s",
+        stack_params={"SourceDbHostname": _RDS, "SourceDbPort": "5432"},
+        region="us-east-1",
+        aws_profile=None,
+        source_credentials=_LOGIN,
+        source_identity=(_INSTANCE, 5432, "app"),
+    )
+    assert "needs rds:DescribeDBInstances and rds:DescribeDBClusters. " in logs[-1]
 
 
 @pytest.mark.parametrize("password", [_TYPED, _READ, _ENV])

@@ -10162,14 +10162,19 @@ def _secret_session(*, secret_id=None, username=None, password=None):
     )()
 
 
-def test_resolve_cdc_secret_reuses_sm_arn_without_creating() -> None:
+def test_resolve_cdc_secret_reuses_sm_arn_without_creating(monkeypatch) -> None:
+    from _fake_rds import serve
+
     from dsql_migrator.ui import data_migration as dm
 
+    account = serve(monkeypatch, instances=["db.abc.us-east-1.rds.amazonaws.com"])
     arn = "arn:aws:secretsmanager:us-east-1:111122223333:secret:my/src-AbCdEf"
     out = dm._resolve_cdc_source_secret(
         dm._cdc_ui._CdcSourceLogin.of(_secret_session(secret_id=arn)),
         stack_name="mysql-dsql-cdc-stack",
+        aws_profile="work",
     )
+    assert [client[:2] for client in account.clients] == [("work", "us-east-1")]
     assert out.ok is True
     assert out.arn == arn
     assert out.name == "my/src"  # extract_secret_name strips the random suffix
@@ -10181,6 +10186,7 @@ def test_resolve_cdc_secret_names_the_tools_own_secret_for_password_auth() -> No
     out = dm._resolve_cdc_source_secret(
         dm._cdc_ui._CdcSourceLogin.of(_secret_session(username="appuser", password="s3cr3t")),
         stack_name="mysql-dsql-cdc-stack",
+        aws_profile=None,
     )
     # The deploy job creates it, so there is no ARN yet. The name is the deterministic
     # colon-free one.
@@ -10196,6 +10202,7 @@ def test_resolve_cdc_secret_warns_when_no_credentials() -> None:
     out = dm._resolve_cdc_source_secret(
         dm._cdc_ui._CdcSourceLogin.of(_secret_session(username="appuser", password=None)),
         stack_name="s",
+        aws_profile=None,
     )
     assert out.ok is False
     assert out.error_type == "warning"

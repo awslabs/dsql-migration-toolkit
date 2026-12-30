@@ -46,12 +46,11 @@ from dsql_migrator.core.models import (
     TargetConnectionConfig,
 )
 from dsql_migrator.core.secrets import (
-    SECRET_HOST_REFUSED,
     SecretResolutionError,
     SourceSecretResolver,
     granted_source_secret_arn,
-    host_may_get_secret,
     resolve_source_secret,
+    secret_host_refusal,
 )
 from dsql_migrator.core.target_connection import (
     DsqlConnector,
@@ -1107,12 +1106,8 @@ def build_connect_page(
                 # and the field can change while the secret is read.
                 host_value = (source_host.value or "").strip()
                 if use_secret:
-                    if not host_may_get_secret(host_value):
-                        fail_source(
-                            f"{SECRET_HOST_REFUSED} Enter that endpoint as the Host, or "
-                            f"choose {AUTH_METHOD_PASSWORD}."
-                        )
-                        return
+                    # The identity that reads the secret is the one that checks the host.
+                    aws_profile = state.aws_profile
                     secret_id = (source_secret_id.value or "").strip()
                     source_status.set_text("Resolving secret...")
                     # For a bare secret NAME (no region in the id), resolve it in the
@@ -1123,12 +1118,17 @@ def build_connect_page(
                     from dsql_migrator.core.rds_metadata import parse_rds_region
 
                     secret_region = parse_rds_region(host_value)
-                    try:
-                        username_value, password = await run.io_bound(
-                            lambda: secret_resolver(
-                                secret_id, state.aws_profile, region=secret_region
+
+                    def _read_secret() -> tuple:
+                        refusal = secret_host_refusal(host_value, aws_profile)
+                        if refusal:
+                            raise SecretResolutionError(
+                                f"{refusal} Correct this, or choose {AUTH_METHOD_PASSWORD}."
                             )
-                        )
+                        return secret_resolver(secret_id, aws_profile, region=secret_region)
+
+                    try:
+                        username_value, password = await run.io_bound(_read_secret)
                     except SecretResolutionError as exc:
                         fail_source(str(exc))
                         return

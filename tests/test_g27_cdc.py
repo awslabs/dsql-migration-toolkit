@@ -784,6 +784,7 @@ def _teardown_drops(monkeypatch, stack_params) -> dict:
         region="ap-northeast-2",
         aws_profile=None,
         source_credentials=("app_user", "not-a-real-password"),
+        source_identity=(stack_params["SourceDbHostname"], 5432, "app"),
     )
     assert ok is True
     return dropped

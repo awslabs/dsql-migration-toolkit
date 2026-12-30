@@ -15,6 +15,7 @@ Doubles only: no AWS, no source, no Aurora DSQL.
 from __future__ import annotations
 
 import asyncio
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -40,6 +41,7 @@ from dsql_migrator.ui.data_migration._cdc_source_check import (
 )
 from dsql_migrator.ui.session import SessionConnectionState
 
+from _fake_rds import serve
 from tests import test_ui_data_migration as udm
 
 MYSQL, PG = SourceType.MYSQL, SourceType.POSTGRES
@@ -462,9 +464,6 @@ def _deploy(monkeypatch, connect, *, meanwhile=None):
 
     from tests import test_g131_table_list_warning as g131
 
-    async def _inline(fn, *args, **kwargs):
-        return fn(*args, **kwargs)
-
     created: dict = {}
     saved: list = []
     said: list = []
@@ -474,7 +473,7 @@ def _deploy(monkeypatch, connect, *, meanwhile=None):
             meanwhile(session)
         return True, ""
 
-    monkeypatch.setattr(nrun, "io_bound", _inline)
+    monkeypatch.setattr(nrun, "io_bound", asyncio.to_thread)
     monkeypatch.setattr(ec2, "build_ec2_client", lambda *a, **k: object())
     monkeypatch.setattr(ec2, "verify_subnet_egress", _egress)
     monkeypatch.setattr(metadata, "build_dsql_client", lambda *a, **k: None)
@@ -548,14 +547,23 @@ def test_a_reconnect_during_a_deploy_never_joins_one_host_and_another_login(
     assert "The source connection changed" in said[-1] and "Deploy again" in said[-1]
 
 
-@pytest.mark.parametrize("host", [_RDS, _WRITER])
-def test_a_deploy_with_a_secret_passes_it_with_its_own_rds_host_only(monkeypatch, host) -> None:
+@pytest.mark.parametrize("host, said_why", [
+    (_RDS, None),
+    (_WRITER, "is neither"),
+    # The same identifier in another account.
+    ("db.cluster-xyz.us-east-1.rds.amazonaws.com", "no DB instance or cluster"),
+])
+def test_a_deploy_with_a_secret_passes_it_with_its_own_rds_host_only(
+    monkeypatch, host, said_why
+) -> None:
+    account = serve(monkeypatch, clusters=[(_RDS, None)])
     created, saved, said = _deploy(
         monkeypatch,
         lambda session: session.set_source(_config(host), SecretValue("pw"), secret_id=_ARN),
     )
     assert saved == []
+    assert threading.get_ident() not in account.threads  # not on the event loop
     if host == _RDS:
         assert (created["SourceDbHostname"], created["SourceSecretArn"]) == (_RDS, _ARN)
     else:
-        assert created == {} and "sent only to an RDS or Aurora endpoint" in said[-1]
+        assert created == {} and said_why in said[-1] and "Connect step" in said[-1]
