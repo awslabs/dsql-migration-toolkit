@@ -354,7 +354,8 @@ class DsqlSinkRoundedKeyTest {
             keyChange(
                 List.of(w, col("id", type, first)),
                 List.of(col("w", "int", "8"), col("id", type, second))));
-    assertEquals(List.of("DELETE 7, " + stored, "INSERT 8, " + stored), written());
+    assertEquals(
+        List.of("DELETE 7, " + stored, "DELETE 8, " + stored, "INSERT 8, " + stored), written());
   }
 
   @ParameterizedTest
@@ -382,18 +383,20 @@ class DsqlSinkRoundedKeyTest {
 
   @Test
   void theRowOfAChangedStoredKeyIsDeleted() throws Exception {
+    // And the row that has the new key: its large value is not that of this row.
     items("id", "date", "v", "text");
     Col sunday = col("id", "datetime", "1704635107654321");
     task(null).put(keyChange(List.of(sunday), List.of(col("id", "datetime", "1704807907654321"))));
-    assertEquals(List.of("DELETE 2024-01-07", "INSERT 2024-01-09"), written());
+    assertEquals(
+        List.of("DELETE 2024-01-07", "DELETE 2024-01-09", "INSERT 2024-01-09"), written());
     items("id", "numeric(10,2)", "v", "text");
     task(null)
         .put(keyChange(List.of(col("id", "double", "1.5")), List.of(col("id", "double", "2.5"))));
-    assertEquals(List.of("DELETE 1.50", "INSERT 2.50"), written());
+    assertEquals(List.of("DELETE 1.50", "DELETE 2.50", "INSERT 2.50"), written());
     // Between 1.5049999 and 1.5050001 in the header: 1.50 or 1.51.
     task(null)
         .put(keyChange(List.of(col("id", "double", "1.501")), List.of(col("id", "double", "1.505"))));
-    assertEquals(List.of("DELETE 1.50", "INSERT 1.51"), written());
+    assertEquals(List.of("DELETE 1.50", "DELETE 1.51", "INSERT 1.51"), written());
     items("id", "text", "v", "text"); // rounds nothing
     task(null).put(keyChange(List.of(sunday), List.of(col("id", "datetime", "1704635107999999"))));
     assertEquals(
@@ -433,7 +436,11 @@ class DsqlSinkRoundedKeyTest {
         keyChange(
             List.of(w, col("id", "datetime", "1704635107654321")),
             List.of(w, col("id", "datetime", "1704635107999999")));
-    task(null).put(change);
+    DsqlSinkNetworkTypeBindTest.Task task = task(null);
+    task.put(change.subList(0, 1));
+    assertEquals(List.of("DELETE a\"b, 2024-01-07"), written());
+    // A row that is there now is another one, with its own large value.
+    task.put(change.subList(1, 2));
     assertEquals(List.of("DELETE a\"b, 2024-01-07", "INSERT a\"b, 2024-01-07"), written());
   }
 

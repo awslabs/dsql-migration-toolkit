@@ -745,6 +745,9 @@ public class DsqlSinkTask extends SinkTask {
       // later invalidation or expiry cannot change its bind.
       Map<String, ValueFit.TargetType> types = targetTypes.get(event.table(), now);
       StoredRow row = storedRow(record, sent, types);
+      if (row != null) {
+        event = asItsOwnRow(record, event, types, now);
+      }
       // A source-keyed delete or move (G15): key its delete on the SOURCE key once Aurora
       // DSQL's unique index on exactly those columns is valid -- a REPLICA IDENTITY DEFAULT
       // before-image carries a placeholder in the added column, so the exact composite key
@@ -2309,6 +2312,16 @@ public class DsqlSinkTask extends SinkTask {
         && isVariableScaleSource(record, column);
   }
 
+  private static boolean hasDefaultNumericKey(
+      SinkRecord record, ChangeEvent event, Map<String, ValueFit.TargetType> types) {
+    for (int i = 0; i < event.pkColumns().size(); i++) {
+      if (isDefaultNumeric(record, types, event.pkColumns().get(i), event.pkValues().get(i))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /**
    * The row of a change, in a table whose key rounds: two source rows can be one row there.
    *
@@ -2368,6 +2381,29 @@ public class DsqlSinkTask extends SinkTask {
     return event.isDelete()
         && !event.hasSourceKey()
         && Boolean.TRUE.equals(keepsStoredKey(record, event, nowNanos));
+  }
+
+  /**
+   * {@code event}, or for the insert of a primary-key change that leaves out a large value and gave
+   * the row another stored key, the delete of the row that has that key and then the insert: it is
+   * another source row's, and the insert would keep that row's large value.
+   */
+  private ChangeEvent asItsOwnRow(
+      SinkRecord record,
+      ChangeEvent event,
+      Map<String, ValueFit.TargetType> types,
+      long nowNanos) {
+    if (!event.isInsert()
+        || event.columns().size()
+            == ((Struct) record.value()).getStruct("after").schema().fields().size()) {
+      return event;
+    }
+    Boolean keeps = keepsStoredKey(record, event, nowNanos);
+    if (keeps == null) {
+      // The delete before this insert has taken its row, but not one by a default numeric.
+      keeps = hasDefaultNumericKey(record, event, types);
+    }
+    return keeps ? event : event.withMovedFrom(event.pkValues());
   }
 
   /**
@@ -2539,7 +2575,7 @@ public class DsqlSinkTask extends SinkTask {
   /**
    * {@code chunk} with each move's delete (G15, {@link ChangeEvent#moveDelete()}) placed before
    * the move, paired with the same {@link SinkRecord}; {@code chunk} itself when it holds no
-   * move (every table but a re-keyed one). Pure and package-private for tests.
+   * move. Pure and package-private for tests.
    *
    * <p>A group of consecutive moves of different rows ({@link #moveGroupEnd}) runs all its
    * deletes, then all its upserts: each half is then ONE same-SQL run, sent as one batch,
