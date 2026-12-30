@@ -2148,6 +2148,8 @@ public class DsqlSinkTask extends SinkTask {
    *       PostGIS value (its EWKB in upper-case hex) are PostgreSQL's own text.
    *   <li>A PostgreSQL char(n) for a text or varchar column has no padding.
    *   <li>A PostgreSQL bit(n) for an integer column is the number its bits mean.
+   *   <li>A key is the value the column stores, where that is a rounded one ({@link #storedKey}).
+   *       An update of a re-keyed table that leaves the stored key as it was is no move.
    * </ul>
    *
    * Any other value is unchanged, and so is each value of a table whose column types are unknown.
@@ -2158,8 +2160,9 @@ public class DsqlSinkTask extends SinkTask {
       return event;
     }
     boolean postgres = DebeziumEvents.isPostgresSource((Struct) record.value());
-    return event.mapValues(
-        (column, value) -> {
+    ChangeEvent sent = event.mapValues(
+        (column, raw) -> {
+          Object value = event.isKeyColumn(column) ? storedKey(record, types, column, raw) : raw;
           if (!(value instanceof String
               || value instanceof Boolean
               || value instanceof OffsetDateTime
@@ -2174,13 +2177,34 @@ public class DsqlSinkTask extends SinkTask {
           if (value instanceof Boolean bit && type.isDecimal()) {
             return bit ? 1 : 0;
           }
-          Object sent = postgres ? fromPostgres(record, column, value, type) : fromMySql(value, type);
-          if (sent instanceof String text && type.isBytea()) {
+          Object form = postgres ? fromPostgres(record, column, value, type) : fromMySql(value, type);
+          if (form instanceof String text && type.isBytea()) {
             byte[] bytes = ByteaText.decode(text);
             return bytes == null ? text : bytes;
           }
-          return sent;
+          return form;
         });
+    // As a move, its delete would take the row and with it each value that the image leaves out.
+    return sent.isMove() && byContent(sent.movedFromPkValues()).equals(byContent(sent.pkValues()))
+        ? sent.withMovedFrom(null)
+        : sent;
+  }
+
+  /**
+   * A key column's {@code value} as the column stores it ({@link ValueFit#stored}). A PostgreSQL
+   * numeric without a precision is rounded too, by design, in Aurora DSQL's default numeric.
+   */
+  private static Object storedKey(
+      SinkRecord record, Map<String, ValueFit.TargetType> types, String column, Object value) {
+    ValueFit.TargetType type = types.get(ValueRange.storedName(column));
+    if (type == null) {
+      return value;
+    }
+    return type.defaultNumeric()
+            && value instanceof BigDecimal number
+            && isVariableScaleSource(record, column)
+        ? ValueFit.atScale(number, type)
+        : ValueFit.stored(value, type);
   }
 
   /** {@link #asFullLoadSends} for the types of a MySQL source. */

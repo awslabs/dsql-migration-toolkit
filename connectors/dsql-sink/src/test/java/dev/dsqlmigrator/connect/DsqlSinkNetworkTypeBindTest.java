@@ -39,6 +39,7 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Future;
 import java.util.function.Function;
@@ -206,7 +207,7 @@ class DsqlSinkNetworkTypeBindTest {
    */
   static final class FakeDsql {
     // {schema.table: {column: data_type}}, in column order; numeric(p,s) reads back as numeric
-    // with its precision and scale.
+    // with its precision and scale, and "timestamp without time zone(3)" with its digits.
     final Map<String, Map<String, String>> columns = new HashMap<>();
     final List<String> calls = new ArrayList<>(); // catalog / write / commit / rollback
     final List<Executed> committed = new ArrayList<>();
@@ -293,6 +294,8 @@ class DsqlSinkNetworkTypeBindTest {
         case "Integer" -> "integer";
         case "Long" -> "bigint";
         case "BigDecimal" -> "numeric";
+        case "Float" -> "real";
+        case "Double" -> "double precision";
         case "Boolean" -> "boolean";
         case "LocalTime" -> "time without time zone";
         case "LocalDate" -> "date";
@@ -305,26 +308,37 @@ class DsqlSinkNetworkTypeBindTest {
     }
 
     private static String family(String type) {
-      return switch (type.replaceAll("\\(.*", "")) {
+      String name = type.replaceAll("\\(.*", "");
+      return switch (name) {
         case "text", "character varying", "character" -> "character";
         case "smallint", "integer", "bigint", "numeric", "real", "double precision" -> "number";
         case "json", "jsonb" -> "json";
-        default -> type;
+        case "time" -> "time without time zone"; // as a PGobject names it
+        case "timestamptz" -> "timestamp with time zone";
+        default -> name;
       };
     }
+
+    // Aurora DSQL casts and compares each of these with the others.
+    private static final Set<String> DATED =
+        Set.of("date", "timestamp without time zone", "timestamp with time zone");
 
     /** An assignment casts anything to a character column; a compare casts nothing to one. */
     private static boolean takes(String column, String bind, boolean compare) {
       return family(column).equals(family(bind))
-          || (!compare && family(column).equals("character"));
+          || (!compare && family(column).equals("character"))
+          || (DATED.contains(family(column)) && DATED.contains(family(bind)));
     }
 
-    /** {@code numeric(10,2)} as information_schema.columns reports it. */
+    /** The type as the sink's catalog read returns it: its name, precision and digits. */
     private static Object[] catalogRow(String column, String type) {
-      Matcher m = Pattern.compile("numeric\\((\\d+),(\\d+)\\)").matcher(type);
+      Matcher m = Pattern.compile("(.*)\\((?:(\\d+),)?(\\d+)\\)").matcher(type);
       return m.matches()
           ? new Object[] {
-            column, "numeric", Integer.valueOf(m.group(1)), Integer.valueOf(m.group(2))
+            column,
+            m.group(1),
+            m.group(2) == null ? null : Integer.valueOf(m.group(2)),
+            Integer.valueOf(m.group(3))
           }
           : new Object[] {column, type, null, null};
     }

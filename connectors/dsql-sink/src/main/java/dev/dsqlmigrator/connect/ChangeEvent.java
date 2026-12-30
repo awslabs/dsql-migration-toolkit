@@ -194,6 +194,12 @@ final class ChangeEvent {
     return pkValues;
   }
 
+  /** Whether {@code column} is part of the target's key or of the source's. */
+  boolean isKeyColumn(String column) {
+    return pkColumns.contains(column)
+        || (sourceKeyColumns != null && sourceKeyColumns.contains(column));
+  }
+
   /** This event with {@code f(column, value)} for every value it holds, its keys' included. */
   ChangeEvent mapValues(BiFunction<String, Object, Object> f) {
     return new ChangeEvent(
@@ -229,7 +235,7 @@ final class ChangeEvent {
         oldKeyUnknown, null, null);
   }
 
-  /** This upsert as a move from the old composite key {@code oldPkValues}. */
+  /** This upsert as a move from the old composite key {@code oldPkValues}; null: as no move. */
   ChangeEvent withMovedFrom(List<Object> oldPkValues) {
     if (delete) {
       throw new IllegalStateException("a delete cannot be a move");

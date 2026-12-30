@@ -240,7 +240,7 @@ final class DebeziumTypeConverter {
    * timezone-independent (unlike {@code new java.sql.Time(millis)}, which would
    * interpret the millis in the JVM's local zone).
    */
-  private static Object microsToTime(long micros) {
+  static Object microsToTime(long micros) {
     if (micros == 86_400L * MICROS_PER_SECOND) {
       // PostgreSQL's time holds 24:00:00 exactly; LocalTime cannot.
       return pgObject("time", "24:00:00");

@@ -11,6 +11,11 @@ package dev.dsqlmigrator.connect;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.RoundingMode;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.ZoneOffset;
+import java.time.temporal.ChronoUnit;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -87,7 +92,8 @@ final class ValueFit {
    * {@code information_schema}.
    */
   static final String CATALOG_SQL =
-      "SELECT column_name, data_type, numeric_precision, numeric_scale "
+      "SELECT column_name, data_type, numeric_precision, "
+          + "COALESCE(numeric_scale, datetime_precision) "
           + "FROM information_schema.columns WHERE table_schema = ? AND table_name = ?";
 
   /** How long a successfully read table's column types are trusted. */
@@ -122,7 +128,8 @@ final class ValueFit {
   /**
    * One target column (see {@link Kind}).
    *
-   * @param scale the decimal places the column keeps (NUMERIC only; 6 for the default numeric)
+   * @param scale the decimal places the column keeps: of a NUMERIC (6 for the default numeric), or
+   *     of the seconds of a time, timestamp or timestamptz; 0 for any other type
    * @param defaultNumeric a bare {@code numeric}, or an explicit {@code numeric(18,6)} -- the
    *     one target the unconstrained-source exemption applies to
    * @param sqlName the type as the reason names it (value-free)
@@ -149,7 +156,8 @@ final class ValueFit {
 
     /**
      * Map one {@code information_schema.columns} row to its type, or {@code null} when it names
-     * none. {@code precision}/{@code scale} are null for a numeric declared without them.
+     * none. {@code precision}/{@code scale} are null for a numeric declared without them;
+     * {@code scale} is a date and time type's digits of the second.
      */
     static TargetType fromCatalog(String dataType, Integer precision, Integer scale) {
       if (dataType == null) {
@@ -166,7 +174,7 @@ final class ValueFit {
         case "bigint":
           return new TargetType(Kind.INTEGRAL, 0, false, "bigint");
         case "time without time zone":
-          return new TargetType(Kind.TIME, 0, false, "time");
+          return new TargetType(Kind.TIME, secondDigits(scale), false, "time");
         case "time with time zone":
           return new TargetType(Kind.TIME, 0, false, "time with time zone");
         case "text", "character varying", "character":
@@ -181,9 +189,15 @@ final class ValueFit {
               scale,
               precision == 18 && scale == 6,
               "numeric(" + precision + "," + scale + ")");
+        case "timestamp without time zone", "timestamp with time zone":
+          return new TargetType(Kind.UNTYPED_TEXT, secondDigits(scale), false, name);
         default:
           return new TargetType(Kind.UNTYPED_TEXT, 0, false, name);
       }
+    }
+
+    private static int secondDigits(Integer declared) {
+      return declared == null ? MICROSECOND_DIGITS : declared;
     }
   }
 
@@ -213,6 +227,88 @@ final class ValueFit {
   }
 
   static final int UUID_BYTES = 16;
+
+  private static final int MICROSECOND_DIGITS = 6;
+
+  // PostgreSQL counts a timestamp's microseconds from here, and rounds them away from it.
+  private static final LocalDateTime POSTGRES_EPOCH = LocalDateTime.of(2000, 1, 1, 0, 0);
+
+  /**
+   * {@code value}, of a KEY column, as the column stores it where an insert rounds it with no
+   * error. An insert's assignment rounds, but a compare does not, so a delete by the source's
+   * value would match no row.
+   *
+   * <ul>
+   *   <li>a date and time for a {@code date} is its day, in UTC for a timestamptz;
+   *   <li>a time, timestamp or timestamptz is rounded to the digits of the second that the column
+   *       keeps;
+   *   <li>a number for a {@code real} is the nearest one;
+   *   <li>a float for a {@code numeric} is its shortest decimal at the column's scale.
+   * </ul>
+   *
+   * A value that the column refuses, or holds as it is, is returned as it is.
+   */
+  static Object stored(Object value, TargetType type) {
+    if (value instanceof OffsetDateTime at) {
+      LocalDateTime utc = at.withOffsetSameInstant(ZoneOffset.UTC).toLocalDateTime();
+      Object stored = stored(utc, type);
+      if (stored == utc) {
+        return value;
+      }
+      return stored instanceof LocalDateTime rounded ? rounded.atOffset(ZoneOffset.UTC) : stored;
+    }
+    if (value instanceof LocalDateTime at) {
+      if ("date".equals(type.sqlName())) {
+        return at.toLocalDate();
+      }
+      if (!type.sqlName().startsWith("timestamp")) {
+        return value;
+      }
+      long micros = ChronoUnit.MICROS.between(POSTGRES_EPOCH, at);
+      long rounded = roundMicros(micros, type.scale());
+      return rounded == micros ? value : POSTGRES_EPOCH.plus(rounded, ChronoUnit.MICROS);
+    }
+    if (value instanceof LocalTime time && "time".equals(type.sqlName())) {
+      long micros = time.toNanoOfDay() / 1_000;
+      long rounded = roundMicros(micros, type.scale());
+      return rounded == micros ? value : DebeziumTypeConverter.microsToTime(rounded);
+    }
+    if (!(value instanceof Number number)) {
+      return value;
+    }
+    if ("real".equals(type.sqlName())) {
+      return nearestReal(number);
+    }
+    return type.kind() == Kind.NUMERIC
+            && (value instanceof Double || value instanceof Float)
+            && Double.isFinite(number.doubleValue())
+        ? atScale(new BigDecimal(DebeziumTypeConverter.shortestDecimalText(number)), type)
+        : value;
+  }
+
+  /** {@code value} as a numeric column of {@code type} stores it. */
+  static BigDecimal atScale(BigDecimal value, TargetType type) {
+    return value.setScale(type.scale(), RoundingMode.HALF_UP);
+  }
+
+  /** {@code value} as a real, or itself when it is out of a real's range. */
+  private static Object nearestReal(Number value) {
+    float real = value instanceof Double d ? d.floatValue() : Float.parseFloat(value.toString());
+    boolean tooLarge = Float.isInfinite(real) && !Double.isInfinite(value.doubleValue());
+    boolean tooSmall =
+        real == 0 && (value instanceof BigDecimal d ? d.signum() != 0 : value.doubleValue() != 0);
+    return tooLarge || tooSmall ? value : (Object) real;
+  }
+
+  /** {@code micros} at {@code digits} decimal places of a second, half away from zero. */
+  private static long roundMicros(long micros, int digits) {
+    long unit = 1;
+    for (int i = digits; i < MICROSECOND_DIGITS; i++) {
+      unit *= 10;
+    }
+    long rounded = (Math.abs(micros) + unit / 2) / unit * unit;
+    return micros < 0 ? -rounded : rounded;
+  }
 
   /** True when {@code n} is exactly 0 or 1. An unknown {@link Number} subclass is not. */
   static boolean isZeroOrOne(Number n) {
