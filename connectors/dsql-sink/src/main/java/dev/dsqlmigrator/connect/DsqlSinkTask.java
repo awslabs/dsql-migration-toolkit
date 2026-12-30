@@ -691,6 +691,10 @@ public class DsqlSinkTask extends SinkTask {
       if (event.isDelete() && !config.deleteEnabled()) {
         continue;
       }
+      if (keepsItsRow(record, event, now)) {
+        recordOps(event); // the source's delete, counted as the insert that follows it is
+        continue;
+      }
       // Size guard: a bytea value over DSQL's 1 MiB limit can never be applied, so quarantine
       // it here (before any DSQL write) rather than send it. Text and JSON are limited by their
       // stored, compressed size, so they are sent and Aurora DSQL decides.
@@ -1316,7 +1320,7 @@ public class DsqlSinkTask extends SinkTask {
         } catch (RuntimeException e) {
           continue;
         }
-        if (replaces(hold.head, r, le)) {
+        if (replaces(hold.head, r, le) && !keepsItsRow(r, le, putNanos)) {
           superseded = true;
           break;
         }
@@ -1366,9 +1370,11 @@ public class DsqlSinkTask extends SinkTask {
       for (SinkRecord r : putRecords) {
         if (isHeldTail(r) && r.value() != null) { // a tombstone replaces nothing (see put)
           try {
-            tail.add(
-                new Applicable(
-                    r, asFullLoadSends(r, DebeziumEvents.parse(r, targetKeys), putNanos)));
+            ChangeEvent event =
+                asFullLoadSends(r, DebeziumEvents.parse(r, targetKeys), putNanos);
+            if (!keepsItsRow(r, event, putNanos)) {
+              tail.add(new Applicable(r, event));
+            }
           } catch (RuntimeException e) {
             // not a replacement: fetched again with its partition
           }
@@ -2205,6 +2211,32 @@ public class DsqlSinkTask extends SinkTask {
             && isVariableScaleSource(record, column)
         ? ValueFit.atScale(number, type)
         : ValueFit.stored(value, type);
+  }
+
+  /**
+   * True for the delete of a primary-key change whose new key ({@link NewKey}) the target stores
+   * as the old one ({@link #storedKey}): the insert that follows updates that row. Deleted, the
+   * row would lose each large value that the insert leaves out, and the row itself when the insert
+   * is applied first, from another partition. A re-keyed table's delete is applied as ever: the
+   * header does not name the column that leads its key. {@code event} is {@code record}'s, from
+   * {@link #asFullLoadSends}.
+   */
+  private boolean keepsItsRow(SinkRecord record, ChangeEvent event, long nowNanos) {
+    Struct newKey = event.isDelete() && !event.hasSourceKey() ? NewKey.of(record) : null;
+    if (newKey == null) {
+      return false;
+    }
+    SinkRecord renamed =
+        record.newRecord(
+            record.topic(), record.kafkaPartition(), record.keySchema(), newKey,
+            record.valueSchema(), record.value(), record.timestamp());
+    try {
+      ChangeEvent moved =
+          asFullLoadSends(renamed, DebeziumEvents.parse(renamed, targetKeys), nowNanos);
+      return byContent(moved.pkValues()).equals(byContent(event.pkValues()));
+    } catch (DataException e) {
+      return false;
+    }
   }
 
   /** {@link #asFullLoadSends} for the types of a MySQL source. */

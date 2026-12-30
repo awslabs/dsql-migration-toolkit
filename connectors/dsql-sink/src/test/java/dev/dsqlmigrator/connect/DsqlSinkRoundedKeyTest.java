@@ -12,6 +12,7 @@
 package dev.dsqlmigrator.connect;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import dev.dsqlmigrator.connect.DsqlSinkNetworkTypeBindTest.Bind;
@@ -19,15 +20,18 @@ import dev.dsqlmigrator.connect.DsqlSinkNetworkTypeBindTest.Executed;
 import dev.dsqlmigrator.connect.DsqlSinkNetworkTypeBindTest.FakeDsql;
 import dev.dsqlmigrator.connect.DsqlSinkNetworkTypeBindTest.RecordingReporter;
 import java.math.BigDecimal;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.apache.kafka.common.record.TimestampType;
 import org.apache.kafka.connect.data.Decimal;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
+import org.apache.kafka.connect.errors.RetriableException;
 import org.apache.kafka.connect.sink.SinkRecord;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -288,6 +292,126 @@ class DsqlSinkRoundedKeyTest {
     assertTrue(written.get(0).endsWith(", new"), written::toString);
   }
 
+  // --- A key change within one stored key ------------------------------------------------------------
+
+  /** The two events of a primary-key change whose large value {@code v} did not change. */
+  private List<SinkRecord> keyChange(List<Col> oldKey, List<Col> newKey) {
+    List<Col> old = new ArrayList<>(oldKey);
+    old.add(col("v", "text", null));
+    List<Col> now = new ArrayList<>(newKey);
+    now.add(col("v", "text", DebeziumEvents.TOAST_UNAVAILABLE_PLACEHOLDER));
+    return List.of(
+        NewKeyTest.named(
+            change("postgresql", "d", oldKey, old, null), struct("Key", newKey)),
+        change("postgresql", "c", newKey, null, now));
+  }
+
+  @ParameterizedTest
+  @CsvSource(
+      delimiter = '|',
+      value = {
+        "datetime|1704635107654321|1704635107999999|date|2024-01-07",
+        "zoned|2024-01-07T13:45:07.654321Z|2024-01-07T13:45:07.7Z|timestamp with time zone(0)"
+            + "|2024-01-07 13:45:08+00",
+        "time|27907654321|27907999999|time without time zone(0)|07:45:08",
+        "number|1.2345671|1.2345672|numeric|1.234567",
+      })
+  void theRowOfAnUnchangedStoredKeyStays(
+      String type, String first, String second, String target, String stored) throws Exception {
+    // Deleted, it lost the large value that the insert does not carry; and the row itself, when
+    // the insert was applied first.
+    items("id", target, "v", "text");
+    task(null)
+        .put(keyChange(List.of(col("id", type, first)), List.of(col("id", type, second))));
+    assertEquals(List.of("INSERT " + stored), written());
+    items("w", "integer", "id", target, "v", "text");
+    Col w = col("w", "int", "7");
+    task(null)
+        .put(keyChange(List.of(w, col("id", type, first)), List.of(w, col("id", type, second))));
+    assertEquals(List.of("INSERT 7, " + stored), written());
+    // Another part of the key changed.
+    task(null)
+        .put(
+            keyChange(
+                List.of(w, col("id", type, first)),
+                List.of(col("w", "int", "8"), col("id", type, second))));
+    assertEquals(List.of("DELETE 7, " + stored, "INSERT 8, " + stored), written());
+  }
+
+  @Test
+  void theRowOfAChangedOrUnreadStoredKeyIsDeleted() throws Exception {
+    items("id", "date", "v", "text");
+    Col sunday = col("id", "datetime", "1704635107654321");
+    task(null).put(keyChange(List.of(sunday), List.of(col("id", "datetime", "1704807907654321"))));
+    assertEquals(List.of("DELETE 2024-01-07", "INSERT 2024-01-09"), written());
+    items("id", "numeric(10,2)", "v", "text"); // a DOUBLE does not come through the header
+    task(null)
+        .put(keyChange(List.of(col("id", "double", "1.5")), List.of(col("id", "double", "1.501"))));
+    assertEquals(List.of("DELETE 1.50", "INSERT 1.50"), written());
+    items("id", "text", "v", "text");
+    task(null).put(keyChange(List.of(sunday), List.of(col("id", "datetime", "1704635107999999"))));
+    assertEquals(
+        List.of("DELETE 2024-01-07 13:45:07.654321", "INSERT 2024-01-07 13:45:07.999999"),
+        written());
+  }
+
+  @Test
+  void aSparedRowsDeleteReplacesNoHeldChange() throws Exception {
+    // A change that a unique index refuses waits for one that replaces it. This delete is not
+    // applied, so it replaces nothing: the change keeps waiting.
+    items("id", "date", "v", "text");
+    dsql.reject = e -> e.binds().size() == 2 ? HoldHarness.uniqueViolation("uk_v") : null;
+    Col key = col("id", "datetime", "1704635107654321");
+    List<SinkRecord> change =
+        keyChange(List.of(key), List.of(col("id", "datetime", "1704635107999999")));
+    SinkRecord held = insert("postgresql", key, "taken");
+    DsqlSinkNetworkTypeBindTest.Task task = task(null);
+    task.put(List.of(at(0, held)));
+    task.put(List.of(at(0, change.get(0)), at(0, change.get(1))));
+    assertEquals(1, task.ctx.paused.size(), task.ctx.calls::toString);
+    assertTrue(dsql.committed.isEmpty(), dsql.committed::toString);
+  }
+
+  @Test
+  void aSparedRowsDeleteReplacesNoRedeliveredChange() throws Exception {
+    // The put that held another row's change is delivered again, and now the unique index refuses
+    // the first change. Taken as replaced by this delete, it would be left out with no report.
+    items("id", "date", "v", "text");
+    Col key = col("id", "datetime", "1704635107654321");
+    List<SinkRecord> change =
+        keyChange(List.of(key), List.of(col("id", "datetime", "1704635107999999")));
+    Col other = col("id", "datetime", "1704807907654321");
+    List<SinkRecord> put =
+        List.of(
+            at(0, insert("postgresql", key, "first")),
+            at(0, insert("postgresql", other, "held")),
+            at(0, change.get(0)),
+            at(0, change.get(1)),
+            at(1, insert("postgresql", other, "lost connection")));
+    boolean[] again = {false};
+    dsql.reject =
+        e ->
+            switch (String.valueOf(e.binds().get(e.binds().size() - 1).value())) {
+              case "first" -> again[0] ? HoldHarness.uniqueViolation("uk_v") : null;
+              case "held" -> HoldHarness.uniqueViolation("uk_v");
+              case "lost connection" -> again[0] ? null : new SQLException("closed", "08006");
+              default -> null;
+            };
+    DsqlSinkNetworkTypeBindTest.Task task = task(null);
+    assertThrows(RetriableException.class, () -> task.put(put));
+    again[0] = true;
+    setField(task, "connection", dsql.connection());
+    task.put(put);
+    assertEquals(List.of(put.get(0).kafkaOffset()), dlq.offsets);
+  }
+
+  /** {@code record} on {@code partition}, at an offset after every one made so far. */
+  private SinkRecord at(int partition, SinkRecord r) {
+    return new SinkRecord(
+        r.topic(), partition, r.keySchema(), r.key(), r.valueSchema(), r.value(), offset++, null,
+        TimestampType.NO_TIMESTAMP_TYPE, r.headers());
+  }
+
   // --- Re-keyed tables ------------------------------------------------------------------------------
 
   private SinkRecord leadChange(Col oldLead, Col newLead) {
@@ -308,5 +432,18 @@ class DsqlSinkRoundedKeyTest {
     task("shop\\.items:lead,id")
         .put(List.of(leadChange(old, col("lead", "datetime", "1704807907654321"))));
     assertEquals(List.of("DELETE 2024-01-07, 2", "INSERT 2024-01-09, 2"), written());
+  }
+
+  @Test
+  void theDeleteOfASourceKeyChangeIsApplied() throws Exception {
+    // The leading column can change with it, and the header names the source key alone.
+    items("lead", "bigint", "id", "date", "v", "text");
+    Col lead = col("lead", "bigint", "5");
+    Col id = col("id", "datetime", "1704635107654321");
+    SinkRecord delete =
+        change("postgresql", "d", List.of(id), List.of(lead, id, col("v", "text", "a")), null);
+    Struct newKey = struct("Key", List.of(col("id", "datetime", "1704635107999999")));
+    task("shop\\.items:lead,id").put(List.of(NewKeyTest.named(delete, newKey)));
+    assertEquals(List.of("DELETE 5, 2024-01-07"), written());
   }
 }
