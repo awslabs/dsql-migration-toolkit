@@ -1405,10 +1405,9 @@ def test_an_hstore_column_can_be_text_or_jsonb(spelled: str) -> None:
 
 
 @pytest.mark.parametrize("base", ["hstore", "ext.hstore"])
-def test_a_domain_over_hstore_becomes_jsonb(base: str) -> None:
-    """As text, CDC would store its JSON where Full Load stores hstore's text."""
+def test_a_domain_over_hstore_becomes_text(base: str) -> None:
     f = _type_finding(_domain("attrs", "app.tags", base))
-    assert "in Schema Conversion (for example to jsonb)" in f.recommendation, f.recommendation
+    assert "in Schema Conversion (for example to text)" in f.recommendation, f.recommendation
 
 
 def test_a_domain_over_a_user_type_named_like_a_system_type_is_not_read() -> None:

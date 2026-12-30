@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import re
 import zipfile
 from pathlib import Path
 
@@ -57,6 +58,15 @@ def test_the_bundled_converters_are_built_from_the_committed_sources() -> None:
 def test_each_converter_is_in_the_jar_with_its_setting(name: str, setting: bytes) -> None:
     with zipfile.ZipFile(io.BytesIO(_jar("debezium-mysql-plugin.zip"))) as jar:
         assert setting in jar.read(f"dev/dsqlmigrator/source/{name}.class")
+
+
+def test_the_jar_holds_every_class_the_stack_template_names() -> None:
+    template = (_ROOT / "deploy/cdc-stack/cdc-stack.yaml").read_text(encoding="utf-8")
+    named = set(re.findall(r"\bdev\.dsqlmigrator\.source\.\w+", template))
+    assert {name.rpartition(".")[2] for name in named} == {
+        "MySqlValueConverter", "PostgresValueConverter", "ReselectTextColumns"}
+    with zipfile.ZipFile(io.BytesIO(_jar("debezium-postgres-plugin.zip"))) as jar:
+        assert {f"{name.replace('.', '/')}.class" for name in named} <= set(jar.namelist())
 
 
 def test_the_jar_is_added_and_replaced_without_a_change_of_the_other_entries(

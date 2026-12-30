@@ -1154,8 +1154,9 @@ _WHY_ADD_PLAIN = (
     "until it exists"
 )
 _WHY_ADD_PG_CLAUSE = (
-    ", and a column of a type CDC cannot convert (for example interval[] or money[]) never "
-    "arrives at all, even once the table has it"
+    ", and a column of a type CDC cannot convert (for example tsvector) never arrives at all, "
+    "even once the table has it; an array such as interval[] or money[] arrives once the table "
+    "holds it as text and CDC is started again"
 )
 # Fix target schema…'s plan withholds a generated column (cdc_schema_evolve.plan_target_fix):
 # a plain column added for it could stay empty.

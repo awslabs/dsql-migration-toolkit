@@ -356,12 +356,54 @@ def test_a_key_with_another_such_type_costs_it_in_any_case() -> None:
         c.needs_text_key for c in _probe(source).unchanged_large_values["app.items"])
 
 
+@pytest.mark.parametrize("probe, lost", [
+    (dict(), False), (dict(only_bits=True), False), (dict(key_unread=True), True),
+])
+def test_an_array_sent_as_text_is_lost_only_where_the_row_is_not_found_again(probe, lost) -> None:
+    source = _Source([_NULLABLE, (*_UUIDS[:1], "참조", *_UUIDS[2:])], **probe)
+    columns = {c.column: c for c in _probe(source).unchanged_large_values["app.items"]}
+    # The connector cannot name a column outside ASCII when it reads the row again.
+    assert columns["embedding"].lost_as_text is lost and columns["참조"].lost_as_text
+
+
+def _held(facts_columns, held, plugin_tier="v63"):
+    return check_columns_replicable(
+        _table(),
+        PostgresCdcFacts(
+            cdc_uncarryable_columns={}, unchanged_large_values={"app.items": facts_columns}),
+        plugin_tier=plugin_tier, applied_ddl=(
+            'CREATE TABLE "app"."items" ("id" BIGINT, "price" NUMERIC(10,2), '
+            f'"embedding" {held})'),
+    )
+
+
+def test_an_array_held_as_text_keeps_a_large_value_from_v63() -> None:
+    for held in ("TEXT", "VARCHAR(9)", "CHAR(9)"):
+        assert _held((_EMBEDDING,), held) is None
+    # Sent as an array, which the connector does not read again.
+    row = _held((_EMBEDDING,), "JSONB")
+    assert row.status is PrerequisiteStatus.WARN and "writes NULL" in row.detail
+    assert _held((_EMBEDDING,), "TEXT", "v62").status is PrerequisiteStatus.WARN
+    # Where the row is not found again, the value stays unless the primary key changes.
+    lost = replace(_EMBEDDING, lost_as_text=True)
+    row = _held((lost,), "TEXT")
+    assert row.status is PrerequisiteStatus.INFO and _FULL in row.remediation
+    assert "Aurora DSQL keeps the value, unless the UPDATE changes the primary key" in row.detail
+    row = _held((replace(lost, nullable=False, stored=True),), "TEXT")
+    assert row.status is PrerequisiteStatus.WARN and "refuses the whole UPDATE" in row.detail
+
+
 def test_the_catalog_read_asks_the_type_of_each_primary_key_column() -> None:
     sql = _PG_CDC_UNCHANGED_LARGE_VALUES_SQL
     for condition in (
         "i.indisprimary",
         "kt.typname IN ('timestamp', 'date', 'time', 'bit', 'varbit')",
-        "bool_and(kt.typname = 'varbit') AS only_bits",
+        "bool_and(kt.typname = 'varbit' AND plain.found) AS only_bits",
+        # The look-up's name=?::type has neither quotes nor a schema.
+        "pg_catalog.pg_type_is_visible(t.oid)",
+        "(k.attname::text || t.typname::text) ~ '^[a-z_][a-z0-9_$]*$'",
+        "w.catcode IN ('R', 'T')",
+        "NOT plain.found OR kt.typname IN",
         # A numeric with a precision works, and a domain has its own.
         "kt.typname = 'numeric' AND COALESCE(dom.typmod, k.atttypmod) = -1",
         "names.non_ascii OR key.unread",

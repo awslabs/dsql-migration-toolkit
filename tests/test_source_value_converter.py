@@ -140,7 +140,13 @@ def test_the_converter_adds_its_keys_and_changes_no_other(name, converter, added
         CDC_SOURCE_VALUE_CONVERTER_PARAM: converter, CDC_SOURCE_TEXT_COLUMNS_PARAM: _LIST})
     assert _converter_keys(config) == {"converters": "dsqltext", **added}
     others = {key: value for key, value in config.items() if key not in _converter_keys(config)}
-    assert others == _connector(name, {})
+    before = _connector(name, {})
+    if name == _POSTGRES:
+        # An array sent as text needs its own text also when it is read again.
+        assert others.pop("driver.binaryTransfer") == "false"
+        assert others.pop("reselector.type") == "dev.dsqlmigrator.source.ReselectTextColumns"
+        assert before.pop("reselector.type").startswith("io.debezium.")
+    assert others == before
 
 
 def test_only_the_source_connectors_use_the_parameters() -> None:
@@ -177,7 +183,9 @@ def test_the_tier_of_a_plugin_version(deployed, tier) -> None:
     (SourceType.MYSQL, ("a JSON column that SQL built",)),
     (SourceType.POSTGRES, ("a bit varying column stored as text",
                            "a numeric column without a precision stored as text",
-                           "a column of a domain over bit(1), char(n) or inet stored as text")),
+                           "an array or a money column stored as text",
+                           "a column of a domain over bit(1), char(n), inet or hstore stored as "
+                           "text", "an interval column changed to time")),
 ])
 def test_a_v62_stack_is_told_what_a_redeploy_changes(monkeypatch, source_type, cases) -> None:
     (hit,) = _advisories(monkeypatch, "v62", source_type)
@@ -188,7 +196,7 @@ def test_a_v62_stack_is_told_what_a_redeploy_changes(monkeypatch, source_type, c
     for case in (*cases, "a key column changed to a type that keeps less of its value"):
         assert case in body, case
     # What v62 already writes as Full Load does.
-    for older in ("ENUM", "hstore", "ASCII", "held as jsonb", "FLOAT"):
+    for older in ("ENUM", "an hstore", "ASCII", "held as jsonb", "FLOAT"):
         assert older not in body, older
     assert _advisories(monkeypatch, "v63", source_type) == []
 
@@ -359,7 +367,12 @@ def test_the_list_groups_the_columns_of_a_table_and_is_sorted() -> None:
     ("numeric", "double precision", False), ("bit varying(8)", "integer", False),
     # A precision fixes the scale, so the value has one text already.
     ("numeric(10,2)", "text", False), ("bit(8)", "text", False), ("bit(1)", "text", False),
-    ("text", "text", False), ("numeric[]", "text", False),
+    ("text", "text", False),
+    # An array of any type is jsonb unless changed.
+    ("numeric[]", "text", True), ("integer[]", "varchar", True), ("bytea[]", "char", True),
+    ("app.mood[]", "text", True), ("integer[]", None, False), ("text[]", "jsonb", False),
+    # The sink itself writes an hstore's own text.
+    ("hstore", "text", False), ("interval", "time", False), ("time with time zone", "text", False),
 ])
 def test_a_column_is_listed_for_its_types_on_both_sides(source, target, listed) -> None:
     types = {"public.t": {"v": target}} if target else {}
@@ -372,10 +385,29 @@ def test_a_domain_counts_by_its_base_type_and_a_generated_column_not_at_all() ->
         "d": {"mysql_type": "public.amount", "type_kind": "domain", "base_type": "numeric"},
         "g": {"mysql_type": "numeric", "generated": True},
         "e": {"mysql_type": "public.mood", "type_kind": "enum"},
+        "a": {"mysql_type": "public.scores", "type_kind": "domain", "base_type": "integer[]"},
+        "h": {"mysql_type": "public.tags", "type_kind": "domain", "base_type": "ext.hstore"},
     })
-    assert source_text_candidates([table, _table("public.u", {})]) == {"public.t": ["d"]}
-    held = {"public.t": {"d": "text", "g": "text", "e": "text"}}
-    assert source_text_columns([table], held)[0] == r"^(public\.t\.(d))$"
+    assert source_text_candidates([table, _table("public.u", {})]) == {
+        "public.t": ["d", "a", "h"]}
+    held = {"public.t": dict.fromkeys("dgeah", "text")}
+    assert source_text_columns([table], held)[0] == r"^(public\.t\.(a|d|h))$"
+    assert source_text_columns([table], {"public.t": dict.fromkeys("ah", "jsonb")})[0] == ""
+
+
+def test_money_is_listed_only_when_the_source_prints_it_in_the_form_the_connector_makes() -> None:
+    price = {"mysql_type": "public.price", "type_kind": "domain", "base_type": "money"}
+    held = {"public.t": {"m": "text", "p": "varchar"}}
+
+    def table(text):  # noqa: ANN001, ANN202
+        return _table("public.t", {
+            "m": {"mysql_type": "money", "money_text": text}, "p": {**price, "money_text": text}})
+
+    dollars = table("-$1,234.50")
+    assert source_text_columns([dollars], held)[0] == r"^(public\.t\.(m|p))$"
+    assert source_text_columns([dollars], {"public.t": {"m": "numeric"}})[0] == ""
+    for text in (None, "-£1,234.50", "-1.234,50 €"):
+        assert source_text_candidates([table(text)]) == {}, text
 
 
 @pytest.mark.parametrize("schema, table, column", [
@@ -412,7 +444,7 @@ def test_a_full_list_leaves_out_the_columns_of_whole_tables_but_no_key() -> None
     assert source_text_size_refusal(params) is None
 
 
-def test_a_bit_varying_without_a_length_comes_before_every_other_non_key_column() -> None:
+def test_a_column_whose_rows_are_set_aside_comes_before_every_other_non_key_column() -> None:
     """CDC sets a row aside when such a column is not listed, and any other value is only
     written in another form."""
     tables = [
@@ -420,18 +452,35 @@ def test_a_bit_varying_without_a_length_comes_before_every_other_non_key_column(
             **{f"rate_{'x' * 40}_{j:02}": "numeric" for j in range(12)}, "zz": "bit varying",
             "zz_domain": {"mysql_type": "public.flags", "type_kind": "domain",
                           "base_type": "bit varying"},
-            "zz_long": "bit varying(65536)", "short": "bit varying(65535)"})
+            "zz_long": "bit varying(65536)", "zz_array": "bytea[]", "zz_num": "numeric[]",
+            # NULL when it is not listed, which the column refuses, or the source connector.
+            "zz_days": {"mysql_type": "interval[]", "nullable": False},
+            "zz_bits": {"mysql_type": "public.flag_list", "type_kind": "domain",
+                        "base_type": "bit(3)[]", "domain_not_null": True},
+            "short": "bit varying(65535)", "plain": "integer[]", "days": "interval[]"})
         for i in range(24)
     ]
     held = {t.name: {c.name: "text" for c in t.columns} for t in tables}
     value, left_out = source_text_columns(tables, held)
     assert len(value) <= CDC_PARAMETER_BYTE_LIMIT
     for table in tables:
-        for column in ("zz", "zz_domain", "zz_long"):
+        for column in ("zz", "zz_domain", "zz_long", "zz_array", "zz_num", "zz_days", "zz_bits"):
             assert _matches(value, f"{table.name}.{column}")
     # The rest of the room goes to whole tables, in the order of their names.
     assert _matches(value, "public.t00.short") and "public.t23.short" in left_out
-    assert len(left_out) % 13 == 0 and not any(".zz" in name for name in left_out)
+    assert len(left_out) % 15 == 0 and not any(".zz" in name for name in left_out)
+
+
+def test_the_note_tells_the_columns_whose_rows_are_lost_from_the_others() -> None:
+    table = _table("public.t", {
+        "days": {"mysql_type": "interval[]", "nullable": False}, "later": "interval[]",
+        "blobs": "bytea[]", "tags": "text[]"})
+    note = _cdc_ui._source_text_left_out_note(
+        [table], [f"public.t.{c.name}" for c in table.columns[1:]])
+    lost, other = note.split("To avoid that")
+    assert "or it stops the source connector, and with it CDC for every table: " \
+        "public.t.days, public.t.blobs." in lost
+    assert "or as NULL, and Validation reports the difference: public.t.later, public.t.tags." in other
 
 
 def test_the_list_is_filled_up_to_the_last_byte() -> None:
@@ -561,7 +610,7 @@ def test_a_left_out_column_whose_rows_are_set_aside_is_named_with_the_way_out(wo
     table = _table("public.t", {**dict.fromkeys(names, "bit varying"), "rate": "bit varying(8)"})
     assert worker.run(tables=[table]) == ["postgres", r"^(public\.t\.(rate))$"]
     (_at, note), = worker.run.state.get_cdc_deploy_log()
-    assert "with a value in one of these bit varying columns without a length goes to the " in note
+    assert "Every insert and update with a value in one of these columns goes to the " in note
     assert "dead-letter queue" in note and note.count("public.t.bits_") == 90
     # The exclusions are locked while the infrastructure exists, also after Stop CDC.
     assert "delete the CDC infrastructure, exclude these columns in Exclude tables & columns" in note
@@ -608,6 +657,7 @@ def test_the_preview_and_start_leave_out_the_excluded_columns(monkeypatch) -> No
     ("bit varying", "v63", True, True), ("numeric", None, True, True),
     ("domain", "v63", True, True), ("numeric(12,2)", "v63", True, False),
     ("text", "v63", True, False), ("bit varying", "v62", True, False),
+    ("integer[]", "v63", True, True), ("money", "v63", True, False),
     ("bit varying", "v63", False, False),
 ])
 def test_a_renamed_column_sent_as_text_needs_a_new_start(old_type, plugin, is_pg, named) -> None:

@@ -4,6 +4,7 @@ package dev.dsqlmigrator.source;
 
 import io.debezium.spi.converter.CustomConverter;
 import io.debezium.spi.converter.RelationalColumn;
+import java.sql.Types;
 import java.util.OptionalInt;
 import java.util.Properties;
 import org.apache.kafka.connect.data.Field;
@@ -12,12 +13,13 @@ import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
 
 /** A column as Debezium offers it, and what a converter makes of its values. */
-record TestColumn(String dataCollection, String name, int nativeType, String typeName,
-    OptionalInt length, OptionalInt scale, boolean isOptional) implements RelationalColumn {
+record TestColumn(String dataCollection, String name, int jdbcType, int nativeType,
+    String typeName, OptionalInt length, OptionalInt scale, boolean isOptional)
+    implements RelationalColumn {
 
-  @Override
-  public int jdbcType() {
-    return 0;
+  TestColumn(String dataCollection, String name, int nativeType, String typeName,
+      OptionalInt length, OptionalInt scale, boolean isOptional) {
+    this(dataCollection, name, Types.OTHER, nativeType, typeName, length, scale, isOptional);
   }
 
   @Override

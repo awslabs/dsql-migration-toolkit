@@ -596,14 +596,14 @@ def classify_slot_health(health: Optional[SlotHealth]) -> tuple[str, str, str]:
 
 def source_text_candidates(tables: "Sequence[TableDef]") -> "dict[str, list[str]]":
     """``{table: [column, ...]}`` of the columns the source connector can send as text
-    (``SourceTextColumns``): a bit varying and a numeric without a precision, also through a
-    domain. Pure."""
-    from dsql_migrator.core.prerequisites_postgres import SOURCE_TEXT_FORMS, _source_form
+    (``SourceTextColumns``): a bit varying, a numeric without a precision, an array and money,
+    also through a domain, and a domain over hstore. Pure."""
+    from dsql_migrator.core.prerequisites_postgres import can_be_sent_as_text
 
     found = {
         table.name: [
             column.name for column in table.columns
-            if not column.generated and _source_form(column) in SOURCE_TEXT_FORMS
+            if not column.generated and can_be_sent_as_text(column)
         ]
         for table in tables
     }
@@ -623,12 +623,11 @@ def source_text_columns(
     as Schema Conversion makes it. Any other column stays as Debezium sends it: two spellings
     of one number are one record key that way, and two when they are sent as text.
 
-    The value holds the key columns first, then the bit varying columns without a length: a row
-    with a value in one that is not listed is set aside (core.prerequisites_postgres
-    ``set_aside_unless_text``). The columns of a table that do not fit in one CloudFormation
-    parameter are left out, table by table in the order of their names; the key columns never
-    are, so with too many of them the value is over the limit
-    (:func:`~dsql_migrator.core.cdc.source_text_size_refusal`). Pure."""
+    The value holds the key columns first, then the columns whose row is set aside when they are
+    not listed (core.prerequisites_postgres ``set_aside_unless_text``). The columns of a table
+    that do not fit in one CloudFormation parameter are left out, table by table in the order
+    of their names; the key columns never are, so with too many of them the value is over the
+    limit (:func:`~dsql_migrator.core.cdc.source_text_size_refusal`). Pure."""
     from dsql_migrator.core.prerequisites_postgres import (
         change_key_columns,
         held_as_text,

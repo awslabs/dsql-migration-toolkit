@@ -188,16 +188,14 @@ def test_an_extension_type_the_connector_knows_is_not_flagged(name: str) -> None
     assert _c(name, array=True) is None
 
 
-def test_an_hstore_is_carried_and_a_domain_over_one_arrives_altered() -> None:
+def test_an_hstore_and_a_domain_over_one_are_carried() -> None:
     """From sink plugin v62 on CDC writes hstore's own text ("a"=>"1"), as Full Load does, by
-    the source type its event names. A domain's event names the domain, so its value stays the
-    JSON Debezium sends. (On every hstore before v62; tests/test_sink_plugin_v62.py.)"""
+    the source type its event names. A domain's event has that type from v63 on.
+    (tests/test_sink_plugin_v62.py)"""
     own = _table(_col("attrs", "ext.hstore"), _col("list", "hstore[]"))
     assert "CDC_UNCARRYABLE_COLUMN" not in _concerns(own)
     domain = _table(_col("attrs", "app.tags", type_kind="domain", base_type="ext.hstore"))
-    risk = _concerns(domain)["CDC_UNCARRYABLE_COLUMN"].risk
-    assert ("`attrs` (app.tags, text on Aurora DSQL) arrives with a different value than "
-            "Full Load") in risk
+    assert "CDC_UNCARRYABLE_COLUMN" not in _concerns(domain)
     enum = _table(_col("mood", "hstore", type_kind="enum", enum_labels=("a", "b")))
     assert "CDC_UNCARRYABLE_COLUMN" not in _concerns(enum)
 

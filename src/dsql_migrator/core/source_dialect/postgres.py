@@ -559,14 +559,15 @@ _PG_CDC_UNCARRYABLE_COLUMNS_SQL = (
 # name with a character outside ASCII, or that has ``key.unread``: a primary key column of a type,
 # or of a domain over it, by which the bundled connector cannot look the row up again ("Failed to
 # re-select row"; run with each type, and timestamptz, numeric(p,s), integer, string, uuid and
-# inet keys work). A bit varying one works when the connector sends it as text, which only the
-# target's type tells (``key.only_bits``: no other type fails). The types of the columns decide
-# whether that matters. ``columns``: every stored column, whose sizes _pg_kept_outside_sql adds
-# up. Catalog-only, and one round trip: pg_relation_size reads the TOAST table's file size, not
-# its rows. A partitioned table is judged by its partitions, whose own identity and storage
-# count. ``a.attstorage``: 'p' is never stored out of line, and 'm' only when the row does not
-# fit a page, so its size alone proves nothing (``moved_out``). A generated column is not
-# published.
+# inet keys work), or one that its ``name=?::type``, with no quotes and no schema, does not name:
+# "orderId", a reserved word, a type outside the search path (``plain.found``). A bit varying
+# one works when the connector sends it as text, which only the target's type tells
+# (``key.only_bits``: nothing else fails). The types of the columns decide whether that matters.
+# ``columns``: every stored column, whose sizes _pg_kept_outside_sql adds up. Catalog-only, and
+# one round trip: pg_relation_size reads the TOAST table's file size, not its rows. A partitioned
+# table is judged by its partitions, whose own identity and storage count. ``a.attstorage``: 'p'
+# is never stored out of line, and 'm' only when the row does not fit a page, so its size alone
+# proves nothing (``moved_out``). A generated column is not published.
 _PG_CDC_UNCHANGED_LARGE_VALUES_SQL = (
     "SELECT n.nspname || '.' || c.relname AS qname, a.attname AS col, "
     "pg_catalog.format_type(a.atttypid, a.atttypmod) AS declared_type, "
@@ -590,14 +591,19 @@ _PG_CDC_UNCHANGED_LARGE_VALUES_SQL = (
     "  FROM pg_catalog.pg_attribute o "
     "  WHERE o.attrelid = c.oid AND o.attnum > 0 AND NOT o.attisdropped) names "
     "CROSS JOIN LATERAL ("
-    "  SELECT count(*) > 0 AS unread, bool_and(kt.typname = 'varbit') AS only_bits "
+    "  SELECT count(*) > 0 AS unread, "
+    "    bool_and(kt.typname = 'varbit' AND plain.found) AS only_bits "
     "  FROM pg_catalog.pg_index i "
     "  JOIN pg_catalog.pg_attribute k ON k.attrelid = i.indrelid AND k.attnum = ANY(i.indkey) "
     "  JOIN pg_catalog.pg_type t ON t.oid = k.atttypid "
     + _PG_DOMAIN_CHAIN_LATERAL
     + "  JOIN pg_catalog.pg_type kt ON kt.oid = COALESCE(dom.base_oid, t.oid) "
+    "  CROSS JOIN LATERAL (SELECT pg_catalog.pg_type_is_visible(t.oid) "
+    "    AND (k.attname::text || t.typname::text) ~ '^[a-z_][a-z0-9_$]*$' "
+    "    AND k.attname::text <> ALL(ARRAY(SELECT w.word FROM pg_catalog.pg_get_keywords() w "
+    "                                     WHERE w.catcode IN ('R', 'T'))) AS found) plain "
     "  WHERE i.indrelid = c.oid AND i.indisprimary "
-    "    AND (kt.typname IN ('timestamp', 'date', 'time', 'bit', 'varbit') "
+    "    AND (NOT plain.found OR kt.typname IN ('timestamp', 'date', 'time', 'bit', 'varbit') "
     "         OR (kt.typname = 'numeric' AND COALESCE(dom.typmod, k.atttypmod) = -1))) key "
     + _PG_DOMAIN_CHAIN_LATERAL
     + "JOIN pg_catalog.pg_type bt "
@@ -795,6 +801,11 @@ def _pg_enrich_columns(connection: object, enrich_db: str, tables: list) -> None
                 "    WHERE dep.classid = 'pg_attrdef'::regclass AND dep.objid = ad.oid "
                 "      AND dep.refclassid = 'pg_proc'::regclass "
                 "      AND pn.nspname <> 'pg_catalog') END AS default_function_names "
+                # How this session prints money (lc_monetary), as the Full Load's does. Only
+                # for a money column: it fails when the database's encoding lacks the
+                # currency's sign.
+                ", CASE WHEN COALESCE(dom.base_typ, format_type(a.atttypid, a.atttypmod)) "
+                "= 'money' THEN (-1234.5)::numeric::money::text END AS money_text "
                 "FROM pg_attribute a "
                 "JOIN pg_type t ON t.oid = a.atttypid "
                 "JOIN pg_class c ON c.oid = a.attrelid "
@@ -822,6 +833,7 @@ def _pg_enrich_columns(connection: object, enrich_db: str, tables: list) -> None
                     zip(row.get("default_functions") or (), row.get("default_function_names") or ())
                 ),
                 row.get("inner_domains"), row.get("domain_not_null"),
+                row.get("money_text"),
             )
             for row in rows
         }
@@ -870,6 +882,8 @@ def _pg_enrich_columns(connection: object, enrich_db: str, tables: list) -> None
                     column.inner_domains = tuple(str(name) for name in reversed(resolved[9]))
                 if len(resolved) > 10 and resolved[10]:
                     column.domain_not_null = True
+                if len(resolved) > 11 and resolved[11]:
+                    column.money_text = str(resolved[11])
                 # The type's KIND and, for an enum, its labels. Both are read from the
                 # pg_type join that was already there; only the values were missing.
                 if len(resolved) > 6 and resolved[6]:
@@ -2652,6 +2666,8 @@ class PostgresSourceDialect(SourceDialect):
                     nullable=not bool(r[6]),
                     left_out=left_out_when_unchanged(**kind),
                     needs_text_key=name in looked_up and bool(rows[0][11]) and not misread,
+                    lost_as_text=(key_unread and not rows[0][11]) or bool(misread)
+                    or not name.isascii(),
                 )
                 if name in looked_up:
                     asked[name] = () if key_unread or name in misread else misread

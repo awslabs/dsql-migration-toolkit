@@ -2260,9 +2260,10 @@ COLUMN_TYPE_WRITE_MIN_PLUGIN_VERSION = "v61"
 FULL_LOAD_FORM_MIN_PLUGIN_VERSION = "v62"
 # The plugin version from which the source connectors can send a value in the source database's
 # own text (their ZIPs hold the converter that SourceValueConverter turns on) and the sink
-# writes it: a MySQL JSON column; a PostgreSQL bit varying, a numeric without a precision, and
-# a domain over bit(1), char(n) or inet, each held as text. Start CDC sends the setting to no
-# older stack: its source connector would fail on it (:func:`choose_source_text`).
+# writes it: a MySQL JSON column; a PostgreSQL bit varying, array, money, a numeric without a
+# precision, and a domain over bit(1), char(n), inet or hstore, each held as text. Start CDC
+# sends the setting to no older stack: its source connector would fail on it
+# (:func:`choose_source_text`).
 SOURCE_TEXT_MIN_PLUGIN_VERSION = "v63"
 # The sink plugin bumps from the newest one that changed what the sink writes up to the
 # bundled one, oldest first, with what a stack deployed with the version before each misses.
@@ -2281,7 +2282,7 @@ SINK_PLUGIN_BUMPS: "tuple[tuple[str, Optional[str]], ...]" = (
             "names the columns of both"),
     ("v61", None),  # writes a value by its column's type; keeps unchanged arrays and hstore
     ("v62", None),  # writes labels, JSON, hstore, bits, floats, char(n), uuid bytes as Full Load
-    ("v63", None),  # writes JSON, bit varying, numeric and domains in the source's own text
+    ("v63", None),  # writes JSON, bit varying, arrays, money and domains in the source's text
 )
 POSTGRES_WRITE_BUMPS = frozenset({"v60"})  # an inet value held as text gets its netmask
 # The oldest sink plugin version that writes every change as the bundled one does, whatever
@@ -2572,8 +2573,8 @@ def source_text_size_refusal(params: "CdcStackParams") -> "Optional[str]":
     if size <= CDC_PARAMETER_BYTE_LIMIT:
         return None
     return (
-        "The primary key columns of type bit varying, or numeric without a precision, that "
-        f"Aurora DSQL holds as text need {size:,} bytes in the CDC configuration "
+        "The primary key columns of type bit varying, money, an array, or numeric without a "
+        f"precision that Aurora DSQL holds as text need {size:,} bytes in the CDC configuration "
         f"({CDC_SOURCE_TEXT_COLUMNS_PARAM}), over CloudFormation's "
         f"{CDC_PARAMETER_BYTE_LIMIT:,}-byte limit for one parameter. No connectors were "
         "changed. Change the type of some of these columns in Schema Conversion (their Aurora "

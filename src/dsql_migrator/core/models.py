@@ -296,6 +296,15 @@ class ColumnDef(BaseModel):
             "the source refuses a NULL in it. Left out of the payload while False."
         ),
     )
+    money_text: Optional[str] = Field(
+        default=None,
+        exclude_if=lambda v: v is None,
+        description=(
+            "How the source prints -1234.50 in a PostgreSQL money column, also through a domain: "
+            "``-$1,234.50`` with lc_monetary C or en_US. The CDC source connector reads money "
+            "from that text. None for any other column, and then left out of the payload."
+        ),
+    )
     comment: Optional[str] = Field(
         default=None,
         description=(
