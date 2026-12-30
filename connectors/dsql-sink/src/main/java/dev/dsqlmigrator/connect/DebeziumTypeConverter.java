@@ -256,6 +256,20 @@ final class DebeziumTypeConverter {
   }
 
   /**
+   * The time of day that {@code interval}, as Debezium writes a PostgreSQL one ({@code
+   * P0Y0M0DT2H3M4.5S}), is for PostgreSQL's time input: Full Load sends the interval's text to a
+   * time column. Any other interval stays one, as that input refuses its text.
+   */
+  static Object timeOfDay(org.postgresql.util.PGobject interval) {
+    String text = interval.getValue();
+    if (!text.startsWith("P0Y0M0DT")) {
+      return interval;
+    }
+    java.time.Duration time = java.time.Duration.parse("P" + text.substring("P0Y0M0D".length()));
+    return microsToTime(time.getSeconds() * MICROS_PER_SECOND + time.getNano() / NANOS_PER_MICRO);
+  }
+
+  /**
    * {@code [-]HH:MM:SS[.f]} of a duration in microseconds, hours not capped at 24 and the
    * fraction without its trailing zeros: Full Load's {@code duration_text}, and PostgreSQL's own.
    */

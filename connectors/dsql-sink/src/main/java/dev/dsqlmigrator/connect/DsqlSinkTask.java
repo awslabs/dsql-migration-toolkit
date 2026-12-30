@@ -2361,6 +2361,7 @@ public class DsqlSinkTask extends SinkTask {
    *       PostGIS value (its EWKB in upper-case hex) are PostgreSQL's own text.
    *   <li>A PostgreSQL char(n) for a text or varchar column has no padding.
    *   <li>A PostgreSQL bit(n) for an integer column is the number its bits mean.
+   *   <li>A PostgreSQL interval within a day is that time for a time column.
    *   <li>A key is the value its column stores, where that is a rounded one ({@link
    *       ValueFit#stored}). An update of a re-keyed table that leaves the stored key as it was is
    *       no move.
@@ -2475,6 +2476,11 @@ public class DsqlSinkTask extends SinkTask {
               && "BPCHAR".equals(sourceType(record, column))
           ? withoutPadding(text)
           : text;
+    }
+    if (type.kind() == ValueFit.Kind.TIME
+        && value instanceof org.postgresql.util.PGobject interval
+        && "interval".equals(interval.getType())) {
+      return DebeziumTypeConverter.timeOfDay(interval);
     }
     if (!character) {
       return value;
@@ -3289,7 +3295,7 @@ public class DsqlSinkTask extends SinkTask {
         List<String> columns = event.isDelete() ? event.pkColumns() : event.columns();
         String column = i < columns.size() ? columns.get(i) : ("parameter " + (i + 1));
         throw new SQLException(
-            "Column " + column + ": a MySQL TIME outside 00:00:00..24:00:00 is a duration,"
+            "Column " + column + ": a time outside 00:00:00..24:00:00 is a duration,"
                 + " which a time-of-day column cannot hold (remap the column to interval at"
                 + " Schema Conversion, as for Full Load)",
             "22008");
