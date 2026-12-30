@@ -398,7 +398,12 @@ def test_the_catalog_read_asks_the_type_of_each_primary_key_column() -> None:
     for condition in (
         "i.indisprimary",
         "kt.typname IN ('timestamp', 'date', 'time', 'bit', 'varbit')",
-        "bool_and(kt.typname = 'varbit') AS only_bits",
+        "bool_and(kt.typname = 'varbit' AND plain.found) AS only_bits",
+        # The look-up's name=?::type has neither quotes nor a schema.
+        "pg_catalog.pg_type_is_visible(t.oid)",
+        "(k.attname::text || t.typname::text) ~ '^[a-z_][a-z0-9_$]*$'",
+        "w.catcode IN ('R', 'T')",
+        "NOT plain.found OR kt.typname IN",
         # A numeric with a precision works, and a domain has its own.
         "kt.typname = 'numeric' AND COALESCE(dom.typmod, k.atttypmod) = -1",
         "names.non_ascii OR key.unread",

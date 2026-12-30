@@ -559,14 +559,15 @@ _PG_CDC_UNCARRYABLE_COLUMNS_SQL = (
 # name with a character outside ASCII, or that has ``key.unread``: a primary key column of a type,
 # or of a domain over it, by which the bundled connector cannot look the row up again ("Failed to
 # re-select row"; run with each type, and timestamptz, numeric(p,s), integer, string, uuid and
-# inet keys work). A bit varying one works when the connector sends it as text, which only the
-# target's type tells (``key.only_bits``: no other type fails). The types of the columns decide
-# whether that matters. ``columns``: every stored column, whose sizes _pg_kept_outside_sql adds
-# up. Catalog-only, and one round trip: pg_relation_size reads the TOAST table's file size, not
-# its rows. A partitioned table is judged by its partitions, whose own identity and storage
-# count. ``a.attstorage``: 'p' is never stored out of line, and 'm' only when the row does not
-# fit a page, so its size alone proves nothing (``moved_out``). A generated column is not
-# published.
+# inet keys work), or one that its ``name=?::type``, with no quotes and no schema, does not name:
+# "orderId", a reserved word, a type outside the search path (``plain.found``). A bit varying
+# one works when the connector sends it as text, which only the target's type tells
+# (``key.only_bits``: nothing else fails). The types of the columns decide whether that matters.
+# ``columns``: every stored column, whose sizes _pg_kept_outside_sql adds up. Catalog-only, and
+# one round trip: pg_relation_size reads the TOAST table's file size, not its rows. A partitioned
+# table is judged by its partitions, whose own identity and storage count. ``a.attstorage``: 'p'
+# is never stored out of line, and 'm' only when the row does not fit a page, so its size alone
+# proves nothing (``moved_out``). A generated column is not published.
 _PG_CDC_UNCHANGED_LARGE_VALUES_SQL = (
     "SELECT n.nspname || '.' || c.relname AS qname, a.attname AS col, "
     "pg_catalog.format_type(a.atttypid, a.atttypmod) AS declared_type, "
@@ -590,14 +591,19 @@ _PG_CDC_UNCHANGED_LARGE_VALUES_SQL = (
     "  FROM pg_catalog.pg_attribute o "
     "  WHERE o.attrelid = c.oid AND o.attnum > 0 AND NOT o.attisdropped) names "
     "CROSS JOIN LATERAL ("
-    "  SELECT count(*) > 0 AS unread, bool_and(kt.typname = 'varbit') AS only_bits "
+    "  SELECT count(*) > 0 AS unread, "
+    "    bool_and(kt.typname = 'varbit' AND plain.found) AS only_bits "
     "  FROM pg_catalog.pg_index i "
     "  JOIN pg_catalog.pg_attribute k ON k.attrelid = i.indrelid AND k.attnum = ANY(i.indkey) "
     "  JOIN pg_catalog.pg_type t ON t.oid = k.atttypid "
     + _PG_DOMAIN_CHAIN_LATERAL
     + "  JOIN pg_catalog.pg_type kt ON kt.oid = COALESCE(dom.base_oid, t.oid) "
+    "  CROSS JOIN LATERAL (SELECT pg_catalog.pg_type_is_visible(t.oid) "
+    "    AND (k.attname::text || t.typname::text) ~ '^[a-z_][a-z0-9_$]*$' "
+    "    AND k.attname::text <> ALL(ARRAY(SELECT w.word FROM pg_catalog.pg_get_keywords() w "
+    "                                     WHERE w.catcode IN ('R', 'T'))) AS found) plain "
     "  WHERE i.indrelid = c.oid AND i.indisprimary "
-    "    AND (kt.typname IN ('timestamp', 'date', 'time', 'bit', 'varbit') "
+    "    AND (NOT plain.found OR kt.typname IN ('timestamp', 'date', 'time', 'bit', 'varbit') "
     "         OR (kt.typname = 'numeric' AND COALESCE(dom.typmod, k.atttypmod) = -1))) key "
     + _PG_DOMAIN_CHAIN_LATERAL
     + "JOIN pg_catalog.pg_type bt "
