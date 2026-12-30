@@ -58,14 +58,21 @@ from dsql_migrator.core.cdc import (
     CDC_DEFAULT_STACK_NAME,
     CDC_DEFAULT_TOPIC_PREFIX,
     CDC_PLACEHOLDER_PREFIX,
+    CDC_SOURCE_TEXT_COLUMNS_PARAM,
+    CDC_SOURCE_VALUE_CONVERTER_PARAM,
     CDC_STACK_NAME_PREFIX,
+    SOURCE_VALUE_CONVERTER_POSTGRES,
     CdcPipelineOrchestrator,
     CdcResumePoint,
     MskSeedAdmission,
     build_cdc_stack_name,
     cdc_expected_connector_names,
     cdc_seed_watermark,
+    choose_source_text,
     mysql_snapshot_mode,
+    mysql_value_converter,
+    plugin_writes_source_text,
+    source_text_size_refusal,
     start_point_check_due,
     composite_cdc_excluded_key_columns,
     split_column_exclude_value,
@@ -74,6 +81,7 @@ from dsql_migrator.core.cdc import (
     edited_type_warning,
     inet_text_key_info,
     inet_text_key_warning,
+    with_source_text,
 )
 from dsql_migrator.core.cdc_coords import (
     gtid_mode_is_on,
@@ -101,6 +109,8 @@ from dsql_migrator.core.cdc_postgres import (
     dispatch_source_config,
     pg_publication_autocreate_mode,
     pg_snapshot_mode,
+    source_text_candidates,
+    source_text_columns,
 )
 from dsql_migrator.core.models import (
     LoadStatusView,
@@ -160,6 +170,7 @@ from dsql_migrator.ui.data_migration._models import (
     cdc_edited_type_columns,
     cdc_inet_text_key_tables,
     split_inet_key_entries,
+    _applied_column_types,
     applied_conversions_of,
     stored_exclusion_block_reason,
     stored_exclusion_issues,
@@ -957,6 +968,7 @@ def _render_cdc_source_config_card(
         start_facts=mysql_start_facts(migration_state, seed, source_type),
         exclude_list=exclude_list,
     )
+    params = choose_source_text(params, _cdc_plugin_in_use(migration_state, job_manager))
 
     # SECONDARY (collapsed): connector configuration to hand to the cdc-stack.
     # Human-readable summary + the actual deployable parameter file. Advanced
@@ -1079,6 +1091,110 @@ def _cdc_scoped_message_key_columns(migration_state, tables_for_config) -> dict:
     }
 
 
+# The activity-log action of the Start CDC job's lines about SourceTextColumns.
+_SOURCE_TEXT_ACTION = "columns sent as text"
+
+
+def _with_source_text(migration_state, session, tables, params, *, live_types=None):
+    """``(params, columns left out)`` with the source value converter for the captured
+    ``tables`` (core.cdc ``with_source_text``); ``params`` as it is while the MySQL version is
+    not known. ``live_types``: the target's column types as Start CDC just read them. Without
+    them the applied DDL decides, then the last catalog read. Pure apart from the state reads."""
+    if _cdc_source_type(session) is not SourceType.POSTGRES:
+        converter = mysql_value_converter(getattr(session, "source_server_version", None))
+        return (with_source_text(params, converter) if converter else params), []
+    applied = applied_conversions_of(migration_state)
+    live_getter = getattr(migration_state, "live_target_column_types", None)
+    known = (live_getter() if callable(live_getter) else None) or {}
+    columns, left_out = source_text_columns(
+        tables,
+        {
+            table.name: {
+                **(known.get(table.name) or {}),
+                **_applied_column_types(applied, table.name),
+                **((live_types or {}).get(table.name) or {}),
+            }
+            for table in tables
+        },
+        _cdc_scoped_message_key_columns(migration_state, tables),
+    )
+    return with_source_text(params, SOURCE_VALUE_CONVERTER_POSTGRES, columns), left_out
+
+
+def _live_source_text(migration_state, session, tables, params, stack_params, job_id):
+    """``params`` with the source value converter as this Start sends it to the stack whose
+    parameters are ``stack_params``. BLOCKING, on the job's worker thread before anything
+    changes, and only for plugins that have the converter.
+
+    PostgreSQL: one catalog query on Aurora DSQL for the type of each column the source can
+    send as text. If it fails, the applied DDL decides and the activity log says so. MySQL:
+    ``SELECT VERSION()`` when the session does not know the version. If that fails, a stack
+    keeps the setting it has, and one without it is not started (:func:`_start_refusal`)."""
+    if not plugin_writes_source_text((stack_params or {}).get("PluginVersion")):
+        return params
+    if _cdc_source_type(session) is not SourceType.POSTGRES:
+        if CDC_SOURCE_VALUE_CONVERTER_PARAM in dict(params.filled):
+            return params
+        from dsql_migrator.ui.data_migration._cdc_status import read_source_version_once
+
+        converter = mysql_value_converter(read_source_version_once(session))
+        if converter:
+            return with_source_text(params, converter)
+        if stack_params.get(CDC_SOURCE_VALUE_CONVERTER_PARAM):
+            return params
+        raise _start_refusal(
+            migration_state,
+            (
+                "error",
+                "",
+                "The MySQL version of the source could not be read",
+                "CDC sends a JSON column in the form that the source's MySQL version prints, so "
+                "Start CDC needs the version. Nothing was changed. Test the source connection "
+                "on the Connect screen, then Start CDC again.",
+            ),
+            job_id,
+        )
+    from dsql_migrator.core.target_introspector import target_column_types
+
+    asked = source_text_candidates(tables)
+    connect = _cdc_fk_connection_factory(session) if asked else None
+    live_types = None
+    if connect is not None:
+        try:
+            live_types = target_column_types(asked, connection_factory=connect)
+        except Exception as exc:  # noqa: BLE001 - the applied DDL decides; say so
+            _log_cdc_event(
+                _SOURCE_TEXT_ACTION,
+                status=ActivityStatus.WARNING,
+                detail=(
+                    f"could not read the target's column types ({type(exc).__name__}), so the "
+                    "applied DDL decided which bit varying and numeric columns the source "
+                    "connector sends as text"
+                ),
+            )
+    params, left_out = _with_source_text(
+        migration_state, session, tables, params, live_types=live_types
+    )
+    if left_out:
+        note = (
+            "The list of columns that the source connector sends as text is full "
+            f"({CDC_SOURCE_TEXT_COLUMNS_PARAM}, one CloudFormation parameter). CDC writes these "
+            "columns in another form than Full Load, and Validation reports the difference: "
+            + ", ".join(left_out)
+        )
+        migration_state.append_cdc_deploy_log(datetime.now(timezone.utc), note)
+        for line in _activity_lines(note):
+            _log_cdc_event(_SOURCE_TEXT_ACTION, status=ActivityStatus.WARNING, detail=line)
+    refusal = source_text_size_refusal(params)
+    if refusal:
+        raise _start_refusal(
+            migration_state,
+            ("error", "", "Too many key columns to send as text", refusal),
+            job_id,
+        )
+    return params
+
+
 def _cdc_start_connector_params(
     migration_state,
     session,
@@ -1100,7 +1216,10 @@ def _cdc_start_connector_params(
     routing (``choose_rekey_routing`` moves a re-keyed table's key to ``SinkKeyColumns`` on a
     stack whose sink plugin reads it); the file keeps the routing every sink plugin applies.
     A third is Require TLS turned off: Start sends ``SourceRequireTls="false"`` only to a
-    stack that carries ``"true"``, so the file never has the ``"false"``.
+    stack that carries ``"true"``, so the file never has the ``"false"``. The source value
+    converter is in these parameters whatever the plugins: ``run_cdc_start`` and the preview
+    drop it for plugins that do not have it (``choose_source_text``), and Start's worker reads
+    the target's column types for it again (:func:`_live_source_text`).
     Everything that decides the parameters is resolved here --
     the engine, the start coordinate (MySQL: the ``seed`` Start offers the seeder;
     PostgreSQL: the job ``watermark``), the resume signal, the captured tables' key map, the
@@ -1160,6 +1279,7 @@ def _cdc_start_connector_params(
         # preview shows the SinkMcuCount that Start then sends).
         sink_mcu_count=_sink_mcu_count(),
     )
+    params, _left_out = _with_source_text(migration_state, session, tables_for_config, params)
     return source_config, sink_config, params
 
 
@@ -10872,6 +10992,10 @@ def _start_cdc_deploy(
             _start_gtid_mode = _check_mysql_start_on_worker(
                 _pre, _pre_params, job_id=getattr(handle, "job_id", None), deployer=deployer
             )
+        _start_params = _live_source_text(
+            migration_state, session, tables_for_config, params, _pre_params,
+            getattr(handle, "job_id", None),
+        )
         # The column-exclusion overlay: every captured excluded column nullable with no
         # DEFAULT (recorded first) BEFORE any connector is created or changed, so every row
         # CDC writes holds NULL there. Covers Retry CDC and a re-Start after Stop; a no-op
@@ -10918,7 +11042,7 @@ def _start_cdc_deploy(
             run_cdc_start(
                 handle,
                 stack_name=stack_name,
-                params=params,
+                params=_start_params,
                 deployer=deployer,
                 on_log=migration_state.append_cdc_deploy_log,
                 # The start offset offered to the seeder (_cdc_start_seed): the Full Load

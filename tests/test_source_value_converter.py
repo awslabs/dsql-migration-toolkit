@@ -18,7 +18,9 @@ Doubles only: no AWS, no source, no Aurora DSQL.
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -38,7 +40,8 @@ from dsql_migrator.core.cdc import (
 )
 from dsql_migrator.core.cdc_deployer import CdcDeployError, run_cdc_start
 from dsql_migrator.core.cdc_postgres import source_text_candidates, source_text_columns
-from dsql_migrator.core.models import ColumnDef, SourceType, TableDef
+from dsql_migrator.core.models import ColumnDef, SourceInventory, SourceType, TableDef
+from dsql_migrator.ui.data_migration import DataMigrationState, _cdc_status, _cdc_ui
 from tests.test_cdc_deploy_stages import (
     SINK,
     SRC,
@@ -433,3 +436,223 @@ def test_a_key_that_schema_conversion_chose_is_a_key_here() -> None:
     value, left_out = source_text_columns([table], {}, {"public.t": [column, "id"]})
     assert value == rf"^(public\.t\.({column}))$"
     assert column not in " ".join(left_out) and len(left_out) == 89
+
+
+# ---------------------------------------------------------------------------
+# 6. Start CDC's worker and the parameter preview
+# ---------------------------------------------------------------------------
+
+_ORDERS = _table("public.orders", {"flags": "bit varying(8)", "rate": "numeric"})
+_V63, _V62 = {"PluginVersion": "v63"}, {"PluginVersion": "v62"}
+
+
+def _session(source_type: SourceType, version=None) -> SimpleNamespace:  # noqa: ANN001
+    return SimpleNamespace(
+        source_config=SimpleNamespace(source_type=source_type), source_password=None,
+        source_server_version=version, target_config=None, aws_profile=None)
+
+
+def _applied(rate: str) -> dict:
+    return {"public.orders": SimpleNamespace(target_ddl=(
+        f"CREATE TABLE public.orders (id bigint PRIMARY KEY, flags text, rate {rate})"))}
+
+
+@pytest.fixture
+def worker(monkeypatch):
+    """``_live_source_text`` for one captured table: ``run(...)`` returns the two values it
+    sends, ``events`` holds the activity log's details."""
+    events: list = []
+    monkeypatch.setattr(
+        _cdc_ui, "_log_cdc_event", lambda action, **kw: events.append((action, kw["detail"])))
+    reads: list = []
+
+    def run(*, live=None, applied=None, tables=(_ORDERS,), stack=_V63, fail=None):  # noqa: ANN001, ANN202
+        def _read(asked, *, connection_factory):  # noqa: ANN001, ANN202
+            reads.append(asked)
+            if fail:
+                raise fail
+            return live or {}
+
+        monkeypatch.setattr(_cdc_ui, "_cdc_fk_connection_factory", lambda _session: object())
+        monkeypatch.setattr(
+            "dsql_migrator.core.target_introspector.target_column_types", _read)
+        state = DataMigrationState()
+        if applied:
+            state.set_applied_conversions(applied, preserve_foreign_keys=True)
+        params = _cdc_ui._live_source_text(
+            state, _session(SourceType.POSTGRES), list(tables), _start_params(), stack, "job-1")
+        run.state = state
+        return [dict(params.filled).get(name) for name in _BOTH]
+
+    return SimpleNamespace(run=run, events=events, reads=reads)
+
+
+def test_the_worker_asks_the_target_and_its_answer_wins(worker) -> None:
+    both = r"^(public\.orders\.(flags|rate))$"
+    # Changed on Aurora DSQL since the DDL was applied, in either direction.
+    live = {"public.orders": {"flags": "text", "rate": "text"}}
+    assert worker.run(live=live, applied=_applied("numeric")) == ["postgres", both]
+    live = {"public.orders": {"flags": "integer", "rate": "numeric"}}
+    assert worker.run(live=live, applied=_applied("text")) == ["postgres", ""]
+    assert worker.reads == [{"public.orders": ["flags", "rate"]}] * 2
+    assert worker.events == []
+
+
+def test_an_unreadable_target_leaves_it_to_the_applied_ddl_and_says_so(worker) -> None:
+    fail = RuntimeError("could not connect to private-host")
+    assert worker.run(applied=_applied("text"), fail=fail)[1] == r"^(public\.orders\.(flags|rate))$"
+    assert worker.run(applied=_applied("numeric"), fail=fail)[1] == r"^(public\.orders\.(flags))$"
+    for action, detail in worker.events:
+        assert action == "columns sent as text" and "applied DDL decided" in detail
+        assert "RuntimeError" in detail and "private-host" not in detail
+    assert len(worker.events) == 2
+
+
+def test_no_such_column_asks_the_target_nothing(worker) -> None:
+    assert worker.run(tables=[_table("public.plain", {"t": "text"})]) == ["postgres", ""]
+    assert worker.reads == []
+
+
+def test_an_older_stack_is_read_and_sent_nothing(worker) -> None:
+    for stack in (_V62, {}, None):
+        assert worker.run(stack=stack) == [None, None]
+    assert worker.reads == []
+
+
+def test_the_columns_that_do_not_fit_are_named_in_both_logs(worker) -> None:
+    assert len(worker.run(tables=[_wide("public.t", 90)])[1]) == 0
+    logged = " ".join(detail for _action, detail in worker.events)
+    shown = " ".join(line for _at, line in worker.run.state.get_cdc_deploy_log())
+    for text in (logged, shown):
+        assert "Validation reports the difference" in text
+        assert text.count("public.t.flag_") == 90
+
+
+def test_too_many_key_columns_stop_the_start_with_the_reason_on_the_card(worker) -> None:
+    with pytest.raises(RuntimeError, match="Too many key columns to send as text"):
+        worker.run(tables=[_wide("public.t", 82, key=82)])
+
+
+@pytest.mark.parametrize("known, read, sent", [
+    ("5.7.44-log", None, "mysql57"), ("8.0.46", None, "mysql80"),
+    (None, "5.7.44", "mysql57"), (None, "8.4.7", "mysql80"),
+])
+def test_the_mysql_version_is_the_sessions_else_read_from_the_source(
+    monkeypatch, known, read, sent
+) -> None:
+    reads: list = []
+    monkeypatch.setattr(
+        _cdc_status, "read_source_version_once", lambda _session: reads.append(1) or read)
+    state, session = DataMigrationState(), _session(SourceType.MYSQL, known)
+    params, _left_out = _cdc_ui._with_source_text(state, session, [_ORDERS], _start_params())
+    params = _cdc_ui._live_source_text(state, session, [_ORDERS], params, _V63, "job-1")
+    assert [dict(params.filled)[name] for name in _BOTH] == [sent, ""]
+    assert bool(reads) is (known is None)
+
+
+def test_an_unknown_mysql_version_is_never_guessed(monkeypatch) -> None:
+    monkeypatch.setattr(_cdc_status, "read_source_version_once", lambda _session: None)
+    session = _session(SourceType.MYSQL)
+
+    def run(stack: dict):  # noqa: ANN202
+        return _cdc_ui._live_source_text(
+            DataMigrationState(), session, [_ORDERS], _start_params(), stack, "job-1")
+
+    with pytest.raises(RuntimeError, match="MySQL version of the source could not be read"):
+        run(_V63)
+    # Started before: the update keeps the value the stack has. An older stack needs none.
+    for stack in ({**_V63, CDC_SOURCE_VALUE_CONVERTER_PARAM: "mysql57"}, _V62):
+        assert run(stack) == _start_params()
+
+
+def test_the_version_read_closes_its_engine_and_never_raises(monkeypatch) -> None:
+    closed: list = []
+
+    class _Engine:
+        def __init__(self, answer) -> None:  # noqa: ANN001
+            self.answer = answer
+
+        def connect(self):  # noqa: ANN202
+            return self
+
+        def __enter__(self):  # noqa: ANN204
+            return self
+
+        def __exit__(self, *_exc) -> None:  # noqa: ANN002
+            pass
+
+        def execute(self, statement):  # noqa: ANN001, ANN202
+            assert str(statement) == "SELECT VERSION()"
+            if isinstance(self.answer, Exception):
+                raise self.answer
+            return SimpleNamespace(scalar=lambda: self.answer)
+
+        def dispose(self) -> None:
+            closed.append(self.answer)
+
+    session = _session(SourceType.MYSQL)
+    assert _cdc_status.read_source_version_once(session) is None  # no password: no connection
+    session.source_password = "pw"
+    for answer, expected in (("8.0.46", "8.0.46"), (RuntimeError("gone"), None)):
+        monkeypatch.setattr(
+            _cdc_status, "make_source_engine_factory",
+            lambda _password, answer=answer, **_kw: lambda _config: _Engine(answer))
+        assert _cdc_status.read_source_version_once(session) == expected
+    assert len(closed) == 2
+
+
+def _started(monkeypatch, plugin: str) -> dict:  # noqa: ANN001
+    """What the Start CDC click's job hands to ``run_cdc_start`` on a PostgreSQL stack."""
+    from tests.test_ui_data_migration import _run_start_cdc_capture
+
+    from dsql_migrator.core.models import Watermark
+
+    monkeypatch.setattr(
+        "dsql_migrator.core.target_introspector.target_column_types",
+        lambda asked, *, connection_factory: {"public.orders": {"flags": "text", "rate": "text"}})
+    monkeypatch.setattr(_cdc_ui, "_cdc_fk_connection_factory", lambda _session: object())
+    monkeypatch.setattr(_cdc_ui, "_apply_start_cdc_overlay", lambda *_a, **_k: None)
+    monkeypatch.setattr(_cdc_ui, "_pg_objects_gate_block", lambda *_a, **_k: None)
+    run = _run_start_cdc_capture(
+        monkeypatch, source_type=SourceType.POSTGRES, catch=True,
+        job_watermark=Watermark(
+            wal_lsn="0/16B3748", slot_name="s",
+            snapshot_timestamp=datetime(2026, 1, 2, tzinfo=timezone.utc)),
+        inventory=SourceInventory(tables=[_ORDERS]), selected=["public.orders"],
+        describe_params={"DeploySink": "false", "MskBootstrapServers": "",
+                         "EngineType": "postgres", "PluginVersion": plugin})
+    assert run["error"] is None and run["submitted"], run["notices"]
+    return dict(run["kwargs"]["params"].filled)
+
+
+def test_the_start_job_sends_what_the_worker_read(monkeypatch) -> None:
+    sent = _started(monkeypatch, "v63")
+    assert [sent[name] for name in _BOTH] == [
+        "postgres", r"^(public\.orders\.(flags|rate))$"]
+
+
+@pytest.mark.parametrize("phase, plugin, shown", [
+    ("absent", None, True),  # a deploy comes first, with this version's plugins
+    ("infra", "v63", True), ("infra", "v62", False), ("infra", None, False),
+])
+def test_the_parameter_preview_has_what_start_would_send(
+    monkeypatch, phase, plugin, shown
+) -> None:
+    from dsql_migrator.ui.data_migration import MigrationType
+    from tests.test_cdc_restart_start_point import _CardUi
+    from tests.test_rr_a6_cdc_params_preview import (
+        _FullLoadJobs, _inventory, _rekeyed_state, _session as _mysql_session)
+
+    files: list = []
+    monkeypatch.setattr(
+        _cdc_ui, "_render_cdc_params_file", lambda _ui, params: files.append(params))
+    state, session = _rekeyed_state(), _mysql_session()
+    session.source_server_version = "5.7.44"
+    state.set_cdc_stack_phase(phase, status=None if phase == "absent" else "CREATE_COMPLETE")
+    state.set_cdc_deployed_plugin_version(plugin)
+    _cdc_ui._render_cdc_source_config_card(
+        _CardUi(), state, _FullLoadJobs(), lambda: None, inventory=_inventory(),
+        migration_type=MigrationType.FULL_LOAD_AND_CDC, session=session)
+    (params,) = files
+    values = [dict(params.filled).get(name) for name in _BOTH]
+    assert values == (["mysql57", ""] if shown else [None, None])
