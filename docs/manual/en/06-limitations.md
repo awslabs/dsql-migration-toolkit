@@ -748,9 +748,9 @@ reload the table. Or correct the source data.
 > - A `FLOAT` or `DOUBLE` value in a `numeric` column that keeps fewer decimal places.
 > - A PostgreSQL `numeric` declared without precision. It is stored as `numeric(18,6)` unless you
 >   change its type.
-> - A value for a type that you chose and that keeps less of it, such as a date and time for a `date`
->   column, or a number for a `real` column. For a key column, see [Primary keys whose new type keeps
->   less](#primary-keys-whose-new-type-keeps-less).
+> - A value in a column whose type you changed to one that keeps less, such as a date and time in a
+>   `date` column, or a number in a `real` column. For a key column, see [Primary keys whose new type
+>   keeps less](#primary-keys-whose-new-type-keeps-less).
 
 ### Columns that CDC writes differently from Full Load
 
@@ -791,8 +791,8 @@ changed, or dead-letter the rows.
 
 ### Primary keys whose new type keeps less
 
-Two source rows whose keys are the same in the type on Aurora DSQL are one row there. This can happen when
-you change the type of a primary key column in Schema Conversion to one that keeps less of the value.
+Two source rows become one row on Aurora DSQL when their keys are the same in the type there. This can
+happen when you change a primary key column in Schema Conversion to a type that keeps less of the value.
 **To avoid it, keep the converted type.**
 
 | Source column | A type that keeps less |
@@ -806,9 +806,9 @@ The CDC prerequisite check *The primary key keeps its whole value on Aurora DSQL
 
 - **Full Load** stops a table that has two such rows.
 - **CDC** keeps the row that was written last. Nothing is dead-lettered.
-- **The Kafka topic** of the table must have one partition. **Deploy CDC infrastructure** creates it so. If
-  you change the type after that, [Start CDC can refuse the
-  table](04-cdc-and-dsql-constraints.md#other-start-cdc-messages).
+- **The Kafka topic** of the table must have one partition. **Deploy CDC infrastructure** creates it that
+  way. If you change the type after that, [Start CDC can refuse to
+  start](04-cdc-and-dsql-constraints.md#other-start-cdc-messages).
 - **An `UPDATE` that moves many rows onto each other's keys,** such as one that adds a day to a key held as
   `date`, can lose rows if the sink connector restarts in the middle, or if it moves more than a million
   rows. Run Validation with CHECKSUM after such an `UPDATE`.
@@ -818,7 +818,6 @@ before you cut over: Aurora DSQL has more rows than the source when a deleted ro
 
 - A PostgreSQL `numeric` key without a precision, when the value has more than 6 decimals. Give the column
   a `numeric(p,s)` type with enough decimals.
-- An `interval` or `time with time zone` key that you gave fewer digits of a second.
 - A text key that you changed to a type that keeps less, such as `timestamp(0)`.
 
 ### Zero and invalid MySQL dates
@@ -940,12 +939,12 @@ reads the value from the source again. For the following columns it cannot:
 | A column of the first row that is `NOT NULL` | The source connector stops, and **CDC stops for every table**. |
 
 `text`, `varchar`, `json`, `jsonb`, `integer[]`, `bigint[]`, `text[]`, `varchar[]`, `date[]`, `json[]`
-and `jsonb[]` columns are not affected, with two exceptions. They behave like `bytea` in these tables:
+and `jsonb[]` columns are not affected, except in two cases. They then behave like `bytea`:
 
-- **The primary key** has a `timestamp`, `date`, `time` or `bit` column, or a `numeric` column without a
+- The primary key has a `timestamp`, `date`, `time` or `bit` column, or a `numeric` column without a
   precision.
-- **One of these columns has a [name outside ASCII](#column-names-cdc-cannot-read),** and the same
-  `UPDATE` leaves a large value in it unchanged.
+- One of these columns has a [name outside ASCII](#column-names-cdc-cannot-read), and the same `UPDATE`
+  leaves a large value in it unchanged.
 
 If an `UPDATE` moves rows onto each other's keys, a row can also have the large value of another row.
 
@@ -954,8 +953,8 @@ difference.
 
 The prerequisite check *Every column's type can be carried by CDC* names these columns when
 the table already stores large values. It holds the migration only if it finds such a value
-in a `NOT NULL` column of the first row. A `NOT NULL` column of the second row whose first
-1,000 rows have no such value, such as a password hash, is listed for information only.
+in a `NOT NULL` column of the first row. Another `NOT NULL` column, such as a password hash, is
+listed for information only when the first 1,000 rows of the table hold no such value.
 
 **To keep these values,** run this statement on the source before the Full Load (for CDC
 only, before **Start CDC**). The tool does not run it for you. A column that behaves like `bytea` and
@@ -1154,8 +1153,8 @@ unless the last column says that you do not need one.
     `DOUBLE` numbers have another form than MySQL prints.
   - **PostgreSQL `bit varying`:** a column without a length is dead-lettered. A column with a length has
     extra zeros in front, or `true` and `false` for `bit varying(1)`.
-  - **PostgreSQL columns that you changed to `text`:** `numeric` without a precision, and domains over
-    `bit(1)`, `char(n)` or `inet`.
+  - **PostgreSQL columns that you changed to `text`:** a `numeric` without a precision loses the zeros at
+    its end. A domain over `bit(1)`, `char(n)` or `inet` is written in another form.
   - **[A primary key whose new type keeps less](#primary-keys-whose-new-type-keeps-less):** a deleted row
     can stay on Aurora DSQL.
 

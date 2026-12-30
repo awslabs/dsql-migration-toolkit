@@ -703,8 +703,8 @@ DSQL에서 주문만 삭제하고, 주문 상세 행은 그대로 남습니다.
 >
 > - 소수 자릿수가 더 적은 `numeric` 컬럼에 들어가는 `FLOAT`나 `DOUBLE` 값.
 > - 정밀도 없이 선언한 PostgreSQL `numeric`. 타입을 바꾸지 않으면 `numeric(18,6)`으로 저장됩니다.
-> - 직접 고른 타입이 값을 덜 담는 경우. `date` 컬럼에 들어가는 날짜와 시각, `real` 컬럼에 들어가는 숫자가 그
->   예입니다. 키 컬럼이라면 [새 타입에 값이 다 담기지 않는 기본
+> - 값의 일부만 저장하는 타입을 직접 고른 경우. `date` 컬럼에 들어가는 날짜와 시각, `real` 컬럼에 들어가는
+>   숫자가 그 예입니다. 키 컬럼이라면 [새 타입에 값이 다 담기지 않는 기본
 >   키](#새-타입에-값이-다-담기지-않는-기본-키)를 참고하세요.
 
 ### CDC가 Full Load와 다르게 쓰는 컬럼
@@ -745,11 +745,11 @@ varying` 컬럼과 정밀도 없는 `numeric` 컬럼의 이름을 CDC에 넘깁�
 
 ### 새 타입에 값이 다 담기지 않는 기본 키
 
-소스의 두 행이 Aurora DSQL의 타입에서 같은 키가 되면, Aurora DSQL에서는 한 행이 됩니다. Schema Conversion에서 기본
-키 컬럼의 타입을 값을 덜 담는 타입으로 바꾸면 이런 일이 생길 수 있습니다. **이를 피하려면 변환된 타입을 그대로
-쓰세요.**
+소스에서는 키가 다른 두 행이라도, Aurora DSQL의 타입에서 키가 같아지면 한 행이 됩니다. Schema Conversion에서
+기본 키 컬럼의 타입을 값의 일부만 저장하는 타입으로 바꾸면 이런 일이 생길 수 있습니다. **이를 피하려면 변환된
+타입을 그대로 쓰세요.**
 
-| 소스 컬럼 | 값을 덜 담는 타입 |
+| 소스 컬럼 | 값의 일부만 저장하는 타입 |
 |---|---|
 | `DATETIME`이나 `timestamptz` 같은 날짜와 시각 | `date`, 또는 `timestamp(0)`처럼 초의 소수 자릿수가 더 적은 타입 |
 | 시각 | `time(0)`처럼 초의 소수 자릿수가 더 적은 타입 |
@@ -758,22 +758,21 @@ varying` 컬럼과 정밀도 없는 `numeric` 컬럼의 이름을 CDC에 넘깁�
 
 CDC 사전 점검 *The primary key keeps its whole value on Aurora DSQL*이 이런 컬럼을 알려 줍니다.
 
-- **Full Load**는 이런 두 행이 있는 테이블에서 멈춥니다.
+- **Full Load**는 이런 두 행이 있는 테이블의 적재를 멈춥니다.
 - **CDC**는 마지막에 쓴 행을 남깁니다. Dead letter는 생기지 않습니다.
-- **Kafka 토픽**은 테이블마다 파티션이 하나여야 합니다. **Deploy CDC infrastructure**가 그렇게 만듭니다. 그 뒤에
-  타입을 바꾸면 [Start CDC가 그 테이블을 거부할 수
+- 이런 테이블의 **Kafka 토픽**은 파티션이 하나여야 합니다. **Deploy CDC infrastructure**가 그렇게 만듭니다. 그
+  뒤에 타입을 바꾸면 [Start CDC가 시작을 거부할 수
   있습니다](04-cdc-and-dsql-constraints.md#그-밖의-start-cdc-메시지).
-- **많은 행을 서로의 키로 옮기는 `UPDATE` 문**은, 도중에 싱크 커넥터가 재시작하거나 옮기는 행이 100만 개를
-  넘으면 행을 잃을 수 있습니다. `date`로 저장되는 키에 하루를 더하는 문이 그 예입니다. 이런 문을 실행한 뒤에는 CHECKSUM으로 Validation을
-  실행하세요.
+- **많은 행의 키를 다른 행이 쓰던 키로 바꾸는 `UPDATE`** 도중에 싱크 커넥터가 재시작하거나, 바꾸는 행이 100만
+  개를 넘으면 행을 잃을 수 있습니다. `date`로 저장되는 키에 하루를 더하는 `UPDATE`가 그 예입니다. 이런
+  `UPDATE` 뒤에는 CHECKSUM으로 Validation을 실행하세요.
 
 다음 키에서는 **삭제된 행이 Aurora DSQL에 남을 수 있습니다.** Cut over 전에 Validation에서 행 수를 비교하세요.
 삭제된 행이 남아 있으면 Aurora DSQL의 행 수가 소스보다 많습니다.
 
 - 정밀도 없는 PostgreSQL `numeric` 키의 값이 소수점 아래 6자리를 넘는 경우. 컬럼에 소수 자릿수가 충분한
   `numeric(p,s)` 타입을 지정하세요.
-- 초의 소수 자릿수를 줄인 `interval`이나 `time with time zone` 키.
-- `timestamp(0)`처럼 값을 덜 담는 타입으로 바꾼 텍스트 키.
+- `timestamp(0)`처럼 값의 일부만 저장하는 타입으로 바꾼 텍스트 키.
 
 ### MySQL의 0 날짜와 잘못된 날짜
 
@@ -886,18 +885,18 @@ PostgreSQL은 행이 약 2 KB를 넘으면 그 행의 큰 값부터 행 바깥�
 `text`, `varchar`, `json`, `jsonb`, `integer[]`, `bigint[]`, `text[]`, `varchar[]`, `date[]`, `json[]`,
 `jsonb[]` 컬럼은 영향을 받지 않습니다. 단, 다음 두 경우에는 `bytea`처럼 동작합니다.
 
-- **기본 키**에 `timestamp`, `date`, `time`, `bit` 컬럼이나 정밀도 없는 `numeric` 컬럼이 있는 테이블.
-- **이 중 한 컬럼의 [이름에 ASCII가 아닌 문자](#cdc가-읽지-못하는-컬럼-이름)가 있고,** 같은 `UPDATE`가 그 컬럼의
+- 기본 키에 `timestamp`, `date`, `time`, `bit` 컬럼이나 정밀도 없는 `numeric` 컬럼이 있는 경우.
+- 이 중 한 컬럼의 [이름에 ASCII가 아닌 문자](#cdc가-읽지-못하는-컬럼-이름)가 있고, 같은 `UPDATE`가 그 컬럼의
   큰 값을 바꾸지 않은 경우.
 
-`UPDATE`가 여러 행을 서로의 키로 옮기면, 한 행에 다른 행의 큰 값이 들어갈 수도 있습니다.
+`UPDATE`가 여러 행의 키를 다른 행이 쓰던 키로 바꾸면, 한 행에 다른 행의 큰 값이 들어갈 수도 있습니다.
 
 Full Load는 모든 값을 옮깁니다. 값이 NULL이 되어도 dead letter는 생기지 않으며, CHECKSUM에서 차이가
 드러납니다.
 
 테이블에 이미 큰 값이 저장되어 있으면 사전 점검 *Every column's type can be carried by CDC*가 이런
 컬럼을 알려 줍니다. 첫 번째 행의 `NOT NULL` 컬럼에서 큰 값을 찾았을 때만 마이그레이션을 막습니다.
-두 번째 행의 `NOT NULL` 컬럼은 처음 1,000개 행에 이런 값이 없으면(예: 비밀번호 해시) 참고 정보로만
+그 밖의 `NOT NULL` 컬럼은 테이블의 처음 1,000개 행에 이런 값이 없으면(예: 비밀번호 해시) 참고 정보로만
 표시합니다.
 
 **이 값을 지키려면** Full Load 전에(CDC only는 **Start CDC** 전에) 소스에서 다음 문을 실행하세요. 툴이 대신
@@ -1086,7 +1085,8 @@ PostgreSQL 13부터 18까지 지원합니다. 17과 18에서는 네 가지를 �
     `BINARY`와 `BIT` 값, 일부 `DOUBLE` 숫자는 MySQL의 출력과 다른 형태가 됩니다.
   - **PostgreSQL `bit varying`:** 길이 없는 컬럼은 dead letter가 됩니다. 길이가 있는 컬럼은 값 앞에 0이 더
     붙고, `bit varying(1)`은 `true`나 `false`가 됩니다.
-  - **`text`로 바꾼 PostgreSQL 컬럼:** 정밀도 없는 `numeric`과 `bit(1)`, `char(n)`, `inet`의 도메인.
+  - **`text`로 바꾼 PostgreSQL 컬럼:** 정밀도 없는 `numeric`은 끝의 0이 빠집니다. `bit(1)`, `char(n)`, `inet`의
+    도메인은 다른 형태가 됩니다.
   - **[새 타입에 값이 다 담기지 않는 기본 키](#새-타입에-값이-다-담기지-않는-기본-키):** 삭제된 행이 Aurora DSQL에
     남을 수 있습니다.
 

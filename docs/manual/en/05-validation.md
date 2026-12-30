@@ -179,8 +179,8 @@ Validation normally reads a table in small pages. These cases are different:
   key has a descending part or a prefix part, or when a page cannot be trusted. It reports
   no progress while it runs. On a very large table the 15-minute no-progress limit can end
   the run.
-- **A MySQL text column whose type you changed.** If most of its texts have an unusual form, such as
-  `Jan 2, 2024`, the checksum of the table takes about twice as long.
+- **A MySQL text column whose type you changed.** The checksum of its table can take more than twice as
+  long, for example when most of the texts look like `Jan 2, 2024`.
 - **A page that cannot be trusted on a PostgreSQL source.** The table is an **ERROR**, never
   a match.
 - **A table with no primary key on Aurora DSQL.** The tool does not migrate such a table. If
