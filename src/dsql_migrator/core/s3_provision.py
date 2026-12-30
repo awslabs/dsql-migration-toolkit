@@ -1137,6 +1137,8 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #     last writer of 1,000,000 such keys per task, in memory. Deploy gives the topic of such a
 #     table one partition, and Start CDC refuses a stack that gives it more
 #     (core.key_rounding).
+#   * a large value that an UPDATE of a PostgreSQL row left unchanged is read again also by a
+#     primary key whose name or type name needs quotes ("orderId", "order").
 #   The converter runs only when Start CDC sets the template parameter SourceValueConverter,
 #   which it does for a stack whose PluginVersion is v63 or later (core.cdc choose_source_text):
 #   an older stack keeps its source configuration. SourceTextColumns names the PostgreSQL
