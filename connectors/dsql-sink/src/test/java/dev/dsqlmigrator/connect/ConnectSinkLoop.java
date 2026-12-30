@@ -16,7 +16,11 @@
  *              (the same batch is handed back after the next poll) and, the first time, every
  *              partition is paused (pauseAll) so that poll fetches nothing.
  *   commit():  preCommit(current offsets); a task offset is taken when it is <= the current one
- *              (else that partition keeps its last commit); closing also calls close().
+ *              (else that partition keeps its last commit), and none is committed when the task
+ *              returns none; closing also calls close().
+ *   rebalance: in consumer.poll(), so after rewind(). The partitions that go are committed, unless
+ *              they are lost, and closed, and their records leave messageBatch. Those that come
+ *              start at the committed offset, and are opened.
  *
  * The task's pause()/resume() calls reach the consumer during put(); they are replayed from the
  * context's call log right after put() returns or throws, before Connect's own pauseAll or
@@ -50,6 +54,8 @@ final class ConnectSinkLoop {
   java.util.function.LongConsumer clock = ms -> {};
   long defaultWaitMs = 60_000L;
   int lastFetched;
+  Runnable inConsumerPoll = () -> {}; // the next consumer.poll() runs it once: a rebalance
+  boolean brokerRefusesNextCommit;
 
   // One task incarnation.
   SinkTask task;
@@ -94,14 +100,41 @@ final class ConnectSinkLoop {
     lastCommitted.clear();
     pausedForRedelivery = false;
     callsSeen = ctx.calls.size();
-    for (TopicPartition tp : log.keySet()) {
+    assign(log.keySet());
+    task.open(new ArrayList<>(log.keySet()));
+  }
+
+  private void assign(Collection<TopicPartition> partitions) {
+    for (TopicPartition tp : partitions) {
       long from = committed.getOrDefault(tp, logStart.get(tp));
       position.put(tp, from);
       currentOffsets.put(tp, from);
       lastCommitted.put(tp, from);
       ctx.assigned.add(tp);
     }
-    task.open(new ArrayList<>(log.keySet()));
+  }
+
+  /** The task gives {@code partitions} up, with a commit unless they are lost, and gets them back. */
+  void rebalance(Collection<TopicPartition> partitions, boolean lost) {
+    trace.add((lost ? "lose " : "rebalance ") + partitions);
+    if (lost) {
+      task.close(partitions);
+    } else {
+      commit(true, partitions);
+    }
+    origOffsets.keySet().removeAll(partitions);
+    messageBatch.removeIf(r -> partitions.contains(new TopicPartition(r.topic(), r.kafkaPartition())));
+    consumerPaused.removeAll(partitions);
+    assign(partitions);
+    if (pausedForRedelivery && !messageBatch.isEmpty()) {
+      consumerPaused.addAll(position.keySet());
+    } else {
+      pausedForRedelivery = false;
+      consumerPaused.clear();
+      consumerPaused.addAll(ctx.paused);
+    }
+    task.open(partitions);
+    replayPauses();
   }
 
   /** One WorkerSinkTask.poll(); true when put() returned, false on a RetriableException. */
@@ -114,6 +147,9 @@ final class ConnectSinkLoop {
       trace.add("rewind " + label(e.getKey()) + " -> " + e.getValue());
     }
     ctx.rewinds.clear();
+    Runnable rebalance = inConsumerPoll;
+    inConsumerPoll = () -> {};
+    rebalance.run();
     long timeoutMs = ctx.lastTimeout;
     ctx.lastTimeout = -1L;
     int fetched = 0;
@@ -183,8 +219,12 @@ final class ConnectSinkLoop {
 
   /** WorkerSinkTask.commitOffsets(): the group's committed offsets afterwards. */
   Map<TopicPartition, Long> commit(boolean closing) {
+    return commit(closing, List.copyOf(currentOffsets.keySet()));
+  }
+
+  private Map<TopicPartition, Long> commit(boolean closing, Collection<TopicPartition> partitions) {
     Map<TopicPartition, OffsetAndMetadata> toCommit = new HashMap<>();
-    currentOffsets.forEach((tp, o) -> toCommit.put(tp, new OffsetAndMetadata(o)));
+    partitions.forEach(tp -> toCommit.put(tp, new OffsetAndMetadata(currentOffsets.get(tp))));
     Map<TopicPartition, OffsetAndMetadata> provided;
     try {
       provided = task.preCommit(new HashMap<>(toCommit));
@@ -193,14 +233,22 @@ final class ConnectSinkLoop {
         task.close(new ArrayList<>(toCommit.keySet()));
       }
     }
-    Map<TopicPartition, Long> committable = new HashMap<>(lastCommitted);
+    boolean refused = brokerRefusesNextCommit;
+    brokerRefusesNextCommit = false;
+    if (provided.isEmpty() || refused) {
+      trace.add(provided.isEmpty() ? "no commit" : "refused commit");
+      return committedOffsets();
+    }
+    Map<TopicPartition, Long> before = new HashMap<>(lastCommitted);
+    before.keySet().retainAll(partitions);
+    Map<TopicPartition, Long> committable = new HashMap<>(before);
     for (Map.Entry<TopicPartition, OffsetAndMetadata> e : provided.entrySet()) {
       TopicPartition tp = e.getKey();
       if (committable.containsKey(tp) && e.getValue().offset() <= toCommit.get(tp).offset()) {
         committable.put(tp, e.getValue().offset());
       }
     }
-    if (!committable.equals(lastCommitted)) {
+    if (!committable.equals(before)) {
       committed.putAll(committable);
       lastCommitted.putAll(committable);
     }

@@ -221,16 +221,50 @@ public class DsqlSinkTask extends SinkTask {
   // Tables whose unreadable column types were already WARNed about on this task (once each).
   private final Set<String> catalogWarned = new HashSet<>();
 
-  // For each row of a table whose key rounds (sourceRow), the source row that wrote it last, both
-  // as a rowHash: the lastWritersKept used last. In memory, per task.
-  final Map<Long, Long> lastWriters =
+  /** The source row that wrote a row last, as a {@link #rowHash}, and the partition it came from. */
+  record Writer(TopicPartition partition, long sourceRow) {}
+
+  // For each row of a table whose key rounds (sourceRow), by its rowHash, the source row that
+  // wrote it last: the lastWritersKept used last. In memory, per task; readBacks fills it again.
+  final Map<Long, Writer> lastWriters =
       new java.util.LinkedHashMap<>(16, 0.75f, true) {
         @Override
-        protected boolean removeEldestEntry(Map.Entry<Long, Long> eldest) {
+        protected boolean removeEldestEntry(Map.Entry<Long, Writer> eldest) {
           return size() > lastWritersKept;
         }
       };
   int lastWritersKept = 1_000_000; // about 100 bytes each; a test sets less
+
+  /**
+   * One partition of a table whose key rounds. Such a table's topic has one partition, which holds
+   * every change of the table in order. So when the first change that this task gets is not the
+   * oldest, the task first reads changes before it again, and only remembers who wrote each row
+   * ({@link #lastWriters}): Aurora DSQL has them.
+   */
+  private static final class ReadBack {
+    enum Step {
+      ASKED, // the changes from resume on are left out: they are fetched again after the others
+      READING,
+      DONE
+    }
+
+    final TopicPartition partition;
+    final String table;
+    final long resume; // the first change to apply
+    Step step;
+    boolean reached; // a put has brought a change from resume on
+    long startNanos;
+
+    ReadBack(TopicPartition partition, String table, long resume) {
+      this.partition = partition;
+      this.table = table;
+      this.resume = resume;
+      this.step = resume == 0 ? Step.DONE : Step.ASKED;
+    }
+  }
+
+  // By partition, once it has had a change of such a table: empty for a task without one.
+  private final Map<TopicPartition, ReadBack> readBacks = new HashMap<>();
 
   // What each column of a table can hold (ValueRange), read only for a row Aurora DSQL refused
   // with 22001 / 22003, so its dead letter names the column (unfitColumnNote): one read per
@@ -624,7 +658,9 @@ public class DsqlSinkTask extends SinkTask {
    * ({@link #releaseEndedHolds}): a put that throws a {@link RetriableException} is redelivered
    * by Connect with the SAME batch -- fetched before any rewind issued since -- so a release
    * issued before the throw would let that redelivery write the partition's later records
-   * ahead of its never-written tail, and the next commit pass that tail.
+   * ahead of its never-written tail, and the next commit pass that tail. A read back
+   * ({@link #readBacks}) is asked for then too: in a redelivery its records could not be told from
+   * those fetched before the rewind.
    */
   @Override
   public void put(Collection<SinkRecord> records) {
@@ -643,6 +679,7 @@ public class DsqlSinkTask extends SinkTask {
       }
     }
     applyPut(records);
+    advanceReadBacks(); // before the holds of this put are released: see there
     releaseEndedHolds();
     redelivering = false;
   }
@@ -664,8 +701,19 @@ public class DsqlSinkTask extends SinkTask {
     // releasedCaps is non-empty here only in a redelivery (any other put clears it first).
     boolean skipping = !holds.isEmpty() || !refusedAhead.isEmpty() || !releasedCaps.isEmpty();
     List<SinkRecord> refused = new ArrayList<>(0);
+    List<Applicable> appliedBefore = new ArrayList<>(0);
     Map<TopicPartition, List<SinkRecord>> lookedAhead = null;
     for (SinkRecord record : records) {
+      ReadBack readBack = readBacks.isEmpty() ? null : readBacks.get(partitionOf(record));
+      boolean known = false; // Aurora DSQL has this change: it is read back, and never reported
+      if (readBack != null && readBack.step != ReadBack.Step.DONE) {
+        boolean before = record.kafkaOffset() < readBack.resume;
+        if (readBack.step == ReadBack.Step.ASKED && !before) {
+          continue;
+        }
+        known = before && readBack.step == ReadBack.Step.READING;
+        readBack.reached |= !before;
+      }
       // A held partition's change at or after its hold is never written in this put (it is
       // fetched again from the hold once it resolves), and one already dead-lettered before a
       // write ahead of a hold is not dead-lettered twice (only on a redelivery or a re-fetch).
@@ -693,12 +741,21 @@ public class DsqlSinkTask extends SinkTask {
         event = DebeziumEvents.parse(record, targetKeys);
         if (!event.isDelete() || config.deleteEnabled()) {
           sourceRow = sourceRow(event, now);
+          if (sourceRow != null && readBack == null) {
+            readBack = new ReadBack(partitionOf(record), event.table(), record.kafkaOffset());
+            readBacks.put(readBack.partition, readBack);
+            if (readBack.step == ReadBack.Step.ASKED) {
+              continue;
+            }
+          }
           event = asFullLoadSends(record, event, now);
         }
       } catch (DataException e) {
-        // Unparseable/poison envelope: quarantine the record, keep going.
-        reportOrThrow(record, e);
-        refused.add(record);
+        if (!known) {
+          // Unparseable/poison envelope: quarantine the record, keep going.
+          reportOrThrow(record, e);
+          refused.add(record);
+        }
         continue;
       }
       if (event.isDelete() && !config.deleteEnabled()) {
@@ -709,6 +766,9 @@ public class DsqlSinkTask extends SinkTask {
       // stored, compressed size, so they are sent and Aurora DSQL decides.
       String oversized = oversizedColumn(event);
       if (oversized != null) {
+        if (known) {
+          continue;
+        }
         // The event is in scope here, so the op can be reported -- and on THIS path it is
         // the only source of it: no SQL is rendered (nothing was attempted), so the
         // delete-vs-upsert shape of the statement cannot stand in for it.
@@ -730,8 +790,10 @@ public class DsqlSinkTask extends SinkTask {
       // it costs no chunk rollback and no per-row replay. A value that fits is untouched.
       String unfit = valueFitRefusal(record, event, now);
       if (unfit != null) {
-        reportOrThrow(record, event, new DataException(unfit));
-        refused.add(record);
+        if (!known) {
+          reportOrThrow(record, event, new DataException(unfit));
+          refused.add(record);
+        }
         continue;
       }
       // The table's column types, which decide how each value binds: read here, for a delete too
@@ -749,7 +811,12 @@ public class DsqlSinkTask extends SinkTask {
           && (event.isDelete() || event.isMove() || event.oldKeyUnknown())) {
         event = sourceKeySwitch(event, now);
       }
-      batch.add(new Applicable(record, event, types, sourceRow));
+      (known ? appliedBefore : batch).add(new Applicable(record, event, types, sourceRow));
+    }
+    if (!appliedBefore.isEmpty()) {
+      Map<Long, Writer> written = new HashMap<>();
+      sparingOthersRows(appliedBefore, written);
+      remember(written);
     }
     if (lookedAhead != null) {
       endLookaheads(lookedAhead);
@@ -1019,7 +1086,7 @@ public class DsqlSinkTask extends SinkTask {
    * the poison row is isolated to the DLQ and the healthy rows still commit.
    */
   private void applyChunk(List<Applicable> chunk) {
-    Map<Long, Long> written = new HashMap<>();
+    Map<Long, Writer> written = new HashMap<>();
     List<Applicable> own = sparingOthersRows(chunk, written);
     try {
       retried(
@@ -1066,7 +1133,7 @@ public class DsqlSinkTask extends SinkTask {
    * plain upsert. {@code written} gets the rows that it writes, as {@link #lastWriters} has them,
    * and {@code null} for each row that it deletes.
    */
-  private List<Applicable> sparingOthersRows(List<Applicable> chunk, Map<Long, Long> written) {
+  private List<Applicable> sparingOthersRows(List<Applicable> chunk, Map<Long, Writer> written) {
     List<Applicable> out = new ArrayList<>(chunk.size());
     for (Applicable a : chunk) {
       if (deletesAnothersRow(a, written)) {
@@ -1086,14 +1153,14 @@ public class DsqlSinkTask extends SinkTask {
    * written} or before it. Two source rows can have one stored key for a while, as in an UPDATE
    * that moves each row of a table to the next day.
    */
-  private boolean deletesAnothersRow(Applicable a, Map<Long, Long> written) {
+  private boolean deletesAnothersRow(Applicable a, Map<Long, Writer> written) {
     List<Object> deleted = deletedKey(a.event());
     if (a.sourceRow() == null || deleted == null) {
       return false;
     }
     Long row = rowHash(a.event().table(), deleted);
-    Long writer = written.getOrDefault(row, lastWriters.get(row));
-    return writer != null && !writer.equals(a.sourceRow());
+    Writer writer = written.getOrDefault(row, lastWriters.get(row));
+    return writer != null && writer.sourceRow() != a.sourceRow();
   }
 
   /**
@@ -1107,7 +1174,7 @@ public class DsqlSinkTask extends SinkTask {
     return event.movesBySourceKey() ? null : event.movedFromPkValues();
   }
 
-  private static void noteWriter(Applicable a, Map<Long, Long> written) {
+  private void noteWriter(Applicable a, Map<Long, Writer> written) {
     if (a.sourceRow() == null) {
       return;
     }
@@ -1119,15 +1186,56 @@ public class DsqlSinkTask extends SinkTask {
     if (event.isDelete()) {
       return;
     }
-    written.put(rowHash(event.table(), event.pkValues()), a.sourceRow());
+    TopicPartition partition = readBacks.get(partitionOf(a.record())).partition; // one object for all
+    Writer writer = new Writer(partition, a.sourceRow());
+    written.put(rowHash(event.table(), event.pkValues()), writer);
     if (event.hasSourceKey()) { // a delete can be by the source key alone (sourceKeySwitch)
-      written.put(rowHash(event.table(), event.sourceKeyValues()), a.sourceRow());
+      written.put(rowHash(event.table(), event.sourceKeyValues()), writer);
     }
   }
 
   /** Take over the {@code written} of a committed transaction. */
-  private void remember(Map<Long, Long> written) {
+  private void remember(Map<Long, Writer> written) {
     written.forEach((row, writer) -> lastWriters.compute(row, (same, before) -> writer));
+  }
+
+  /** The INFO line when a table's earlier changes are read back. Package-private for tests. */
+  static final String READ_BACK_START =
+      "Table {}: its key keeps less than the source's, so the sink has to know which source row "
+          + "wrote each row last. It reads partition {} back from offset {}, applies nothing of it "
+          + "before offset {}, and commits no offset meanwhile.";
+
+  /** The INFO line when it is done. Package-private for tests. */
+  static final String READ_BACK_DONE =
+      "Table {}: partition {} is read back to offset {} after {} s; {} rows are remembered.";
+
+  /**
+   * One step for each read back, in a put that returns normally: ask Connect for the rewind, or end
+   * it once a change to apply has come. A partition that is held is not read back yet: what this
+   * put left out of it is fetched again after the hold, or was written before it (a redelivery).
+   */
+  private void advanceReadBacks() {
+    java.util.Iterator<ReadBack> it = readBacks.values().iterator();
+    while (it.hasNext()) {
+      ReadBack r = it.next();
+      if (r.step == ReadBack.Step.ASKED) {
+        if (holds.containsKey(r.partition)) {
+          it.remove();
+          continue;
+        }
+        // An UPDATE of a key is three records: a delete, its tombstone and an insert.
+        long from = Math.max(0L, r.resume - 3L * lastWritersKept);
+        context.offset(r.partition, from);
+        r.step = ReadBack.Step.READING;
+        r.startNanos = nanoTime();
+        log.info(READ_BACK_START, r.table, r.partition.partition(), from, r.resume);
+      } else if (r.step == ReadBack.Step.READING && r.reached) {
+        r.step = ReadBack.Step.DONE;
+        log.info(
+            READ_BACK_DONE, r.table, r.partition.partition(), r.resume,
+            TimeUnit.NANOSECONDS.toSeconds(nanoTime() - r.startNanos), lastWriters.size());
+      }
+    }
   }
 
   /**
@@ -1662,11 +1770,19 @@ public class DsqlSinkTask extends SinkTask {
    * hold (and a just-released one at the record after it until its rewind has run), so a
    * restart, a rebalance or a crash re-reads the held change and its tail -- at least once, in
    * order, idempotent. With no hold this is exactly the default (flush, then the same map).
+   *
+   * <p>None while a partition is read back: its current offset is behind what is committed, and
+   * Connect would commit it with any other partition's, also when the map leaves it out.
    */
   @Override
   public Map<TopicPartition, OffsetAndMetadata> preCommit(
       Map<TopicPartition, OffsetAndMetadata> currentOffsets) {
     Map<TopicPartition, OffsetAndMetadata> offsets = super.preCommit(currentOffsets);
+    for (ReadBack r : readBacks.values()) {
+      if (r.step != ReadBack.Step.DONE) {
+        return Map.of();
+      }
+    }
     if (holds.isEmpty() && releasedCaps.isEmpty() && refusedAhead.isEmpty()) {
       return offsets; // hot path: the same map
     }
@@ -1727,7 +1843,10 @@ public class DsqlSinkTask extends SinkTask {
    */
   @Override
   public void close(Collection<TopicPartition> partitions) {
-    lastWriters.clear(); // another task writes these partitions' rows from here on
+    // Another task writes these partitions' rows from here on.
+    if (readBacks.keySet().removeAll(partitions)) {
+      lastWriters.values().removeIf(writer -> !readBacks.containsKey(writer.partition()));
+    }
     for (TopicPartition tp : partitions) {
       UniqueHold hold = holds.remove(tp);
       if (hold != null) {
@@ -2678,7 +2797,7 @@ public class DsqlSinkTask extends SinkTask {
    * caller rolls back on the error it throws.
    */
   private void commitOne(Applicable a) throws SQLException {
-    Map<Long, Long> written = new HashMap<>();
+    Map<Long, Writer> written = new HashMap<>();
     for (Applicable own : sparingOthersRows(List.of(a), written)) {
       retried(
           () -> {
@@ -3538,6 +3657,7 @@ public class DsqlSinkTask extends SinkTask {
     pausedByHold.clear();
     releasedCaps.clear();
     refusedAhead.clear();
+    readBacks.clear();
     // Task teardown, no longer on the commit path -- emit the final window INLINE so
     // counts accumulated since the last commit are not lost to a daemon thread dying
     // with the JVM. Bounded by the SDK's own timeouts and swallowed like every other
