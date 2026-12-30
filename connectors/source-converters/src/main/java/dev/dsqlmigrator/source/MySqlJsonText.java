@@ -50,7 +50,6 @@ final class MySqlJsonText {
   private final byte[] data;
   private final boolean mysql57;
   private final StringBuilder out;
-  private int values;
 
   private MySqlJsonText(byte[] data, boolean mysql57) {
     this.data = data;
@@ -110,8 +109,10 @@ final class MySqlJsonText {
     int entries = keys + (object ? count * (width + 2) : 0);
     out.append(object ? '{' : '[');
     for (int i = 0; i < count; i++) {
-      if (++values > data.length) { // damaged offsets that lead to the same values again and again
-        throw new IllegalArgumentException("more values than bytes");
+      // No document prints more than 6 characters for a byte (a control character). One that does
+      // has damaged offsets, which lead to the same values again and again.
+      if (out.length() > 8L * data.length) {
+        throw new IllegalArgumentException("more text than a document of this size has");
       }
       if (i > 0) {
         out.append(',');

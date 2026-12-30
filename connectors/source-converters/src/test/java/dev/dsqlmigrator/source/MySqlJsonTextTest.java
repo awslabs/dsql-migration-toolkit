@@ -122,6 +122,19 @@ class MySqlJsonTextTest {
     assertThrows(IllegalArgumentException.class, () -> MySqlJsonText.of(binary, false));
   }
 
+  /** 100 entries that share one string: a large document of this kind would fill the memory. */
+  @Test
+  void damagedOffsetsDoNotRepeatALongStringForEveryEntry() {
+    String document = "02" + "6400" + "9501" + "0c3001".repeat(100) + "64" + "61".repeat(100);
+    assertThrows(IllegalArgumentException.class, () -> mysql80(document));
+  }
+
+  @Test
+  void aDocumentOfControlCharactersIsSixTimesAsLongAndRead() {
+    assertEquals("[\"" + "\\u0001".repeat(100) + "\",true]", mysql80(
+        "02" + "0200" + "6f00" + "0c0a00" + "040100" + "64" + "01".repeat(100)));
+  }
+
   @ParameterizedTest
   @CsvSource({
       "0c0561", // a string that ends after the document
