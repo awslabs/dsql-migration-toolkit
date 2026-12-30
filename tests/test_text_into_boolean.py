@@ -10,7 +10,6 @@ with 'false'. ``fixtures/boolean_text_contract.tsv`` holds the one rule.
 
 from __future__ import annotations
 
-import sqlite3
 from pathlib import Path
 
 import pytest
@@ -19,7 +18,11 @@ from dsql_migrator.core.converter import parse_target_value_specs
 from dsql_migrator.core.exporter import ValueConversionError, ValueConverter, value_fit_rule
 from dsql_migrator.core.exporter_postgres import PostgresValueConverter
 from dsql_migrator.core.models import ColumnDef, TableDef
-from dsql_migrator.core.validation_sql import _mysql_checksum_expr, _pg_checksum_expr
+from dsql_migrator.core.validation_sql import (
+    _mysql_checksum_expr,
+    _pg_checksum_expr,
+    build_pg_read_texts_sql,
+)
 
 _CONTRACT = [
     tuple(line.split("\t"))
@@ -64,19 +67,12 @@ def test_the_other_write_paths_leave_the_text_to_aurora_dsql(text: str, stored: 
 
 
 @pytest.mark.parametrize("source_type", _MYSQL_TEXT)
-def test_the_mysql_checksum_reads_text_as_aurora_dsql_does(source_type: str) -> None:
-    column = _table(source_type).columns[1]
-    source = _mysql_checksum_expr(column)
-    assert _pg_checksum_expr(column, False).as_string(None) == '"c"::text'
-    query = sqlite3.connect(":memory:")
-
-    def rendered(text: "str | None") -> "str | None":
-        return query.execute(f"SELECT {source} FROM (SELECT ? AS c)", (text,)).fetchone()[0]
-
-    for text, stored in _CONTRACT:
-        # A refused value is never stored, so it must not read as either boolean.
-        assert rendered(text) == (stored if stored in _STORED else text), text
-    assert rendered(None) is None
+def test_the_mysql_checksum_asks_aurora_dsql_how_it_reads_the_text(source_type: str) -> None:
+    table = _table(source_type)
+    assert _mysql_checksum_expr(table.columns[1]) == "NULL"
+    assert _pg_checksum_expr(table.columns[1], False).as_string(None) == '"c"::text'
+    question = build_pg_read_texts_sql(table).as_string(None)
+    assert 'CAST("t0" AS boolean)::text' in question and "CASE" not in question
 
 
 @pytest.mark.parametrize("source_type", ["tinyint(1)", "bit(1)", "int", "decimal(1,0)"])

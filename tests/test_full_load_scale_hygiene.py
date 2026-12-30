@@ -3,11 +3,10 @@
 
 """Scale hygiene for the Full Load: four small fixes that matter on hours-long, many-table runs.
 
-* **The MySQL reader's server-side wait.** A stream that opts into per-socket timeouts (the
-  Full Load reader) runs the session pins in the same SET plus ``net_write_timeout = 600``:
-  the reader takes a keyset page row by row and stops while Aurora DSQL is slow, and after
-  MySQL's default 60 s the source dropped the connection and the table was read again from
-  the start. The shared pins, and every other source session, are unchanged.
+* **The MySQL reader's server-side wait.** Every source session runs the session pins in one
+  SET with ``net_write_timeout = 600``: the Full Load reader and Validation take a result row
+  by row and stop while Aurora DSQL is slow, and after MySQL's default 60 s the source dropped
+  the connection. Full Load read the table again from the start; Validation did not compare it.
 * **One IAM token mint per process at a time.** Every ``DsqlConnector`` of one identity and
   cluster shares one token; concurrent connects wait for the one mint in flight (or get its
   error) instead of minting their own; each mint builds one session and one client; a token
@@ -63,30 +62,29 @@ from tests.test_g148_source_server_settings import (
     _through,
 )
 
-STREAM_PIN = f"{PIN}, net_write_timeout = 600"
-
 
 # ---------------------------------------------------------------------------
 # 1. The MySQL reader's net_write_timeout
 # ---------------------------------------------------------------------------
 
 
-def test_a_stream_lets_the_server_wait_600_s_and_keeps_the_pins_exact() -> None:
-    assert introspector._MYSQL_STREAM_NET_WRITE_TIMEOUT_SECONDS == 600
+def test_a_source_session_lets_the_server_wait_600_s() -> None:
+    assert PIN.endswith(", net_write_timeout = 600")
     stream = source_engine_kwargs(read_timeout_seconds=FULL_LOAD_SOURCE_READ_TIMEOUT_SECONDS)
-    assert stream["connect_args"]["init_command"] == STREAM_PIN
+    assert stream["connect_args"]["init_command"] == PIN
     assert stream["connect_args"]["read_timeout"] == FULL_LOAD_SOURCE_READ_TIMEOUT_SECONDS
-    # One statement, the pins first and exactly as before, and the read-only guard lets it by.
-    assert STREAM_PIN.count("SET") == 1 and STREAM_PIN.startswith(PIN + ", ")
-    assert not is_write_or_ddl(STREAM_PIN)
-    # A session without per-socket timeouts (introspection, Validation, the probes) keeps the
-    # shared pins alone; PostgreSQL has no init command at all.
-    assert source_engine_kwargs()["connect_args"]["init_command"] == PIN
+    # One statement, and the read-only guard lets it by.
+    assert PIN.count("SET") == 1
+    assert not is_write_or_ddl(PIN)
+    # Validation's session has no per-socket timeout and the same wait; PostgreSQL has no init
+    # command at all.
+    validation = source_engine_kwargs()["connect_args"]
+    assert validation["init_command"] == PIN and "read_timeout" not in validation
     pg = dialect_for(SourceType.POSTGRES).engine_kwargs(read_timeout_seconds=300)
     assert "init_command" not in pg["connect_args"]
 
 
-def test_the_full_load_streams_session_runs_it_and_its_other_sessions_do_not(monkeypatch) -> None:
+def test_every_session_of_the_full_load_and_of_validation_runs_it(monkeypatch) -> None:
     from tests.test_ui_data_migration import _inputs as _load_inputs
 
     server = _MySqlServer()
@@ -97,7 +95,7 @@ def test_the_full_load_streams_session_runs_it_and_its_other_sessions_do_not(mon
     builders = (
         worker._exporter._engine_factory,           # the Full Load stream (and its shards)
         worker._watermark_capturer._engine_factory,  # the start point's reads
-        make_source_engine_factory(None),            # connection test, Evaluation, probes
+        make_source_engine_factory(None),            # Evaluation, Validation, the probes
     )
     for build in builders:
         engine_ = build(source)
@@ -106,10 +104,10 @@ def test_the_full_load_streams_session_runs_it_and_its_other_sessions_do_not(mon
                 connection.execute(text("SELECT 1"))
         finally:
             engine_.dispose()
-    assert [kw["init_command"] for kw in server.connect_kwargs] == [STREAM_PIN, PIN, PIN]
+    assert [kw["init_command"] for kw in server.connect_kwargs] == [PIN, PIN, PIN]
     # The stream's first statement is the one SET, under the parameter group's sql_mode, as
     # the pin always was.
-    assert server.log[0] == (STREAM_PIN, ANSI_PARAMETER_GROUP)
+    assert server.log[0] == (PIN, ANSI_PARAMETER_GROUP)
 
 
 # ---------------------------------------------------------------------------

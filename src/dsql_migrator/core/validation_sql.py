@@ -43,7 +43,7 @@ from dsql_migrator.core.converter import (
     parse_target_column_types,
     parse_target_value_specs,
 )
-from dsql_migrator.core.exporter_mysql import _CHARACTER_TARGET_KINDS, BOOLEAN_TEXT
+from dsql_migrator.core.exporter_mysql import _CHARACTER_TARGET_KINDS
 from dsql_migrator.core.models import ColumnDef, ForeignKeyDef, SourceType, TableDef
 from dsql_migrator.core.mysql_zero_dates import (
     invalid_sql,
@@ -248,8 +248,8 @@ _MYSQL_KINDS: "dict[str, dict[str, str]]" = {
                   "date": "timestamp_date", "character": "text_timestamp"},
     # Durations outside 0..24h: a count of microseconds, whichever spelling was stored.
     "time": {"time": "time", "interval": "duration", "character": "duration"},
-    "character": {"character": "plain", "integer": "parsed_integer", "numeric": "numeric",
-                  "boolean": "text_boolean", "uuid": "text_uuid", "date": "parsed_date",
+    "character": {"character": "plain", "integer": "parsed_integer", "numeric": "parsed_numeric",
+                  "boolean": "parsed_boolean", "uuid": "text_uuid", "date": "parsed_date",
                   "time": "parsed_time", "timestamp": "parsed_timestamp",
                   "timestamptz": "parsed_timestamptz", "inet": "parsed_inet",
                   "cidr": "parsed_inet", "macaddr": "parsed_macaddr", "bytea": "parsed_bytea"},
@@ -316,7 +316,22 @@ _PG_TEXT_READ_AS = frozenset({
 # megabytes, which would fail the statement; no value of these types is this long.
 _MYSQL_PATTERN_LENGTH = 1000
 
-_ZONE_PATTERN = "( ?(Z|[-+][0-9]{2}(:?[0-9]{2})?))?"
+_CLOCK_PATTERN = "([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]([.][0-9]{0,5}[1-9])?"
+_OCTET_PATTERN = "(0|[1-9][0-9]{0,2})"
+# A MySQL text that is what Aurora DSQL prints for the value it reads from it, by its kind.
+_PRINTED_AS_WRITTEN = {
+    "parsed_date": "[0-9]{4}-[0-9]{2}-[0-9]{2}",
+    "parsed_time": _CLOCK_PATTERN,
+    "parsed_timestamp": "[0-9]{4}-[0-9]{2}-[0-9]{2} " + _CLOCK_PATTERN,
+    "parsed_timestamptz": "[0-9]{4}-[0-9]{2}-[0-9]{2} " + _CLOCK_PATTERN,  # in UTC
+    "parsed_integer": "(0|-?[1-9][0-9]*)",
+    "parsed_numeric": "-?[0-9]{1,35}([.][0-9]{1,30})?",  # what a DECIMAL(65, 30) holds
+    "parsed_inet": f"({_OCTET_PATTERN}[.]){{3}}{_OCTET_PATTERN}/(0|[1-9][0-9]?)",
+}
+
+# What a MySQL row counts as in a sum of row tokens when its SQL does not read a text of it:
+# more than the tokens of all rows add up to, so a sum tells whether it holds such a row.
+UNREAD_TOKEN = 10**30
 
 # A PostgreSQL text that a real or a numeric reads as a decimal number (not NaN, inf or 0x1F).
 _PG_DECIMAL_PATTERN = (
@@ -468,7 +483,8 @@ def has_numeric_checksum_column(table: TableDef, source_is_postgres: bool = Fals
     scale can hide a difference, so a table with no numeric column costs no extra read.
     """
     return any(
-        _checksum_kind(column, source_is_postgres) == "numeric" for column in table.columns
+        _checksum_kind(column, source_is_postgres) in ("numeric", "parsed_numeric")
+        for column in table.columns
     )
 
 
@@ -508,7 +524,7 @@ def stale_numeric_render_scales(
     """
     stale: list[tuple[str, str, str]] = []
     for column in table.columns:
-        if _checksum_kind(column, source_is_postgres) != "numeric":
+        if _checksum_kind(column, source_is_postgres) not in ("numeric", "parsed_numeric"):
             continue
         fresh = fresh_types.get(column.name)
         if not fresh or fresh == column.mysql_type:
@@ -599,88 +615,23 @@ def _mysql_midnight_as_date(value: str) -> str:
     )
 
 
-def _mysql_parsed_text(ident: str, kind: str) -> str:
-    """The value that Aurora DSQL reads from the text in ``ident``, as it prints it.
-
-    The usual spellings are rewritten; any other text, and a value MySQL cannot read, stays
-    itself, so it shows as a difference and is never NULL or 0. Written for MySQL 5.7 too, which
-    has no REGEXP_REPLACE.
-    """
+def _mysql_parsed_text(column: "ColumnDef", ident: str, kind: str) -> str:
+    """The text of ``column`` when Aurora DSQL prints the value it reads from it the same way,
+    or NULL: Aurora DSQL is then asked how it reads the text
+    (:func:`build_pg_read_texts_sql`). A pattern here only saves that question."""
+    pattern = _PRINTED_AS_WRITTEN.get(kind)
+    if pattern is None:
+        return "NULL"
     raw = f"CAST({ident} AS CHAR)"
-
-    def when(subject: str, pattern: str, value: str) -> str:
-        return (
-            f"CASE WHEN LENGTH({raw}) <= {_MYSQL_PATTERN_LENGTH} AND {subject} REGEXP "
-            f"'{pattern}' THEN COALESCE({value}, {raw}) ELSE {raw} END"
-        )
-
-    def read(clock: str, as_type: str) -> str:
-        # MySQL rounds a longer fraction half up, and cuts a TIME's after the 7th digit.
-        # PostgreSQL rounds the double that it reads, half to even, as ROUND of a double does.
-        whole = f"SUBSTRING_INDEX({clock}, '.', 1)"
-        fraction = f"SUBSTRING({clock}, LENGTH({whole}) + 2)"
-        return (
-            f"IF(LENGTH({fraction}) > 6, CAST({whole} AS {as_type}) + "
-            f"INTERVAL ROUND(CONCAT('0.', {fraction}) * 1e6) MICROSECOND, "
-            f"CAST({clock} AS {as_type}(6)))"
-        )
-
-    if kind == "parsed_macaddr":
-        return f"LOWER(REPLACE(REPLACE(REPLACE(TRIM({raw}), ':', ''), '-', ''), '.', ''))"
-    if kind == "parsed_bytea":
-        # \x and hexadecimal digits, or the bytes of the text itself. By its code (5C): a
-        # comparison of characters also finds the full-width backslash.
-        return (
-            f"CASE WHEN HEX(LEFT({raw}, 2)) = '5C78' "
-            f"THEN LOWER(REPLACE(SUBSTRING({raw}, 3), ' ', '')) "
-            f"WHEN INSTR(CAST({raw} AS BINARY), CHAR(92)) = 0 THEN LOWER(HEX({raw})) "
-            f"ELSE {raw} END"
-        )
-    if kind == "parsed_integer":
-        return when(
-            raw, "^[ \t\n\r]*[-+]?[0-9]+[ \t\n\r]*$",
-            f"CAST(CAST({raw} AS DECIMAL(65, 0)) AS CHAR)",
-        )
-    if kind == "parsed_inet":
-        address = f"SUBSTRING_INDEX({raw}, '/', 1)"
-        printed = f"INET6_NTOA(INET6_ATON({address}))"
-        # MySQL shortens a single zero group to '::' and PostgreSQL does not.
-        full = f"TRIM(BOTH ':' FROM REPLACE({printed}, '::', ':0:'))"
-        return when(
-            raw, "^[^/]+(/[0-9]{1,3})?$",
-            f"CONCAT(IF({full} REGEXP '^([0-9a-f]+:){{7}}[0-9a-f]+$', {full}, {printed}), '/', "
-            f"IF(LOCATE('/', {raw}) > 0, SUBSTRING_INDEX({raw}, '/', -1), "
-            f"LENGTH(INET6_ATON({address})) * 8))",
-        )
-    # In upper case: the pattern also matches a 't', which MySQL does not read as the separator.
-    trimmed = f"UPPER(TRIM({raw}))"
-    if kind == "parsed_time":
-        # Without the offset: MySQL reads '10:11:12 -05' as days and hours.
-        clock = trimmed
-        for end in ("+", "-", "Z", " "):
-            clock = f"SUBSTRING_INDEX({clock}, '{end}', 1)"
-        clock = f"TIME_FORMAT({read(clock, 'TIME')}, '%H:%i:%s.%f')"
-        return when(
-            trimmed,
-            "^([0-9]{6}|[0-9]{1,2}:[0-9]{2}(:[0-9]{2}([.][0-9]+)?)?)" + _ZONE_PATTERN + "$",
-            f"TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM {clock}))",
-        )
-    # YYYYMMDD and YYYY/M/D with hyphens, then the clock and the offset after it.
-    dashed = (
-        f"IF({trimmed} REGEXP '^[0-9]{{8}}($|[ T])', "
-        f"INSERT(INSERT({trimmed}, 7, 0, '-'), 5, 0, '-'), REPLACE({trimmed}, '/', '-'))"
-    )
-    clock = f"SUBSTRING_INDEX(SUBSTRING_INDEX({dashed}, '+', 1), '-', 3)"
-    value = read(clock, "DATETIME")
-    if kind == "parsed_timestamptz":
-        # '+09', '+0900' and '+09:00' as '+09:00'; no offset, or Z, as '000:00'.
-        offset = f"REPLACE(REPLACE({dashed}, {clock}, ''), ':', '')"
-        value = f"{value} - INTERVAL INSERT(RPAD({offset}, 5, '0'), 4, 0, ':') HOUR_MINUTE"
-    return when(
-        dashed,
-        "^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}"
-        "([ T][0-9]{1,2}:[0-9]{2}(:[0-9]{2}([.][0-9]+)?)?" + _ZONE_PATTERN + ")?$",
-        _mysql_midnight_as_date(value) if kind == "parsed_date" else _mysql_wall_clock(value),
+    printed = subject = raw
+    if kind == "parsed_inet":  # which prints the /32
+        printed = subject = f"CONCAT({raw}, IF(LOCATE('/', {raw}) > 0, '', '/32'))"
+    elif kind == "parsed_numeric":
+        printed = f"CAST({raw} AS DECIMAL(65, {_numeric_render_scale(column, False)}))"
+    # MySQL 8's $ also matches before a line break at the end of the text.
+    return (
+        f"CASE WHEN LENGTH({raw}) <= {_MYSQL_PATTERN_LENGTH} AND {subject} REGEXP '^{pattern}$' "
+        f"AND RIGHT({subject}, 1) REGEXP '[0-9]' THEN {printed} END"
     )
 
 
@@ -724,21 +675,8 @@ def _mysql_checksum_expr(column: "ColumnDef", *, key: bool = False) -> Optional[
         # a source-NULL vs target-TRUE row (both 'true'). Returning NULL for a NULL input
         # routes it through the shared COALESCE(..., '~N') sentinel like every other type.
         return f"CASE WHEN {ident} IS NULL THEN NULL WHEN {ident} = 0 THEN 'false' ELSE 'true' END"
-    if kind == "text_boolean":
-        # Text that is no such word is refused by every write path: it stays itself, so it
-        # matches neither boolean. TRIM takes spaces only: a word stored without the tab or line
-        # break around it is reported as a difference.
-        words = {
-            stored: ", ".join(f"'{word}'" for word, flag in BOOLEAN_TEXT.items() if flag is stored)
-            for stored in (True, False)
-        }
-        return (
-            f"CASE WHEN LOWER(TRIM({ident})) IN ({words[True]}) THEN 'true' "
-            f"WHEN LOWER(TRIM({ident})) IN ({words[False]}) THEN 'false' "
-            f"ELSE CAST({ident} AS CHAR) END"
-        )
     if kind.startswith("parsed_"):
-        return _mysql_parsed_text(ident, kind)
+        return _mysql_parsed_text(column, ident, kind)
     if kind == "timestamp_date":
         return _mysql_midnight_as_date(value)
     if kind in ("timestamp", "timestamptz"):
@@ -775,16 +713,7 @@ def _mysql_checksum_expr(column: "ColumnDef", *, key: bool = False) -> Optional[
         # every in-range (value, scale) pair agrees, and the only old-vs-new divergence is the
         # |round(v,s)| >= 10^65 overflow band, which MySQL cannot reach (DECIMAL caps at 65).
         scale = _numeric_render_scale(column, source_is_postgres=False)
-        number = f"CAST({ident} AS DECIMAL(65, {scale}))"
-        if _source_family(column, False) != "character":
-            return number
-        # Text that is no plain number stays itself: MySQL casts 'NaN' to 0.
-        text = f"CAST({ident} AS CHAR)"
-        return (
-            f"CASE WHEN LENGTH({text}) <= {_MYSQL_PATTERN_LENGTH} AND {text} REGEXP "
-            "'^[ \t\n\r]*[-+]?([0-9]+([.][0-9]*)?|[.][0-9]+)([eE][-+]?[0-9]+)?[ \t\n\r]*$' "
-            f"THEN CAST(CAST({text} AS DECIMAL(65, {scale})) AS CHAR) ELSE {text} END"
-        )
+        return f"CAST({ident} AS DECIMAL(65, {scale}))"
     if kind == "float_integer":
         # A whole number as the integer it is: MySQL prints, and casts to DECIMAL, only the
         # shortest decimal that names the float. Any other keeps its point or its exponent,
@@ -807,6 +736,12 @@ def _mysql_checksum_expr(column: "ColumnDef", *, key: bool = False) -> Optional[
         # A YEAR likewise: the zero year prints as "0000", while Full Load and CDC store the
         # number 0, whatever the target type.
         return f"CAST({ident} + 0 AS CHAR)"
+    if _type_base(column.mysql_type) == "json":
+        # As Full Load sends it (exporter_mysql.json_text). CHAR(92) needs no sql_mode.
+        return (
+            f"REPLACE(CAST({ident} AS CHAR), CHAR(10 USING utf8mb4), "
+            "CONCAT(CHAR(92 USING utf8mb4), 'n'))"
+        )
     return f"CAST({value} AS CHAR)"
 
 
@@ -863,10 +798,30 @@ def _pg_double_on_real(value: "sql.Composable") -> "sql.Composed":
     )
 
 
+def _pg_printed_text(column: "ColumnDef", text: "sql.Composable") -> "sql.Composed":
+    """What :func:`_pg_checksum_expr` prints for the value that ``column`` stores of ``text``, a
+    text of a MySQL source. What the type drops of it, a date's time of day or a time's date,
+    still shows."""
+    kind = _checksum_kind(column)
+    if kind == "parsed_date":
+        return sql.SQL(
+            "CASE WHEN CAST({text} AS timestamp) = CAST({text} AS date) "
+            "THEN CAST({text} AS date)::text ELSE {text} END"
+        ).format(text=text)
+    family = _type_family(column.target_type)
+    value = sql.SQL("CAST({} AS {})").format(
+        text, sql.SQL("bigint" if family == "integer" else family)
+    )
+    printed = _pg_checksum_expr(column, value=value)
+    return _pg_undated(text, printed) if kind == "parsed_time" else printed
+
+
 def _pg_checksum_expr(
-    column: "ColumnDef", source_is_postgres: bool = False
+    column: "ColumnDef", source_is_postgres: bool = False,
+    value: "Optional[sql.Composable]" = None,
 ) -> "Optional[sql.Composed]":
-    """Inner PG render expression for one column (``None`` = omit from checksum).
+    """Inner PG render expression for one column, or for ``value``, one that the column holds
+    (``None`` = omit from checksum).
 
     The byte-identical counterpart of :func:`_mysql_checksum_expr`. This renders the DSQL
     TARGET side for every migration, and ALSO the source side when the source is itself
@@ -875,7 +830,7 @@ def _pg_checksum_expr(
     bare numeric and NOT for a MySQL paren-less type such as ``bigint unsigned`` (see
     :func:`_numeric_render_scale`).
     """
-    ident: "sql.Composable" = sql.Identifier(column.name)
+    ident: "sql.Composable" = sql.Identifier(column.name) if value is None else value
     kind = _checksum_kind(column, source_is_postgres)
     read_as = text_read_as(column) if source_is_postgres else None
     if column.type_kind == "enum" and (read_as is not None or kind == "numeric"):
@@ -990,7 +945,7 @@ def _pg_checksum_expr(
         # equal instant renders identically regardless of which write path produced it.
         clock = sql.SQL("({col} AT TIME ZONE 'UTC')::text").format(col=ident)
         return clock if read_as is None else _pg_undated(stored, clock)
-    if kind == "numeric":
+    if kind in ("numeric", "parsed_numeric"):
         # Pin the render scale on both engines. A DECLARED scale (numeric(p,s), incl.
         # numeric(p) == scale 0, and every MySQL DECIMAL(p,s)) keeps that exact scale; a
         # PostgreSQL-source UNCONSTRAINED numeric compares at DSQL's default numeric(18,6)
@@ -1126,15 +1081,20 @@ def _chunk_terms(terms: list, size: int = _CONCAT_MAX_TERMS) -> list:
     return [terms[i : i + size] for i in range(0, len(terms), size)]
 
 
-def _mysql_md5_concat(terms: list[str]) -> str:
+def _mysql_md5_concat(terms: list[str], *, or_null: bool = False) -> str:
     """``MD5(CONCAT_WS('|', ...))`` over ``terms``, nesting per group of
     ``_CONCAT_MAX_TERMS`` when the term count would exceed the PG/DSQL 100-argument
     limit. A count within the limit returns the ORIGINAL flat expression unchanged.
+    ``or_null``: NULL when a term is NULL, which CONCAT_WS leaves out.
     """
+    def _one(group: list[str]) -> str:
+        if or_null:
+            return "MD5(CONCAT(" + ", '|', ".join(group) + "))"
+        return f"MD5(CONCAT_WS('|', {', '.join(group)}))"
+
     if len(terms) <= _CONCAT_MAX_TERMS:
-        return f"MD5(CONCAT_WS('|', {', '.join(terms)}))"
-    groups = [f"MD5(CONCAT_WS('|', {', '.join(g)}))" for g in _chunk_terms(terms)]
-    return f"MD5(CONCAT_WS('|', {', '.join(groups)}))"
+        return _one(terms)
+    return _one([_one(group) for group in _chunk_terms(terms)])
 
 
 def _pg_md5_concat(terms: list) -> "sql.Composed":
@@ -1161,15 +1121,60 @@ def _mysql_row_token(table: TableDef) -> str:
     cross-engine text form); an all-omitted table falls back to a constant sentinel.
     Wide tables (>= _CONCAT_MAX_TERMS rendered columns) nest MD5s per group so the
     per-row hash stays under the PG/DSQL 100-argument limit (see :func:`_mysql_md5_concat`).
+
+    A table with :func:`parsed_columns` has the token ``md5(md5(<other columns>) | <these>)``,
+    and :data:`UNREAD_TOKEN` for a row with a text that MySQL does not read.
     """
-    key = unmapped_columns(table)
-    rendered = [_mysql_checksum_expr(column, key=column.name in key) for column in table.columns]
-    terms = [_mysql_concat_term(expr) for expr in rendered if expr is not None]
-    if not terms:
-        terms = [f"'{_NULL_SENTINEL}'"]
-    return (
-        f"CAST(CONV(SUBSTRING({_mysql_md5_concat(terms)}, 1, "
+    digest = _mysql_other_columns_digest(table)
+    parsed = parsed_columns(table)
+    if parsed:
+        digest = _mysql_md5_concat([digest, *_mysql_parsed_terms(parsed)], or_null=True)
+    token = (
+        f"CAST(CONV(SUBSTRING({digest}, 1, "
         f"{_CHECKSUM_HEX_DIGITS}), 16, 10) AS DECIMAL(65, 0))"
+    )
+    return f"COALESCE({token}, {UNREAD_TOKEN})" if parsed else token
+
+
+def _is_parsed(column: ColumnDef) -> bool:
+    return _checksum_kind(column).startswith("parsed_")
+
+
+def parsed_columns(table: TableDef) -> list[ColumnDef]:
+    """A MySQL source's text columns that Aurora DSQL reads as a value of another type."""
+    return [column for column in table.columns if _is_parsed(column)]
+
+
+def _mysql_other_columns_digest(table: TableDef) -> str:
+    """The MD5 of the columns that are not :func:`parsed_columns`."""
+    key = unmapped_columns(table)
+    rendered = [
+        _mysql_checksum_expr(column, key=column.name in key)
+        for column in table.columns if not _is_parsed(column)
+    ]
+    terms = [_mysql_concat_term(expr) for expr in rendered if expr is not None]
+    return _mysql_md5_concat(terms or [f"'{_NULL_SENTINEL}'"])
+
+
+def _mysql_parsed_terms(columns: Sequence[ColumnDef]) -> list[str]:
+    """The term of each of ``columns`` in the row token, NULL when MySQL does not read its text.
+    None of these texts holds a '~' or a '|' to escape."""
+    return [
+        f"IF({_text_mysql_identifier(column.name)} IS NULL, '{_NULL_SENTINEL}', "
+        f"{_mysql_checksum_expr(column)})"
+        for column in columns
+    ]
+
+
+def _mysql_unread_row(table: TableDef) -> str:
+    """For a row with a text that MySQL does not read, a JSON array of the digest of the other
+    columns and the text of each of :func:`parsed_columns`; NULL for any other row, whose texts
+    are then not copied."""
+    parsed = parsed_columns(table)
+    texts = ", ".join(f"CAST({_text_mysql_identifier(column.name)} AS CHAR)" for column in parsed)
+    return (
+        f"CASE WHEN CONCAT({', '.join(_mysql_parsed_terms(parsed))}) IS NULL "
+        f"THEN JSON_ARRAY({_mysql_other_columns_digest(table)}, {texts}) END"
     )
 
 
@@ -1184,16 +1189,55 @@ def _pg_row_token(table: TableDef, source_is_postgres: bool = False) -> "sql.Com
     nest MD5s per group (see :func:`_pg_md5_concat`) to stay under the 100-argument
     function limit, identically to the MySQL side.
     """
+    parsed = [] if source_is_postgres else parsed_columns(table)
     rendered_pg = [
-        _pg_checksum_expr(column, source_is_postgres) for column in table.columns
+        _pg_checksum_expr(column, source_is_postgres)
+        for column in table.columns if source_is_postgres or not _is_parsed(column)
     ]
     terms = [_pg_concat_term(expr) for expr in rendered_pg if expr is not None]
-    if not terms:
-        terms = [sql.Literal(_NULL_SENTINEL)]
-    digits = sql.Literal(_CHECKSUM_HEX_DIGITS)
+    digest = _pg_md5_concat(terms or [sql.Literal(_NULL_SENTINEL)])
+    if parsed:
+        digest = _pg_parsed_digest(digest, [_pg_checksum_expr(column) for column in parsed])
+    return _pg_token(digest)
+
+
+def _pg_parsed_digest(digest: "sql.Composable", printed: Sequence) -> "sql.Composed":
+    return _pg_md5_concat([digest, *(_pg_concat_term(expr) for expr in printed)])
+
+
+def _pg_token(digest: "sql.Composable") -> "sql.Composed":
     return sql.SQL(
         "('x' || lpad(substr({md5}, 1, {digits}), 16, '0'))::bit(64)::bigint"
-    ).format(md5=_pg_md5_concat(terms), digits=digits)
+    ).format(md5=digest, digits=sql.Literal(_CHECKSUM_HEX_DIGITS))
+
+
+def build_mysql_unread_rows_sql(table: TableDef, where_sql: Optional[str]) -> str:
+    """The rows of a MySQL checksum's statement that count as :data:`UNREAD_TOKEN`, each as
+    :func:`_mysql_unread_row` gives it. ``where_sql`` is the cursor of a keyset page ('' for the
+    first one), whose other rows come back as NULL, or ``None`` for the whole table."""
+    row = _mysql_unread_row(table)
+    if where_sql is None:
+        where, page = f" WHERE {row} IS NOT NULL", ""
+    else:
+        where = f" WHERE {where_sql}" if where_sql else ""
+        page = f" ORDER BY {_mysql_key_order(table)} LIMIT :page"
+    return f"SELECT {row} FROM {_text_mysql_table(table.name)}{where}{page}"
+
+
+def build_pg_read_texts_sql(table: TableDef) -> sql.Composed:
+    """The sum of the row tokens that rows of :func:`build_mysql_unread_rows_sql` have on Aurora
+    DSQL when it stores what it reads from their texts. One array per value of the rows; no
+    table is read."""
+    parsed = parsed_columns(table)
+    texts = [sql.Identifier(f"t{i}") for i in range(len(parsed))]
+    digest = _pg_parsed_digest(
+        sql.SQL("digest"), [_pg_printed_text(c, t) for c, t in zip(parsed, texts)]
+    )
+    return sql.SQL("SELECT SUM({token}) FROM unnest({arrays}) AS r(digest, {texts})").format(
+        token=_pg_token(digest),
+        arrays=sql.SQL(", ").join([sql.SQL("%s::text[]")] * (1 + len(parsed))),
+        texts=sql.SQL(", ").join(texts),
+    )
 
 
 def build_mysql_checksum_sql(table: TableDef) -> str:
@@ -1242,7 +1286,8 @@ def build_mysql_pk_token_sql(table: TableDef, pk_column: str) -> str:
     Selects each row's primary key and the SAME per-row MD5/CONV token used inside
     :func:`build_mysql_checksum_sql`'s ``SUM`` -- so a token match here means the
     exact row equality the table-level checksum trusts -- ordered by primary key
-    and bounded by ``:sample_size`` (``ORDER BY pk LIMIT N``). No ``COUNT(*)`` and
+    and bounded by ``:sample_size`` (``ORDER BY pk LIMIT N``), then, for a table with
+    :func:`parsed_columns`, :func:`_mysql_unread_row`. No ``COUNT(*)`` and
     no full materialization: the engine streams in PK order and stops at the LIMIT,
     reading only the first N rows via the primary-key index. Read-only.
 
@@ -1256,8 +1301,9 @@ def build_mysql_pk_token_sql(table: TableDef, pk_column: str) -> str:
     pk_sql = _text_mysql_identifier(pk_column)
     value = _mysql_key_value(table, pk_column)
     order = pk_sql if value == pk_sql else f"{table_sql}.{pk_sql}"
+    unread = f", {_mysql_unread_row(table)}" if parsed_columns(table) else ""
     return (
-        f"SELECT {value} AS pk, {_mysql_row_token(table)} AS tok FROM {table_sql} "
+        f"SELECT {value} AS pk, {_mysql_row_token(table)} AS tok{unread} FROM {table_sql} "
         f"ORDER BY {order} LIMIT :sample_size"
     )
 

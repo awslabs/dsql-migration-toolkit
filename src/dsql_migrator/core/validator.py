@@ -59,7 +59,9 @@ NORMALIZED so equal data hashes equally on both sides: the NULL sentinel, bytea 
 spatial WKB, BIT(n), boolean, and the temporal (timestamp / timestamptz / time)
 and DECIMAL type-classes each render to the SAME canonical text on MySQL and
 PostgreSQL (driven by the same converter classification the Full Load loader used
-to STORE the value). The exceptions are JSON, and FLOAT / DOUBLE for a MySQL source
+to STORE the value). A MySQL text column whose applied type is another one is used as text
+when that is what Aurora DSQL prints for the value; Aurora DSQL is asked how it reads any
+other text (:func:`build_pg_read_texts_sql`). The exceptions are JSON, and FLOAT / DOUBLE for a MySQL source
 only: no byte-identical cross-engine text form exists (MySQL writes a float's exponent in
 another form and at other sizes than PostgreSQL; MySQL's canonical JSON differs
 from the CDC sink's compact serialization), so those columns are intentionally
@@ -80,6 +82,7 @@ means the two computed checksums were equal over the compared columns).
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import threading
@@ -91,11 +94,13 @@ from datetime import timedelta
 from decimal import Decimal
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Protocol, Sequence
 
+import psycopg
 from psycopg import sql
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
+from dsql_migrator.core.batched_import import _iter_batches
 from dsql_migrator.core.exporter import ExportError
 from dsql_migrator.core.exporter_mysql import _float_function
 from dsql_migrator.core.introspector import (
@@ -153,8 +158,10 @@ from dsql_migrator.core.validation_sql import (  # noqa: F401
     _pg_checksum_expr,
     _pg_table_identifier,
     _source_family,
+    _mysql_keyset_key,
     _text_mysql_table,
     _type_base,
+    UNREAD_TOKEN,
     build_mysql_checksum_sql,
     build_mysql_composite_boundary_sql,
     build_mysql_composite_page_sql,
@@ -163,6 +170,7 @@ from dsql_migrator.core.validation_sql import (  # noqa: F401
     build_mysql_pk_first_page_sql,
     build_mysql_pk_next_page_sql,
     build_mysql_pk_token_sql,
+    build_mysql_unread_rows_sql,
     build_orphan_count_sql,
     build_pg_checksum_sql,
     build_pg_composite_orphan_page_sql,
@@ -175,9 +183,11 @@ from dsql_migrator.core.validation_sql import (  # noqa: F401
     build_pg_pk_first_page_sql,
     build_pg_pk_next_page_sql,
     build_pg_pk_token_sql,
+    build_pg_read_texts_sql,
     has_numeric_checksum_column,
     integer_pk_column,
     is_binary_uuid_key,
+    parsed_columns,
     pk_paging_columns,
     reconcilable_pk_column,
     stale_numeric_render_scales,
@@ -362,12 +372,89 @@ def _first_row(result: object) -> Optional[tuple]:
     return None
 
 
+# The rows of one statement of the source's checksum that MySQL did not read: the sum of their
+# tokens, given the statement's cursor and parameters (build_mysql_unread_rows_sql) and how
+# many they are.
+UnreadRows = Callable[[Optional[str], "Mapping[str, object]", int], int]
+
+# A question to Aurora DSQL about unread texts: at most these rows and bytes (or one row).
+_UNREAD_BATCH_ROWS = 5000
+_UNREAD_BATCH_BYTES = 1024 * 1024
+
+
+def _tokens_read_by_target(
+    connection: Any, table: TableDef, rows: "Sequence[Sequence[object]]"
+) -> int:
+    """The sum of the tokens that ``rows`` of
+    :func:`~dsql_migrator.core.validation_sql.build_mysql_unread_rows_sql` have on Aurora DSQL
+    when it stores what it reads from their texts, or -1, which no rows have, when it refuses
+    one: no row can hold that text."""
+    cursor = connection.cursor()
+    try:
+        cursor.execute(build_pg_read_texts_sql(table), [list(values) for values in zip(*rows)])
+        return int(cursor.fetchone()[0])
+    except psycopg.DataError:
+        return -1
+    finally:
+        _safe_close(cursor)
+
+
+def _unread_rows(
+    source_connection: _SourceConnection, target_connection: Any, table: TableDef,
+    on_page: Optional[Callable[[], None]] = None,
+) -> UnreadRows:
+    """The :data:`UnreadRows` of ``table``, read from the source in its snapshot, streamed, and
+    added up on Aurora DSQL in batches, each with a beat of ``on_page``."""
+
+    def unread(where_sql: Optional[str], params: "Mapping[str, object]", missing: int) -> int:
+        total = 0
+        result = source_connection.execute(  # type: ignore[call-arg]
+            text(build_mysql_unread_rows_sql(table, where_sql)), dict(params),
+            execution_options={"stream_results": True, "max_row_buffer": 10},
+        )
+        try:
+            rows = ({"row": row[0]} for row in result if row[0] is not None)
+            for batch in _iter_batches(rows, _UNREAD_BATCH_ROWS, _UNREAD_BATCH_BYTES):
+                if on_page is not None:
+                    on_page()
+                missing -= len(batch)
+                total += _tokens_read_by_target(
+                    target_connection, table, [json.loads(row["row"]) for row in batch]
+                )
+        finally:
+            result.close()  # type: ignore[attr-defined]
+        if missing > 0:  # MySQL gives NULL for a text over max_allowed_packet
+            raise RuntimeError(
+                f"MySQL did not return the texts of at least {missing:,} row(s), which are "
+                "larger than the source's max_allowed_packet when written as JSON, so the table "
+                "is not compared. Raise max_allowed_packet on the source, for example to 64 MB, "
+                "then choose Re-check."
+            )
+        return total
+
+    return unread
+
+
+def _sum_of_tokens(
+    value: object, unread: Optional[UnreadRows], where_sql: Optional[str],
+    params: "Mapping[str, object]",
+) -> int:
+    """``value``, the sum of row tokens of one statement of a MySQL source, with those of the
+    rows that MySQL did not read."""
+    total = int(value or 0)  # type: ignore[call-overload]
+    if unread is None or total < UNREAD_TOKEN:
+        return total
+    count, read = divmod(total, UNREAD_TOKEN)
+    return read + unread(where_sql, params, count)
+
+
 def _source_checksum(
     connection: _SourceConnection, table: TableDef, page_size: int,
     on_page: Optional[Callable[[], None]] = None,
     *,
     dialect: Optional[SourceDialect] = None,
     expected_rows: Optional[int] = None,
+    unread: Optional[UnreadRows] = None,
 ) -> str:
     """Return the MySQL source checksum for ``table`` as a string (read-only).
 
@@ -379,27 +466,30 @@ def _source_checksum(
     ``expected_rows`` is the live ``COUNT(*)`` of the same snapshot that the pages must
     add up to: a composite key's (``None``: counted here) and, when the caller read it, a
     one-column key's (G141). Pages that cannot be trusted fall back to the one statement.
+    ``unread`` adds the rows that a statement's sum counts as
+    :data:`~dsql_migrator.core.validation_sql.UNREAD_TOKEN`; without it they stay a difference.
     """
     key = pk_paging_columns(table)
     if not key:
-        return _mysql_whole_table_checksum(connection, table, on_page)
+        return _mysql_whole_table_checksum(connection, table, on_page, unread)
     if len(key) == 1:
         try:
             return _source_checksum_keyset(
                 connection, table, key[0], page_size, on_page=on_page,
-                expected_rows=expected_rows,
+                expected_rows=expected_rows, unread=unread,
             )
         except PagedReadError as exc:
-            return _mysql_checksum_fallback(connection, table, exc, on_page)
+            return _mysql_checksum_fallback(connection, table, exc, on_page, unread)
     return _source_checksum_composite_mysql(
         connection, table, page_size, dialect or dialect_for(SourceType.MYSQL),
-        on_page=on_page, expected_rows=expected_rows,
+        on_page=on_page, expected_rows=expected_rows, unread=unread,
     )
 
 
 def _mysql_whole_table_checksum(
     connection: _SourceConnection, table: TableDef,
     on_page: Optional[Callable[[], None]] = None,
+    unread: Optional[UnreadRows] = None,
 ) -> str:
     """The whole-table MySQL checksum in ONE statement (:func:`build_mysql_checksum_sql`).
 
@@ -414,12 +504,13 @@ def _mysql_whole_table_checksum(
     value = connection.execute(text(build_mysql_checksum_sql(table))).scalar()  # type: ignore[attr-defined]
     if on_page is not None:
         on_page()
-    return "0" if value is None else str(value)
+    return str(_sum_of_tokens(value, unread, None, {}))
 
 
 def _mysql_checksum_fallback(
     connection: _SourceConnection, table: TableDef, exc: PagedReadError,
     on_page: Optional[Callable[[], None]] = None,
+    unread: Optional[UnreadRows] = None,
 ) -> str:
     """The one exact whole-table statement in place of keyset pages that cannot be trusted
     (MySQL has no transaction limit), with why in the log."""
@@ -428,7 +519,7 @@ def _mysql_checksum_fallback(
         "checksum is read in one statement instead.",
         table.name, exc.reason,
     )
-    return _mysql_whole_table_checksum(connection, table, on_page)
+    return _mysql_whole_table_checksum(connection, table, on_page, unread)
 
 
 # The source's own PRIMARY index, read once before a composite key's paged checksum (G138):
@@ -473,6 +564,7 @@ def _source_checksum_composite_mysql(
     dialect: SourceDialect,
     on_page: Optional[Callable[[], None]] = None,
     expected_rows: Optional[int] = None,
+    unread: Optional[UnreadRows] = None,
 ) -> str:
     """Accumulate a MySQL source's checksum over bounded keyset pages of its composite key.
 
@@ -492,22 +584,22 @@ def _source_checksum_composite_mysql(
     (:func:`_mysql_key_pages_in_order`) or that the dialect cannot write a cursor for.
     """
     if not _mysql_key_pages_in_order(connection, table):
-        return _mysql_whole_table_checksum(connection, table, on_page)
+        return _mysql_whole_table_checksum(connection, table, on_page, unread)
     try:
         members = dialect.keyset_key_members(connection, table)
         if expected_rows is None:
             expected_rows = _source_count(connection, table.name)
         total = _mysql_composite_pages(
             connection, table, page_size, dialect, members, on_page=on_page,
-            expected_rows=expected_rows,
+            expected_rows=expected_rows, unread=unread,
         )
     except ExportError:
         # The dialect cannot write a cursor that keeps this key's order (an ENUM member it
         # cannot place, members it cannot read exactly, two members the source compares as
         # equal). The source has no transaction limit: one exact statement instead.
-        return _mysql_whole_table_checksum(connection, table, on_page)
+        return _mysql_whole_table_checksum(connection, table, on_page, unread)
     except PagedReadError as exc:
-        return _mysql_checksum_fallback(connection, table, exc, on_page)
+        return _mysql_checksum_fallback(connection, table, exc, on_page, unread)
     return str(total)
 
 
@@ -520,6 +612,7 @@ def _mysql_composite_pages(
     on_page: Optional[Callable[[], None]] = None,
     *,
     expected_rows: int,
+    unread: Optional[UnreadRows] = None,
 ) -> int:
     """The checksum of a MySQL table over its composite key, one page at a time.
 
@@ -554,12 +647,12 @@ def _mysql_composite_pages(
             where_sql, params = "", {}
         else:
             where_sql, params = dialect.keyset_after_sql(table, last, members)
+        page_params = {**params, "page": page_size}
         page = _first_row(connection.execute(  # type: ignore[attr-defined]
-            text(build_mysql_composite_page_sql(table, where_sql)),
-            {**params, "page": page_size},
+            text(build_mysql_composite_page_sql(table, where_sql)), page_params,
         ))
         count = int(page[1] or 0) if page is not None else 0
-        total += int(page[0] or 0) if page is not None else 0
+        total += _sum_of_tokens(page and page[0], unread, where_sql, page_params)
         rows += count
         if rows > expected_rows:
             raise _rows_overrun("source", rows, expected_rows)
@@ -609,6 +702,7 @@ def _source_checksum_keyset(
     on_page: Optional[Callable[[], None]] = None,
     *,
     expected_rows: Optional[int] = None,
+    unread: Optional[UnreadRows] = None,
 ) -> str:
     """Accumulate the source checksum over bounded keyset pages (single-column PK).
 
@@ -641,12 +735,13 @@ def _source_checksum_keyset(
     while True:
         if on_page is not None:
             on_page()
-        if last is None:
-            result = connection.execute(first_sql, {"page": page_size})  # type: ignore[attr-defined]
-        else:
-            result = connection.execute(  # type: ignore[attr-defined]
-                next_sql, {"last": _cursor_value(column_type, last), "page": page_size}
-            )
+        where_sql, params = "", {"page": page_size}
+        if last is not None:
+            where_sql = f"{_mysql_keyset_key(table, pk_column)} > :last"
+            params = {"last": _cursor_value(column_type, last), "page": page_size}
+        result = connection.execute(  # type: ignore[attr-defined]
+            first_sql if last is None else next_sql, params
+        )
         row = None
         for candidate in result:  # single (sub_sum, last_pk, count) row
             row = candidate
@@ -654,7 +749,7 @@ def _source_checksum_keyset(
         if row is None:
             break
         sub_sum, last_pk, count = row[0], row[1], row[2]
-        total += int(sub_sum) if sub_sum is not None else 0
+        total += _sum_of_tokens(sub_sum, unread, where_sql, params)
         rows += int(count or 0)
         if expected_rows is not None and rows > expected_rows:
             raise _rows_overrun("source", rows, expected_rows)
@@ -677,17 +772,25 @@ def _source_checksum_keyset(
 
 
 def _source_pk_tokens(
-    connection: _SourceConnection, table: TableDef, pk_column: str, sample_size: int
+    connection: _SourceConnection, table: TableDef, pk_column: str, sample_size: int,
+    target_connection: Any = None,
 ) -> dict[str, str]:
     """Return up to ``sample_size`` ``{pk: token}`` entries for the source (read-only).
 
     Bounded by ``LIMIT :sample_size`` -- at most ``sample_size`` rows are read, in
     PK order, via the primary-key index. Both PK and token are stringified for
     cross-engine comparison against the target, a FLOAT or DOUBLE key as Full Load writes it
-    into a numeric or a text type, and a binary key held as a uuid by that uuid.
+    into a numeric or a text type, and a binary key held as a uuid by that uuid. A row that
+    MySQL did not read has the token of what Aurora DSQL reads from its texts.
     """
     statement = text(build_mysql_pk_token_sql(table, pk_column))
     rows = connection.execute(statement, {"sample_size": sample_size})  # type: ignore[attr-defined]
+    if target_connection is not None and parsed_columns(table):
+        rows = [
+            (key, token if row is None
+             else _tokens_read_by_target(target_connection, table, [json.loads(row)]))
+            for key, token, row in rows
+        ]
     column = next((c for c in table.columns if c.name == pk_column), None)
     spell: Optional[Callable[[Any], object]] = None
     if is_binary_uuid_key(table, pk_column):
@@ -1697,7 +1800,7 @@ def _diff_pks(
 
     source_tokens = _source_pk_tokens_for(
         source_dialect, source_connection, table, pk_column, sample_size,
-        from_only=from_only,
+        from_only=from_only, target_connection=target_connection,
     )
     target_tokens = _target_pk_tokens(
         target_connection, table, pk_column, sample_size,
@@ -1983,6 +2086,7 @@ def _source_checksum_for(
     *,
     from_only: bool = False,
     expected_rows: Optional[int] = None,
+    unread: Optional[UnreadRows] = None,
 ) -> str:
     """Source checksum for either engine, beating ``on_page`` once per keyset page.
 
@@ -2019,7 +2123,7 @@ def _source_checksum_for(
         )
     return _source_checksum(
         connection, table, page_size, on_page=on_page, dialect=dialect,
-        expected_rows=expected_rows,
+        expected_rows=expected_rows, unread=unread,
     )
 
 
@@ -2050,13 +2154,16 @@ def _source_pk_tokens_for(
     sample_size: int,
     *,
     from_only: bool = False,
+    target_connection: Any = None,
 ) -> dict[str, str]:
     if _source_is_postgres(dialect):
         return _target_pk_tokens(
             _pg_source(connection, table, from_only), table, pk_column, sample_size,
             source_is_postgres=True,
         )
-    return _source_pk_tokens(connection, table, pk_column, sample_size)
+    return _source_pk_tokens(
+        connection, table, pk_column, sample_size, target_connection=target_connection
+    )
 
 
 # Poll the cancel check every this-many merge steps during reconciliation. Small
@@ -3215,6 +3322,7 @@ class Validator:
                 source_dialect, source_connection, table, self._reconcile_page_size,
                 on_page=page, from_only=from_only,
                 expected_rows=source_row_count if source_count_live else None,
+                unread=_unread_rows(source_connection, target_connection, table, page),
             )
             if len(target_key) > 1 and target_row_count is None:
                 # The composite target key's checksum pages count their rows and carry

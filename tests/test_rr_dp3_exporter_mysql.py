@@ -117,7 +117,7 @@ def test_a_mysql_tables_conversion_is_unchanged() -> None:
         ("j", "json"), ("n", "decimal"), ("payload", "bytea"), ("t", "time"),
         ("updated", "timestamptz"),
     ]
-    assert sorted(converter._passthrough_columns) == ["id", "j", "n"]
+    assert sorted(converter._passthrough_columns) == ["id", "n"]
     assert sorted(converter._duration_columns) == ["dur", "dur_txt"]
     assert sorted(converter._zero_dates) == ["created", "d", "dn", "updated"]
     converted = converter.convert_row(_ROW)
