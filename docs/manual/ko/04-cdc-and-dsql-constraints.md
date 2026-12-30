@@ -262,7 +262,7 @@ CDC가 옮길 수 없는 컬럼은 Evaluation이 `CDC_UNCARRYABLE_COLUMN`으로 
 
 #### 컬럼이 담을 수 없는 값
 
-CDC는 값을 컬럼에 맞추려고 반올림하거나 바꾸지 않습니다. 아래의 두 경우만 예외입니다. 대신 그 행을 dead
+CDC는 값을 컬럼에 맞추려고 반올림하거나 바꾸지 않습니다. 아래의 세 경우만 예외입니다. 대신 그 행을 dead
 letter로 보내고, **Rows set aside: a value does not fit its Aurora DSQL column** 배너에 테이블과 컬럼을
 표시합니다.
 
@@ -279,10 +279,12 @@ letter로 보내고, **Rows set aside: a value does not fit its Aurora DSQL colu
 `TINYINT(1)`에는 `smallint`를 씁니다.
 
 > [!NOTE]
-> 다음 두 경우에는 dead letter 없이 반올림됩니다.
+> 다음 세 경우에는 dead letter 없이 값이 바뀝니다.
 >
 > - 소수 자릿수가 더 적은 `numeric` 컬럼에 들어가는 `FLOAT`나 `DOUBLE` 값
 > - 정밀도 없이 선언된 PostgreSQL `numeric`. `numeric(18,6)`으로 저장됩니다.
+> - 직접 고른 타입이 값을 덜 담는 경우. `date` 컬럼에 들어가는 날짜와 시각, `real` 컬럼에 들어가는 숫자가 그
+>   예입니다.
 
 배너 행에는 이런 컬럼이 최대 여섯 개까지 나옵니다. 0.1.600(싱크 플러그인 v59) 이전 버전이 배포한 CDC
 인프라에서는 `22001`과 `22003`의 컬럼 이름이 나오지 않습니다.

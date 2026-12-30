@@ -277,7 +277,7 @@ and pgvector's `vector` ([§6.2](06-limitations.md#62-migration-process-limits))
 
 #### A value that its column cannot hold
 
-CDC never rounds or changes a value to make it fit, except in the two cases below. It
+CDC never rounds or changes a value to make it fit, except in the three cases below. It
 dead-letters the row and shows **Rows set aside: a value does not fit its Aurora DSQL
 column**, with the table and column.
 
@@ -295,10 +295,12 @@ Conversion.
 For example, use `smallint` for a `TINYINT(1)`.
 
 > [!NOTE]
-> Two cases are still rounded, with no dead letter:
+> Three cases are still changed, with no dead letter:
 >
 > - a `FLOAT` or `DOUBLE` value for a `numeric` column that keeps fewer decimal places;
-> - a PostgreSQL `numeric` declared without precision, which is stored as `numeric(18,6)`.
+> - a PostgreSQL `numeric` declared without precision, which is stored as `numeric(18,6)`;
+> - a value for a type that you chose and that keeps less of it, such as a date and time for a
+>   `date` column, or a number for a `real` column.
 
 The banner row names up to six such columns. CDC infrastructure deployed before version
 0.1.600 (sink plugin v59) names none for `22001` and `22003`.

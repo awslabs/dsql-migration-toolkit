@@ -743,9 +743,14 @@ type in Schema Conversion.
 reload the table. Or correct the source data.
 
 > [!NOTE]
-> Two cases are rounded without an error: a `FLOAT` or `DOUBLE` value in a `numeric` column
-> that keeps fewer decimal places, and a PostgreSQL `numeric` declared without precision. The
-> second is stored as `numeric(18,6)` unless you change its type.
+> Three cases are changed without an error:
+>
+> - A `FLOAT` or `DOUBLE` value in a `numeric` column that keeps fewer decimal places.
+> - A PostgreSQL `numeric` declared without precision. It is stored as `numeric(18,6)` unless you
+>   change its type.
+> - A value for a type that you chose and that keeps less of it, such as a date and time for a `date`
+>   column, or a number for a `real` column. For a key column, see [Primary keys whose new type keeps
+>   less](#primary-keys-whose-new-type-keeps-less).
 
 ### Columns that CDC writes differently from Full Load
 

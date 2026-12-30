@@ -217,7 +217,7 @@ CDC が複製できない列は、Evaluation が事前に `CDC_UNCARRYABLE_COLUM
 
 #### 列が保持できない値
 
-後述する 2 つの場合を除き、CDC が値を丸めたり変えたりして列に収めることはありません。その行を dead letter にし、**Rows set aside: a value does not fit its Aurora DSQL column** バナーにテーブルと列を表示します。
+後述する 3 つの場合を除き、CDC が値を丸めたり変えたりして列に収めることはありません。その行を dead letter にし、**Rows set aside: a value does not fit its Aurora DSQL column** バナーにテーブルと列を表示します。
 
 よくあるのは次の場合です。
 
@@ -230,10 +230,11 @@ CDC が複製できない列は、Evaluation が事前に `CDC_UNCARRYABLE_COLUM
 **対処:** 値を保持できる型で [テーブルを作り直します](#テーブルを作り直す)。たとえば `TINYINT(1)` には `smallint` を使います。
 
 > [!NOTE]
-> 次の 2 つの場合は、dead letter にならずに丸められます。
+> 次の 3 つの場合は、dead letter にならずに値が変わります。
 >
 > - 小数点以下の桁数がより少ない `numeric` の列に入る `FLOAT` または `DOUBLE` の値。
 > - 精度を指定せずに宣言した PostgreSQL の `numeric`。`numeric(18,6)` として格納されます。
+> - 自分で選んだ型が、保持できる値が少ない型の場合。`date` の列に入る日付と時刻や、`real` の列に入る数値がその例です。
 
 バナーの行には、該当する列が最大 6 つ表示されます。バージョン 0.1.600 より前 (sink プラグイン v59 より前) にデプロイした CDC インフラでは、`22001` と `22003` の列名は表示されません。
 
