@@ -346,6 +346,20 @@ def test_a_bit_varying_key_costs_a_large_value_unless_it_is_sent_as_text(
     assert [name for name in ("body", "doc") if f"`{name}` (" in row.detail] == named
 
 
+@pytest.mark.parametrize("held, status", [("TEXT", None), ("INTEGER", PrerequisiteStatus.WARN)])
+@pytest.mark.parametrize("array", [_TAGS, _UUIDS])
+def test_a_bit_varying_key_costs_an_array_sent_as_text_too(array, held, status) -> None:
+    table = _BIT_KEYED.model_copy(update={"columns": [
+        *_BIT_KEYED.columns[:2],
+        ColumnDef(name=array[1], mysql_type=array[2], nullable=False)]})
+    facts = _probe(_Source([array], sampled=(True,), from_v63=True))
+    row = check_columns_replicable(
+        table, replace(facts, cdc_uncarryable_columns={}), plugin_tier="v63", applied_ddl=(
+            f'CREATE TABLE "app"."items" ("id" BIGINT, "flags" {held}, "{array[1]}" TEXT)'))
+    assert (row and row.status) is status
+    assert row is None or "refuses the whole UPDATE" in row.detail
+
+
 def test_a_key_with_another_such_type_costs_it_in_any_case() -> None:
     (column,) = _probe(
         _Source([_BODY], sampled=(True,), key_unread=True)).unchanged_large_values["app.items"]
@@ -465,7 +479,7 @@ def test_the_catalog_read_asks_the_type_of_each_primary_key_column() -> None:
     sql = _PG_CDC_UNCHANGED_LARGE_VALUES_SQL
     for condition in (
         "i.indisprimary",
-        "kt.typname NOT IN ('timestamp', 'date', 'time', 'bit', 'bytea')",
+        "kt.typname NOT IN ('timestamp', 'date', 'time', 'bit', 'bytea', 'hstore')",
         # A numeric with a precision works, and a domain has its own.
         "kt.typname <> 'numeric' OR COALESCE(dom.typmod, k.atttypmod) <> -1",
         # The look-up's "name"=?::"type" has no schema.

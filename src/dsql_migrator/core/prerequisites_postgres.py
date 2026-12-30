@@ -717,7 +717,7 @@ class UnchangedLargeValueColumn:
     # Not lost with a connector that finds the row by its key (:func:`_finds_row_by_key`).
     needs_newer_plugin: bool = False
     # For an array: lost also when the connector sends it as text, because it cannot find the
-    # row again. Any other such array it reads again.
+    # row again. Any other such array it reads again if it finds the row by its key.
     lost_as_text: bool = False
 
     @property
@@ -1807,8 +1807,12 @@ def check_columns_replicable(
         c
         for c in (facts.unchanged_large_values or {}).get(table.name) or ()
         if c.column not in skip and c.column not in never
-        and not (c.needs_newer_plugin and _finds_row_by_key(table, applied_ddl, plugin_tier))
-        and (c.column not in by_target or c.lost_as_text)
+    ]
+    finds_row = bool(large) and _finds_row_by_key(table, applied_ddl, plugin_tier)
+    large = [
+        c for c in large
+        if not (c.needs_newer_plugin and finds_row)
+        and (c.column not in by_target or c.lost_as_text or not finds_row)
     ]
     large = [replace(c, left_out=True) if c.column in by_target else c for c in large]
     shared_key = bool(large and rounded_keys(table, applied_ddl, key_columns))

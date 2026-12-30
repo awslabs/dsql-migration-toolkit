@@ -2423,11 +2423,11 @@ Resources:
         #     and text[], varchar[], json[], jsonb[], integer[], bigint[] and date[]. Every array
         #     that SourceTextColumns names, too: ReselectTextColumns is the same post-processor,
         #     and puts the array's text there, which Debezium's own converter would not.
-        #     Not in a table whose primary key has a timestamp, date, time, bit or bytea column, a
-        #     numeric without a precision, a type outside the search path, or a column name with a
-        #     character outside ASCII: that SELECT finds no row, and these columns are left out
-        #     like the next ones. ReselectTextColumns writes the key's names in quotes, which
-        #     Debezium's own does not: "orderId" is found only by the former.
+        #     Not in a table whose primary key has a timestamp, date, time, bit, bytea or hstore
+        #     column, a numeric without a precision, a type outside the search path, or a column
+        #     name with a character outside ASCII: that SELECT finds no row, and these columns are
+        #     left out like the next ones. ReselectTextColumns writes the key's names in quotes,
+        #     which Debezium's own does not: "orderId" is found only by the former.
         #   * bytea, uuid[] and the bit varying and numeric columns SourceTextColumns names, and
         #     an array it names whose name has a character outside ASCII: the sink recognizes the
         #     placeholder and leaves the column out, so Aurora DSQL keeps the value. It refuses

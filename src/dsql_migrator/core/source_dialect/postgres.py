@@ -601,7 +601,7 @@ _PG_CDC_UNCHANGED_LARGE_VALUES_SQL = (
     + "  JOIN pg_catalog.pg_type kt ON kt.oid = COALESCE(dom.base_oid, t.oid) "
     "  CROSS JOIN LATERAL (SELECT "
     "    pg_catalog.pg_type_is_visible(t.oid) AND k.attname::text !~ '[^\\x01-\\x7F]' "
-    "    AND kt.typname NOT IN ('timestamp', 'date', 'time', 'bit', 'bytea') "
+    "    AND kt.typname NOT IN ('timestamp', 'date', 'time', 'bit', 'bytea', 'hstore') "
     "    AND (kt.typname <> 'numeric' OR COALESCE(dom.typmod, k.atttypmod) <> -1) AS quoted, "
     "    k.attname::text ~ '^[a-z_][a-z0-9_$]*$' "
     "    AND k.attname::text <> ALL(ARRAY(SELECT w.word FROM pg_catalog.pg_get_keywords() w "
