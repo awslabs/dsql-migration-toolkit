@@ -4,12 +4,12 @@
 """Primary key columns whose type on Aurora DSQL keeps less of the source's value.
 
 Aurora DSQL rounds such a value when it inserts a row, and never when it compares one. So the
-sink has to round the key of a DELETE too (core.cdc ``SOURCE_TEXT_MIN_PLUGIN_VERSION``), and
-source rows whose keys round to one value are one row on Aurora DSQL.
+sink has to round the key of a DELETE too (core.cdc ``SOURCE_TEXT_MIN_PLUGIN_VERSION``), and two
+source rows whose keys round to one value are one row on Aurora DSQL, the one written last.
 
 Schema Conversion gives no key such a type by itself, except a PostgreSQL numeric without a
 precision. Aurora DSQL keeps 6 decimal places of it, which few keys go beyond, so it is not
-reported here. Pure.
+reported here, and the sink does not round it. Pure.
 """
 
 from __future__ import annotations
