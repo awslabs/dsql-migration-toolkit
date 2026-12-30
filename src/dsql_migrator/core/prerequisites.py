@@ -1093,10 +1093,10 @@ def check_rounded_key(
     )
     if plugin_writes_source_text(plugin_tier):
         detail += (
-            "Source rows whose keys are the same in that type are one row on Aurora DSQL: a "
-            "later change replaces the earlier row, and a DELETE of either one removes it. "
-            "Nothing is dead-lettered. Full Load stops a table that has such rows. CDC applies "
-            "the changes of this table one after another, in a Kafka topic with one partition."
+            "Two source rows whose keys are the same in that type are one row on Aurora DSQL, "
+            "the one written last. Nothing is dead-lettered. Full Load stops a table that has "
+            "such rows. CDC applies the changes of this table one after another, in a Kafka "
+            "topic with one partition."
         )
         remediation = (
             f"If two source rows can have the same key in that type, {retype} If you changed "

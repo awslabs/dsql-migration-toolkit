@@ -249,7 +249,7 @@ final class ValueFit {
    * A value that the column refuses, or holds as it is, is returned as it is.
    */
   static Object stored(Object value, TargetType type) {
-    if (!rounds(value, type)) {
+    if (!rounds(value, type) || value instanceof PGobject) {
       return value;
     }
     if (value instanceof OffsetDateTime at) {
@@ -278,7 +278,8 @@ final class ValueFit {
       return nearestReal(number);
     }
     return Double.isFinite(number.doubleValue())
-        ? atScale(new BigDecimal(DebeziumTypeConverter.shortestDecimalText(number)), type)
+        ? new BigDecimal(DebeziumTypeConverter.shortestDecimalText(number))
+            .setScale(type.scale(), RoundingMode.HALF_UP)
         : value;
   }
 
@@ -289,18 +290,14 @@ final class ValueFit {
       return "date".equals(name)
           || (name.startsWith("timestamp") && type.scale() < MICROSECOND_DIGITS);
     }
-    if (value instanceof LocalTime) {
+    boolean endOfDay = value instanceof PGobject pg && "time".equals(pg.getType()); // 24:00:00
+    if (value instanceof LocalTime || endOfDay) {
       return "time".equals(name) && type.scale() < MICROSECOND_DIGITS;
     }
     if ("real".equals(name)) {
       return value instanceof Number && !(value instanceof Float);
     }
     return type.kind() == Kind.NUMERIC && (value instanceof Double || value instanceof Float);
-  }
-
-  /** {@code value} as a numeric column of {@code type} stores it. */
-  static BigDecimal atScale(BigDecimal value, TargetType type) {
-    return value.setScale(type.scale(), RoundingMode.HALF_UP);
   }
 
   /** {@code value} as a real, or itself when it is out of a real's range. */

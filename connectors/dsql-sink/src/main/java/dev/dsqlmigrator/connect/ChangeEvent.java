@@ -146,20 +146,6 @@ final class ChangeEvent {
         table, true, -1, List.of(), List.of(), List.copyOf(pkColumns), pkValues, sourceTsMs);
   }
 
-  /** This delete as a reset: it keeps the row, and sets its {@code columns} to their defaults. */
-  ChangeEvent asReset(List<String> columns) {
-    if (!delete) {
-      throw new IllegalStateException("only a delete can be a reset");
-    }
-    return new ChangeEvent(
-        table, true, netRowDelta, columns, List.of(), pkColumns, pkValues, sourceTsMs);
-  }
-
-  /** Whether this delete is a reset ({@link #asReset}) of its {@link #columns()}. */
-  boolean isReset() {
-    return delete && !columns.isEmpty();
-  }
-
   String table() {
     return table;
   }
@@ -206,12 +192,6 @@ final class ChangeEvent {
 
   List<Object> pkValues() {
     return pkValues;
-  }
-
-  /** Whether {@code column} is part of the target's key or of the source's. */
-  boolean isKeyColumn(String column) {
-    return pkColumns.contains(column)
-        || (sourceKeyColumns != null && sourceKeyColumns.contains(column));
   }
 
   /** This event with {@code f(column, value)} for every value it holds, its keys' included. */

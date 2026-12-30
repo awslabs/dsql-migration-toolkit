@@ -501,6 +501,32 @@ def test_a_column_that_holds_a_value_a_key_change_loses_is_a_warning() -> None:
     assert f"Otherwise, run {_FULL}" in row.remediation
 
 
+@pytest.mark.parametrize("held, primary_key, other", [
+    ("DATE", ("at",), True), ("DATE", ("id", "at"), True),
+    ("TIMESTAMP", ("at",), False), ("DATE", ("id",), False), (None, ("at",), False),
+])
+def test_a_key_that_two_rows_can_share_can_give_a_row_the_value_of_the_other(
+    held, primary_key, other
+) -> None:
+    # An UPDATE that moves each row to the next day: a row arrives where the row before still is.
+    table = TableDef(
+        name="app.items",
+        columns=[ColumnDef(name="id", mysql_type="bigint", nullable=False),
+                 ColumnDef(name="at", mysql_type="timestamp without time zone", nullable=False),
+                 ColumnDef(name="doc", mysql_type="bytea")],
+        primary_key=list(primary_key),
+    )
+    row = check_columns_replicable(
+        table,
+        PostgresCdcFacts(
+            cdc_uncarryable_columns={}, unchanged_large_values={"app.items": (_DOCUMENT,)}),
+        applied_ddl=held and (
+            f'CREATE TABLE "app"."items" ("id" BIGINT, "at" {held}, "doc" BYTEA)') or "",
+    )
+    assert "the row then has NULL there" in row.detail
+    assert ("the value of another row" in row.detail) is other
+
+
 def test_a_value_that_every_update_loses_is_a_warning_beside_it() -> None:
     row = _row(_EMBEDDING, _DOCUMENT)
     assert row.status is PrerequisiteStatus.WARN

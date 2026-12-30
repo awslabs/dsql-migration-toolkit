@@ -1708,6 +1708,8 @@ def check_columns_replicable(
     INFO when only an UPDATE of the primary key loses a value, in a column not known to hold
     one, or when no such value was found in the column whose UPDATE Aurora DSQL would refuse.
     """
+    from dsql_migrator.core.key_rounding import rounded_keys
+
     # Only columns this migration still writes: an excluded column is never captured.
     skip = set(excluded or ())
     altered = [
@@ -1753,10 +1755,13 @@ def check_columns_replicable(
         if c.column not in skip and c.column not in never
         and not (c.needs_text_key and _bit_key_sent_as_text(table, applied_ddl, plugin_tier))
     ]
+    shared_key = bool(large and rounded_keys(table, applied_ddl, key_columns))
     if not probed:
         if not large:
             return None
-        detail, remediation, blocks = _unchanged_large_value_texts(table, facts, large)
+        detail, remediation, blocks = _unchanged_large_value_texts(
+            table, facts, large, shared_key=shared_key
+        )
         return PrerequisiteResult(
             check_id=PrerequisiteCheckId.COLUMN_REPLICABLE,
             title=_COLUMN_REPLICABLE_TITLE,
@@ -1800,7 +1805,9 @@ def check_columns_replicable(
         uncarried_key_columns(found, keys)
     )
     if large:
-        more, more_remedy, more_blocks = _unchanged_large_value_texts(table, facts, large)
+        more, more_remedy, more_blocks = _unchanged_large_value_texts(
+            table, facts, large, shared_key=shared_key
+        )
         detail, remediation = f"{detail} {more}", f"{remediation} {more_remedy}"
         blocks = blocks or more_blocks
     return PrerequisiteResult(
@@ -1818,9 +1825,12 @@ def _unchanged_large_value_texts(
     table: TableDef,
     facts: PostgresCdcFacts,
     columns: "Sequence[UnchangedLargeValueColumn]",
+    *,
+    shared_key: bool = False,
 ) -> "tuple[str, str, bool]":
     """``(what happens, what to do, whether it blocks)`` for the columns whose value CDC loses
-    when an UPDATE leaves a large one unchanged. The statement is only named: the tool sets
+    when an UPDATE leaves a large one unchanged. ``shared_key``: two source rows can have one key
+    on Aurora DSQL (core.key_rounding). The statement is only named: the tool sets
     REPLICA IDENTITY on a re-keyed table alone."""
     stopping = [c for c in columns if c.stops_connector]
     nulled = [c for c in columns if c.nullable and not c.left_out]
@@ -1865,9 +1875,14 @@ def _unchanged_large_value_texts(
             "UPDATE goes to the dead-letter queue."
         )
     if kept:
+        other = (
+            ", or the value of another row whose key was the same on Aurora DSQL"
+            if shared_key
+            else ""
+        )
         detail.append(
             f"For {_describe_columns(kept)}, Aurora DSQL keeps the value, unless the UPDATE "
-            "changes the primary key: the row then has NULL there, and nothing is "
+            f"changes the primary key: the row then has NULL there{other}, and nothing is "
             "dead-lettered. Validation with CHECKSUM finds the difference."
         )
 

@@ -137,9 +137,9 @@ class DsqlSinkBatchGroupingTest {
     DsqlSinkTask.Applicable first = upsertKey(1, new byte[] {'k', 1});
     DsqlSinkTask.Applicable later = upsertKey(2, new byte[] {'k', 1});
     DsqlSinkTask.Applicable other = upsertKey(3, new byte[] {'k', 2});
-    assertTrue(DsqlSinkTask.replaces(first, later.record(), later.event()));
-    assertFalse(DsqlSinkTask.replaces(later, first.record(), first.event())); // an earlier one
-    assertFalse(DsqlSinkTask.replaces(first, other.record(), other.event()));
+    assertTrue(DsqlSinkTask.replaces(first, later));
+    assertFalse(DsqlSinkTask.replaces(later, first)); // an earlier one
+    assertFalse(DsqlSinkTask.replaces(first, other));
     assertEquals(
         List.of(later, other),
         DsqlSinkTask.dedupeRunByPk(List.of(first, later, other), 0, 3)); // the same rule

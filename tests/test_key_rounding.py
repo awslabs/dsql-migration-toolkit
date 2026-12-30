@@ -449,8 +449,7 @@ def test_older_plugins_leave_the_deleted_row(tier) -> None:
 def test_this_versions_plugins_find_the_row_that_two_source_rows_share() -> None:
     result = check_rounded_key(_table("datetime"), _ddl("DATE"))
     assert (result.status, result.required) == (PrerequisiteStatus.WARN, False)
-    assert "are one row on Aurora DSQL" in result.detail
-    assert "a DELETE of either one removes it" in result.detail
+    assert "are one row on Aurora DSQL, the one written last" in result.detail
     assert "Full Load stops a table that has such rows" in result.detail
     assert "one partition" in result.detail
     assert "stays on Aurora DSQL" not in result.detail
