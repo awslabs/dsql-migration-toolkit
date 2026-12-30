@@ -448,18 +448,34 @@ def test_a_column_whose_rows_are_set_aside_comes_before_every_other_non_key_colu
             "zz_domain": {"mysql_type": "public.flags", "type_kind": "domain",
                           "base_type": "bit varying"},
             "zz_long": "bit varying(65536)", "zz_array": "bytea[]", "zz_num": "numeric[]",
-            "short": "bit varying(65535)", "plain": "integer[]"})
+            # NULL when it is not listed, which the column refuses, or the source connector.
+            "zz_days": {"mysql_type": "interval[]", "nullable": False},
+            "zz_bits": {"mysql_type": "public.flag_list", "type_kind": "domain",
+                        "base_type": "bit(3)[]", "domain_not_null": True},
+            "short": "bit varying(65535)", "plain": "integer[]", "days": "interval[]"})
         for i in range(24)
     ]
     held = {t.name: {c.name: "text" for c in t.columns} for t in tables}
     value, left_out = source_text_columns(tables, held)
     assert len(value) <= CDC_PARAMETER_BYTE_LIMIT
     for table in tables:
-        for column in ("zz", "zz_domain", "zz_long", "zz_array", "zz_num"):
+        for column in ("zz", "zz_domain", "zz_long", "zz_array", "zz_num", "zz_days", "zz_bits"):
             assert _matches(value, f"{table.name}.{column}")
     # The rest of the room goes to whole tables, in the order of their names.
     assert _matches(value, "public.t00.short") and "public.t23.short" in left_out
-    assert len(left_out) % 14 == 0 and not any(".zz" in name for name in left_out)
+    assert len(left_out) % 15 == 0 and not any(".zz" in name for name in left_out)
+
+
+def test_the_note_tells_the_columns_whose_rows_are_lost_from_the_others() -> None:
+    table = _table("public.t", {
+        "days": {"mysql_type": "interval[]", "nullable": False}, "later": "interval[]",
+        "blobs": "bytea[]", "tags": "text[]"})
+    note = _cdc_ui._source_text_left_out_note(
+        [table], [f"public.t.{c.name}" for c in table.columns[1:]])
+    lost, other = note.split("To avoid that")
+    assert "or it stops the source connector, and with it CDC for every table: " \
+        "public.t.days, public.t.blobs." in lost
+    assert "or as NULL, and Validation reports the difference: public.t.later, public.t.tags." in other
 
 
 def test_the_list_is_filled_up_to_the_last_byte() -> None:

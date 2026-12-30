@@ -455,7 +455,10 @@ def test_every_label_and_why_and_the_engine_specific_ones() -> None:
     add = _finding(kinds=("add-column",),
                    changes=[CdcCatalogDriftChange(kind="add-column", column="x", after="int")])
     assert "interval[]" not in g4.kind_whys(add, is_pg=False)[0]
-    assert "interval[] or money[]" in g4.kind_whys(add, is_pg=True)[0]
+    assert (
+        "an array such as interval[] or money[] arrives once the table holds it as text and CDC "
+        "is started again"
+    ) in g4.kind_whys(add, is_pg=True)[0]
     gen = _finding(kinds=("add-column",),
                    changes=[CdcCatalogDriftChange(kind="add-column", column="g", generated=True)])
     assert g4.kind_whys(gen, is_pg=True) == [g4._WHY_ADD_GENERATED]

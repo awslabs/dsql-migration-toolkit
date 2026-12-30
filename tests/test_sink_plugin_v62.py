@@ -468,6 +468,8 @@ def test_an_array_that_cdc_cannot_carry_is_carried_as_text(declared, reason, key
     assert older.required is key
     assert f"`v` ({declared}, text on Aurora DSQL)" in older.detail
     assert _REDEPLOY in older.remediation and "same on both paths" not in older.remediation
+    if not key:
+        assert f"(`v` text), {_RETYPE}" in result("JSONB", "v63").remediation
     # As jsonb it is what it was.
     as_jsonb = result("JSONB", "v63")
     assert as_jsonb.required is key and _REDEPLOY not in as_jsonb.remediation

@@ -1174,7 +1174,8 @@ def _source_text_left_out_note(tables, left_out: "Sequence[str]") -> str:
     if lost:
         note += (
             " Every insert and update with a value in one of these columns goes to the "
-            "dead-letter queue, so its row is missing or old on Aurora DSQL: "
+            "dead-letter queue, so its row is missing or old on Aurora DSQL, or it stops the "
+            "source connector, and with it CDC for every table: "
             f"{', '.join(lost)}. To avoid that, delete the CDC infrastructure, exclude these "
             "columns in Exclude tables & columns (after a Full Load, with Change & reload), then "
             "deploy it again and Start CDC."

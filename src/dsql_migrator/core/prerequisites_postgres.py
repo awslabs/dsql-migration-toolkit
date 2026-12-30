@@ -556,13 +556,17 @@ def can_be_sent_as_text(column: ColumnDef) -> bool:
 
 def set_aside_unless_text(column: ColumnDef) -> bool:
     """Whether the sink sets aside each insert and update with a value in this column that the
-    source connector can send as text and does not: a bit varying without a length, and an
-    array it cannot write, such as bytea[]. Pure."""
+    source connector can send as text and does not: a bit varying without a length, an array it
+    cannot write, such as bytea[], and a NOT NULL one that arrives as NULL, such as interval[]
+    (a bit(n)[] stops the connector). Pure."""
     is_array, base, typmod = _catalog_discriminators(_judged_type(column)[0])
-    return can_be_sent_as_text(column) and UNCARRYABLE_ROW_DEAD_LETTERS == (
-        classify_uncarryable_cdc_column(
-            is_array=is_array, base_type_name=base, element_typmod=typmod
-        )
+    reason = classify_uncarryable_cdc_column(
+        is_array=is_array, base_type_name=base, element_typmod=typmod
+    )
+    return can_be_sent_as_text(column) and (
+        reason == UNCARRYABLE_ROW_DEAD_LETTERS
+        or (reason == UNCARRYABLE_COLUMN_ARRIVES_NULL
+            and (not column.nullable or column.domain_not_null))
     )
 
 
@@ -2390,14 +2394,6 @@ def uncarryable_column_texts(
         "divergence exists only on rows that arrive via CDC."
     )
 
-    # The one route that genuinely repairs the type on the source, offered only when it
-    # applies: numeric(p,s)[] carries fine, an unconstrained numeric[] does not.
-    numeric_route = (
-        "give an unconstrained numeric[] a precision and scale on the source "
-        "(numeric(p,s)[] IS carried), "
-        if any(c.declared_type.startswith("numeric[") for c in fatal)
-        else ""
-    )
     # A domain's NOT NULL is not in the DDL to drop: the column's type has to change.
     refused_all = [*refused, *refused_sent]
     by_domain = [c for c in refused_all if c.domain_not_null]
@@ -2430,12 +2426,16 @@ def uncarryable_column_texts(
         if len({c.column for c in (*unexcludable, *domain_kept)}) < len(found)
         else ""
     )
-    other_form = [c for c in found if c.target_type]
+    # Held as text, every array is the same on both paths.
+    other_form = [
+        replace(c, same_type="text") if c.declared_type.endswith("[]") and not c.target_type
+        else c
+        for c in found
+    ]
     remediation = (
         ("Decide before you start CDC: " if any(c.needs_newer_plugin for c in found)
          else "Decide before the CDC infrastructure is created: ")
         + "".join(f"{route}, " for route in _other_form_routes(other_form, each=True))
-        + numeric_route
         + not_null_route
         + exclude_route
         + "remodel the column on the source to a type CDC does carry (text / text[] "

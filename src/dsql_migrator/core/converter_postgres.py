@@ -1434,11 +1434,7 @@ def pg_domain_reason(column: ColumnDef) -> str:
         )
     clause = pg_domain_base_clause(column)
     if verdict == "base_unsupported":
-        target = substitute_pg_unsupported_type(column.base_type)[0] or (
-            # As text, CDC writes the JSON of a domain over hstore where Full Load writes its text.
-            "jsonb" if normalize_pg_base_type(column.base_type).rpartition(".")[2] == "hstore"
-            else "text"
-        )
+        target = substitute_pg_unsupported_type(column.base_type)[0] or "text"
         return (
             f"'{column.mysql_type}' is {clause}: change the column's type in Schema "
             f"Conversion (for example to {target}) before you apply."

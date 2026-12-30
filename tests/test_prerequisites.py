@@ -1904,8 +1904,7 @@ def test_uncarryable_columns_name_the_column_the_type_and_the_consequence() -> N
     assert "`ttz_arr` (time with time zone[])" in fatal.detail
     assert "`num_arr` (numeric[])" in fatal.detail
     assert "dead-letter" in fatal.detail, "the consequence, not just the mechanism"
-    # The one source-side repair that exists, offered only because numeric[] is present.
-    assert "numeric(p,s)[]" in fatal.remediation
+    assert "same on both paths (`ttz_arr` text, `num_arr` text)" in fatal.remediation
 
     lossy = check_columns_replicable(
         _table("app.orders"),
@@ -1926,8 +1925,7 @@ def test_uncarryable_columns_name_the_column_the_type_and_the_consequence() -> N
     assert "dead-letter" not in lossy.detail.split("SILENT")[0], (
         "nothing dead-letters in this class -- saying so would misdiagnose it"
     )
-    # No numeric column, so the numeric-only repair must not be advertised here.
-    assert "numeric(p,s)[]" not in lossy.remediation
+    assert "same on both paths (`iv_arr` text, `oid_arr` text)" in lossy.remediation
 
     # Both classes on one table: the dead-lettering one leads and the column-level ones are
     # marked as a SEPARATE finding, not as a softer restatement of it.
