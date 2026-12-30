@@ -225,6 +225,10 @@ topic. One sink task reads one or more topic partitions, and the tool uses up to
 least twice the average row count gets 2 partitions, and one with at least four times gets 4. If all
 tables are about the same size, each keeps 1.
 
+**A table with a [primary key whose new type keeps
+less](06-limitations.md#primary-keys-whose-new-type-keeps-less) always gets 1 partition.** No setting
+changes this.
+
 The row counts are estimates, and no table is scanned. They come from the Full Load's start point, or
 from the source if you deploy the CDC infrastructure first. On MySQL 8.0 and later (Aurora MySQL 3), they
 come from InnoDB, not from the copy that MySQL caches for a day by default

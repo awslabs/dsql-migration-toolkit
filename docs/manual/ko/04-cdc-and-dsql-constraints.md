@@ -262,7 +262,7 @@ CDC가 옮길 수 없는 컬럼은 Evaluation이 `CDC_UNCARRYABLE_COLUMN`으로 
 
 #### 컬럼이 담을 수 없는 값
 
-CDC는 값을 컬럼에 맞추려고 반올림하거나 바꾸지 않습니다. 아래의 두 경우만 예외입니다. 대신 그 행을 dead
+CDC는 값을 컬럼에 맞추려고 반올림하거나 바꾸지 않습니다. 아래의 세 경우만 예외입니다. 대신 그 행을 dead
 letter로 보내고, **Rows set aside: a value does not fit its Aurora DSQL column** 배너에 테이블과 컬럼을
 표시합니다.
 
@@ -279,10 +279,12 @@ letter로 보내고, **Rows set aside: a value does not fit its Aurora DSQL colu
 `TINYINT(1)`에는 `smallint`를 씁니다.
 
 > [!NOTE]
-> 다음 두 경우에는 dead letter 없이 반올림됩니다.
+> 다음 세 경우에는 dead letter 없이 값이 바뀝니다.
 >
 > - 소수 자릿수가 더 적은 `numeric` 컬럼에 들어가는 `FLOAT`나 `DOUBLE` 값
 > - 정밀도 없이 선언된 PostgreSQL `numeric`. `numeric(18,6)`으로 저장됩니다.
+> - 값의 일부만 저장하는 타입을 직접 고른 경우. `date` 컬럼에 들어가는 날짜와 시각, `real` 컬럼에 들어가는
+>   숫자가 그 예입니다.
 
 배너 행에는 이런 컬럼이 최대 여섯 개까지 나옵니다. 0.1.600(싱크 플러그인 v59) 이전 버전이 배포한 CDC
 인프라에서는 `22001`과 `22003`의 컬럼 이름이 나오지 않습니다.
@@ -629,6 +631,17 @@ Start CDC는 커넥터를 만들기 전에 publication, 복제 슬롯, 상속 �
 > 같은 소스를 여러 번 마이그레이션한다면 마이그레이션마다 다른 CDC 스택 이름을 쓰세요. 슬롯의 이름이 CDC
 > 스택 이름에서 만들어지기 때문입니다.
 
+### 그 밖의 Start CDC 메시지
+
+다음 메시지가 나오면 Start CDC는 아무것도 바꾸지 않고 멈춥니다.
+
+| 메시지 | 할 일 |
+|---|---|
+| *A table needs a Kafka topic with one partition* | [새 타입에 값이 다 담기지 않는 기본 키](06-limitations.md#새-타입에-값이-다-담기지-않는-기본-키)가 있는 테이블인데 토픽의 파티션이 둘 이상입니다. CDC 인프라를 배포한 뒤에 타입을 바꿨거나 테이블을 추가한 경우입니다. **Delete CDC infrastructure**를 선택하고 다시 배포하세요. 또는 Schema Conversion에서 컬럼을 변환된 타입으로 되돌려 적용하고, **Drop & reload**로 테이블을 다시 적재하세요. |
+| *The column types on Aurora DSQL could not be read* | **Start CDC**를 다시 선택하세요. 또 실패하면 Connect 단계에서 타깃 연결을 테스트하세요. |
+| *The MySQL version of the source could not be read* | Connect 단계에서 소스 연결을 테스트한 뒤 **Start CDC**를 다시 선택하세요. |
+| *Too many key columns to send as text* (PostgreSQL) | Aurora DSQL에 `text`로 저장되는 `bit varying`과 `numeric` 기본 키 컬럼이 너무 많아, 그 이름이 CDC 구성에 다 들어가지 않습니다. 이런 테이블을 더 적게 선택하거나, Schema Conversion에서 일부 컬럼의 타입을 바꾸고 테이블을 다시 만드세요. |
+
 ## 4.4 싱크가 데이터 경로에서 DSQL 제약을 처리하는 방식
 
 Aurora DSQL의 제약은 대부분 싱크가 대신 처리합니다. 이 표는 눈에 띌 수 있는 동작을 정리한 것입니다.
@@ -704,10 +717,10 @@ Start CDC의 대화 상자는 CDC의 쓰기로 실행될 활성 트리거를 하
 CDC writes*). 트리거를 비활성화하는 SQL 문도 함께 보여 줍니다. Retry CDC는 대화 상자를 열지 않으므로, 이 경고를
 활동 로그에 남깁니다.
 
-### 오래된 싱크 플러그인을 쓰는 CDC 인프라
+### 오래된 CDC 플러그인을 쓰는 CDC 인프라
 
-CDC 인프라는 도구를 업그레이드해도 배포될 때의 싱크 플러그인을 계속 씁니다. 이때 CDC 단계에 *This CDC
-infrastructure runs an older sink plugin*이 표시됩니다.
+CDC 인프라는 도구를 업그레이드해도 배포될 때의 CDC 플러그인(소스 커넥터와 싱크)을 계속 씁니다. 이때 CDC
+단계에 *This CDC infrastructure runs older CDC plugins*가 표시됩니다.
 
 최신 플러그인을 쓰려면 **Delete CDC infrastructure**를 선택하고 다시 배포하세요. 무엇이 다른지, 삭제하면
 무엇을 잃는지는 [§6.2](06-limitations.md#이전-버전이-배포한-cdc-인프라)에 있습니다.
@@ -728,9 +741,9 @@ stream network-address columns*). Full load + CDC라면 Full Load 단계가 적�
 
 #### 타입을 바꾼 컬럼
 
-오래된 싱크 플러그인을 쓰는 CDC 인프라는 다음 컬럼에 쓰지 못합니다.
+오래된 CDC 플러그인을 쓰는 CDC 인프라는 다음 컬럼에 쓰지 못합니다.
 
-| 컬럼 | 싱크 플러그인 | Dead letter가 되는 변경 |
+| 컬럼 | CDC 플러그인 | Dead letter가 되는 변경 |
 |---|---|---|
 | Schema Conversion에서 타입을 `uuid`, `jsonb`, `date`, `numeric` 등으로 바꾼 텍스트 컬럼 | v61 이전 | 테이블의 모든 insert와 update |
 | `TIME`이나 `INT` 같은 다른 타입을 `text`로 바꾼 기본 키 컬럼 | v61 이전 | 모든 delete |
@@ -770,7 +783,8 @@ Aurora DSQL은 **1 MiB보다 큰 단일 값**을 거부합니다. 크기를 재�
 > [!WARNING]
 > 변경 이벤트를 이만큼 키울 수 있는 컬럼은 CDC 인프라를 배포하기 **전에** 제외하세요. MySQL의 `UPDATE`에는
 > 이전 행과 새 행이 모두 들어가므로, 약 2 MiB인 값만으로도 변경 이벤트가 4 MiB에 이를 수 있습니다.
-> `REPLICA IDENTITY FULL`인 PostgreSQL 테이블도 마찬가지입니다.
+> `REPLICA IDENTITY FULL`인 PostgreSQL 테이블도 마찬가지입니다. MySQL `JSON` 값은 MySQL이 출력하는 텍스트의
+> 크기로 계산하며, 저장된 값보다 클 수 있습니다.
 
 **큰 컬럼을 제외하려면**
 

@@ -56,6 +56,8 @@ The tool stores these values in a changed form and continues:
   column that keeps fewer decimal places. The other is a PostgreSQL `numeric` without a precision, in a
   default `numeric(18,6)` column
   ([§6.2](06-limitations.md#values-aurora-dsql-cannot-hold)).
+- **A type that you chose can drop part of a value without an error,** such as the time of day in a `date`
+  column.
 
 ### Load and write behavior
 

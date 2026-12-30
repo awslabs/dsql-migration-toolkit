@@ -3695,7 +3695,7 @@ def test_manual_says_a_stack_deployed_before_plugin_v52_still_needs_a_redeploy()
     wanted = {
         "en": {
             "04-cdc-and-dsql-constraints.md": (
-                "CDC infrastructure keeps the sink plugin it was deployed with",
+                "CDC infrastructure keeps the CDC plugins it was deployed with",
                 "choose **Delete CDC infrastructure** and deploy it again.",
             ),
             # (2026-10-28) Section 13.10 (Upgrading from 0.1.561) was deleted: only the check that
@@ -3704,14 +3704,14 @@ def test_manual_says_a_stack_deployed_before_plugin_v52_still_needs_a_redeploy()
         },
         "ko": {
             "04-cdc-and-dsql-constraints.md": (
-                "CDC 인프라는 도구를 업그레이드해도 배포될 때의 싱크 플러그인을 계속 씁니다",
+                "CDC 인프라는 도구를 업그레이드해도 배포될 때의 CDC 플러그인(소스 커넥터와 싱크)을 계속 씁니다",
                 "**Delete CDC infrastructure**를 선택하고 다시 배포하세요.",
             ),
             "13-excluding-tables-and-columns.md": (),
         },
         "ja": {
             "04-cdc-and-dsql-constraints.md": (
-                "CDC インフラは、デプロイしたときの sink プラグインを使い続けます",
+                "CDC インフラは、デプロイしたときの CDC プラグイン (ソースコネクタと sink) を使い続けます",
                 "**Delete CDC infrastructure** を選択し、もう一度デプロイします。",
             ),
             "13-excluding-tables-and-columns.md": (),

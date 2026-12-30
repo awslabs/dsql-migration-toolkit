@@ -37,7 +37,8 @@ setup that wires this up.
 
 - **`AWS::MSK::ServerlessCluster`** — the Kafka backbone (IAM auth).
 - **`AWS::KafkaConnect::CustomPlugin`** ×2 — the Debezium source plugin (MySQL or
-  PostgreSQL) and the custom DSQL sink plugin (uploaded by the app to a managed S3 bucket).
+  PostgreSQL, with this project's [value converters](../../connectors/source-converters/README.md))
+  and the custom DSQL sink plugin (uploaded by the app to a managed S3 bucket).
 - **`AWS::KafkaConnect::Connector`** ×2 — the Debezium source connector
   (`table.include.list`, and the `snapshot.mode` and start position that Start CDC sets)
   and the custom DSQL sink connector (PK upsert/delete, DLQ, ≤3,000-row batch).
@@ -101,6 +102,23 @@ aws s3api head-bucket --bucket "$PLUGIN_BUCKET" --expected-bucket-owner "$ACCOUN
   --parameter-overrides PluginBucketArn="arn:aws:s3:::$PLUGIN_BUCKET" \
     ...
 ```
+
+The app sets the first three of these parameters for you. In a manual deploy, you set them:
+
+- **`SourceValueConverter`** — `mysql57` (MySQL 5.7), `mysql80` (MySQL 8.0 and later) or
+  `postgres`. Without it, CDC writes some values in another form than Full Load. Set it only with
+  plugin ZIPs and a `PluginVersion` of v63 or later: earlier ZIPs do not hold the converter, and
+  the source connector fails.
+- **`SourceTextColumns`** (PostgreSQL) — a regular expression that matches, as
+  `schema.table.column`, the `bit varying` columns and the `numeric` columns without a precision
+  that are `text`, `varchar` or `char` on Aurora DSQL. Name no other column: with more than one
+  partition, a key column that it names by mistake can lose rows.
+- **`SinkTopicPartitions`** — give 1 partition to each table with a primary key column whose type on
+  Aurora DSQL keeps less of the value, such as a `timestamp` changed to `date`. With more, the
+  changes of one row can be applied out of order.
+- **`MaxMessageBytes`** — the largest change event, 4 MiB by default and 8 MiB at most. The app always
+  uses the default. Set it when you create the stack: the Kafka topics keep the value they were
+  created with. A MySQL `UPDATE` carries a large value twice.
 
 Prefer the in-app flow: it fills almost every parameter for you and avoids the
 MSK-Serverless partition-quota pitfalls (each connector create/delete consumes

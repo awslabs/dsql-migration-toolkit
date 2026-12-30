@@ -505,9 +505,8 @@ MySQL のテキスト列のほとんどは、このような照合順序を使�
 | — | CDC も Full Load と同じように値を移行します。 |
 | *NULL で届く* | CDC は列の値を受け取りません。挿入では、NULL または列の既定値が書き込まれます。更新では、古い値が残ります。列が `NOT NULL` で既定値がない場合、これらの変更は失敗します。 |
 | *dead letter になる* | その列に値を設定する変更はすべて取り分けられ、ターゲットに届きません。 |
-| *別の値で届く* | CDC は Full Load と異なる値を書き込みます。 |
 
-*NULL で届く* と *別の値で届く* による差異を検出できる検証方法は、CHECKSUM だけです。回避方法は、[第 4 章](04-cdc-and-dsql-constraints.md) と [§6.2](06-limitations.md#62-移行プロセスの制限) を参照してください。
+*NULL で届く* 列の差異を検出できる検証方法は、CHECKSUM だけです。回避方法は、[第 4 章](04-cdc-and-dsql-constraints.md) と [§6.2](06-limitations.md#62-移行プロセスの制限) を参照してください。
 
 #### 整数型
 
@@ -607,23 +606,21 @@ MySQL のテキスト列のほとんどは、このような照合順序を使�
 | PostgreSQL の型 | Aurora DSQL の型 | 分類 | CDC | 知っておくべきこと |
 |---|---|---|---|---|
 | `inet`, `cidr`, `macaddr`, `macaddr8` | `inet`, `cidr`, `macaddr`, `macaddr8` | AUTO | — | 同じ型です。演算子、関数、インデックスもそのまま使えます。`inet` のキー列は `inet` のままにしてください。CDC を使う場合は、[CDC でのネットワークアドレス](#cdc-でのネットワークアドレス) を参照してください。 |
-| `bit(n)` (`bit`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | ビット列 (`'10101010'`) として保たれます。ビット演算子は使えなくなります。 |
-| `bit varying(n)` (`varbit(n)`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | 別の値で届く | `bit(n)` と同じです。CDC は、n より短い値の先頭を n 桁になるまでゼロで埋めます。`bit varying(1)` の値は、`true` または `false` として書き込みます。 |
-| `bit varying` (`varbit`)、長さの指定なし | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | dead letter になる | `bit(n)` と同じです。 |
+| `bit(n)` (`bit`), `bit varying(n)` (`varbit(n)`), `bit varying` (`varbit`) | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | — | ビット列 (`'10101010'`) として保たれます。ビット演算子は使えなくなります。 |
 | `tsvector`, `tsquery` | `text` | MANUAL `PG_UNSUPPORTED_TYPE` | NULL で届く | 全文検索の演算子とインデックスは使えなくなります。 |
 
 ##### CDC でのネットワークアドレス
 
 ネットワークアドレスの列を CDC で複製するには、バージョン 0.1.592 以降でデプロイした CDC インフラが必要です。
 
-**`inet` の主キーでは問題が起こることがあります。** ターゲットのキーが `text` の場合や、キーの型が `inet` に基づくドメインの場合、CDC は該当する行を見つけられないことがあります。その場合、更新では同じ行がもう 1 行挿入され、削除では行が残ったままになります。
+**Aurora DSQL で `text` として格納した `inet` の主キーには、より新しいインフラが必要です。** バージョン 0.1.602 以降でデプロイしたインフラが必要で、キーの型が `inet` に基づくドメインの場合は 0.1.612 以降が必要です。それより古いインフラの場合、更新では同じ行がもう 1 行挿入され、削除では行が残ったままになります。
 
 バージョン 0.1.591 以前は、`inet` のキーを `text` として作成していました。このようなキーがあると、Start CDC が知らせます (*An inet primary key is stored as text on Aurora DSQL*)。
 
 このようなキーを修正するには、次のどちらかを行います。詳しい手順は [PostgreSQL 固有の事項](06-limitations.md#postgresql-固有の事項) にあります。
 
 - キーを `inet` にしてテーブルを作り直します ([最終状態](#最終状態))。
-- キーが `text` の場合は、バージョン 0.1.602 以降でデプロイした CDC インフラを使います。
+- CDC インフラを削除し、もう一度デプロイします。
 
 #### 配列
 

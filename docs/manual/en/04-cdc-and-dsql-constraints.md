@@ -277,7 +277,7 @@ and pgvector's `vector` ([§6.2](06-limitations.md#62-migration-process-limits))
 
 #### A value that its column cannot hold
 
-CDC never rounds or changes a value to make it fit, except in the two cases below. It
+CDC never rounds or changes a value to make it fit, except in the three cases below. It
 dead-letters the row and shows **Rows set aside: a value does not fit its Aurora DSQL
 column**, with the table and column.
 
@@ -295,10 +295,12 @@ Conversion.
 For example, use `smallint` for a `TINYINT(1)`.
 
 > [!NOTE]
-> Two cases are still rounded, with no dead letter:
+> Three cases are still changed, with no dead letter:
 >
 > - a `FLOAT` or `DOUBLE` value for a `numeric` column that keeps fewer decimal places;
-> - a PostgreSQL `numeric` declared without precision, which is stored as `numeric(18,6)`.
+> - a PostgreSQL `numeric` declared without precision, which is stored as `numeric(18,6)`;
+> - a value for a column whose type you changed to one that keeps less, such as a date and time
+>   for a `date` column, or a number for a `real` column.
 
 The banner row names up to six such columns. CDC infrastructure deployed before version
 0.1.600 (sink plugin v59) names none for `22001` and `22003`.
@@ -671,6 +673,17 @@ load's slot*), choose **Resume from the Full Load's slot instead** on the start 
 > Give each migration of one source its own CDC stack name. The slot's name derives from
 > the CDC stack name.
 
+### Other Start CDC messages
+
+These messages stop Start CDC before it changes anything:
+
+| Message | What to do |
+|---|---|
+| *A table needs a Kafka topic with one partition* | The table has a [primary key whose new type keeps less](06-limitations.md#primary-keys-whose-new-type-keeps-less), and its topic has more partitions. You changed the type, or added the table, after you deployed the CDC infrastructure. Choose **Delete CDC infrastructure** and deploy it again. Or set the column back to its converted type in Schema Conversion, apply it, and reload the table with **Drop & reload**. |
+| *The column types on Aurora DSQL could not be read* | Choose **Start CDC** again. If it fails again, test the target connection on the Connect step. |
+| *The MySQL version of the source could not be read* | Test the source connection on the Connect step, then choose **Start CDC** again. |
+| *Too many key columns to send as text* (PostgreSQL) | The names of the `bit varying` and `numeric` primary-key columns that Aurora DSQL holds as `text` do not fit in the CDC configuration. Select fewer of these tables, or change the type of some of these columns in Schema Conversion and create the tables again. |
+
 ## 4.4 How the sink handles DSQL's constraints in the data path
 
 The sink handles most Aurora DSQL constraints for you. This table lists what you may
@@ -755,12 +768,13 @@ Start CDC's dialog warns about each enabled trigger that CDC's writes would fire
 enabled triggers on tables CDC writes*). It also gives the statement that disables it.
 Retry CDC opens no dialog, so it writes the warning to the activity log.
 
-### CDC infrastructure with an older sink plugin
+### CDC infrastructure with older CDC plugins
 
-CDC infrastructure keeps the sink plugin it was deployed with, even after you upgrade the
-tool. The CDC step then shows *This CDC infrastructure runs an older sink plugin*.
+CDC infrastructure keeps the CDC plugins it was deployed with, even after you upgrade the
+tool. These are the source connector and the sink. The CDC step then shows *This CDC
+infrastructure runs older CDC plugins*.
 
-To get the current plugin, choose **Delete CDC infrastructure** and deploy it again.
+To get the current plugins, choose **Delete CDC infrastructure** and deploy it again.
 [§6.2](06-limitations.md#cdc-infrastructure-deployed-by-an-earlier-version) lists what
 differs, and what the delete costs you.
 
@@ -781,9 +795,9 @@ These columns are not affected:
 
 #### Columns whose type you changed
 
-CDC infrastructure with an older sink plugin cannot write these columns:
+CDC infrastructure with older CDC plugins cannot write these columns:
 
-| Column | Sink plugin | What goes to the dead-letter queue |
+| Column | CDC plugins | What goes to the dead-letter queue |
 |---|---|---|
 | A text column whose type you changed in Schema Conversion, for example to `uuid`, `jsonb`, `date` or `numeric` | Before v61 | Every insert and update of the table |
 | A primary-key column of another type, such as `TIME` or `INT`, that you changed to `text` | Before v61 | Every delete |
@@ -828,7 +842,8 @@ keep flowing.
 > Exclude a column that can make a change event this large **before** you deploy the CDC
 > infrastructure. A MySQL `UPDATE` carries the old and the new row, so a value of about
 > 2 MiB can already make a 4 MiB change event. The same applies to a PostgreSQL table with
-> `REPLICA IDENTITY FULL`.
+> `REPLICA IDENTITY FULL`. For a MySQL `JSON` value, the size of the text that MySQL prints
+> counts. It can be larger than the stored value.
 
 **To exclude a large column**
 

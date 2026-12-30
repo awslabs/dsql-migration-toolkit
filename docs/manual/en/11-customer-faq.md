@@ -517,10 +517,12 @@ To continue, do one of these, then run that table again:
 
 A load that did not finish is shown as failed, never as a success.
 
-**The exception.** Two kinds of number are still rounded without an error:
+**The exceptions.** Three cases are still changed without an error:
 
 - A `FLOAT` or `DOUBLE` value in a `numeric` column that keeps fewer decimal places.
 - A PostgreSQL `numeric` without a precision. By default it is stored as `numeric(18,6)`.
+- A value in a column whose type you changed to one that keeps less, such as a date and time in a `date`
+  column.
 
 See
 [§3.6](03-full-load.md#36-how-failures-are-isolated--and-the-one-that-isnt).

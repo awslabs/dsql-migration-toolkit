@@ -530,8 +530,8 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 > 予想されます。移行済みのデータ、DSQL クラスター、デプロイ済みの cdc-stack は影響を
 > 受けず、再接続時に復旧します。デプロイ済みの cdc-stack は、デプロイ時のコネクタ
 > プラグインをそのまま使い続けます。Start CDC は新しいプラグインを登録しないため、新しい
-> イメージにより新しいシンクプラグインが同梱されている場合は CDC ステップがその旨を
-> 表示し（*This CDC infrastructure runs an older sink plugin*）、**Delete CDC
+> イメージにより新しい CDC プラグインが同梱されている場合は CDC ステップがその旨を
+> 表示し（*This CDC infrastructure runs older CDC plugins*）、**Delete CDC
 > infrastructure** の後に再デプロイした場合にのみ、そのプラグインが登録されます。
 > セッション状態と Full Load の記録はツールが管理する S3 バケット（`sessions/` と
 > `jobs/` プレフィックス。テンプレートが `DSQL_MIGRATOR_SESSION_STATE_BUCKET` と
@@ -566,6 +566,12 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 > イメージの Start CDC が以前のバケットがないため止まり、CDC インフラを削除して
 > 再デプロイするよう案内します: そうしないでください。CDC インフラを削除すると、
 > ストリームが到達した位置が失われます。代わりに v0.1.589 以降を実行してください。
+>
+> **v0.1.612 より古いイメージは、v0.1.612 以降がデプロイまたは開始した CDC インフラを
+> 開始できません。** テンプレートに存在しないパラメータ（`SourceValueConverter`、
+> `SourceTextColumns`）があるという CloudFormation のエラーで Start CDC が失敗し、インフラは
+> そのまま残ります。**Stop CDC** と **Delete CDC infrastructure** は動作します。CDC を開始するには、
+> v0.1.612 以降をもう一度実行してください。
 
 ## AI アシスト変換の有効化 (オプション)
 

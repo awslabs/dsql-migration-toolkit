@@ -138,16 +138,19 @@ another way.
 ### Columns whose type you changed
 
 The checksum compares the value that the new type stores. For example, the text `007` matches the
-number `7`. The following cases show as a difference:
+number `7`. It reads a text as Aurora DSQL reads it: `Jan 2, 2024` and `01/02/2024` in a `date` column
+are both January 2, 2024.
+
+The following cases show as a difference:
 
 - **The new type shortens the value.** For example, a number loses decimal places, or a `date` column
   loses the time of day.
-- **A MySQL text column holds a date, time or address in an unusual form**, such as `Jan 2, 2024`. The
-  stored value can still be right.
-- **A MySQL `JSON` column that you changed to `jsonb` or `text` holds a number or a date in another
-  form.** Examples are a number of 1e15 or more in `jsonb`, and the values that CDC writes in another
-  form ([§6.2](06-limitations.md#columns-that-cdc-writes-differently-from-full-load)). The stored value
-  can still be right.
+- **A MySQL `JSON` column that you changed to `jsonb` holds a number of 1e15 or more.** `jsonb` prints it
+  in another form. The stored value can still be right.
+
+**If the report says that MySQL did not return the texts of some rows,** the table is not compared. Raise
+`max_allowed_packet` on the source, for example to 64 MB, then choose **Re-check**. The default of
+MySQL 5.7 is 4 MB.
 
 ### Tables that are not reconciled
 
@@ -176,6 +179,8 @@ Validation normally reads a table in small pages. These cases are different:
   key has a descending part or a prefix part, or when a page cannot be trusted. It reports
   no progress while it runs. On a very large table the 15-minute no-progress limit can end
   the run.
+- **A MySQL text column whose type you changed.** The checksum of its table can take more than twice as
+  long, for example when most of the texts look like `Jan 2, 2024`.
 - **A page that cannot be trusted on a PostgreSQL source.** The table is an **ERROR**, never
   a match.
 - **A table with no primary key on Aurora DSQL.** The tool does not migrate such a table. If
