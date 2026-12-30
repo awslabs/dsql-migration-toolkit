@@ -52,8 +52,8 @@ def test_the_one_row_transaction_is_commit_one_at_both_of_its_sites() -> None:
     # put read before any write, so the one-row transaction binds by them with no catalog read.
     body = re.sub(r"\s+", " ", _body(src, "private void commitOne(Applicable a)"))
     assert (
-        "retried( () -> { Connection conn = connection(); executeOne(conn, a.event(), "
-        "a.types()); conn.commit(); return null; });" in body
+        "retried( () -> { Connection conn = connection(); executeOne(conn, own.event(), "
+        "own.types()); conn.commit(); return null; });" in body
     ), body
     assert "commitOne(a);" in _body(src, "private void applyRecordByRecord(")
     assert "commitOne(hold.head);" in _body(src, "private void resolveDueHolds()")

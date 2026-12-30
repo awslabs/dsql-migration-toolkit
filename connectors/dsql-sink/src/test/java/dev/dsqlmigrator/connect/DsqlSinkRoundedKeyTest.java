@@ -453,6 +453,97 @@ class DsqlSinkRoundedKeyTest {
         written());
   }
 
+  /** An UPDATE of the leading column of shop.items (lead, id date, v). */
+  private SinkRecord newLead(Col id, String oldLead, String lead, String v) {
+    return change(
+        "postgresql", "u", List.of(id),
+        List.of(col("lead", "bigint", oldLead), id, col("v", "text", v)),
+        List.of(col("lead", "bigint", lead), id, col("v", "text", v)));
+  }
+
+  private SinkRecord insertWithLead(Col id, String lead, String v) {
+    return change(
+        "postgresql", "c", List.of(id), null,
+        List.of(col("lead", "bigint", lead), id, col("v", "text", v)));
+  }
+
+  @ParameterizedTest
+  @CsvSource({"false,false", "false,true", "true,false"})
+  void aRowThatMovesAwayLeavesTheRowThatHasReplacedIt(boolean each, boolean refused)
+      throws Exception {
+    items("lead", "bigint", "id", "date", "v", "text");
+    refuse("refused", new SQLException("violates a check constraint", "23514"));
+    DsqlSinkNetworkTypeBindTest.Task task = task("shop\\.items:lead,id");
+    Col old = day("id", SUNDAY);
+    List<SinkRecord> records = new ArrayList<>();
+    records.add(insertWithLead(old, "5", "a"));
+    records.add(insertWithLead(day("id", SUNDAY + 5), "5", "b"));
+    records.add(newLead(old, "5", "6", "a"));
+    records.add(newLead(old, "6", "7", "a")); // no other row there: its own old row goes
+    if (refused) { // the batch is then written row by row
+      records.add(insertWithLead(day("id", SUNDAY + DAY), "5", "refused"));
+    }
+    if (each) {
+      records.forEach(record -> task.put(List.of(record)));
+    } else {
+      task.put(records);
+    }
+    assertEquals(refused ? 1 : 0, dlq.causes.size());
+    dlq.causes.clear();
+    List<String> written = written();
+    assertEquals(
+        List.of(
+            "INSERT 5, 2024-01-07, b", "INSERT 6, 2024-01-07, a", "DELETE 6, 2024-01-07",
+            "INSERT 7, 2024-01-07, a"),
+        written.subList(written.size() - 4, written.size()));
+    assertTrue(written.stream().noneMatch("DELETE 5, 2024-01-07"::equals), written::toString);
+  }
+
+  @Test
+  void aMoveByTheSourceKeyReplacesTheOneRowItsUniqueIndexAllows() throws Exception {
+    items("lead", "bigint", "id", "date", "v", "text");
+    DsqlSinkNetworkTypeBindTest.Task task = task("shop\\.items:lead,id");
+    task.sourceKeyIndexValid = true;
+    task.put(List.of(insertWithLead(day("id", SUNDAY + 5), "5", "b")));
+    task.put(List.of(newLead(day("id", SUNDAY), "5", "6", "a")));
+    assertEquals(
+        List.of("INSERT 5, 2024-01-07, b", "DELETE 2024-01-07", "INSERT 6, 2024-01-07, a"),
+        written());
+  }
+
+  @Test
+  void aRowThatIsGoneHasNoWriter() throws Exception {
+    // A dead-lettered row that someone inserts by hand is deleted with its source row.
+    refuse("refused", new SQLException("violates a check constraint", "23514"));
+    items("id", "date", "v", "text");
+    DsqlSinkNetworkTypeBindTest.Task task = task(null);
+    task.put(List.of(insert("mysql", day("id", SUNDAY), "x")));
+    task.put(List.of(delete("mysql", day("id", SUNDAY))));
+    assertEquals(0, task.lastWriters.size());
+    task.put(List.of(insert("mysql", day("id", SUNDAY + 5), "refused")));
+    task.put(List.of(delete("mysql", day("id", SUNDAY + 5))));
+    assertEquals(1, dlq.causes.size());
+    dlq.causes.clear();
+    assertEquals(
+        List.of("INSERT 2024-01-07, x", "DELETE 2024-01-07", "DELETE 2024-01-07"), written());
+    // So it is for a row that has moved away.
+    items("lead", "bigint", "id", "date", "v", "text");
+    task = task("shop\\.items:lead,id");
+    task.put(List.of(insertWithLead(day("id", SUNDAY), "5", "x")));
+    task.put(List.of(newLead(day("id", SUNDAY), "5", "6", "x")));
+    Col by = day("id", SUNDAY + 5);
+    task.put(List.of(insertWithLead(by, "5", "refused")));
+    dsql.committed.clear();
+    task.put(
+        List.of(
+            change(
+                "postgresql", "d", List.of(by),
+                List.of(col("lead", "bigint", "5"), by, col("v", "text", "refused")), null)));
+    assertEquals(1, dlq.causes.size());
+    dlq.causes.clear();
+    assertEquals(List.of("DELETE 5, 2024-01-07"), written());
+  }
+
   @Test
   void aTaskForgetsWhoWroteARowOfAPartitionItLoses() throws Exception {
     // Another task writes the rows then, and this one may get the partition back.

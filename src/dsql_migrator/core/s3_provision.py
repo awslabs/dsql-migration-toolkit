@@ -1132,10 +1132,10 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #     inet held as text is written as the type itself is.
 #   * a key column changed in Schema Conversion to a type that keeps less of the value (a
 #     timestamp in a date column, a double in a numeric(12,2)) finds its row for a DELETE and a
-#     change of the key. A DELETE leaves a row that another source row has written since: an
-#     UPDATE that moves many rows can give two of them one key for a while. The sink remembers
-#     the last writer of 1,000,000 such keys per task, in memory. Deploy gives the topic of
-#     such a table one partition, and Start CDC refuses a stack that gives it more
+#     change of the key. Both leave a row that another source row has written since: an UPDATE
+#     that moves many rows can give two of them one key for a while. The sink remembers the
+#     last writer of 1,000,000 such keys per task, in memory. Deploy gives the topic of such a
+#     table one partition, and Start CDC refuses a stack that gives it more
 #     (core.key_rounding).
 #   The converter runs only when Start CDC sets the template parameter SourceValueConverter,
 #   which it does for a stack whose PluginVersion is v63 or later (core.cdc choose_source_text):

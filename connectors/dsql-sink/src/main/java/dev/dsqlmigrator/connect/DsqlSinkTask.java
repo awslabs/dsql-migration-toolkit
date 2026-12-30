@@ -1020,7 +1020,7 @@ public class DsqlSinkTask extends SinkTask {
    */
   private void applyChunk(List<Applicable> chunk) {
     Map<Long, Long> written = new HashMap<>();
-    List<Applicable> own = withoutDeletesOfOthersRows(chunk, written);
+    List<Applicable> own = sparingOthersRows(chunk, written);
     try {
       retried(
           () -> {
@@ -1029,7 +1029,7 @@ public class DsqlSinkTask extends SinkTask {
             conn.commit();
             return null;
           });
-      lastWriters.putAll(written);
+      remember(written);
       recordOps(chunk); // committed: count the chunk's per-table applied ops
     } catch (SQLException e) {
       rollbackQuietly();
@@ -1062,44 +1062,72 @@ public class DsqlSinkTask extends SinkTask {
   }
 
   /**
-   * {@code chunk} without each {@link #deletesAnothersRow}; {@code written} gets the rows that it
-   * writes, as {@link #lastWriters} has them.
+   * {@code chunk} without what {@link #deletesAnothersRow}: a delete is left out, and a move is a
+   * plain upsert. {@code written} gets the rows that it writes, as {@link #lastWriters} has them,
+   * and {@code null} for each row that it deletes.
    */
-  private List<Applicable> withoutDeletesOfOthersRows(
-      List<Applicable> chunk, Map<Long, Long> written) {
+  private List<Applicable> sparingOthersRows(List<Applicable> chunk, Map<Long, Long> written) {
     List<Applicable> out = new ArrayList<>(chunk.size());
     for (Applicable a : chunk) {
-      if (!deletesAnothersRow(a, written)) {
-        noteWriter(a, written);
-        out.add(a);
+      if (deletesAnothersRow(a, written)) {
+        if (a.event().isDelete()) {
+          continue;
+        }
+        a = new Applicable(a.record(), a.event().withMovedFrom(null), a.types(), a.sourceRow());
       }
+      noteWriter(a, written);
+      out.add(a);
     }
     return out;
   }
 
   /**
-   * True for a delete of a row that another source row has written since, in {@code written} or
-   * before it. Two source rows can have one stored key for a while, as in an UPDATE that moves
-   * each row of a table to the next day.
+   * True for a delete, or a move, of a row that another source row has written since, in {@code
+   * written} or before it. Two source rows can have one stored key for a while, as in an UPDATE
+   * that moves each row of a table to the next day.
    */
   private boolean deletesAnothersRow(Applicable a, Map<Long, Long> written) {
-    if (a.sourceRow() == null || !a.event().isDelete()) {
+    List<Object> deleted = deletedKey(a.event());
+    if (a.sourceRow() == null || deleted == null) {
       return false;
     }
-    Long row = rowHash(a.event().table(), a.event().pkValues());
+    Long row = rowHash(a.event().table(), deleted);
     Long writer = written.getOrDefault(row, lastWriters.get(row));
     return writer != null && !writer.equals(a.sourceRow());
   }
 
+  /**
+   * The key of the row that {@code event} deletes, or {@code null}. A move by the source key has
+   * none here: its unique index allows one of two rows with that key, the one written last.
+   */
+  private static List<Object> deletedKey(ChangeEvent event) {
+    if (event.isDelete()) {
+      return event.pkValues();
+    }
+    return event.movesBySourceKey() ? null : event.movedFromPkValues();
+  }
+
   private static void noteWriter(Applicable a, Map<Long, Long> written) {
+    if (a.sourceRow() == null) {
+      return;
+    }
     ChangeEvent event = a.event();
-    if (a.sourceRow() == null || event.isDelete()) {
+    List<Object> deleted = deletedKey(event);
+    if (deleted != null) {
+      written.put(rowHash(event.table(), deleted), null);
+    }
+    if (event.isDelete()) {
       return;
     }
     written.put(rowHash(event.table(), event.pkValues()), a.sourceRow());
     if (event.hasSourceKey()) { // a delete can be by the source key alone (sourceKeySwitch)
       written.put(rowHash(event.table(), event.sourceKeyValues()), a.sourceRow());
     }
+  }
+
+  /** Take over the {@code written} of a committed transaction. */
+  private void remember(Map<Long, Long> written) {
+    written.forEach((row, writer) -> lastWriters.compute(row, (same, before) -> writer));
   }
 
   /**
@@ -2650,17 +2678,17 @@ public class DsqlSinkTask extends SinkTask {
    * caller rolls back on the error it throws.
    */
   private void commitOne(Applicable a) throws SQLException {
-    if (deletesAnothersRow(a, lastWriters)) {
-      return;
+    Map<Long, Long> written = new HashMap<>();
+    for (Applicable own : sparingOthersRows(List.of(a), written)) {
+      retried(
+          () -> {
+            Connection conn = connection();
+            executeOne(conn, own.event(), own.types());
+            conn.commit();
+            return null;
+          });
     }
-    retried(
-        () -> {
-          Connection conn = connection();
-          executeOne(conn, a.event(), a.types());
-          conn.commit();
-          return null;
-        });
-    noteWriter(a, lastWriters);
+    remember(written);
   }
 
   private void executeStatement(
