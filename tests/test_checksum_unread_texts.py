@@ -305,6 +305,24 @@ def test_a_failed_question_fails_the_checksum() -> None:
     assert target.closed == 1 and source.closed == 1
 
 
+@pytest.mark.parametrize("key", [("id",), ("n", "id"), ()])
+def test_a_row_that_mysql_does_not_return_fails_the_checksum(monkeypatch, key) -> None:  # noqa: ANN001
+    """MySQL gives NULL for a JSON text over max_allowed_packet, like for a row that it read."""
+    monkeypatch.setattr(v, "_mysql_key_pages_in_order", lambda *_a: True)
+    monkeypatch.setattr(
+        v, "build_mysql_unread_rows_sql",
+        lambda *args: build_mysql_unread_rows_sql(*args).replace(
+            "SELECT CASE WHEN ", "SELECT CASE WHEN `n` = 40 THEN NULL WHEN ", 1
+        ),
+    )
+    table = _table(key)
+    source = _Source(table, _ROWS)
+    with pytest.raises(RuntimeError, match="^MySQL did not return the texts of at least 1 row") as error:
+        _checksum(source, _Target(), table, 9)
+    assert "Raise max_allowed_packet on the source" in str(error.value)
+    assert "2024" not in str(error.value)
+
+
 def test_a_sum_without_a_way_to_ask_stays_a_difference() -> None:
     table = _table()
     assert int(v._source_checksum(_Source(table, _ROWS), table, 2)) >= UNREAD_TOKEN
@@ -340,7 +358,7 @@ def _asked(monkeypatch: Any, texts: "list[str]") -> "tuple[list[int], int]":
     )
     source = _Rows([(None,), *((json.dumps(["d", text]),) for text in texts)])
     unread = v._unread_rows(source, object(), _table(), lambda: beats.append(None))
-    assert unread("", {"page": 5000}) == len(questions)
+    assert unread("", {"page": 5000}, len(texts)) == len(questions)
     assert source.closed == 1
     return questions, len(beats)
 

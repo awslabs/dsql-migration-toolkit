@@ -373,8 +373,9 @@ def _first_row(result: object) -> Optional[tuple]:
 
 
 # The rows of one statement of the source's checksum that MySQL did not read: the sum of their
-# tokens, given the statement's cursor and parameters (build_mysql_unread_rows_sql).
-UnreadRows = Callable[[Optional[str], "Mapping[str, object]"], int]
+# tokens, given the statement's cursor and parameters (build_mysql_unread_rows_sql) and how
+# many they are.
+UnreadRows = Callable[[Optional[str], "Mapping[str, object]", int], int]
 
 # A question to Aurora DSQL about unread texts: at most these rows and bytes (or one row).
 _UNREAD_BATCH_ROWS = 5000
@@ -405,7 +406,7 @@ def _unread_rows(
     """The :data:`UnreadRows` of ``table``, read from the source in its snapshot, streamed, and
     added up on Aurora DSQL in batches, each with a beat of ``on_page``."""
 
-    def unread(where_sql: Optional[str], params: "Mapping[str, object]") -> int:
+    def unread(where_sql: Optional[str], params: "Mapping[str, object]", missing: int) -> int:
         total = 0
         result = source_connection.execute(  # type: ignore[call-arg]
             text(build_mysql_unread_rows_sql(table, where_sql)), dict(params),
@@ -416,11 +417,19 @@ def _unread_rows(
             for batch in _iter_batches(rows, _UNREAD_BATCH_ROWS, _UNREAD_BATCH_BYTES):
                 if on_page is not None:
                     on_page()
+                missing -= len(batch)
                 total += _tokens_read_by_target(
                     target_connection, table, [json.loads(row["row"]) for row in batch]
                 )
         finally:
             result.close()  # type: ignore[attr-defined]
+        if missing > 0:  # MySQL gives NULL for a text over max_allowed_packet
+            raise RuntimeError(
+                f"MySQL did not return the texts of at least {missing:,} row(s), which are "
+                "larger than the source's max_allowed_packet when written as JSON, so the table "
+                "is not compared. Raise max_allowed_packet on the source, for example to 64 MB, "
+                "then choose Re-check."
+            )
         return total
 
     return unread
@@ -435,7 +444,8 @@ def _sum_of_tokens(
     total = int(value or 0)  # type: ignore[call-overload]
     if unread is None or total < UNREAD_TOKEN:
         return total
-    return total % UNREAD_TOKEN + unread(where_sql, params)
+    count, read = divmod(total, UNREAD_TOKEN)
+    return read + unread(where_sql, params, count)
 
 
 def _source_checksum(
