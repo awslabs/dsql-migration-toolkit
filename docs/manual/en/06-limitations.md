@@ -739,6 +739,9 @@ stops the table. CDC dead-letters the row and shows a banner. This covers:
 It usually happens when a source type was widened after Step 1, or you chose a narrower
 type in Schema Conversion.
 
+**A PostgreSQL `interval` column that you changed to `time`** holds only 00:00:00 to 24:00:00. Full Load
+quarantines the row of any other interval, such as `1 day` or `-1 hour`, and CDC dead-letters it.
+
 **To fix it,** give the column a type that holds the values, apply it with **Replace** and
 reload the table. Or correct the source data.
 
@@ -763,14 +766,14 @@ carried by CDC* names these columns. If one is part of the primary key, the chec
 
 | Source column | Type on Aurora DSQL | What to choose instead |
 |---|---|---|
-| `money` | `text`, `varchar` or `char` | `numeric(23,4)` |
-| An array | `text`, `varchar` or `char` | `jsonb` |
 | `time with time zone` | `text`, `varchar`, `char` or `time` | `time with time zone` |
-| A domain over `hstore` | `text`, `varchar` or `char` | `jsonb` |
-| `interval` | `time` | `interval`. CDC dead-letters the row. |
+| `money`, when the source does not print it like `$1,234.50` | `text`, `varchar` or `char` | `numeric(23,4)`, or [another setting on the source](#money-values) |
 
 **PostgreSQL `time with time zone` values.** CDC writes them in UTC: `12:00:00+09` becomes `03:00:00+00`.
-Validation reads the two as equal.
+Validation reads the two as equal in a `time with time zone` column.
+
+**PostgreSQL `interval[]` columns held as `text`.** CDC writes the values in the source's `IntervalStyle`.
+Full Load always uses the style `postgres`, so set this style on the source.
 
 **PostgreSQL `NaN` and `Infinity`.** Replace these values on the source before you migrate:
 
@@ -780,15 +783,16 @@ Validation reads the two as equal.
   stops, and **CDC stops for every table**. A `numeric` column without a precision that you changed to
   `text` keeps the values.
 
-**Very many PostgreSQL columns held as `text`.** Start CDC passes the names of the `bit varying` columns,
-and of the `numeric` columns without a precision, that Aurora DSQL holds as `text`. The list has room for
-4,096 bytes. If it is full, Start CDC leaves columns out and names them in the activity log (*columns
-sent as text*):
+**Very many PostgreSQL columns held as `text`.** Start CDC passes the names of some columns that Aurora DSQL
+holds as `text`: `bit varying`, arrays, `money`, `numeric` without a precision, and domains over `hstore`.
+The list has room for 4,096 bytes. If it is full, Start CDC leaves columns out and names them in the
+activity log (*columns sent as text*):
 
-- **`bit varying` without a length:** CDC dead-letters every insert and update that has a value there.
-  Delete the CDC infrastructure, [exclude the columns](13-excluding-tables-and-columns.md), then deploy it
-  again and start CDC.
-- **The other columns:** CDC writes the value in another form, and CHECKSUM reports it.
+- **`bit varying` without a length, `bytea[]`, `timetz[]`, `numeric[]`, and `NOT NULL` arrays such as
+  `interval[]`:** CDC dead-letters every insert and update that has a value there. A `NOT NULL` `bit(n)[]`
+  column stops CDC for every table. Delete the CDC infrastructure, [exclude the
+  columns](13-excluding-tables-and-columns.md), then deploy it again and start CDC.
+- **The other columns:** CDC writes the value in another form, or NULL, and CHECKSUM reports it.
 
 **MySQL `ENUM` and `SET` labels with a backslash.** While CDC runs, do not change such a
 column with `ALTER TABLE` in a session that uses `NO_BACKSLASH_ESCAPES`. CDC would store its labels
@@ -815,8 +819,8 @@ The CDC prerequisite check *The primary key keeps its whole value on Aurora DSQL
   way. If you change the type after that, [Start CDC can refuse to
   start](04-cdc-and-dsql-constraints.md#other-start-cdc-messages).
 - **An `UPDATE` that moves many rows onto each other's keys,** such as one that adds a day to a key held as
-  `date`, can lose rows if the sink connector restarts in the middle, or if it moves more than a million
-  rows. Run Validation with CHECKSUM after such an `UPDATE`.
+  `date`, can lose rows when these tables have more than a million keys. The limit is for all such tables of
+  one sink task together. Run Validation with CHECKSUM after such an `UPDATE`.
 
 **A deleted row can stay on Aurora DSQL** with the following keys. Compare the row counts in Validation
 before you cut over: Aurora DSQL has more rows than the source when a deleted row stayed.
@@ -930,11 +934,41 @@ holds the table. It names a column of the third row only when the deployed sink 
 v62, or when you excluded the column. Excluding such a column does not help, because CDC still
 receives it.
 
+#### `money` values
+
+CDC reads a PostgreSQL `money` value from the text that the source prints. The `lc_monetary` setting of the
+source decides its form:
+
+| The source prints 1234.50 as | Effect on CDC |
+|---|---|
+| `$1,234.50` (`C` and `en_US`) | None. |
+| The same form with another currency sign of one character, such as `£1,234.50` | A `money` column that you changed to `text`, `varchar` or `char` gets `1234.50`, without the sign and the commas. Other types are not affected. |
+| Any other form, such as `1.234,50 €` or `HK$1,234.50` | The first change with a `money` value stops the source connector, and **CDC stops for every table**. This happens with every type on Aurora DSQL, and also when you exclude the column. |
+
+The prerequisite check *Every column's type can be carried by CDC* names these columns. For the last form,
+it holds the migration.
+
+**To avoid both effects,** do the following before the Full Load. Or migrate the table with Full load only.
+
+1. Run this statement on the source, with the name of the user that the tool and CDC connect as:
+
+   ```sql
+   ALTER ROLE migration_user SET lc_monetary = 'C';
+   ```
+
+2. Run Evaluation again. Do this also after you upgrade the tool from 0.1.611 or earlier, because Evaluation
+   reads the form.
+
+A `text` column then holds `$1,234.50` on both paths.
+
+With **CDC only**, the first copy of the tables rounds a `money` value of more than 15 digits.
+
 #### Large values an `UPDATE` leaves unchanged
 
 PostgreSQL stores the largest values of a row outside it when the row is over about 2 KB. An
 `UPDATE` that does not change such a value does not send it to CDC. For most types, CDC then
-reads the value from the source again. For the following columns it cannot:
+reads the value from the source again. For the following columns it cannot. The arrays in this table are
+those that Aurora DSQL holds as `jsonb`:
 
 | Column | Effect of such an `UPDATE` |
 |---|---|
@@ -944,12 +978,15 @@ reads the value from the source again. For the following columns it cannot:
 | A column of the first row that is `NOT NULL` | The source connector stops, and **CDC stops for every table**. |
 
 `text`, `varchar`, `json`, `jsonb`, `integer[]`, `bigint[]`, `text[]`, `varchar[]`, `date[]`, `json[]`
-and `jsonb[]` columns are not affected, except in two cases. They then behave like `bytea`:
+and `jsonb[]` columns are not affected, and neither is any array that you changed to `text`, `varchar` or
+`char`. The exceptions are these three cases, in which they behave like `bytea`:
 
 - The primary key has a `timestamp`, `date`, `time` or `bit` column, or a `numeric` column without a
   precision.
+- The name of a primary-key column, or of its type, needs quotes in SQL, such as `"orderId"` or `"order"`.
+  Or its type is in a schema that is not on the source user's `search_path`.
 - One of these columns has a [name outside ASCII](#column-names-cdc-cannot-read), and the same `UPDATE`
-  leaves a large value in it unchanged.
+  leaves a large value in it unchanged. An array that you changed to `text` affects only itself.
 
 If an `UPDATE` moves rows onto each other's keys, a row can also have the large value of another row.
 
@@ -1066,7 +1103,8 @@ a migration.
 `-infinity`.
 
 - **Effect:** Full Load quarantines the row. CDC writes a zero interval (`00:00:00`) with no
-  error, and only CHECKSUM shows it. An infinite `date` or `timestamp` is stored as it is.
+  error, also in a `time` column, and only CHECKSUM shows it. An infinite `date` or
+  `timestamp` is stored as it is.
 - **What to do:** replace the value with a finite one before you migrate.
 
 **VIRTUAL generated columns (18).** This is the default kind of generated column in version
@@ -1128,7 +1166,7 @@ unless the last column says that you do not need one.
 | Before sink plugin v54 | Old dates are stored changed. See [below](#dates-before-sink-plugin-v54). | Reload the affected tables and validate them with CHECKSUM. |
 | Before sink plugin v61 | Changes to a column whose type you changed in Schema Conversion can be dead-lettered. | See [the columns this affects](04-cdc-and-dsql-constraints.md#columns-whose-type-you-changed). |
 | Before sink plugin v62 | Some values are written in another form than Full Load writes, or are dead-lettered. | See the note below. |
-| Before 0.1.612 (CDC plugins v63) | Rows with some `JSON` or `bit varying` values are missing. Other values are written changed. | See the last note below. |
+| Before 0.1.612 (CDC plugins v63) | Rows with some `JSON`, `bit varying`, array or `interval` values are missing. Other values are written changed. | See the last note below. |
 
 - **0.1.566 or earlier.** The stack has no record of the `gtid_mode` it last ran with. Start
   points recorded by 0.1.565 or earlier have none either.
@@ -1158,8 +1196,13 @@ unless the last column says that you do not need one.
     `DOUBLE` numbers have another form than MySQL prints.
   - **PostgreSQL `bit varying`:** a column without a length is dead-lettered. A column with a length has
     extra zeros in front, or `true` and `false` for `bit varying(1)`.
-  - **PostgreSQL columns that you changed to `text`:** a `numeric` without a precision loses the zeros at
-    its end. A domain over `bit(1)`, `char(n)` or `inet` is written in another form.
+  - **PostgreSQL arrays that you changed to `text`:** `bytea[]`, `timetz[]` and `numeric[]` columns are
+    dead-lettered. Others, such as `interval[]` and `money[]`, arrive as NULL, or as JSON (`[1, 2]`).
+  - **Other PostgreSQL columns that you changed to `text`:** a `numeric` without a precision loses the zeros
+    at its end, and `money` its sign and commas. A domain over `bit(1)`, `char(n)`, `inet` or `hstore` is
+    written in another form.
+  - **PostgreSQL `interval` columns that you changed to `time`:** every insert and update with a value there
+    is dead-lettered.
   - **[A primary key whose new type keeps less](#primary-keys-whose-new-type-keeps-less):** a deleted row
     can stay on Aurora DSQL.
 

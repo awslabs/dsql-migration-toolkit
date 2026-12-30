@@ -326,7 +326,8 @@ Schema Conversion에서 타깃 DDL의 컬럼을 지우고 그 컬럼을 제외�
 사전 점검은 제외 설정을 반영합니다.
 
 - `TARGET_COLUMNS_LOADABLE`은 DEFAULT가 없는 NOT NULL 컬럼도 제외했다면 통과시킵니다.
-- PostgreSQL에서 `COLUMN_REPLICABLE`은 제외한 컬럼을 건너뜁니다.
+- PostgreSQL에서 `COLUMN_REPLICABLE`은 제외한 컬럼을 건너뜁니다. 단, [CDC를 멈추는](06-limitations.md#money-값)
+  `money` 컬럼은 제외해도 점검합니다. 이 컬럼은 제외해도 해결되지 않습니다.
 - 점검을 실행한 뒤 제외 설정을 바꾸면, 결과가 이전 설정 기준이라는 안내가 나옵니다. 시작을 막지는
   않습니다. 하지만 점검 뒤에 추가한 테이블은 시작을 막으므로 점검을 다시 실행하세요.
 

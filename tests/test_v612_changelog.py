@@ -37,7 +37,7 @@ def _bullets(language: str) -> "list[list[str]]":
 @pytest.mark.parametrize("language", ("en", "ko", "ja"))
 def test_the_entry_is_on_top_and_the_languages_match(language: str) -> None:
     assert _versions(language)[:2] == ["v0.1.612", "v0.1.611"]
-    assert [len(section) for section in _bullets(language)] == [7, 2, 2, 4]
+    assert [len(section) for section in _bullets(language)] == [7, 3, 2, 4]
     # The same bullets need the new CDC plugins in each language.
     needs_v63 = [["v63" in bullet for bullet in section] for section in _bullets(language)]
     assert needs_v63 == [["v63" in bullet for bullet in section] for section in _bullets("en")]
@@ -51,6 +51,7 @@ def test_the_entry_on_top_is_pyprojects_version() -> None:
 @pytest.mark.parametrize("language", ("en", "ko", "ja"))
 def test_the_upgrade_notes_cover_the_plugins_the_reload_and_an_older_image(language: str) -> None:
     app_note, cdc_note, _, image_note = _bullets(language)[-1]
+    assert "`money`" in cdc_note and "Evaluation" in cdc_note
     assert "v0.1.608" in app_note
     assert "Delete CDC infrastructure" in cdc_note and "v63" in cdc_note
     assert ("v63", None) in cdc.SINK_PLUGIN_BUMPS

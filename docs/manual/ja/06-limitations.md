@@ -556,6 +556,8 @@ PostgreSQL ソースには影響しません。
 
 多くの場合、Step 1 の後にソースの型を広げたか、Schema Conversion でより狭い型を選んだことが原因です。
 
+**`time` に変更した PostgreSQL の `interval` の列** が保持できるのは、00:00:00 から 24:00:00 までだけです。`1 day` や `-1 hour` など、それ以外の interval がある行は、Full Load が隔離し、CDC が dead letter にします。
+
 **解決するには、** 値を保持できる型を列に指定し、**Replace** で適用して、テーブルをロードし直します。または、ソースのデータを修正します。
 
 > [!NOTE]
@@ -573,23 +575,22 @@ PostgreSQL ソースには影響しません。
 
 | ソースの列 | Aurora DSQL の型 | 代わりに選ぶ型 |
 |---|---|---|
-| `money` | `text`、`varchar`、`char` | `numeric(23,4)` |
-| 配列 | `text`、`varchar`、`char` | `jsonb` |
 | `time with time zone` | `text`、`varchar`、`char`、`time` | `time with time zone` |
-| `hstore` に基づくドメイン | `text`、`varchar`、`char` | `jsonb` |
-| `interval` | `time` | `interval`。CDC はその行を dead letter にします。 |
+| `money` (ソースが `$1,234.50` の形式で出力しない場合) | `text`、`varchar`、`char` | `numeric(23,4)`、または [ソースの設定の変更](#money-の値) |
 
-**PostgreSQL の `time with time zone` の値。** CDC は、この値を UTC で書き込みます。`12:00:00+09` は `03:00:00+00` になります。Validation は 2 つの値を等しいとみなします。
+**PostgreSQL の `time with time zone` の値。** CDC は、この値を UTC で書き込みます。`12:00:00+09` は `03:00:00+00` になります。`time with time zone` の列では、Validation は 2 つの値を等しいとみなします。
+
+**`text` として格納する PostgreSQL の `interval[]` の列。** CDC は、値をソースの `IntervalStyle` の形式で書き込みます。Full Load は常に `postgres` の形式を使うため、ソースでもこの形式を設定してください。
 
 **PostgreSQL の `NaN` と `Infinity`。** 移行する前に、ソースでこれらの値を別の値に置き換えてください。
 
 - **`real` と `double precision` の列:** CDC は、代わりに 0 を書き込みます。dead letter にはなりませんが、CHECKSUM がその行を違いとして報告します。
 - **`numeric` の列:** CDC は、代わりに NULL を書き込みます。列が `NOT NULL` の場合はソースコネクタが停止し、**すべてのテーブルの CDC が止まります**。精度の指定がない `numeric` を `text` に変更した列では、これらの値が保たれます。
 
-**`text` として格納する PostgreSQL の列が非常に多い場合。** Start CDC は、Aurora DSQL で `text` として格納する `bit varying` の列と、精度の指定がない `numeric` の列の名前を CDC に渡します。この一覧に入るのは 4,096 バイトまでです。一覧がいっぱいになると、Start CDC は一部の列を外し、外した列をアクティビティログ (*columns sent as text*) に記録します。
+**`text` として格納する PostgreSQL の列が非常に多い場合。** Start CDC は、Aurora DSQL で `text` として格納する一部の列の名前を CDC に渡します。対象は、`bit varying`、配列、`money`、精度の指定がない `numeric`、`hstore` に基づくドメインです。この一覧に入るのは 4,096 バイトまでです。一覧がいっぱいになると、Start CDC は一部の列を外し、外した列をアクティビティログ (*columns sent as text*) に記録します。
 
-- **長さの指定がない `bit varying`:** この列に値がある挿入と更新は、すべて dead letter になります。CDC インフラストラクチャを削除し、[列を除外](13-excluding-tables-and-columns.md)してから、もう一度デプロイして CDC を開始します。
-- **そのほかの列:** CDC は値を異なる形で書き込み、CHECKSUM が違いとして報告します。
+- **長さの指定がない `bit varying`、`bytea[]`、`timetz[]`、`numeric[]`、および `interval[]` などの `NOT NULL` の配列:** この列に値がある挿入と更新は、すべて dead letter になります。`NOT NULL` の `bit(n)[]` の列では、すべてのテーブルの CDC が止まります。CDC インフラストラクチャを削除し、[列を除外](13-excluding-tables-and-columns.md)してから、もう一度デプロイして CDC を開始します。
+- **そのほかの列:** CDC は値を異なる形または NULL で書き込み、CHECKSUM が違いとして報告します。
 
 **バックスラッシュを含む MySQL の `ENUM` と `SET` のメンバー。** CDC の実行中は、`NO_BACKSLASH_ESCAPES` を使うセッションで、`ALTER TABLE` によってこのような列の定義を変更しないでください。CDC がメンバーを変わった値で格納するか、その行を dead letter にします。
 
@@ -609,7 +610,7 @@ PostgreSQL ソースには影響しません。
 - **Full Load** は、このような 2 つの行があるテーブルのロードを停止します。
 - **CDC** は、最後に書き込まれた行を残します。dead letter は発生しません。
 - このようなテーブルの **Kafka のトピック** は、パーティションが 1 つでなければなりません。**Deploy CDC infrastructure** が、そのように作成します。その後に型を変更すると、[Start CDC が開始を拒否することがあります](04-cdc-and-dsql-constraints.md#そのほかの-start-cdc-のメッセージ)。
-- **多くの行のキーを、ほかの行が使っていたキーに変える `UPDATE`** では、途中で sink コネクタが再起動した場合や、対象が 100 万行を超える場合に、行が失われることがあります。`date` として格納するキーに 1 日を加える `UPDATE` がその例です。このような `UPDATE` の後は、CHECKSUM で Validation を実行してください。
+- **多くの行のキーを、ほかの行が使っていたキーに変える `UPDATE`** では、このようなテーブルのキーが 100 万個を超えると、行が失われることがあります。`date` として格納するキーに 1 日を加える `UPDATE` がその例です。この上限は、1 つの sink タスクが書き込む、このようなテーブルすべての合計です。このような `UPDATE` の後は、CHECKSUM で Validation を実行してください。
 
 次のキーでは、**削除された行が Aurora DSQL に残ることがあります。** 切り替えの前に、Validation で行数を比較してください。削除された行が残っていると、Aurora DSQL の行数がソースより多くなります。
 
@@ -695,9 +696,35 @@ PostgreSQL の CDC は、一部の列名を読み取れません。ASCII 以外�
 
 前提条件チェックの *CDC can read every column name* は、最初の 2 つの場合の列を表示し、そのテーブルの移行を止めます。3 つ目の場合の列は、デプロイ済みの sink プラグインが v62 より古いとき、またはその列を除外したときにだけ表示します。列を除外しても、CDC がその列を受け取り続けるため、解決しません。
 
+#### `money` の値
+
+CDC は、PostgreSQL の `money` の値を、ソースが出力するテキストから読み取ります。その形式は、ソースの `lc_monetary` の設定で決まります。
+
+| ソースが 1234.50 を出力する形式 | CDC への影響 |
+|---|---|
+| `$1,234.50` (`C` と `en_US`) | ありません。 |
+| 形式は同じで、通貨記号だけが別の 1 文字の場合 (`£1,234.50`) | `text`、`varchar`、`char` に変更した `money` の列に、記号とカンマのない `1234.50` が入ります。ほかの型には影響しません。 |
+| それ以外の形式 (`1.234,50 €` や `HK$1,234.50`) | `money` の値がある最初の変更でソースコネクタが停止し、**すべてのテーブルの CDC が止まります**。Aurora DSQL の型にかかわらず発生し、列を除外しても発生します。 |
+
+該当する列は、前提条件チェックの *Every column's type can be carried by CDC* に表示されます。最後の形式の場合、チェックは移行を止めます。
+
+**どちらの影響も避けるには、** Full Load の前に次の手順を実行します。または、テーブルを Full load only で移行します。
+
+1. ソースで次の文を実行します。ユーザー名には、ツールと CDC が接続に使うユーザーを指定します。
+
+   ```sql
+   ALTER ROLE migration_user SET lc_monetary = 'C';
+   ```
+
+2. Evaluation を再実行します。この形式は Evaluation が読み取るため、ツールを 0.1.611 以前からアップグレードした後にも再実行してください。
+
+これで、どちらの経路でも `text` の列に `$1,234.50` が入ります。
+
+**CDC only** では、テーブルを最初にコピーするときに、15 桁を超える `money` の値が丸められます。
+
 #### `UPDATE` が変更しない大きな値
 
-PostgreSQL は、行が約 2 KB を超えると、その行の大きな値から順に行の外へ格納します。その値を変更しない `UPDATE` は、値を CDC に送りません。ほとんどの型では、CDC がソースから値を読み直しますが、次の列では読み直せません。
+PostgreSQL は、行が約 2 KB を超えると、その行の大きな値から順に行の外へ格納します。その値を変更しない `UPDATE` は、値を CDC に送りません。ほとんどの型では、CDC がソースから値を読み直しますが、次の列では読み直せません。この表の配列は、Aurora DSQL で `jsonb` として格納する配列です。
 
 | 列 | このような `UPDATE` の影響 |
 |---|---|
@@ -706,10 +733,11 @@ PostgreSQL は、行が約 2 KB を超えると、その行の大きな値から
 | `NOT NULL` の `bytea` または `uuid[]` | Aurora DSQL がその `UPDATE` を拒否し (`23502`)、CDC は dead letter にします。 |
 | 最初の行の列が `NOT NULL` の場合 | ソースコネクタが停止し、**すべてのテーブルの CDC が止まります**。 |
 
-`text`、`varchar`、`json`、`jsonb`、`integer[]`、`bigint[]`、`text[]`、`varchar[]`、`date[]`、`json[]`、`jsonb[]` の列は影響を受けません。ただし、次の 2 つの場合は、`bytea` と同じ動作になります。
+`text`、`varchar`、`json`、`jsonb`、`integer[]`、`bigint[]`、`text[]`、`varchar[]`、`date[]`、`json[]`、`jsonb[]` の列は影響を受けません。`text`、`varchar`、`char` に変更した配列も、すべて影響を受けません。ただし、次の 3 つの場合は、`bytea` と同じ動作になります。
 
 - 主キーに、`timestamp`、`date`、`time`、`bit` の列、または精度の指定がない `numeric` の列がある場合。
-- このうちの列の[名前に ASCII 以外の文字](#cdc-が読み取れない列名)が含まれ、同じ `UPDATE` がその列の大きな値を変更しない場合。
+- `"orderId"` や `"order"` のように、主キーの列の名前またはその型の名前を、SQL で引用符で囲む必要がある場合。または、その型が、ソースのユーザーの `search_path` にないスキーマにある場合。
+- このうちの列の[名前に ASCII 以外の文字](#cdc-が読み取れない列名)が含まれ、同じ `UPDATE` がその列の大きな値を変更しない場合。`text` に変更した配列では、影響を受けるのはその列だけです。
 
 `UPDATE` が複数の行のキーを、ほかの行が使っていたキーに変えると、ある行に別の行の大きな値が入ることもあります。
 
@@ -792,7 +820,7 @@ PostgreSQL 13 から 18 までをサポートしています。17 と 18 には�
 
 **無限の interval (17 以降)。** Aurora DSQL の `interval` には、`infinity` と `-infinity` の値がありません。
 
-- **影響:** Full Load はその行を隔離します。CDC は、エラーなしでゼロの interval (`00:00:00`) を書き込みます。これは CHECKSUM でしか確認できません。`date` と `timestamp` の無限の値は、そのまま格納されます。
+- **影響:** Full Load はその行を隔離します。CDC は、`time` の列でも、エラーなしでゼロの interval (`00:00:00`) を書き込みます。これは CHECKSUM でしか確認できません。`date` と `timestamp` の無限の値は、そのまま格納されます。
 - **対処:** 移行する前に、有限の値に置き換えます。
 
 **VIRTUAL 生成列 (18)。** バージョン 18 では、これが生成列の既定の種類です。STORED 生成列は保持されます。
@@ -838,7 +866,7 @@ PostgreSQL 13 から 18 までをサポートしています。17 と 18 には�
 | sink プラグイン v54 より前 | 古い日付が、変わった値で格納されます。[後述の説明](#sink-プラグイン-v54-より前の日付) を参照してください。 | 影響を受けたテーブルをロードし直し、CHECKSUM で検証します。 |
 | sink プラグイン v61 より前 | Schema Conversion で型を変更した列への変更が、dead letter になることがあります。 | [該当する列](04-cdc-and-dsql-constraints.md#型を変更した列) を参照してください。 |
 | sink プラグイン v62 より前 | 一部の値が、Full Load と異なる形式で書き込まれるか、dead letter になります。 | 後述の説明を参照してください。 |
-| 0.1.612 より前 (CDC プラグイン v63 より前) | `JSON` または `bit varying` の値がある一部の行が欠けます。ほかの一部の値は、変えて書き込まれます。 | 後述の最後の説明を参照してください。 |
+| 0.1.612 より前 (CDC プラグイン v63 より前) | `JSON`、`bit varying`、配列、`interval` の値がある一部の行が欠けます。ほかの一部の値は、変えて書き込まれます。 | 後述の最後の説明を参照してください。 |
 
 - **0.1.566 以前。** スタックには、最後に実行したときの `gtid_mode` の記録がありません。0.1.565 以前が記録した開始位置にも、この記録がありません。
 - **sink プラグイン v51 より前。** リキーされたテーブルで先頭のキー列の値が変わると、行が失われることがあります。挿入が dead letter になり、その後に削除が適用されるためです。
@@ -851,7 +879,9 @@ PostgreSQL 13 から 18 までをサポートしています。17 と 18 には�
 - **0.1.612 より前。** 影響を受けたテーブルをロードし直してください。主キーにこのような列があるテーブルでは、ロードし直さないと、以前の形式の行が新しい行と一緒に残ります。
   - **MySQL の `JSON`:** 符号なしの列で `JSON_OBJECT('n', n)` を作成したときのように、SQL がドキュメントに入れた符号なし整数。2,147,483,648 以上の値は負の数になることがあり、ドキュメントが 64 KB を超えると、その行は dead letter になります。日付と時刻、`BINARY` と `BIT` の値、一部の `DOUBLE` の数値は、MySQL の出力と異なる形になります。
   - **PostgreSQL の `bit varying`:** 長さの指定がない列は、dead letter になります。長さの指定がある列では、値の先頭に余分なゼロが付き、`bit varying(1)` は `true` または `false` になります。
-  - **`text` に変更した PostgreSQL の列:** 精度の指定がない `numeric` では、末尾のゼロがなくなります。`bit(1)`、`char(n)`、`inet` に基づくドメインは、異なる形になります。
+  - **`text` に変更した PostgreSQL の配列:** `bytea[]`、`timetz[]`、`numeric[]` の列は、dead letter になります。`interval[]` や `money[]` などのほかの配列は、NULL または JSON (`[1, 2]`) になります。
+  - **`text` に変更したほかの PostgreSQL の列:** 精度の指定がない `numeric` では末尾のゼロが、`money` では通貨記号とカンマがなくなります。`bit(1)`、`char(n)`、`inet`、`hstore` に基づくドメインは、異なる形になります。
+  - **`time` に変更した PostgreSQL の `interval` の列:** この列に値がある挿入と更新は、すべて dead letter になります。
   - **[新しい型に値が収まりきらない主キー](#新しい型に値が収まりきらない主キー):** 削除された行が、Aurora DSQL に残ることがあります。
 
 #### `gtid_mode=ON` と 0.1.565 以前

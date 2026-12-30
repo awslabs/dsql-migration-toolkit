@@ -209,16 +209,18 @@ then resumes for that table.
   `text` without its `CHECK`. The dialog's warning gives the statement that adds it.
 - **A renamed column** is renamed and keeps its values, when the change looks like a
   rename. For example, the Step 1 inventory has the old name at the same position with the
-  same type. If it is a PostgreSQL `bit varying`, or a `numeric` without a precision, that Aurora
-  DSQL holds as `text`, re-run Step 1, then choose **Stop CDC** and **Start CDC**. Until then, CDC
-  dead-letters its new values or writes them in another form.
+  same type. If it is a [PostgreSQL column that CDC sends as
+  text](06-limitations.md#columns-that-cdc-writes-differently-from-full-load), such as an array or
+  a `bit varying` held as `text`, re-run Step 1, then choose **Stop CDC** and **Start CDC**. Until
+  then, CDC dead-letters its new values or writes them in another form.
 - **A rename that the tool does not recognize** is offered as a new column, with a warning
   about the old one. If the dialog guessed wrong, cancel it and make the change by hand.
 
 The dialog does not add these columns, and says what to do instead:
 
 - a generated column;
-- a column of a type Aurora DSQL cannot hold;
+- a column of a type Aurora DSQL cannot hold (after you add a PostgreSQL array by hand as `text`,
+  re-run Step 1, then choose **Stop CDC** and **Start CDC**);
 - a column that your exclusions keep out
   ([§13.8](13-excluding-tables-and-columns.md#138-the-cdc-capture-list)). Its rows are
   dead-lettered until the capture list changes.
@@ -268,14 +270,15 @@ You see these dead letters only in the dead-letter queue card:
 
 - a value too large for Aurora DSQL ([§4.5](#45-the-1-mib-per-value-limit-and-the-dlq));
 - a value the sink cannot convert, for example a PostgreSQL `timetz[]`, `bytea[]` or
-  unconstrained `numeric[]` column;
+  unconstrained `numeric[]` column that Aurora DSQL holds as `jsonb`;
 - a change without a key, after the source primary key was dropped on MySQL or PostgreSQL.
   The source schema re-check reports it as "primary key changed at the source";
 - any other rejection, for example `22P02`, `22007`, `22008`, `22021`, `23503` or `54000`.
 
 Evaluation names the columns that CDC cannot carry in advance, as `CDC_UNCARRYABLE_COLUMN`.
 It also names those that arrive as NULL, for example `interval[]`, `money[]`, `tsvector`
-and pgvector's `vector` ([§6.2](06-limitations.md#62-migration-process-limits)).
+and pgvector's `vector` ([§6.2](06-limitations.md#62-migration-process-limits)). For an array,
+choose `text` in Schema Conversion: CDC then writes it as Full Load does (CDC plugins v63 or later).
 
 #### A value that its column cannot hold
 
@@ -364,7 +367,7 @@ Some source changes cause no rejection, so no dead letter or banner shows them:
 | A wider `VARCHAR` or integer that the target still accepts | Values stay intact. |
 | A column changed to `FLOAT` or `DOUBLE`, on a `numeric(p,s)` target | Values with more decimal places are rounded. |
 | A table dropped, renamed or moved to another schema | The target table stops changing. |
-| PostgreSQL: a generated column, or a column of a type CDC cannot convert, such as `interval[]` | The column's values never arrive. |
+| PostgreSQL: a generated column, or a column of a type CDC cannot convert, such as `tsvector` | The column's values never arrive. |
 | A NULL-rule or primary-key change | The definitions differ, even if no row is rejected yet. |
 
 To find such changes, the tool reads the captured tables' definitions on the source again.
@@ -596,6 +599,11 @@ Also mind these points:
 - **MySQL:** the binlog at the recorded position must still exist when you start again.
 - **Many restarts:** each one uses more MSK partition capacity, which is not freed. After
   many restarts you may need to delete and redeploy the CDC infrastructure.
+- **A table whose primary key has a [new type that keeps
+  less](06-limitations.md#primary-keys-whose-new-type-keeps-less), or a type with fewer than six
+  digits of a second:** after a start, the sink can first read up to 3 million earlier changes of
+  the table again. In a test, 1 million took 22 seconds. New changes of the table wait meanwhile,
+  and its **Stream lag** is not updated.
 
 #### What the next Start does
 
@@ -684,7 +692,7 @@ These messages stop Start CDC before it changes anything:
 | *A table needs a Kafka topic with one partition* | The table has a [primary key whose new type keeps less](06-limitations.md#primary-keys-whose-new-type-keeps-less), and its topic has more partitions. You changed the type, or added the table, after you deployed the CDC infrastructure. Choose **Delete CDC infrastructure** and deploy it again. Or set the column back to its converted type in Schema Conversion, apply it, and reload the table with **Drop & reload**. |
 | *The column types on Aurora DSQL could not be read* | Choose **Start CDC** again. If it fails again, test the target connection on the Connect step. |
 | *The MySQL version of the source could not be read* | Test the source connection on the Connect step, then choose **Start CDC** again. |
-| *Too many key columns to send as text* (PostgreSQL) | The names of the `bit varying` and `numeric` primary-key columns that Aurora DSQL holds as `text` do not fit in the CDC configuration. Change the type of some of these columns in Schema Conversion and create the tables again. Or use **Start over** with fewer of these tables. |
+| *Too many key columns to send as text* (PostgreSQL) | The names of the `bit varying`, `numeric`, `money` and array primary-key columns that Aurora DSQL holds as `text` do not fit in the CDC configuration. Change the type of some of these columns in Schema Conversion and create the tables again. Or use **Start over** with fewer of these tables. |
 
 ## 4.4 How the sink handles DSQL's constraints in the data path
 

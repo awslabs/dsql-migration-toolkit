@@ -7,33 +7,34 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 
 ## v0.1.612
 
-CDC가 MySQL `JSON` 값과 PostgreSQL의 비트 문자열, 숫자를 Full Load와 똑같이 저장하고, 체크섬이 텍스트를 Aurora DSQL과 같은 방식으로 읽게 한 릴리스(2026-12-30)입니다. 소스와 싱크의 CDC 플러그인은 v63이 됩니다.
+CDC가 MySQL `JSON` 컬럼과 더 많은 PostgreSQL 컬럼에 Full Load와 똑같은 값을 저장하고, 체크섬이 텍스트를 Aurora DSQL과 같은 방식으로 읽게 한 릴리스(2026-12-30)입니다. 소스와 싱크의 CDC 플러그인은 v63이 됩니다.
 
 ### 수정
 
-- **CDC가 MySQL `JSON` 문서를 MySQL이 출력하는 텍스트로 씁니다**(v63). 지금까지는 날짜, 시각, 바이너리 값, 일부 숫자의 형태가 달랐습니다. 부호 없는 정수가 음수가 되거나, 그런 정수가 있는 64 KB 초과 문서가 dead letter가 될 수도 있었습니다.
-- **CDC가 PostgreSQL `bit varying` 값의 길이를 유지합니다**(v63). 지금까지는 앞에 0을 붙였고, 길이 없는 컬럼은 dead letter가 되었습니다.
-- **`text`로 바꾼 더 많은 PostgreSQL 컬럼을 CDC가 Full Load처럼 씁니다**(v63). 정밀도 없는 `numeric`(끝의 0도 유지합니다)과, `bit(1)`, `char(n)`, `inet`의 도메인입니다.
-- **기본 키 컬럼을 값의 일부만 저장하는 타입으로 바꿔도 CDC가 행을 삭제합니다**(v63). `DATETIME`을 `date`로 바꾼 경우가 그 예입니다. 지금까지는 행이 Aurora DSQL에 남을 수 있었습니다.
-- **정수 컬럼에 들어가는 빈 PostgreSQL 비트 문자열 때문에 CDC가 멈추지 않습니다**(v63). 그 행만 dead letter가 됩니다.
-- **체크섬이 MySQL 텍스트를 Aurora DSQL과 같은 방식으로 읽습니다.** `date` 컬럼의 `Jan 2, 2024`가 더 이상 차이로 표시되지 않습니다. v0.1.611의 알려진 문제였습니다.
-- **MySQL 5.7의 Full Load가 57바이트를 넘는 바이너리 값이 있는 `JSON` 문서를 적재합니다.** 지금까지는 `json`과 `jsonb` 컬럼이 그 행을 거부했고, `text` 컬럼에는 잘못된 문서가 저장되었습니다.
+- **CDC가 MySQL `JSON` 문서를 MySQL이 출력하는 텍스트로 씁니다**(v63). 지금까지는 부호 없는 정수가 음수가 되거나, 그런 정수가 있는 64 KB 초과 문서가 dead letter가 될 수 있었습니다.
+- **CDC가 PostgreSQL `bit varying` 값의 길이를 유지합니다**(v63). 지금까지 길이 없는 컬럼은 dead letter가 되었습니다.
+- **타입을 바꾼 더 많은 PostgreSQL 컬럼을 CDC가 Full Load처럼 씁니다**(v63). `text`로 바꾼 배열, `money`, 정밀도 없는 `numeric`, `hstore`·`bit(1)`·`char(n)`·`inet`의 도메인과, `time`으로 바꾼 `interval`입니다. 지금까지 그중 일부 행은 dead letter가 되었습니다.
+- **기본 키 컬럼을 값의 일부만 저장하는 타입으로 바꿔도 CDC가 행을 삭제합니다**(v63). `DATETIME`을 `date`로 바꾼 경우가 그 예이며, 재시작한 뒤에도 삭제합니다.
+- **정수 컬럼에 들어가는 빈 PostgreSQL 비트 문자열 때문에 CDC가 멈추지 않습니다**(v63).
+- **체크섬이 MySQL 텍스트를 Aurora DSQL과 같은 방식으로 읽습니다.** `date` 컬럼의 `Jan 2, 2024`가 더 이상 차이로 표시되지 않습니다(v0.1.611의 알려진 문제).
+- **MySQL 5.7의 Full Load가 57바이트를 넘는 바이너리 값이 있는 `JSON` 문서를 적재합니다.** 지금까지는 그 행이 거부되거나, `text` 컬럼에 잘못된 문서가 저장되었습니다.
 
 ### 추가
 
-- **새 타입에 값이 다 담기지 않는 기본 키 컬럼을 CDC 사전 점검이 알려 줍니다.** 이런 키에서는 소스의 두 행이 Aurora DSQL에서 한 행이 될 수 있습니다. CDC는 이런 테이블의 Kafka 토픽을 파티션 하나로 만듭니다.
-- **기본 키의 타입 때문에 `UPDATE`가 잃을 수 있는 큰 PostgreSQL 텍스트와 JSON 값도 CDC 사전 점검이 알려 줍니다.**
+- **새 타입에 값이 다 담기지 않는 기본 키 컬럼을 CDC 사전 점검이 알려 줍니다.** 이런 키에서는 소스의 두 행이 Aurora DSQL에서 한 행이 될 수 있습니다.
+- **기본 키 때문에 `UPDATE`가 잃을 수 있는 큰 PostgreSQL 값을 CDC 사전 점검이 알려 줍니다.** 기본 키가 `timestamp`이거나 이름이 `"orderId"`인 컬럼일 때가 그 예입니다.
+- **PostgreSQL `money`가 CDC를 멈추게 하는 형태이면 CDC 사전 점검이 마이그레이션을 막습니다.** `1.234,50 €`가 그 예이며, 할 일은 매뉴얼 [6.2절](docs/manual/ko/06-limitations.md#money-값)에 있습니다.
 
 ### 알려진 문제
 
-- **타입을 바꾼 몇몇 PostgreSQL 컬럼은 CDC가 여전히 다른 형태로 씁니다.** `money`, 배열, `time with time zone` 등입니다. 목록은 매뉴얼 [6.2절](docs/manual/ko/06-limitations.md#cdc가-full-load와-다르게-쓰는-컬럼)에 있습니다.
-- **키의 새 타입에 값이 다 담기지 않을 때, 많은 행의 키를 다른 행이 쓰던 키로 바꾸는 `UPDATE` 도중에 싱크 커넥터가 재시작하면 행을 잃을 수 있습니다.** `date`로 저장되는 키에 하루를 더하는 `UPDATE`가 그 예입니다. 이런 `UPDATE` 뒤에는 CHECKSUM으로 Validation을 실행하세요.
+- **CDC는 PostgreSQL `time with time zone`을 Full Load와 달리 UTC로 씁니다.** `text`나 `time`으로 바꾼 컬럼에서도 그렇습니다. 다른 경우는 [6.2절](docs/manual/ko/06-limitations.md#cdc가-full-load와-다르게-쓰는-컬럼)에 있습니다.
+- **많은 행의 키를 다른 행이 쓰던 키로 바꾸는 `UPDATE` 뒤에는 행이 없어질 수 있습니다.** 키의 새 타입에 값이 다 담기지 않고, 싱크 태스크 하나가 쓰는 이런 테이블의 키가 모두 합해 1,000,000개를 넘을 때입니다. 이런 `UPDATE` 뒤에는 CHECKSUM으로 Validation을 실행하세요.
 
 ### 업그레이드 참고
 
 - **v0.1.608부터는 이미지만 바뀝니다.** v0.1.607 이하에서는 v0.1.608의 참고대로 앱 스택을 업데이트하세요.
-- **CDC: 플러그인 v63을 쓰려면 Delete CDC infrastructure를 선택하고 다시 배포하세요.** 이전 플러그인도 동작하지만, v63으로 표시한 문제가 남습니다.
-- **위의 문제에 영향을 받은 테이블을 다시 적재하세요.** v63으로 표시한 수정에서는 이전 CDC 플러그인이 쓴 테이블, `JSON` 적재 수정에서는 MySQL 5.7에서 Full Load로 적재한 테이블이 대상입니다. 그 컬럼이 기본 키에 있으면, 다시 적재하지 않을 때 이전 행이 새 행과 함께 남습니다.
+- **CDC: 플러그인 v63을 쓰려면 Delete CDC infrastructure를 선택하고 다시 배포하세요.** PostgreSQL 테이블에 `money` 컬럼이 있으면 먼저 Evaluation을 다시 실행하세요.
+- **영향을 받은 테이블을 다시 적재하세요.** 이전 CDC 플러그인이 쓴 테이블(v63)과, MySQL 5.7에서 Full Load로 적재한 `JSON` 테이블이 대상입니다. 그 컬럼이 기본 키에 있으면, 다시 적재하지 않을 때 이전 행이 새 행과 함께 남습니다.
 - **v0.1.612보다 오래된 이미지는 v0.1.612가 배포했거나 시작한 CDC 인프라를 시작할 수 없습니다.** Stop CDC와 Delete CDC infrastructure는 동작합니다.
 
 ## v0.1.611

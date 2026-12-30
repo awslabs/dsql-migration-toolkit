@@ -286,7 +286,7 @@ Schema Conversion でターゲット DDL から列を削除し、その列を除
 前提条件チェックは、除外設定を考慮します。
 
 - `TARGET_COLUMNS_LOADABLE` は、除外した列であれば、DEFAULT のない NOT NULL 列も合格とします。
-- PostgreSQL の `COLUMN_REPLICABLE` は、除外した列を確認しません。
+- PostgreSQL の `COLUMN_REPLICABLE` は、除外した列を確認しません。ただし、[CDC を停止させる](06-limitations.md#money-の値) `money` の列は確認します。この列は、除外しても解決しません。
 - チェックの後で除外設定を変更すると、結果が以前の設定のものであることを示す注記が表示されます。移行は止まりません。ただし、チェックの後でテーブルを追加した場合は止まるため、チェックをもう一度実行してください。
 
 ## 13.5 特大 LOB の候補と Check sizes
