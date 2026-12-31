@@ -476,7 +476,9 @@ class SessionTargetProbe:
         """Bind the probe to one session's target config + global AWS profile."""
         self._config = target_config
         self._connector = DsqlConnector(target_config, aws_profile=aws_profile)
-        self._introspector = TargetIntrospector()
+        self._introspector = TargetIntrospector(
+            connector_factory=lambda conn: DsqlConnector(conn, aws_profile=aws_profile)
+        )
         self._browsed = False
         self._browse_ok = False
 

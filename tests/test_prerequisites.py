@@ -754,6 +754,33 @@ def test_an_unreadable_target_is_not_reported_as_a_missing_table() -> None:
     assert "Run the checks again" in row.remediation
 
 
+def test_the_target_catalog_is_read_with_the_sessions_aws_profile(monkeypatch) -> None:
+    # The two connection checks used the profile and passed; the read of the tables did not,
+    # so every table failed and the load was blocked.
+    from dsql_migrator.core.models import TargetConnectionConfig
+    from dsql_migrator.ui import prerequisite_probes
+
+    profiles: list = []
+
+    class _Connector:
+        def __init__(self, _config, *, aws_profile=None) -> None:
+            self._profile = aws_profile
+
+        def connect(self):
+            profiles.append(self._profile)
+            raise ConnectionError
+
+    monkeypatch.setattr(prerequisite_probes, "DsqlConnector", _Connector)
+    probe = prerequisite_probes.SessionTargetProbe(
+        TargetConnectionConfig(
+            cluster_endpoint="abc.dsql.us-east-1.on.aws", region="us-east-1", username="admin"
+        ),
+        aws_profile="migration",
+    )
+    assert probe.relation_exists("app.orders") is None
+    assert profiles == ["migration"]
+
+
 def test_cdc_missing_msk_is_info_but_does_not_block() -> None:
     # New model: MSK is created by the cdc-stack deploy AFTER the CDC step, so an
     # absent MSK is an expected, no-action-needed INFO (not a WARN that implies a
