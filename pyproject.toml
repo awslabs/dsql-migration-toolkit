@@ -1,6 +1,6 @@
 [project]
 name = "dsql-migration-toolkit"
-version = "0.1.613"
+version = "0.1.614"
 description = "Aurora DSQL Migration Toolkit: migrate RDS/Aurora MySQL and PostgreSQL to Amazon Aurora DSQL"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -12,7 +12,7 @@ dependencies = [
     # The CA certificates an Aurora DSQL cluster's certificate is verified against.
     "certifi==2026.10.23",
     "nicegui==3.13.0",
-    "psycopg[binary]==3.3.4",
+    "psycopg[binary]==3.3.11",
     "pydantic==2.13.4",
     "pymysql==1.2.0",
     "pyyaml==6.0.3",

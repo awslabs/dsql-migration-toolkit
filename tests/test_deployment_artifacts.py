@@ -18,6 +18,7 @@ without requiring AWS access:
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -48,6 +49,15 @@ def test_dockerfile_installs_version_pinned_dependencies() -> None:
     text = _dockerfile_text()
     # --frozen installs exactly the pinned versions from the committed lockfile.
     assert "uv sync --frozen" in text
+
+
+def test_the_image_and_the_ec2_host_install_the_same_uv() -> None:
+    # uv also decides which CPython the EC2 host downloads.
+    image = re.findall(r"ghcr\.io/astral-sh/uv:(\S+)", _dockerfile_text())
+    ec2 = (DEPLOY_DIR / "cloudformation-ec2.yaml").read_text(encoding="utf-8")
+    host = re.findall(r"astral\.sh/uv/([^/\s]+)/install\.sh", ec2)
+    assert len(image) == 1 and re.fullmatch(r"\d+\.\d+\.\d+", image[0])
+    assert host == image
 
 
 def test_dockerfile_bakes_cdc_external_extra() -> None:

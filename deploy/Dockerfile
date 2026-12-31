@@ -11,7 +11,7 @@
 FROM public.ecr.aws/docker/library/python:3.12-slim AS build
 
 # Pinned uv (Astral) for reproducible dependency resolution.
-COPY --from=ghcr.io/astral-sh/uv:0.9.2 /uv /bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.17 /uv /bin/uv
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -76,13 +76,8 @@ FROM public.ecr.aws/docker/library/python:3.12-slim AS runtime
 # they are published, so each rebuild picks them up automatically -- no new
 # packages are installed, and the apt lists are removed to keep the image lean.
 #
-# NOTE on the perl CVEs ECR flags (e.g. CVE-2026-12087): perl is a transitive
-# package of the python:3.12-slim (Debian trixie) base, NOT something this app
-# uses -- the tool is pure Python and never invokes perl, so the vulnerable code
-# path (Socket::pack_ip_mreq_source) is unreachable here. As of this build the
-# fixes are still OPEN in Debian trixie/sid (no fixed perl package exists yet to
-# upgrade to), so this layer cannot clear them today; it will the moment Debian
-# ships the fix. See deploy/DEPLOYMENT.md "Security notes" for the full rationale.
+# perl comes with the python:3.12-slim (Debian trixie) base image. The app never runs it.
+# See deploy/REFERENCE.md "Security notes".
 RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && apt-get clean \
