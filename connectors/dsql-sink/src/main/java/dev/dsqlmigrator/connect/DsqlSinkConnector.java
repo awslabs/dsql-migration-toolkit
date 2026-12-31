@@ -6,6 +6,7 @@
  */
 package dev.dsqlmigrator.connect;
 
+import dev.dsqlmigrator.topics.TopicPrep;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -17,8 +18,9 @@ import org.apache.kafka.connect.sink.SinkConnector;
 /**
  * Kafka Connect {@link SinkConnector} entrypoint for the custom DSQL sink.
  *
- * <p>Registered as an MSK Connect custom plugin. It only wires config to tasks;
- * the apply logic lives in {@link DsqlSinkTask}. Effective parallelism is bounded
+ * <p>Registered as an MSK Connect custom plugin. It creates the CDC topics
+ * ({@link TopicPrep}) and wires config to tasks; the apply logic lives in
+ * {@link DsqlSinkTask}. Effective parallelism is bounded
  * by the topic partition count (the control plane sets {@code tasks.max}).
  */
 public class DsqlSinkConnector extends SinkConnector {
@@ -32,6 +34,7 @@ public class DsqlSinkConnector extends SinkConnector {
 
   @Override
   public void start(Map<String, String> props) {
+    TopicPrep.run(props);
     this.props = new HashMap<>(props);
   }
 

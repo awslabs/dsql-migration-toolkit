@@ -21,6 +21,8 @@
     <!-- The same sources give the same jar with the same JDK and Maven. -->
     <project.build.outputTimestamp>2026-01-01T00:00:00Z</project.build.outputTimestamp>
     <debezium.version>2.7.4.Final</debezium.version>
+    <!-- The driver in the MySQL plugin. -->
+    <mysql.version>8.3.0</mysql.version>
     <!-- The driver in the PostgreSQL plugin. -->
     <postgresql.version>42.7.15</postgresql.version>
     <kafka.version>3.7.0</kafka.version>
@@ -41,6 +43,24 @@
       <scope>provided</scope>
     </dependency>
     <dependency>
+      <groupId>io.debezium</groupId>
+      <artifactId>debezium-connector-mysql</artifactId>
+      <version>${debezium.version}</version>
+      <scope>provided</scope>
+    </dependency>
+    <dependency>
+      <groupId>io.debezium</groupId>
+      <artifactId>debezium-connector-postgres</artifactId>
+      <version>${debezium.version}</version>
+      <scope>provided</scope>
+    </dependency>
+    <dependency>
+      <groupId>com.mysql</groupId>
+      <artifactId>mysql-connector-j</artifactId>
+      <version>${mysql.version}</version>
+      <scope>provided</scope>
+    </dependency>
+    <dependency>
       <groupId>org.postgresql</groupId>
       <artifactId>postgresql</artifactId>
       <version>${postgresql.version}</version>
@@ -49,6 +69,12 @@
     <dependency>
       <groupId>org.apache.kafka</groupId>
       <artifactId>connect-api</artifactId>
+      <version>${kafka.version}</version>
+      <scope>provided</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.kafka</groupId>
+      <artifactId>kafka-clients</artifactId>
       <version>${kafka.version}</version>
       <scope>provided</scope>
     </dependency>

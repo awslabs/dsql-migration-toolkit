@@ -1,8 +1,9 @@
-# Source value converters
+# Source connector classes
 
 Debezium's own form of some values drops what Full Load writes. This jar sends them in the source
-database's own text, so that CDC and Full Load store the same. It runs inside the Debezium source
-connector, as two Debezium custom converters and a post-processor:
+database's own text, so that CDC and Full Load store the same. It also holds the connector classes
+that the [cdc-stack template](../../deploy/cdc-stack/README.md) names. The value classes run inside
+the Debezium source connector, as two Debezium custom converters and a post-processor:
 
 | Class | What it sends | Setting |
 |---|---|---|
@@ -10,8 +11,18 @@ connector, as two Debezium custom converters and a post-processor:
 | `dev.dsqlmigrator.source.PostgresValueConverter` | The digits of a `bit varying`, a `numeric` without a precision with all its zeros, PostgreSQL's text of an array, `money` as `$1,234.50`, and the base type of a domain over `hstore`, `bit(1)`, `char(n)` or `inet` | `text.columns`: a regular expression of the `schema.table.column` names of the `bit varying`, `numeric`, array and `money` columns, and those of a domain over `hstore`, that Aurora DSQL holds as `text`, `varchar` or `char` |
 | `dev.dsqlmigrator.source.ReselectTextColumns` | The text of such an array when an `UPDATE` leaves a large value unchanged. It is Debezium's `ReselectColumnsPostProcessor`, which reads the value from the source again, with one more difference: it puts the names of the key's columns and types in quotes, so a key named `"orderId"` finds its row | That class's settings |
 
+The connector classes are Debezium's own connectors with these additions:
+
+| Class | What it adds | Setting |
+|---|---|---|
+| `dev.dsqlmigrator.source.MySqlSourceConnector` | It creates the CDC topics. Without a stored offset, or with one that is before the start position, it starts at the start position. | `prepare.topics*` and `start.position.*` |
+| `dev.dsqlmigrator.source.PostgresSourceConnector` | It creates the CDC topics. | `prepare.topics*` |
+
+Without these settings, each works as Debezium's own. The sink connector creates the same topics, so
+`TopicPrep.java` is in both modules: change both copies together.
+
 Both source plugins, `connectors/plugins/debezium-mysql-plugin.zip` and
-`debezium-postgres-plugin.zip`, hold the jar. Start CDC turns these classes on when the CDC
+`debezium-postgres-plugin.zip`, hold the jar. Start CDC turns the value classes on when the CDC
 infrastructure was deployed with plugin version v63 or later (the `SourceValueConverter` and
 `SourceTextColumns` parameters of the [cdc-stack template](../../deploy/cdc-stack/README.md)).
 

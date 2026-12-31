@@ -294,8 +294,8 @@ bounded cross-language duplication that is the price of the managed runtime.
 ## Relationship to the Python control plane
 
 The Python tool (control plane) builds this connector's config
-(`CdcPipelineOrchestrator.build_sink_config`), seeds the Debezium start offset
-from the Full Load watermark (gapless), monitors status, and surfaces DLQ/task
+(`CdcPipelineOrchestrator.build_sink_config`), gives the source connector the start
+position from the Full Load watermark (gapless), monitors status, and surfaces DLQ/task
 errors — it does **not** run this connector in-process. This connector is the
 **data plane**, run by managed MSK Connect.
 
@@ -304,7 +304,8 @@ errors — it does **not** run this connector in-process. This connector is the
 | File | Purpose |
 |---|---|
 | `pom.xml` | Maven build; Kafka Connect (provided) + PostgreSQL JDBC + AWS SDK v2 `dsql` + JUnit 5; shaded uber-jar for the MSK Connect custom plugin |
-| `DsqlSinkConnector.java` | `SinkConnector` entrypoint; distributes config to tasks |
+| `DsqlSinkConnector.java` | `SinkConnector` entrypoint; creates the CDC topics (`TopicPrep.java`), then distributes config to tasks |
+| `TopicPrep.java` | Creates the per-table topics and the DLQ topic that are missing (`prepare.topics*` settings; absent = nothing). `connectors/source-converters` holds the same file |
 | `DsqlSinkConnectorConfig.java` | Connector config: `dsql.cluster.endpoint`/`dsql.region`/`dsql.database`/`dsql.username`/`delete.enabled`/`batch.size`/`occ.*`/`metrics.*`/`target.key.columns` (re-keyed tables keyed on the source primary key, with the composite key the sink writes each by — the cdc-stack `SinkKeyColumns` parameter; absent = none) |
 | `DsqlSinkTask.java` | `SinkTask`: parse → batch (≤3,000) → OCC/`XX000`-retried upsert/delete → commit; IAM-token reconnect; a unique conflict (`23505`) held on its partition, for up to 5 min per held change (restarted after a transient failure of that task), until the earlier change that frees the value applies, released only when a put returns normally and counted as its table's lag meanwhile; failures re-thrown for the Connect DLQ |
 | `DebeziumEvents.java` | Maps a Debezium envelope `SinkRecord` to a `ChangeEvent` (record key = PK; `c/r/u`→upsert, `d`→delete; the target table is `source` db/schema + table, read back at its first '.', so a table name may hold a '.' but a change whose database or schema name holds one, or that has no `source.table`, is dead-lettered). A table listed in `target.key.columns` whose record is keyed on the SOURCE primary key is written by its composite key instead: an `UPDATE` of a composite-key column becomes delete-old + insert-new in one transaction, and a delete uses the exact composite key of its before-image (or the source key once its unique index is valid). `DsqlSinkTask` skips every tombstone before parsing |
