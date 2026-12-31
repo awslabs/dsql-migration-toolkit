@@ -1166,15 +1166,12 @@ access** 사전 점검도 제공합니다. 각 모델은 AWS 계정에서 한 �
   엔드포인트), 9098(CDC용 Amazon MSK; `MskEgressCidr`)로 범위 제한. `internal` ALB 선호.
 - **자격증명은 절대 저장 안 됨** — 템플릿이나 이미지에. 앱이 런타임에 소스 시크릿을 읽고 단기 IAM
   토큰으로 DSQL에 인증.
-- **컨테이너 이미지 CVE (perl).** 앱 이미지를 ECR 스캔하면 base 이미지의 `perl 5.40.1-6`에 대해
-  여러 `perl` CVE(예: CVE-2026-12087, CVE-2026-489xx)가 표시됩니다. `perl`은 **`python:3.12-slim`
-  (Debian trixie) base의 transitive 패키지**이며 도구가 쓰는 게 아닙니다 — 앱은 **순수 Python이고
-  perl을 절대 실행하지 않으므로**, 이 컨테이너에서 취약 코드 경로는 **도달 불가**합니다.
-  `Dockerfile` runtime 스테이지는 빌드 시 `apt-get upgrade`를 실행하므로 Debian이 수정판을 내는
-  순간 재빌드가 자동으로 채택합니다. 다만 현재 이 CVE들은 **Debian trixie/sid에서 아직 open**
-  (업그레이드할 수정 `perl`이 없음)이라, 오늘은 어떤 이미지 재빌드로도 스캔을 깨끗하게 만들 수
-  없습니다. 그 전에 clean scan이 컴플라이언스상 필요하면 perl이 없는 base(예: distroless Python
-  이미지)로 재빌드하세요 — 단, 이는 별도 검증이 필요한 더 큰 변경입니다.
+- **컨테이너 이미지 CVE (perl).** 앱 이미지를 스캔하면 아직 열려 있는 `perl` CVE가 표시될 수 있습니다.
+  `perl`은 `python:3.12-slim`(Debian trixie) base 이미지에 들어 있는 것이며, 앱은 perl을 실행하지
+  않습니다. 이미지를 빌드할 때마다 Debian이 배포한 수정판을 설치하므로(`Dockerfile`의 `apt-get upgrade`),
+  다시 빌드하면 새로 나온 수정판이 반영됩니다. Debian이 아직 수정하지 않은 CVE는 스캔에 남습니다. clean
+  scan이 컴플라이언스상 필요하면 perl이 없는 base(예: distroless Python 이미지)로 재빌드하세요 — 단, 이는
+  별도 검증이 필요한 더 큰 변경입니다.
 
 ## 부록 — 자체 이미지 빌드 (ECS Fargate 전용; 제한된 네트워크만)
 

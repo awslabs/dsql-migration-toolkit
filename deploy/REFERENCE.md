@@ -1281,18 +1281,13 @@ Full background on the tuning knobs: manual
 - **Credentials are never stored** in the template or image; the app reads the
   source secret at runtime and authenticates to DSQL with short-lived IAM
   tokens.
-- **Container image CVEs (perl).** An ECR scan of the app image flags several
-  `perl` CVEs (e.g. CVE-2026-12087, CVE-2026-489xx) against the base image's
-  `perl 5.40.1-6`. `perl` is a **transitive package of the `python:3.12-slim`
-  (Debian trixie) base**, not something the tool uses — the app is **pure Python
-  and never invokes perl**, so the vulnerable code paths are **unreachable** in
-  this container. The `Dockerfile` runtime stage runs `apt-get upgrade` at build
-  time, so a rebuild adopts the fix automatically once Debian ships it; as of now
-  these CVEs are still **open in Debian trixie/sid** (no fixed `perl` exists to
-  upgrade to), so the scan cannot be cleared today by any image rebuild. If your
-  compliance posture requires a clean scan before then, rebuild on a base without
-  perl (e.g. a distroless Python image) — note this is a larger change that needs
-  its own validation.
+- **Container image CVEs (perl).** A scan of the app image can list open `perl` CVEs.
+  `perl` comes with the `python:3.12-slim` (Debian trixie) base image, and the app never
+  runs it. Each image build installs the fixes that Debian has published (`apt-get upgrade`
+  in the `Dockerfile`), so a rebuild picks up the newer ones; a CVE that Debian has not
+  fixed yet stays in the scan. If your compliance posture requires a clean scan, rebuild on
+  a base without perl (e.g. a distroless Python image) — note this is a larger change that
+  needs its own validation.
 
 ## Appendix — Build your own image (ECS Fargate; restricted network only)
 
