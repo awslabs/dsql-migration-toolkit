@@ -5,6 +5,26 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.616
+
+This release (2026-12-31) fixes pages that did not update by themselves, and makes a prerequisite check say when it could not read the target.
+
+### Fixed
+
+- **The Full Load page shows the result when the load ends.** Before, it could stay **In progress** until you reloaded the page. The CDC card had the same problem.
+- **The prerequisite check says when it could not read the target.** Before, it said that the target table does not exist.
+- **This check uses the AWS profile that you chose on Connect.** Before, it used the default credentials, so it could fail although the connection test passed.
+- **The target list updates after Apply also when you leave Schema Conversion early.** Before, you had to refresh it yourself.
+- **The page shows an error notice when it fails late while it opens.** Before, it could stay half drawn without a notice.
+- **AI Assist works in an open panel as soon as its model access is verified.** Before, you had to reload the page.
+- **The AI panel follows a reply to its end.** Scroll up to stop that, and scroll back to the end to follow again.
+
+### Upgrade notes
+
+- **From v0.1.608 or later, only the image changes.** From v0.1.607 or earlier, update the app stack as the v0.1.608 notes say.
+- **Single EC2 host: deploy a new stack** under another `--stack-name`. A host installs the app only at its first boot. If you run `deploy` on an existing EC2 stack instead, the host can restart once and keeps its version.
+- **CDC: the plugins stay v63, and there is nothing to deploy again.**
+
 ## v0.1.615
 
 This release (2026-12-31) updates the web UI framework to NiceGUI 3.19.0. The web UI also opens where a proxy blocks WebSocket.
