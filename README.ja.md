@@ -51,10 +51,10 @@ Amazon RDS / Aurora の **MySQL** または **PostgreSQL** を、分散型の Po
 
 | | **ローカル** | **ECS Fargate** | **EC2（ソースから）** |
 |---|---|---|---|
-| 適した用途 | 評価、小規模な移行 | 本番・大規模な移行 | VPN もドメインもない、またはコンテナ/ECR・Lambda 不可 |
+| 適した用途 | 評価、小規模な移行 | 本番・大規模な移行 | VPN もドメインもない、またはコンテナ/ECR 不可 |
 | セットアップ | `uv sync` + 実行 | コマンド 1 つ、イメージのビルド不要 | コマンド 1 つ、イメージなし |
 | データ経路 | ご自身のマシンを経由 | AWS 内にとどまる | AWS 内にとどまる |
-| ガイド | 下記 | [ECS Fargate へのデプロイ](deploy/DEPLOYMENT.ja.md#ecs-fargate-にデプロイ) | [単一 EC2 ホストで実行](deploy/DEPLOYMENT.ja.md#単一-ec2-ホストで実行-ソースからlambda-free) |
+| ガイド | 下記 | [ECS Fargate へのデプロイ](deploy/DEPLOYMENT.ja.md#ecs-fargate-にデプロイ) | [単一 EC2 ホストで実行](deploy/DEPLOYMENT.ja.md#単一-ec2-ホストで実行-ソースから) |
 
 ローカルで実行するには、シェルに AWS 認証情報があり、両方のデータベースにネットワークで到達できる必要があります。
 
@@ -79,7 +79,7 @@ uv run dsql-migration-toolkit ui
 uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<RDS 識別子>"
 ```
 
-**単一の EC2 ホスト**（VPN もドメインもない場合、またはコンテナ/ECR や Lambda を使えない場合）。アプリは SSM
+**単一の EC2 ホスト**（VPN もドメインもない場合、またはコンテナ/ECR を使えない場合）。アプリは SSM
 ポートフォワード経由で `localhost` に開きます。
 
 ```bash

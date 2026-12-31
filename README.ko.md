@@ -51,10 +51,10 @@ Amazon RDS / Aurora **MySQL** 또는 **PostgreSQL**을 분산형 PostgreSQL 호�
 
 | | **로컬** | **ECS Fargate** | **EC2 (소스 실행)** |
 |---|---|---|---|
-| 적합한 용도 | 평가, 소규모 마이그레이션 | 실제·대규모 마이그레이션 | VPN도 도메인도 없음, 또는 컨테이너/ECR·Lambda 사용 불가 |
+| 적합한 용도 | 평가, 소규모 마이그레이션 | 실제·대규모 마이그레이션 | VPN도 도메인도 없음, 또는 컨테이너/ECR 사용 불가 |
 | 셋업 | `uv sync` + 실행 | 명령 하나, 이미지 빌드 없음 | 명령 하나, 이미지 없음 |
 | 데이터 경로 | 내 머신을 경유 | AWS 내부에 머무름 | AWS 내부에 머무름 |
-| 안내 | 아래 | [ECS Fargate 배포](deploy/DEPLOYMENT.ko.md#ecs-fargate에-배포) | [단일 EC2 호스트에서 실행](deploy/DEPLOYMENT.ko.md#단일-ec2-호스트에서-실행-소스에서-lambda-free) |
+| 안내 | 아래 | [ECS Fargate 배포](deploy/DEPLOYMENT.ko.md#ecs-fargate에-배포) | [단일 EC2 호스트에서 실행](deploy/DEPLOYMENT.ko.md#단일-ec2-호스트에서-실행-소스에서) |
 
 로컬에서 실행하려면 셸에 AWS 자격증명이 있고 두 데이터베이스에 네트워크로 닿을 수 있어야 합니다.
 
@@ -78,7 +78,7 @@ uv run dsql-migration-toolkit ui
 uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" --source "<RDS 식별자>"
 ```
 
-**단일 EC2 호스트** (VPN도 도메인도 없거나, 컨테이너/ECR이나 Lambda를 쓸 수 없을 때). 앱은 SSM
+**단일 EC2 호스트** (VPN도 도메인도 없거나, 컨테이너/ECR을 쓸 수 없을 때). 앱은 SSM
 포트포워드를 통해 `localhost`에서 열립니다.
 
 ```bash
