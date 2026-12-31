@@ -1161,8 +1161,7 @@ The delete also deletes the stream position. See "Starting CDC again after a del
 
 #### What older versions do differently
 
-Find the version that deployed or first started your stack. A redeploy fixes each of these,
-unless the last column says that you do not need one.
+Find the version that deployed or first started your stack. A redeploy fixes each of these.
 
 | Stack | Effect | What else to do |
 |---|---|---|
@@ -1182,6 +1181,7 @@ unless the last column says that you do not need one.
 | Before 0.1.617 (CDC plugins v64) | Some PostgreSQL sources stop CDC for every table, or `bytea` values are written changed. | See the 0.1.617 note below. |
 | Before 0.1.618 (CDC plugins v65) | CDC cannot start on MySQL 8.4 with `gtid_mode=ON`. | None. |
 | Before 0.1.618 (CDC plugins v65) | A reboot or failover of the source can stop CDC until you stop and start it. | None. |
+| Before 0.1.618 (CDC plugins v65) | If a PostgreSQL source loses the replication slot of CDC while CDC runs, CDC makes a new one and skips the changes in between, without an error. | Validate with CHECKSUM before cut over. |
 
 - **0.1.566 or earlier.** The stack has no record of the `gtid_mode` it last ran with. Start
   points recorded by 0.1.565 or earlier have none either.

@@ -38,12 +38,17 @@ final class AwaySource {
     away = false;
   }
 
-  /** A lost or refused connection (08), or a PostgreSQL server that stops or starts up (57P). */
+  /**
+   * A lost or refused connection (08), or a PostgreSQL server that stops or starts up (57P0) or
+   * has no connection left, as when all clients return after a reboot (53300).
+   */
   static boolean isConnectionError(Throwable error) {
     for (Throwable e = error; e != null; e = e.getCause()) {
       if (e instanceof SQLException sql
           && sql.getSQLState() != null
-          && (sql.getSQLState().startsWith("08") || sql.getSQLState().startsWith("57P0"))) {
+          && (sql.getSQLState().startsWith("08")
+              || sql.getSQLState().startsWith("57P0")
+              || sql.getSQLState().equals("53300"))) {
         return true;
       }
     }

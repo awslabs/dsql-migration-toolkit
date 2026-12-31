@@ -18,13 +18,14 @@ This release (2027-01-01) removes the Lambda function from the CDC infrastructur
 
 - **CDC starts on MySQL 8.4 with `gtid_mode=ON`.** Before, the source connector failed when it started.
 - **A reboot or failover of the source no longer stops CDC.** The source connector now tries again for up to 30 minutes. Before, it could fail at the first try, and CDC stopped until you chose **Stop CDC** and **Start CDC**.
+- **CDC no longer skips changes when a PostgreSQL source loses the replication slot.** The source connector now stops, and the CDC step says how to continue. Before, it made a new slot and went on without the changes in between.
 
 ### Upgrade notes
 
 - **From v0.1.608 or later, only the image and the app's permissions change.** From v0.1.607 or earlier, update the app stack as the v0.1.608 notes say. If you set `MskEgressCidr`, leave it out of the update.
 - **Single EC2 host: deploy a new stack** under another `--stack-name`. A host installs the app only at its first boot. If you run `deploy` on an existing EC2 stack instead, the host can restart once and keeps its version.
 - **CDC: the plugins are now v65.** CDC infrastructure that an earlier version deployed goes on as before, with its Lambda function. You can stop it, start it again and delete it. In [a few cases](deploy/DEPLOYMENT.md#update-to-a-new-image-version), Start CDC asks you to deploy it again.
-- **To use v65, choose Delete CDC infrastructure and deploy it again.** You need v65 for the two cases under **Fixed**. After a Full Load, this has a cost: see [section 6.2](docs/manual/en/06-limitations.md#what-a-redeploy-after-the-load-costs).
+- **To use v65, choose Delete CDC infrastructure and deploy it again.** You need v65 for the cases under **Fixed**. After a Full Load, this has a cost: see [section 6.2](docs/manual/en/06-limitations.md#what-a-redeploy-after-the-load-costs).
 - **If you go back to v0.1.617 or earlier,** that version cannot start CDC infrastructure that v0.1.618 deployed. It can stop and delete it.
 
 ## v0.1.617

@@ -10,7 +10,16 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.debezium.config.Configuration;
 import io.debezium.connector.mysql.MySqlConnector;
+import io.debezium.connector.postgresql.PostgresConnectorConfig;
+import io.debezium.connector.postgresql.PostgresOffsetContext;
+import io.debezium.connector.postgresql.PostgresPartition;
+import io.debezium.pipeline.spi.Offsets;
+import io.debezium.schema.DatabaseSchema;
+import io.debezium.snapshot.mode.InitialSnapshotter;
+import io.debezium.snapshot.mode.NeverSnapshotter;
+import io.debezium.spi.snapshot.Snapshotter;
 import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.net.ServerSocket;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -18,6 +27,7 @@ import java.util.Map;
 import java.util.stream.Stream;
 import org.apache.kafka.common.KafkaException;
 import org.apache.kafka.connect.connector.Connector;
+import org.apache.kafka.connect.errors.ConnectException;
 import org.apache.kafka.connect.errors.RetriableException;
 import org.apache.kafka.connect.source.SourceTaskContext;
 import org.junit.jupiter.api.Test;
@@ -77,6 +87,34 @@ class MySqlSourceConnectorTest {
     Configuration config =
         config("postgres").edit().with("database.dbname", "shop").build();
     assertThrows(RetriableException.class, () -> task.start(config));
+  }
+
+  /** Without a snapshot, a slot that Debezium makes would skip changes. */
+  @Test
+  void thePostgreSqlTaskAsksForItsSlotUnlessItTakesASnapshot() throws IOException {
+    PostgresConnectorConfig config =
+        new PostgresConnectorConfig(
+            config("postgres").edit().with("database.dbname", "shop").build());
+    PostgresTask task = new PostgresTask();
+    assertTrue(
+        AwaySource.isConnectionError(
+            assertThrows(
+                ConnectException.class, () -> task.check(config, new NeverSnapshotter()))));
+    task.check(config, new InitialSnapshotter());
+  }
+
+  private static final class PostgresTask extends PostgresSourceConnector.SourceTask {
+    void check(PostgresConnectorConfig config, Snapshotter snapshotter) {
+      DatabaseSchema<?> schema =
+          (DatabaseSchema<?>)
+              Proxy.newProxyInstance(
+                  getClass().getClassLoader(),
+                  new Class<?>[] {DatabaseSchema.class},
+                  (proxy, method, args) -> false);
+      Offsets<PostgresPartition, PostgresOffsetContext> none =
+          Offsets.of(new PostgresPartition("shop", "shop"), null);
+      validateAndLoadSchemaHistory(config, null, none, schema, snapshotter);
+    }
   }
 
   private static final class Task extends MySqlSourceConnector.SourceTask {

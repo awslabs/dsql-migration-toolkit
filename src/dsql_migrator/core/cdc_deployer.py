@@ -322,6 +322,7 @@ from dsql_migrator.core.cdc_connector_diagnosis import (  # noqa: F401
     _QUOTA_REDEPLOY_COST,
     _SECRET_IN_LOG_RE,
     _SECRET_QUOTED_IN_LOG_RE,
+    _SLOT_LOST_NEEDLE,
     _SLOT_NEEDLE,
     _SOURCE_LOGIN_REMEDY,
     _SOURCE_SECRET,

@@ -74,7 +74,7 @@ def test_it_imports_nothing_of_the_deployer_and_no_aws() -> None:
 
 
 def test_the_deployer_re_exports_every_name() -> None:
-    assert len(_NAMES) == 57
+    assert len(_NAMES) == 58
     for name in _NAMES:
         assert getattr(cdc_deployer, name) is getattr(diagnosis, name), name
 
@@ -130,3 +130,19 @@ def test_the_topic_messages_are_those_of_the_connectors(module) -> None:
         "last error: ",
     ):
         assert needle in text, needle
+
+
+def test_a_lost_replication_slot_is_not_taken_for_a_slot_that_could_not_be_made() -> None:
+    log = (
+        "INFO Obtained valid replication slot ReplicationSlot\n"
+        "ERROR org.apache.kafka.connect.errors.ConnectException: The source no longer has CDC's "
+        "replication slot cdc_slot. CDC cannot continue without the changes that it kept."
+    )
+    for episode_only in (False, True):
+        found = diagnosis.diagnose_connector_log("source", log, episode_only=episode_only)
+        assert "the source no longer has CDC's replication slot." in found.guidance
+        assert "Delete CDC infrastructure" in found.guidance and "wal_level" not in found.guidance
+    java = _CONNECTORS / (
+        "source-converters/src/main/java/dev/dsqlmigrator/source/PostgresSourceConnector.java"
+    )
+    assert diagnosis._SLOT_LOST_NEEDLE in java.read_text(encoding="utf-8").lower()

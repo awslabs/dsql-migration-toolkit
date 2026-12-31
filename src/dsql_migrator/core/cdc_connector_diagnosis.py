@@ -211,6 +211,9 @@ def _topics_last_error(text: str) -> str:
 
 _NULL_REQUIRED_FIELD_NEEDLE = "null used for required field"
 _SLOT_NEEDLE = "replication slot"
+# Our own PostgreSQL task (PostgresSourceConnector.java), which stops where Debezium would make a
+# new slot and skip the changes in between.
+_SLOT_LOST_NEEDLE = "the source no longer has cdc's replication slot"
 
 
 def _null_required_field_name(text: str) -> str:
@@ -504,6 +507,17 @@ _CONNECTOR_LOG_DIAGNOSES: tuple[tuple[str, str], ...] = (
         + ".",
     ),
     (
+        _SLOT_LOST_NEEDLE,
+        "{connector} stopped: the source no longer has CDC's replication slot. The slot was "
+        "dropped, or the source was restored, upgraded or replaced. The changes that the slot "
+        "kept cannot be read again, so CDC did not go on without them. Stop CDC first. "
+        + cdc_pg_slot.pg_cdc_route(
+            cdc_pg_slot.SLOT_MISSING_HEADER, started=True, cdc_only=None
+        )
+        + " Do NOT create the slot by hand: a slot cannot start at a past position, so CDC "
+        "would skip those changes without an error.",
+    ),
+    (
         _SLOT_NEEDLE,
         "{connector} failed while setting up its PostgreSQL replication slot. Check that "
         "the source's wal_level is 'logical', that the CDC user has REPLICATION (or is "
@@ -583,6 +597,7 @@ _CONNECTOR_LOG_HEADLINES: dict[str, str] = {
         "the PostgreSQL CDC publication could not be created for the selected tables"
     ),
     _NULL_REQUIRED_FIELD_NEEDLE: "a change arrived without the value of a NOT NULL column",
+    _SLOT_LOST_NEEDLE: "the source no longer has CDC's replication slot",
     _SLOT_NEEDLE: "PostgreSQL replication slot setup failed",
     "failed testing connection": "the connection test to the source database failed",
 }

@@ -296,6 +296,9 @@ If the source is away for longer, the CDC step shows the source connector as **F
 source is back, choose **Stop CDC**, then **Start CDC**. There is no gap while the source still keeps
 the binlog, or the replication slot, from the point where CDC stopped.
 
+If a PostgreSQL source comes back without the replication slot, CDC stops, and the CDC step says
+how to continue.
+
 This needs CDC infrastructure deployed by v0.1.618 or later. On an earlier one, the source connector can
 fail during a reboot. Stop and start CDC then.
 

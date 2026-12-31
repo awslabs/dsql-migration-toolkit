@@ -1185,6 +1185,8 @@ _DSQL_SINK_PLUGIN_RELPATH = "connectors/plugins/dsql-sink-plugin.zip"
 #     statement that 8.4 no longer has).
 #   * both source connectors try again for 30 minutes when the source is away as their task starts,
 #     such as during a reboot or failover, instead of stopping for good at the first try.
+#   * the PostgreSQL source connector stops when its replication slot is gone. Debezium makes a
+#     new slot there and streams on, without the changes in between.
 #   The first two need the template of the same version, whose source connectors are the classes
 #   dev.dsqlmigrator.source.*. A stack deployed earlier keeps its own template and plugins
 #   (core.cdc cdc_stack_is_older). The sink writes every change as v64 does.

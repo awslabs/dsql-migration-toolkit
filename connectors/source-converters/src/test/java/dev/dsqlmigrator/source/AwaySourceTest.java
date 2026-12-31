@@ -46,10 +46,10 @@ class AwaySourceTest {
 
   @Test
   void onlyALostConnectionCounts() {
-    for (String state : new String[] {"08S01", "08001", "08006", "57P01", "57P03"}) {
+    for (String state : new String[] {"08S01", "08001", "08006", "57P01", "57P03", "53300"}) {
       assertTrue(AwaySource.isConnectionError(error(state)), state);
     }
-    for (String state : new String[] {"28000", "28P01", "42501", "57014"}) {
+    for (String state : new String[] {"28000", "28P01", "42501", "53200", "57014"}) {
       assertFalse(AwaySource.isConnectionError(error(state)), state);
     }
     assertFalse(AwaySource.isConnectionError(new IllegalStateException(new SQLException("x"))));
