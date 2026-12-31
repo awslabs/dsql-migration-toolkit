@@ -444,8 +444,12 @@ binlog가 이미 없어졌다면 **Drop & reload**로 Re-run Full Load를 실행
 2. 점검 아래의 **CDC streaming infrastructure**를 펼치거나 CDC 단계를 엽니다. Full load + CDC라면 Full
    Load가 실행되는 동안에도 배포할 수 있습니다.
 3. VPC ID를 입력하고 나머지 값을 확인합니다.
-4. **Deploy CDC infrastructure**를 선택합니다. 알림과 비용을 검토한 뒤 **Deploy**를 선택합니다. 보통 약
-   5분이 걸리지만 20분까지 잡아 두세요. 아직 아무것도 스트리밍하지 않습니다.
+4. **Deploy CDC infrastructure**를 선택합니다. 알림과 비용을 검토한 뒤 **Deploy**를 선택합니다. 보통
+   2–5분이 걸리지만 20분까지 잡아 두세요. 아직 아무것도 스트리밍하지 않습니다.
+
+> [!TIP]
+> Full load + CDC라면 Full Load를 시작할 때 인프라를 배포하세요. 그러면 적재가 끝났을 때 인프라가 준비되어
+> 있습니다. CDC를 시작하기 전까지는 CDC가 실행될 때의 절반 정도만 비용이 듭니다.
 
 **CDC를 시작하려면**
 
@@ -454,7 +458,7 @@ binlog가 이미 없어졌다면 **Drop & reload**로 Re-run Full Load를 실행
 3. **Ready to start CDC** 아래의 테이블 목록을 확인하고 **Start CDC**를 선택합니다.
 4. 대화 상자에 빨간 알림이 있으면 모두 해결합니다. 예를 들어 이 마이그레이션의 외래 키가 이미 Aurora
    DSQL에 있으면 **Remove foreign keys**를 선택합니다. 외래 키는 Cut over에서 다시 추가합니다.
-5. **Start CDC**를 선택합니다. 커넥터가 시작되는 데 보통 약 5분이 걸립니다.
+5. **Start CDC**를 선택합니다. 커넥터가 시작되는 데 보통 5–6분이 걸립니다.
 6. **Pipeline health**에 두 커넥터가 모두 실행 중으로 나올 때까지 기다린 뒤 **Stream lag**를
    지켜봅니다([§4.6](#46-cdc-진행-모니터링-마이그레이션-모니터)).
 

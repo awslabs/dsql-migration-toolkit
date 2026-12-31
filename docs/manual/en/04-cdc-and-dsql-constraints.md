@@ -475,8 +475,12 @@ Serverless cluster, its networking in your VPC, the connector plugins and an IAM
    load + CDC you can deploy while the Full Load runs.
 3. Enter your VPC ID, and check the other values.
 4. Choose **Deploy CDC infrastructure**. Review the notices and the cost, then choose
-   **Deploy**. This usually takes about 5 minutes, but allow 20.
+   **Deploy**. This usually takes 2–5 minutes, but allow 20.
    Nothing streams yet.
+
+> [!TIP]
+> With Full load + CDC, deploy the infrastructure when you start the Full Load. It is then ready
+> when the load ends. Until you start CDC, it costs about half of what running CDC costs.
 
 **To start CDC**
 
@@ -485,7 +489,7 @@ Serverless cluster, its networking in your VPC, the connector plugins and an IAM
 3. Check the tables listed under **Ready to start CDC**, then choose **Start CDC**.
 4. In the dialog, resolve each red notice. For example, if Aurora DSQL already has this
    migration's foreign keys, choose **Remove foreign keys**. Cut over adds them again.
-5. Choose **Start CDC**. The connectors usually need about 5 minutes.
+5. Choose **Start CDC**. The connectors usually need 5–6 minutes.
 6. Wait until **Pipeline health** shows both connectors running, then follow **Stream lag**
    ([§4.6](#46-monitoring-cdc-progress-the-migration-monitor)).
 

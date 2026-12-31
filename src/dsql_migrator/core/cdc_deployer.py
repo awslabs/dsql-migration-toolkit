@@ -48,6 +48,7 @@ RUNNING) to avoid burning quota on retries.
 from __future__ import annotations
 
 import logging
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -57,6 +58,7 @@ from dsql_migrator.config import SecretValue
 from dsql_migrator.core import cdc_pg_slot
 from dsql_migrator.core.aws_session import BotoSessionLike, build_session
 from dsql_migrator.core.cdc import (
+    CDC_DEPLOY_TIME,
     CDC_EXACT_TABLE_INCLUDE_PARAM,
     CDC_PLACEHOLDER_PREFIX,
     CDC_SOURCE_REQUIRE_TLS_PARAM,
@@ -120,7 +122,7 @@ CDC_INFRA_STAGES: tuple[tuple[str, str], ...] = (
     ("check_existing", "Checking for existing stack"),
     ("validate_params", "Validating infrastructure parameters"),
     ("create_stack", "Submitting stack creation"),
-    ("stack_create", "Creating infrastructure (usually ~5 min)"),
+    ("stack_create", f"Creating infrastructure (usually {CDC_DEPLOY_TIME})"),
     ("infra_ready", "Infrastructure ready"),
 )
 
@@ -164,6 +166,20 @@ _CONNECTOR_FAILED = "FAILED"
 # forever with no error -- the observed failure mode where the source connector was
 # RUNNING but the deploy never advanced to the sink pass.
 _MAX_STATE_READ_FAILURES = 5
+
+# ...and for at least this long, so that a short interval does not shorten the patience.
+_STATE_READ_FAILURE_SECONDS = 120.0
+
+# How often the four operations ask AWS how far they are. The wait ends up to one interval
+# after AWS is done.
+_POLL_INTERVAL_SECONDS = 5.0
+
+
+def _read_failure_limit(interval: float) -> int:
+    """How many reads in a row may fail at this poll interval. Pure."""
+    if interval <= 0:
+        return _MAX_STATE_READ_FAILURES
+    return max(_MAX_STATE_READ_FAILURES, math.ceil(_STATE_READ_FAILURE_SECONDS / interval))
 
 # AWS error codes/markers for a NON-self-healing read failure (credentials expired,
 # access lost). These will never recover on retry, so the wait fails immediately
@@ -674,6 +690,7 @@ def _wait_stack_settles(
     # The first non-connector resource the events report FAILED.
     failed_resource: Optional[tuple[str, str]] = None
     status_read_failures = 0
+    last_read_failure = ""
     # None once the failure is reported, or when this wait creates no connectors.
     next_log_check = (
         _monotonic_deadline(_TOPIC_FAILURE_CHECK_SECONDS)
@@ -725,11 +742,10 @@ def _wait_stack_settles(
             status_read_failures += 1
             cause = str(exc).splitlines()[0]
             terminal = _is_terminal_read_error(exc)
-            driver.log(
-                f"could not read stack status ({cause}) "
-                f"[{status_read_failures}/{_MAX_STATE_READ_FAILURES}]"
-            )
-            if terminal or status_read_failures >= _MAX_STATE_READ_FAILURES:
+            if cause != last_read_failure:
+                driver.log(f"could not read stack status ({cause}); trying again")
+                last_read_failure = cause
+            if terminal or status_read_failures >= _read_failure_limit(interval):
                 hint = (
                     " Credentials may have expired or access was lost mid-deploy; the "
                     "stack operation may still be running in AWS -- check the "
@@ -744,6 +760,7 @@ def _wait_stack_settles(
             driver.sleep(interval)
             continue
         status_read_failures = 0  # a successful read clears the transient streak
+        last_read_failure = ""
         if vanish_ok and status == "CREATE_IN_PROGRESS":
             raise _StackNameReused(stack_name)
         if status is None:
@@ -966,7 +983,7 @@ def run_cdc_infra_deploy(
     sts_client: Optional[BotoSessionLike] = None,
     ec2_client: Optional[BotoSessionLike] = None,
     create_timeout_seconds: float = 1800.0,
-    poll_interval_seconds: float = 30.0,
+    poll_interval_seconds: float = _POLL_INTERVAL_SECONDS,
     delete_timeout_seconds: float = 1200.0,
     max_az_retries: int = 3,
     sleep: Callable[[float], None] = None,  # type: ignore[assignment]
@@ -1117,12 +1134,11 @@ def run_cdc_infra_deploy(
                     driver, source_login, stack_name=stack_name, aws_profile=aws_profile,
                     region=region,
                 )
-            # Measured (about 4 minutes on two live runs), and phrased as typical, not as a
-            # promise. An operator told to expect far longer leaves the screen, and the stack
-            # then waits for them to press Start CDC.
+            # Typical, not a promise. An operator told to expect far longer leaves the
+            # screen, and the stack then waits for them to press Start CDC.
             driver.log(
                 "Stack creation submitted — provisioning MSK Serverless and the connector "
-                "plugins. This usually takes ~5 min."
+                f"plugins. This usually takes {CDC_DEPLOY_TIME}."
             )
             driver.stage("create_stack", "DONE")
 
@@ -1233,7 +1249,7 @@ def run_cdc_start(
     seed_origin: str = "full_load",
     template_body: Optional[str] = None,
     connector_timeout_seconds: float = 2700.0,
-    poll_interval_seconds: float = 15.0,
+    poll_interval_seconds: float = _POLL_INTERVAL_SECONDS,
     sleep: Callable[[float], None] = None,  # type: ignore[assignment]
     # PostgreSQL only, and OPTIONAL: without them the publication repair below is skipped
     # with a WARNING rather than failing the Start, exactly as the Delete path treats a
@@ -1643,7 +1659,7 @@ def run_cdc_stop(
     deployer: CdcStackDeployer,
     on_log: Callable[[datetime, str], None],
     stop_timeout_seconds: float = 600.0,
-    poll_interval_seconds: float = 15.0,
+    poll_interval_seconds: float = _POLL_INTERVAL_SECONDS,
     sleep: Callable[[float], None] = None,  # type: ignore[assignment]
 ) -> None:
     """Stop CDC by blanking ``MskBootstrapServers`` so CFN deletes both connectors.
@@ -2101,7 +2117,7 @@ def run_cdc_delete(
     source_identity: Optional[tuple] = None,
     source_require_tls: Optional[bool] = None,
     delete_timeout_seconds: float = 1800.0,
-    poll_interval_seconds: float = 30.0,
+    poll_interval_seconds: float = _POLL_INTERVAL_SECONDS,
     sleep: Callable[[float], None] = None,  # type: ignore[assignment]
     on_residue: Optional[Callable[[str], None]] = None,
     on_source_write: Optional[Callable[[str], None]] = None,
@@ -2390,6 +2406,15 @@ def _wait_connector_running(
     """
     deadline = _monotonic_deadline(timeout)
     read_failures = 0
+    said = ""
+
+    def _say(text: str) -> None:
+        # Once for each change: a line for every poll would bury the rest of the log.
+        nonlocal said
+        if text != said:
+            driver.log(f"{connector}: {text}")
+            said = text
+
     while True:
         if driver.cancelled:
             return
@@ -2406,11 +2431,8 @@ def _wait_connector_running(
             read_failures += 1
             cause = str(exc).splitlines()[0]
             terminal = _is_terminal_read_error(exc)
-            driver.log(
-                f"{connector}: could not read state ({cause}) "
-                f"[{read_failures}/{_MAX_STATE_READ_FAILURES}]"
-            )
-            if terminal or read_failures >= _MAX_STATE_READ_FAILURES:
+            _say(f"could not read state ({cause}); trying again")
+            if terminal or read_failures >= _read_failure_limit(interval):
                 hint = (
                     " Credentials may have expired or access was lost; retry Start CDC."
                     if terminal else ""
@@ -2426,13 +2448,13 @@ def _wait_connector_running(
             continue
         read_failures = 0  # a successful read clears the transient-failure streak
         if state == _CONNECTOR_RUNNING:
-            driver.log(f"{connector}: RUNNING")
+            _say("RUNNING")
             return
         if state == _CONNECTOR_FAILED:
             raise CdcDeployError(_connector_failure_message(
                 deployer, stack_name, connector, log_tail=log_tail
             ))
-        driver.log(f"{connector}: {state or 'creating'}…")
+        _say(f"{state or 'creating'}…")
         if _deadline_passed(deadline):
             raise CdcDeployError(_connector_timeout_message(
                     deployer, stack_name, connector, log_tail=log_tail

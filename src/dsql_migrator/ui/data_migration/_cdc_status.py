@@ -187,9 +187,8 @@ _CDC_ACTION_TITLE = {
 }
 
 # Rough per-stage time estimates (seconds), shown beside each stage so the user
-# knows what to expect. Grounded in the orchestration timeouts/poll intervals in
-# core/cdc_deployer.py (connector creation polls up to 600s; infra create ~10-15 min)
-# and the live spike timings. These are ballpark hints, not guarantees -- actual
+# knows what to expect. From live stacks (core/cdc.py: CDC_DEPLOY_TIME, CDC_START_TIME).
+# These are ballpark hints, not guarantees -- actual
 # time varies with AWS provisioning and table count. Stages absent from a kind's
 # map (or estimated at 0) show no hint.
 _CDC_STAGE_ETA_SECONDS = {
@@ -203,29 +202,21 @@ _CDC_STAGE_ETA_SECONDS = {
         "check_existing": 5,
         "validate_params": 2,
         "create_stack": 10,
-        # MSK Serverless provisioning dominates. Lowered again (was 9 min) after live
-        # runs finished the whole infra create in ~2-5 min (CREATE_COMPLETE observed at
-        # ~2 min); the hint now tracks the typical wait instead of over-reporting it. It
-        # is a ballpark, so a slower AWS run simply overruns the hint rather than misleads.
-        "stack_create": 5 * 60,
+        # Almost all of it is the MSK Serverless cluster: 112 s typical, 203 s the longest
+        # of 14 live stacks. A slower run overruns the hint.
+        "stack_create": 3 * 60,
         "infra_ready": 2,
     },
     "start": {
-        # MSK Connect connector creation: Fargate provisioning + plugin download (our
-        # plugin zips are ~70-90 MiB) + Kafka Connect worker boot + Glue Schema Registry
-        # connect. Source and sink deploy IN PARALLEL (one pass), so
-        # the connector-wait stages are estimated at ONE connector's time (~max), not the
-        # sum of two. LOWERED (was 13 min each → total ~26 min) after live runs finished a
-        # Start CDC in ~5 min; the two dominant stages now estimate ~3 min each so the
-        # hint tracks the typical wait instead of over-reporting ~20-26 min. A ballpark:
-        # a slower MSK Connect provision simply overruns the hint rather than misleads. With
-        # many tables it does: CDC_MANY_TOPICS_HINT says why.
+        # MSK Connect creates both connectors at the same time, and the stack update ends
+        # when both run: 320-355 s on live stacks. So the stage after it has nothing left to
+        # wait for. With many tables it takes longer: CDC_MANY_TOPICS_HINT says why.
         "discover_stack": 5,
         "validate_params": 2,
         "fetch_bootstrap": 5,
         "submit_connectors": 10,
-        "stack_connectors": 3 * 60,      # both connectors, which create the CDC topics
-        "connectors_running": 3 * 60,    # both reach RUNNING concurrently (~max)
+        "stack_connectors": 340,  # both connectors, which create the CDC topics
+        "connectors_running": 5,
         "pipeline_running": 5,
     },
     "stop": {

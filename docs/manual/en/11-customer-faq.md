@@ -294,14 +294,15 @@ none of this.
 
 **Q17. How long do the CDC steps take — and why so long?**
 
-Deploying and starting often take about 5 minutes each. They are separate steps, so plan time
-for both, and plan for the longer times in this table. Most of the time is AWS creating or
+Deploying often takes 2–5 minutes, and starting 5–6 minutes. They are separate steps, so plan
+time for both, and plan for the longer times in this table. With Full load + CDC, deploy while
+the Full Load runs: then you wait only for the start. Most of the time is AWS creating or
 removing resources.
 
 | Operation | Time | What it waits for |
 |---|---|---|
-| **Deploy CDC infrastructure** | About 5 minutes. Allow 20. | The MSK Serverless cluster |
-| **Start CDC** | About 5 minutes. Allow 30. | The two MSK Connect connectors |
+| **Deploy CDC infrastructure** | 2–5 minutes. Allow 20. | The MSK Serverless cluster |
+| **Start CDC** | 5–6 minutes. Allow 30. | The two MSK Connect connectors |
 | **Delete CDC infrastructure** | 2–5 minutes | The removal of the stack's resources |
 
 The activity log records the result and the elapsed time of each operation.

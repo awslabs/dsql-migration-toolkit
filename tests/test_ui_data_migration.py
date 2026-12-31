@@ -10595,8 +10595,7 @@ def test_cdc_infra_prep_section_renders_the_overlap_guidance() -> None:
     assert "CDC streaming infrastructure" in joined
     assert "Not deployed" in joined
     assert "WHILE your Full Load" in joined
-    # MSK provisioning ETA (lowered to ~5 min after live runs; see _CDC_STAGE_ETA_SECONDS).
-    assert "~5 minutes" in joined
+    assert "2–5 minutes" in joined
     # Says it is skippable (the CDC step remains a valid place to deploy later).
     assert "deploy later from the CDC step" in joined
 
@@ -18248,8 +18247,8 @@ def test_redeploy_prompt_leads_with_the_deletion_outcome() -> None:
     assert "no longer" in joined, "say the cluster stopped costing money"
     # Redeploy is offered, but as an explicit opt-in that states the cost.
     assert "Redeploy CDC infrastructure" in joined
-    # Rebuild ETA (lowered to ~5 min after live runs) + states the cost.
-    assert "~5 minutes" in joined and "billable" in joined
+    # How long the rebuild takes, and that it costs money.
+    assert "2–5 minutes" in joined and "billable" in joined
     # And it must NOT dump the BYO-VPC form here.
     assert "Provide your VPC" not in joined
 

@@ -101,6 +101,8 @@ from dsql_migrator.core.job_manager import (
     is_interrupted_by_restart,
 )
 from dsql_migrator.core.cdc import (
+    CDC_DEPLOY_TIME,
+    CDC_START_TIME,
     cdc_teardown_estimate,
     cdc_teardown_reason,
 )
@@ -662,7 +664,7 @@ def _render_cdc_step(
     # (_render_cdc_start_action) already owns it: on an absent stack it renders the
     # same BYO-VPC deploy form (or the adopt choice), so adding a second call here
     # showed the identical form twice on one screen. The Prerequisites copy is the
-    # *extra* entry point -- offered there only so the ~5 min MSK create can
+    # *extra* entry point -- offered there only so the MSK create can
     # overlap a Full Load -- and it is suppressed for CDC only, which has no Full Load
     # to overlap. See _render_cdc_infra_prep_section.
 
@@ -3167,7 +3169,7 @@ def _render_cdc_redeploy_prompt(ui, migration_state, refresh) -> None:
             "Redeploy CDC infrastructure", on_click=_confirm
         ).props("outline size=sm").classes("normal-case")
     ui.label(  # type: ignore[attr-defined]
-        "Rebuilding creates a new MSK Serverless cluster and takes ~5 minutes; "
+        f"Rebuilding creates a new MSK Serverless cluster and takes {CDC_DEPLOY_TIME}; "
         "it is billable. Leave this alone if you are done with CDC."
     ).classes("text-xs text-gray-500")
 
@@ -3236,7 +3238,7 @@ def _render_cdc_start_action(
     / ``_probe_cdc_stack_phase``):
 
     * **absent** — no stack yet → show the BYO-VPC infrastructure form + a
-      "Deploy CDC infrastructure" button (create_stack, ~5 min).
+      "Deploy CDC infrastructure" button (create_stack).
     * **infra** — stack up, no connectors → "Start CDC" (after the start point is
       set): a two-pass update that creates the connectors.
     * **running** — connectors deployed → "Stop CDC" (delete connectors only).
@@ -3366,8 +3368,8 @@ def _render_cdc_start_action(
                 tone="info",
                 header="CDC pipeline provisioning",
                 body=(
-                    "The connectors are deploying on MSK Connect (this takes about "
-                    "~5 minutes). "
+                    "The connectors are deploying on MSK Connect (this usually takes "
+                    f"{CDC_START_TIME}). "
                     + (
                         f"Still coming up: {', '.join(still)}. "
                         if still
@@ -4849,7 +4851,7 @@ def _render_cdc_infra_prep_section(
     Not the only way to provision: the CDC step's lifecycle card
     (:func:`_render_cdc_start_action`) already renders the same BYO-VPC deploy form (or
     the adopt choice) whenever the stack is absent. This one exists purely so the
-    ~5 min MSK create can be started EARLY and OVERLAP the Full Load, instead of
+    MSK create can be started EARLY and OVERLAP the Full Load, instead of
     waiting until the operator reaches the CDC step after the load. It also needs a real
     table set (the connector's ``TableIncludeList`` and the topic partition plan), and
     Prerequisites is the first point where both hold: running the checks pins and locks
@@ -4885,10 +4887,10 @@ def _render_cdc_infra_prep_section(
         render_notice(
             ui,
             tone="info",
-            busy=True,  # ~5 min live operation: spinner + "In progress" badge
+            busy=True,  # a live operation of minutes: spinner + "In progress" badge
             header="Deploying in the background — start your Full Load now",
             body=(
-                "Amazon MSK takes ~5 minutes to provision. Nothing is streaming "
+                f"Amazon MSK takes {CDC_DEPLOY_TIME} to provision. Nothing is streaming "
                 "yet, so this does not hold up the snapshot: continue to Full Load "
                 "and let the two run together. You can leave this screen; progress "
                 "is kept and shown when you return."
@@ -4979,7 +4981,7 @@ def _render_cdc_infra_prep_section(
         icon="schedule",
         header="Deploy now so it is ready when the Full Load finishes",
         body=(
-            "CDC needs Amazon MSK, which takes ~5 minutes to provision and bills "
+            f"CDC needs Amazon MSK, which takes {CDC_DEPLOY_TIME} to provision and bills "
             "while it exists. Deploying it here lets it run WHILE your Full Load "
             "does, instead of waiting afterwards — the snapshot is unaffected, and "
             "no data streams until you explicitly start CDC. You can also skip this "
@@ -5209,7 +5211,7 @@ def _render_cdc_infra_deploy_action(
     ui.label(  # type: ignore[attr-defined]
         "No cdc-stack is deployed yet. Provide your VPC and the plugin/source "
         "details below, then deploy the infrastructure (MSK Serverless, the "
-        "connector networking, plugins and IAM role). This takes ~5 minutes "
+        f"connector networking, plugins and IAM role). This takes {CDC_DEPLOY_TIME} "
         "and creates billable AWS resources; connectors are created later by "
         "Start CDC."
     ).classes("text-xs text-gray-600")
@@ -5260,7 +5262,7 @@ def _render_cdc_infra_deploy_action(
             job=_job,
         )
 
-    # Explicit CDC-prerequisite gate. MSK is billable and takes ~5 min to
+    # Explicit CDC-prerequisite gate. MSK is billable and takes minutes to
     # create, and a source whose binlog is not ROW/FULL can never stream -- fixing
     # it needs a parameter-group change plus a reboot on RDS. So verify that BEFORE
     # any infrastructure is paid for, rather than discovering it as an undiagnosed
@@ -6509,9 +6511,12 @@ def _render_cdc_cost_estimate(ui, *, includes_nat: bool, extra: str = "") -> Non
     """
     from dsql_migrator.core.cdc import estimate_cdc_hourly_cost
 
+    # The connectors exist only from Start CDC on, so a deploy during the load costs less.
+    idle = estimate_cdc_hourly_cost(includes_nat=includes_nat, source_mcu=0, sink_mcu=0)
     est = estimate_cdc_hourly_cost(includes_nat=includes_nat)
     body = (
-        f"~${est.hourly_low_usd:.2f}–${est.hourly_high_usd:.2f}/hour while deployed "
+        f"Until Start CDC: ~${idle.hourly_low_usd:.2f}–${idle.hourly_high_usd:.2f}/hour. "
+        f"While CDC runs: ~${est.hourly_low_usd:.2f}–${est.hourly_high_usd:.2f}/hour "
         f"({'incl.' if includes_nat else 'no'} NAT gateway). {est.caveat}"
     )
     _render_notice(
@@ -6564,7 +6569,7 @@ async def _open_cdc_infra_dialog(
     ui, migration_state, on_confirm, *, session=None, pg_objects_required=False,
     inventory=None, job=None,
 ) -> None:
-    """Confirm dialog before the (~5 min, billable) infrastructure create.
+    """Confirm dialog before the (billable) infrastructure create.
 
     When ``session`` is given and no manual subnet override is set, runs the
     read-only VPC network diagnosis and shows its outcome (reuse existing subnets,
@@ -6593,7 +6598,7 @@ async def _open_cdc_infra_dialog(
     source_vpc_warning, source_inbound_hint = await run.io_bound(
         _source_vpc_warning_for_dialog, migration_state, session
     ) or ("", "")
-    # The COST gate: refuse BEFORE the ~5-minute billable MSK Serverless create when the
+    # The COST gate: refuse BEFORE the billable MSK Serverless create when the
     # source's replication objects make Start CDC unusable. NOT "absent publication/slot" --
     # since v0.1.507 an absent publication under ``snapshot.mode=initial`` derives
     # ``publication.autocreate.mode=filtered`` and the connector's own DB user creates it, so
@@ -6658,7 +6663,7 @@ async def _open_cdc_infra_dialog(
         ui.label(  # type: ignore[attr-defined]
             f"This creates the cdc-stack '{stack_name}' (CloudFormation): an MSK "
             "Serverless cluster, connector networking in your VPC, the plugins and "
-            "an IAM role. It takes about 5 minutes and creates billable AWS "
+            f"an IAM role. It usually takes {CDC_DEPLOY_TIME} and creates billable AWS "
             "resources. No connectors are created yet — run Start CDC afterwards."
         ).classes("text-sm text-gray-700")
         # BLOCKERS FIRST, and as ONE box. These three are the only conditions that grey out
@@ -7172,7 +7177,7 @@ def pg_objects_required_before_deploy(migration_state, job) -> bool:
       one is INVALIDATED (``wal_status='lost'``), and that is the worst state to discover
       late: ``snapshot.mode=never`` does not snapshot, so the connector would create a
       replacement slot at the CURRENT WAL and skip every change since the load, silently.
-      Probing costs one read; not probing costs the ~5-minute billable MSK Serverless create
+      Probing costs one read; not probing costs the billable MSK Serverless create
       before the same refusal lands at Start.
 
     True selects the PROBE, not a verdict. Since v0.1.507 an absent publication under
@@ -11781,7 +11786,9 @@ async def _start_cdc_infra_deploy(
     )
     migration_state.set_cdc_deploy_job_id(job_id, kind="infra")
     _log_cdc_event(_action, detail=_detail)
-    ui.notify("Infrastructure deploy started (~5 min).", type="positive", position="top")  # type: ignore[attr-defined]
+    ui.notify(  # type: ignore[attr-defined]
+        f"Infrastructure deploy started ({CDC_DEPLOY_TIME}).", type="positive", position="top"
+    )
     refresh()
 
 def _probed_cleanup_params(migration_state, stack_name: str) -> dict:

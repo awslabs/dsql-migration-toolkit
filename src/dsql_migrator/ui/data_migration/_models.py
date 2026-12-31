@@ -2088,7 +2088,7 @@ def prerequisite_block_reason(
     on this screen -- the Prerequisites panel sits above a Full Load, a billable CDC
     infrastructure deploy AND a Start CDC, so "running" could mean any of the three and
     the operator cannot tell which is held. Naming it also makes the CDC-only case
-    honest: what the failure actually stops first is the ~5-minute billable deploy.
+    honest: what the failure actually stops first is the billable deploy.
     """
     if report.can_proceed:
         return None

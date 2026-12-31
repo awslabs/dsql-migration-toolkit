@@ -371,7 +371,7 @@ binary log at that position must still exist when CDC starts. If you do not set 
 Aurora MySQL usually removes the log within a day, and RDS for MySQL does not retain it.
 
 - **Choose a period that covers** the Full Load, the deployment of the CDC
-  infrastructure (usually about 5 minutes, but allow 20), and the time CDC needs to catch up.
+  infrastructure (usually 2–5 minutes, but allow 20), and the time CDC needs to catch up.
 - **The maximum** is 168 hours (7 days) on RDS for MySQL and 2160 hours (90 days) on Aurora
   MySQL.
 - **The tool only warns** when the retention is unset or under 24 hours. It cannot know how

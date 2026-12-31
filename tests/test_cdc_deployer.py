@@ -1164,14 +1164,14 @@ def test_the_create_duration_estimate_matches_what_the_run_takes() -> None:
     labels = dict(deployer.CDC_INFRA_STAGES)
     create = labels["stack_create"]
     assert "15-20" not in create and "15–20" not in create, create
-    assert "~5 min" in create, create
+    assert "2–5 minutes" in create, create
 
     src = inspect.getsource(deployer)
     assert "this provisions MSK (~15-20 min)" not in src, (
         "the submitted-stack log line still carries the stale estimate"
     )
     # And the phrasing must not promise: a different region/VPC can be slower.
-    assert "usually takes ~5 min" in src, src
+    assert "This usually takes {CDC_DEPLOY_TIME}." in src, src
 
 
 def test_no_user_visible_copy_still_promises_a_15_20_minute_create() -> None:

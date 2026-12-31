@@ -302,7 +302,7 @@ _DEPLOY_REMEDY = (
 # routes a topic-name refusal gives there, in place of the refusal's own remedy -- the load can
 # still take the table, and it be unticked after it, before CDC starts.
 _DEPLOY_PRE_LOAD_REMEDY = f"instead of dead-lettered. {_ROUTES}{_ROUTES_OR}{_OPEN}"
-_DEPLOY_STARTED = ("Infrastructure deploy started (~5 min).", "positive")
+_DEPLOY_STARTED = ("Infrastructure deploy started (2–5 minutes).", "positive")
 
 
 def _deploy_click(monkeypatch, state, inventory):

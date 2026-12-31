@@ -1915,6 +1915,67 @@ def test_wait_connector_running_fails_fast_on_expired_credentials() -> None:
     assert "Could not read" in msg and ("expired" in msg.lower() or "Credentials" in msg)
 
 
+def test_the_operations_ask_every_5_seconds_and_keep_their_patience() -> None:
+    # The wait ends up to one interval after AWS is done: 30 s and 15 s were part of what an
+    # operator waited for. A shorter interval must not give up on an outage sooner.
+    import inspect
+
+    from dsql_migrator.core import cdc_deployer as d
+
+    for operation in (
+        d.run_cdc_infra_deploy, d.run_cdc_start, d.run_cdc_stop, d.run_cdc_delete,
+    ):
+        default = inspect.signature(operation).parameters["poll_interval_seconds"].default
+        assert default == 5.0, operation.__name__
+    assert d._read_failure_limit(5.0) * 5.0 >= 120
+    assert d._read_failure_limit(60.0) == _MAX_STATE_READ_FAILURES
+    assert d._read_failure_limit(0) == _MAX_STATE_READ_FAILURES
+
+
+def test_a_wait_logs_a_state_once_and_not_at_every_poll() -> None:
+    driver = _WaitDriver()
+    states = ["CREATING"] * 40 + [RuntimeError("Throttling")] * 3 + ["CREATING"] * 5 + ["RUNNING"]
+
+    _wait_connector_running(_StateSeqDeployer(states), "c", "stage", driver, 1e9, 0)
+
+    assert driver.logs == [
+        "c: CREATING…", "c: could not read state (Throttling); trying again", "c: CREATING…",
+        "c: RUNNING",
+    ]
+
+
+def test_the_stack_wait_survives_two_minutes_of_failed_reads_and_logs_them_once() -> None:
+    from datetime import datetime, timezone
+
+    from dsql_migrator.core.cdc_deployer import _read_failure_limit, _wait_stack_settles
+
+    class _Deployer:
+        def __init__(self, failures: int) -> None:
+            self.left = failures
+
+        def poll_events(self, *_a):
+            return []
+
+        def stack_status_checked(self, _name):
+            if self.left:
+                self.left -= 1
+                raise RuntimeError("Rate exceeded")
+            return "CREATE_COMPLETE"
+
+    def wait(failures: int) -> list:
+        driver = _WaitDriver()
+        _wait_stack_settles(
+            _Deployer(failures), "s", driver=driver, since=datetime.now(timezone.utc),
+            timeout=1e9, interval=5.0,
+        )
+        return driver.logs
+
+    limit = _read_failure_limit(5.0)
+    assert wait(limit - 1) == ["could not read stack status (Rate exceeded); trying again"]
+    with pytest.raises(CdcDeployError, match="Could not read the status"):
+        wait(limit)
+
+
 # --- The upload set must match the stack the deploy is about to create ---------
 # A PostgreSQL cdc-stack does not reference the MySQL source plugin (DebeziumSourcePlugin is
 # Condition IsMySqlSource), so uploading it is work whose result nothing can read -- and it

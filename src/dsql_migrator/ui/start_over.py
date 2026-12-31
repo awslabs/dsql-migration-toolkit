@@ -18,7 +18,7 @@ import re
 from typing import Callable, Optional, Sequence
 
 from dsql_migrator.core.activity_log import ActivityCategory, ActivityStatus, log_activity
-from dsql_migrator.core.cdc import cdc_teardown_estimate
+from dsql_migrator.core.cdc import CDC_DEPLOY_TIME, cdc_teardown_estimate
 from dsql_migrator.ui.design import render_notice
 
 def _start_over_cdc_warning(
@@ -540,7 +540,7 @@ def _cdc_teardown_banner_copy(
                 "success",
                 "CDC infrastructure deleted",
                 f"Teardown of the cdc-{noun} ({listed}) finished — MSK / NAT billing has "
-                "stopped. Deploying CDC again later takes ~5 min plus a Start CDC pass.",
+                f"stopped. Deploying CDC again later takes {CDC_DEPLOY_TIME}, plus Start CDC.",
             )
         return (
             "success",
@@ -617,14 +617,14 @@ def _cdc_teardown_banner_copy(
         )
     if kind == "infra" and state != "failed":
         # An infrastructure create is the one CDC operation the user is meant to walk
-        # AWAY from: it takes ~15-20 min and is supposed to overlap the Full Load. So
+        # AWAY from: it takes minutes and is supposed to overlap the Full Load. So
         # it needs a cross-view banner too -- otherwise, having left the Data
         # Migration screen, the user has no way to tell it is still running and waits
         # on it instead of starting the snapshot.
         return (
             "info",
             "CDC infrastructure is deploying in the background",
-            f"Provisioning '{stack}' (Amazon MSK, usually ~5 min). Nothing is streaming "
+            f"Provisioning '{stack}' (Amazon MSK, usually {CDC_DEPLOY_TIME}). Nothing is streaming "
             "yet, so this does not block the Full Load — start it now and let the two "
             "run together. This banner clears itself when the deploy finishes.",
         )

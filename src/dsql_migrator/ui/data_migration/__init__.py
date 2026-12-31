@@ -84,6 +84,7 @@ from datetime import datetime, timezone
 from functools import partial
 from typing import Callable, Mapping, Optional, Sequence
 
+from dsql_migrator.core.cdc import CDC_DEPLOY_TIME
 from dsql_migrator.core.activity_log import (
     ActivityCategory,
     ActivityStatus,
@@ -3519,7 +3520,8 @@ def build_data_migration_screen(
                                 if _read and not infra_ready:
                                     body += (
                                         " CDC streaming infrastructure isn't deployed "
-                                        "yet, so you'll deploy it first (usually ~5 min) "
+                                        "yet, so you'll deploy it first (usually "
+                                        f"{CDC_DEPLOY_TIME}) "
                                         "on the CDC step."
                                     )
                                 render_notice(

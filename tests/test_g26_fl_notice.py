@@ -212,7 +212,7 @@ def test_the_coverage_notice_claims_no_infrastructure_state_unread(monkeypatch, 
     absent = _notice(monkeypatch, stack=ABSENT, **grown)
     assert absent.startswith(COVERAGE_GAP_NOTICE_BODY)
     assert absent.endswith(" CDC streaming infrastructure isn't deployed yet, so you'll deploy "
-                           "it first (usually ~5 min) on the CDC step.")
+                           "it first (usually 2–5 minutes) on the CDC step.")
 
 
 def test_the_cdc_step_reads_the_state_the_unread_notice_defers_to(monkeypatch) -> None:

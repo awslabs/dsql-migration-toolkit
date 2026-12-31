@@ -635,6 +635,21 @@ def test_cost_estimate_tracks_deployed_mcu_count() -> None:
     assert default.hourly_low_usd > smaller.hourly_low_usd
 
 
+def test_the_deploy_dialog_states_the_cost_before_and_after_start_cdc(monkeypatch) -> None:
+    # The connectors bill only from Start CDC on. One figure for "while deployed" made an early
+    # deploy, during the Full Load, look twice as expensive as it is.
+    from dsql_migrator.ui.data_migration import _cdc_ui
+
+    said = []
+    monkeypatch.setattr(_cdc_ui, "_render_notice", lambda _ui, **k: said.append(k["body"]))
+
+    _cdc_ui._render_cdc_cost_estimate(None, includes_nat=False)
+
+    assert said[0].startswith(
+        "Until Start CDC: ~$0.75–$1.05/hour. While CDC runs: ~$1.41–$1.97/hour (no NAT gateway)."
+    )
+
+
 def test_cost_estimate_caveat_is_clear_about_nature_and_billing() -> None:
     est = estimate_cdc_hourly_cost()
     assert "estimate" in est.caveat.lower()

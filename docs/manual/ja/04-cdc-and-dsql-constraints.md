@@ -360,7 +360,10 @@ binlog がすでにない場合は、**Re-run Full Load** を **Drop & reload** 
 1. Data Migration ステップで、CDC の前提条件チェックを実行します。
 2. チェックの下にある **CDC streaming infrastructure** を開くか、CDC ステップを開きます。Full load + CDC では、Full Load の実行中にもデプロイできます。
 3. VPC ID を入力し、ほかの値を確認します。
-4. **Deploy CDC infrastructure** を選択します。通知とコストを確認し、**Deploy** を選択します。通常は約 5 分で終わりますが、20 分は見込んでおいてください。この時点では、まだ何もストリーミングされません。
+4. **Deploy CDC infrastructure** を選択します。通知とコストを確認し、**Deploy** を選択します。通常は 2–5 分で終わりますが、20 分は見込んでおいてください。この時点では、まだ何もストリーミングされません。
+
+> [!TIP]
+> Full load + CDC では、Full Load を開始するときにインフラをデプロイしてください。ロードが終わった時点で、インフラの準備ができています。CDC を開始するまでの費用は、CDC の実行中のおよそ半分です。
 
 **CDC を開始するには**
 
@@ -368,7 +371,7 @@ binlog がすでにない場合は、**Re-run Full Load** を **Drop & reload** 
 2. **CDC start point** カードで、**Automatic** のままにします。
 3. **Ready to start CDC** の下に表示されるテーブルを確認し、**Start CDC** を選択します。
 4. ダイアログで、赤い通知をすべて解消します。たとえば、この移行の外部キーがすでに Aurora DSQL にある場合は、**Remove foreign keys** を選択します。外部キーは Cut over で追加し直します。
-5. **Start CDC** を選択します。コネクタの開始には、通常約 5 分かかります。
+5. **Start CDC** を選択します。コネクタの開始には、通常 5–6 分かかります。
 6. **Pipeline health** に両方のコネクタが実行中と表示されるまで待ち、その後は **Stream lag** を確認します ([§4.6](#46-cdc-進捗のモニタリング-マイグレーションモニター))。
 
 **Start の後にコネクタが 1 つしかない場合は、** **Retry CDC** を選択し、足りないコネクタを作成します。何度も失敗する場合は、**Clean up leftover connector** を選択してから、もう一度開始します。
