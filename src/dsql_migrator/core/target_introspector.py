@@ -2562,11 +2562,21 @@ class _SyncStopped(Exception):
 
 def _connect_for_sync(connect: Callable[[], Any], stop_here: Callable[[], None]) -> Any:
     """``connect()``, tried again after any error (the credentials' too, read for each new
-    connection). ``stop_here`` raises on a stop."""
+    connection). ``stop_here`` raises on a stop.
+
+    Prepared statements are off on the connection. psycopg prepares a query it has run 5
+    times, and after an ALTER it drops the prepared ones with ``DEALLOCATE ALL``, inside the
+    call that ran the ALTER. Aurora DSQL takes that statement but does not document it, and a
+    refusal would make a restart that worked look like a failed one.
+    """
+    from dsql_migrator.core.batched_import import _disable_prepared_statements
+
     for wait in (*_SYNC_CONNECT_WAITS, None):
         stop_here()
         try:
-            return connect()
+            connection = connect()
+            _disable_prepared_statements(connection)
+            return connection
         except Exception:  # noqa: BLE001 - the last one is raised
             stop_here()
             if wait is None:

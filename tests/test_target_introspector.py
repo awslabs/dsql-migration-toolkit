@@ -1228,6 +1228,30 @@ def test_the_identity_sync_loses_no_table_to_one_failed_connection(monkeypatch, 
     }
 
 
+def test_the_identity_sync_runs_without_prepared_statements() -> None:
+    """Without this, psycopg runs ``DEALLOCATE ALL`` after the ALTER of the sixth table. If a
+    target refused it, that table would read as failed, although its sequence was restarted."""
+    import psycopg
+
+    from dsql_migrator.core.target_introspector import sync_identity_sequences
+
+    # A real psycopg connection with no server; the fake catalog answers its cursors.
+    nowhere = b"host=/nonexistent-dsql-migrator-sync-test port=1"
+    connection = psycopg.Connection(psycopg.pq.PGconn.connect_start(nowhere))
+    assert connection.prepare_threshold == 5  # psycopg's default
+    fake = _SeqConnection(identity_by_table={"orders": "id"}, max_pk=742)
+    seen: list = []
+
+    def cursor() -> _SeqCursor:
+        seen.append(connection.prepare_threshold)
+        return fake.cursor()
+
+    connection.cursor = cursor
+    out = sync_identity_sequences(["app.orders"], connection_factory=lambda: connection)
+    assert out == {"app.orders": 743}
+    assert seen and set(seen) == {None}
+
+
 @pytest.mark.parametrize("while_it_connects", [False, True])
 def test_a_stop_ends_the_identity_sync(monkeypatch, while_it_connects) -> None:
     from dsql_migrator.core import target_introspector as module
