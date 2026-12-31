@@ -170,7 +170,7 @@ Parameters:
   # registry (alias z0q0i9j0) for each release. Set the tag to the released version.
   ContainerImageUri:
     Type: String
-    Default: public.ecr.aws/z0q0i9j0/mysql-dsql-migrator:0.1.615
+    Default: public.ecr.aws/z0q0i9j0/mysql-dsql-migrator:0.1.616
     Description: >
       App container image URI. Defaults to the published ECR Public image, so a
       normal deploy needs NO image build -- Fargate pulls it directly (works from
