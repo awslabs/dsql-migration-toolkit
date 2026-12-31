@@ -34,6 +34,13 @@ from pathlib import Path
 from typing import Any, NamedTuple, Optional, Protocol
 
 from dsql_migrator.core.cdc import CDC_STACK_NAME_LEGACY_PREFIX, CDC_STACK_NAME_PREFIX
+from dsql_migrator.core.ec2_metadata import (
+    NO_EGRESS,
+    PRIVATE,
+    PUBLIC,
+    VIA_FIREWALL,
+    classify_route_table,
+)
 from dsql_migrator.core.rds_metadata import (
     is_cluster_endpoint,
     parse_db_identifier,
@@ -697,8 +704,6 @@ def find_vpc(aws: Aws, vpc_id: str, account: str) -> list[str]:
     return ranges
 
 
-PUBLIC, PRIVATE, NO_EGRESS = "public", "private", "none"
-_VIA_FIREWALL = "a firewall endpoint"
 _MIN_FREE_IPS = 8  # what an Application Load Balancer asks of each of its subnets
 
 
@@ -722,28 +727,6 @@ class Subnet:
         unfit = f", {self.unfit}" if self.unfit else ""
         full = f", only {self.free_ips} free addresses" if self.free_ips < _MIN_FREE_IPS else ""
         return f"{self.subnet_id}{name} ({self.az}, {way}{full}{unfit})"
-
-
-def classify_route_table(routes: Sequence[Mapping[str, Any]]) -> tuple[str, str]:
-    """``(kind, via)`` of the subnets a route table serves, from its 0.0.0.0/0 route."""
-    for route in routes:
-        if route.get("DestinationCidrBlock") != "0.0.0.0/0" or route.get("State") == "blackhole":
-            continue
-        gateway = str(route.get("GatewayId") or "")
-        if gateway.startswith("igw-"):
-            return PUBLIC, "an internet gateway"
-        if route.get("NatGatewayId"):
-            return PRIVATE, "a NAT gateway"
-        if route.get("TransitGatewayId"):
-            return PRIVATE, "a transit gateway"
-        if gateway.startswith("vpce-"):
-            return PRIVATE, _VIA_FIREWALL
-        if gateway.startswith("vgw-"):
-            return PRIVATE, "a virtual private gateway"
-        if route.get("VpcPeeringConnectionId"):
-            continue  # a peered VPC does not forward to the internet
-        return PRIVATE, "a network appliance"
-    return NO_EGRESS, ""
 
 
 def read_subnets(aws: Aws, vpc_id: str) -> list[Subnet]:
@@ -1010,7 +993,7 @@ def choose_fargate_network(
             "--subnets and --alb-subnets."
         )
     if internet_facing:
-        closed = [s for s in alb if s.kind != PUBLIC and s.via != _VIA_FIREWALL]
+        closed = [s for s in alb if s.kind != PUBLIC and s.via != VIA_FIREWALL]
         if closed:
             raise UsageError(
                 f"--alb-subnets: {', '.join(str(s) for s in closed)} has no route to an "

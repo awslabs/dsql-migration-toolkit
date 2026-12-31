@@ -465,3 +465,99 @@ def test_verify_subnet_egress_empty_ids() -> None:
     ok, reason = verify_subnet_egress(_FakeEc2Verify([], []), [])
     assert ok is False
     assert "No subnet" in reason
+
+
+# ---------------------------------------------------------------------------
+# A way out that is not a NAT gateway
+# ---------------------------------------------------------------------------
+
+
+def _default(**target):
+    return {"DestinationCidrBlock": "0.0.0.0/0", **target}
+
+
+_OTHER_WAYS_OUT = [
+    ({"TransitGatewayId": "tgw-1"}, "a transit gateway"),
+    ({"GatewayId": "vpce-1"}, "a firewall endpoint"),
+    ({"GatewayId": "vgw-1"}, "a virtual private gateway"),
+    ({"NetworkInterfaceId": "eni-1", "InstanceId": "i-1"}, "a network appliance"),
+]
+
+
+def _two_zones(*routes_per_subnet):
+    """One subnet per AZ, each behind a route table with the given default route."""
+    subnets = [
+        {**_csubnet(f"subnet-{z}", f"us-east-1{z}", f"10.0.{n}.0/24"), "VpcId": "vpc-1"}
+        for n, z in zip(range(9), "abcdef")
+    ][: len(routes_per_subnet)]
+    tables = [
+        {"VpcId": "vpc-1", "Associations": [{"SubnetId": s["SubnetId"]}], "Routes": [route]}
+        for s, route in zip(subnets, routes_per_subnet)
+    ]
+    return subnets, tables, [_vpc("10.0.0.0/16")]
+
+
+@pytest.mark.parametrize("target, name", _OTHER_WAYS_OUT)
+def test_another_outbound_route_is_used_and_named(target, name) -> None:
+    client = _FakeEc2Vpc(*_two_zones(_default(**target), _default(**target)))
+
+    diagnosis = diagnose_cdc_network(client, "vpc-1")
+    selection = select_connector_subnets(client, "vpc-1")
+    entered = verify_subnet_egress(client, ["subnet-a", "subnet-b"])
+
+    assert (diagnosis.mode, diagnosis.connector_subnet_ids) == ("discovered", "subnet-a,subnet-b")
+    assert (selection.can_auto_select, selection.subnet_ids) == (True, "subnet-a,subnet-b")
+    assert entered == (True, "")
+    for reason in (diagnosis.reason, selection.reason):
+        assert name in reason and "443" in reason and "5432" in reason
+
+
+def test_nat_gateways_come_first_when_they_cover_two_zones() -> None:
+    subnets, tables, vpcs = _two_zones(
+        _default(TransitGatewayId="tgw-1"), _nat_route(), _nat_route()
+    )
+    diagnosis = diagnose_cdc_network(_FakeEc2Vpc(subnets, tables, vpcs), "vpc-1")
+
+    assert diagnosis.connector_subnet_ids == "subnet-b,subnet-c"
+    assert "transit" not in diagnosis.reason and "443" not in diagnosis.reason
+
+
+def test_a_nat_gateway_in_one_zone_is_completed_with_another_way_out() -> None:
+    subnets, tables, vpcs = _two_zones(_nat_route(), _default(TransitGatewayId="tgw-1"))
+    subnets.append({**_csubnet("subnet-0", "us-east-1a", "10.0.9.0/24"), "VpcId": "vpc-1"})
+    tables[1]["Associations"].append({"SubnetId": "subnet-0"})
+
+    diagnosis = diagnose_cdc_network(_FakeEc2Vpc(subnets, tables, vpcs), "vpc-1")
+
+    assert diagnosis.connector_subnet_ids == "subnet-a,subnet-b"
+    assert "a transit gateway" in diagnosis.reason
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        _default(NatGatewayId="nat-1", State="blackhole"),
+        _default(TransitGatewayId="tgw-1", State="blackhole"),
+        _default(VpcPeeringConnectionId="pcx-1"),
+        {"DestinationCidrBlock": "10.8.0.0/16", "TransitGatewayId": "tgw-1"},
+    ],
+)
+def test_a_route_that_leads_nowhere_is_no_way_out(route) -> None:
+    client = _FakeEc2Vpc(*_two_zones(route, route))
+
+    assert diagnose_cdc_network(client, "vpc-1").mode == "blocked"
+    assert select_connector_subnets(client, "vpc-1").can_auto_select is False
+    ok, reason = verify_subnet_egress(client, ["subnet-a", "subnet-b"])
+    assert not ok and "subnet-a, subnet-b" in reason
+
+
+def test_no_text_sends_the_operator_to_the_manual_entry_for_a_route_it_refuses() -> None:
+    # The texts named the manual subnet entry as the way for a transit gateway or VPC
+    # peering, and the entry then refused both.
+    for routes in ((), (_nat_route(),), (_igw_route(),)):
+        client = _FakeEc2Vpc(*_two_zones(*(routes * 1), *([{}] if not routes else [])))
+        for text in (
+            diagnose_cdc_network(client, "vpc-1").reason,
+            select_connector_subnets(client, "vpc-1").reason,
+        ):
+            assert "manually" not in text and "peering" not in text, text

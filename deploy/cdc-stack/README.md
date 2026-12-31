@@ -44,8 +44,9 @@ setup that wires this up.
   and the custom DSQL sink connector (PK upsert/delete, DLQ, ≤3,000-row batch).
   The configuration maps mirror what the Python control plane builds
   (`CdcPipelineOrchestrator.build_source_config` / `build_sink_config`).
-- **Connector networking** — when your VPC has no NAT egress, the stack creates its
-  own private subnets + NAT gateway + route table (gated on `CreateOwnedNetwork`),
+- **Connector networking** — when your VPC has no private subnets with an outbound route
+  (NAT gateway, transit gateway, firewall endpoint or similar) in two Availability Zones,
+  the stack creates its own private subnets + NAT gateway + route table (gated on `CreateOwnedNetwork`),
   and tears them down on stack delete. Your existing route tables are untouched.
 - **`AWS::IAM::Role`** — connector execution role, least-privilege:
   `dsql:DbConnect`/`DbConnectAdmin` (scoped to the cluster), Secrets Manager read

@@ -6259,7 +6259,7 @@ def _render_cdc_delete_action(
 
 # (label, state-key, placeholder/help, required?) for the Deploy-infra form.
 # The form asks for ONLY the VPC id; from it the tool diagnoses egress and either
-# reuses existing NAT subnets, has the stack create its own NAT, or (blocked) asks
+# reuses private subnets with a way out, has the stack create its own NAT, or (blocked) asks
 # for the subnet override below. Everything else is auto-discovered/derived, and for an
 # RDS/Aurora source the VPC id itself is PREFILLED from the source's DBSubnetGroup (shown
 # with its provenance, and editable -- the pipeline may belong in another VPC). It stays in
@@ -11519,7 +11519,7 @@ async def _start_cdc_infra_deploy(
 
     # --- Click-time network resolution (read-only, off the event loop) ----------
     # (a) An explicit subnet override (Advanced) is used as-is. Otherwise diagnose
-    #     the VPC: reuse existing NAT-egress subnets (discovered), let the stack
+    #     the VPC: reuse private subnets with an outbound route (discovered), let the stack
     #     create its own NAT (create), or fail with guidance (blocked).
     connector_subnet_ids = (fields.get("connector_subnet_ids") or "").strip()
     nat_public_subnet_id = ""
@@ -11528,7 +11528,7 @@ async def _start_cdc_infra_deploy(
     private_subnet_az_a = ""
     private_subnet_az_b = ""
     if connector_subnet_ids:
-        # User-supplied subnets: verify they have NAT egress. MSK Connect assigns
+        # User-supplied subnets: verify they have an outbound route. MSK Connect assigns
         # private IPs only, so IGW-only subnets cannot reach Secrets Manager or
         # any HTTPS AWS endpoint, causing a silent 10-minute deploy failure.
         def _verify_manual_subnets():
@@ -11575,7 +11575,7 @@ async def _start_cdc_infra_deploy(
             return
         if diagnosis.mode == "discovered":
             connector_subnet_ids = diagnosis.connector_subnet_ids or ""
-            # Double-check: verify the discovered subnets still have NAT egress
+            # Double-check: verify the discovered subnets still have their outbound route
             # at this moment (they may have lost it if the owning stack was
             # deleted between diagnosis and now — race condition).
             def _verify_discovered():

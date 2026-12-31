@@ -4,27 +4,28 @@
 """Auto-select MSK Connect subnets for a VPC (read-only EC2 discovery).
 
 The CDC connectors run as MSK Connect tasks on ENIs that have NO public IP, so
-they reach Aurora DSQL (public endpoint only), Secrets Manager, STS, and
-CloudWatch through a NAT gateway. This module inspects a VPC's subnets + route
-tables and picks the subnets that have ``0.0.0.0/0 -> nat-…`` egress, one per
-Availability Zone (MSK Serverless wants >=2 AZs). This lets the deploy form ask
-the customer for only a VpcId instead of a list of subnet ids.
+they reach Aurora DSQL, Secrets Manager, STS, and CloudWatch only from a private
+subnet with an outbound route. This module inspects a VPC's subnets + route
+tables and picks such subnets, one per Availability Zone (MSK Serverless wants
+>=2 AZs). This lets the deploy form ask the customer for only a VpcId instead of
+a list of subnet ids.
+
+The outbound route is a NAT gateway in most VPCs. A transit gateway, a firewall
+endpoint, a virtual private gateway or a NAT instance does the same job, and is
+used when the NAT gateways do not cover two AZs.
 
 Everything is read-only (``ec2:DescribeSubnets`` + ``ec2:DescribeRouteTables``)
 and shares the single profile-aware boto3 session, mirroring
 :mod:`dsql_migrator.core.dsql_metadata`. The boto3 client is injectable for
 tests via the same ``BotoSessionLike`` seam used elsewhere.
-
-Limitation: egress via a Transit Gateway (``tgw-…``) or VPC peering (``pcx-…``)
-is NOT recognized as NAT egress, so such VPCs fall back to manual subnet entry
-(the :attr:`SubnetSelection.reason` explains this).
 """
 
 from __future__ import annotations
 
 import ipaddress
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
 from dsql_migrator.core.aws_session import BotoSessionLike, build_session
 
@@ -33,13 +34,42 @@ class Ec2MetadataError(RuntimeError):
     """An EC2 describe call failed during subnet discovery."""
 
 
+#: What a route table gives the subnets it serves.
+PUBLIC, PRIVATE, NO_EGRESS = "public", "private", "none"
+VIA_NAT_GATEWAY = "a NAT gateway"
+VIA_FIREWALL = "a firewall endpoint"
+
+
+def classify_route_table(routes: Sequence[Mapping[str, Any]]) -> tuple[str, str]:
+    """``(kind, via)`` of the subnets a route table serves, from its 0.0.0.0/0 route."""
+    for route in routes:
+        if route.get("DestinationCidrBlock") != "0.0.0.0/0" or route.get("State") == "blackhole":
+            continue
+        gateway = str(route.get("GatewayId") or "")
+        if gateway.startswith("igw-"):
+            return PUBLIC, "an internet gateway"
+        if route.get("NatGatewayId"):
+            return PRIVATE, VIA_NAT_GATEWAY
+        if route.get("TransitGatewayId"):
+            return PRIVATE, "a transit gateway"
+        if gateway.startswith("vpce-"):
+            return PRIVATE, VIA_FIREWALL
+        if gateway.startswith("vgw-"):
+            return PRIVATE, "a virtual private gateway"
+        if route.get("VpcPeeringConnectionId"):
+            continue  # a peered VPC does not forward to the internet
+        return PRIVATE, "a network appliance"
+    return NO_EGRESS, ""
+
+
 @dataclass(frozen=True)
 class SubnetInfo:
-    """One subnet's id, AZ, and classified internet-egress path."""
+    """One subnet's id, AZ, and way out (:func:`classify_route_table`)."""
 
     subnet_id: str
     az: str
-    egress_type: str  # "nat" | "igw" | "none"
+    kind: str
+    via: str = ""
 
 
 @dataclass(frozen=True)
@@ -47,8 +77,8 @@ class SubnetSelection:
     """The result of auto-selecting connector subnets for a VPC.
 
     ``subnet_ids`` is a comma-separated string of the chosen subnets (one per AZ,
-    NAT-egress) when :attr:`can_auto_select` is True, else ``None``. ``subnets``
-    lists every NAT-egress subnet found (for display). ``reason`` always carries a
+    with an outbound route) when :attr:`can_auto_select` is True, else ``None``.
+    ``subnets`` lists the subnets found, one per AZ. ``reason`` always carries a
     human-readable explanation (success summary or why auto-select was not
     possible) so the UI can show it verbatim.
     """
@@ -67,39 +97,68 @@ def build_ec2_client(
     return build_session(aws_profile).client("ec2", region_name=region)
 
 
-def _classify_egress(routes: list[dict]) -> str:
-    """Classify a route table's default-route egress as nat / igw / none.
+def _egress_of(route_tables: Sequence[Mapping[str, Any]]) -> Callable[[str, str], tuple[str, str]]:
+    """``(subnet_id, vpc_id) -> (kind, via)``: from the route table the subnet is associated
+    with, else from its VPC's main one."""
+    explicit: dict[str, tuple[str, str]] = {}
+    main: dict[str, tuple[str, str]] = {}
+    for table in route_tables:
+        egress = classify_route_table(table.get("Routes") or [])
+        for association in table.get("Associations") or []:
+            if association.get("Main"):
+                main[table.get("VpcId", "")] = egress
+            if association.get("SubnetId"):
+                explicit[association["SubnetId"]] = egress
+    return lambda subnet_id, vpc_id: explicit.get(
+        subnet_id, main.get(vpc_id, (NO_EGRESS, ""))
+    )
 
-    Looks for the ``0.0.0.0/0`` route and returns ``"nat"`` when it targets a NAT
-    gateway, ``"igw"`` for an internet gateway, else ``"none"`` (no default route,
-    or egress via an unrecognized target such as a transit gateway / peering).
+
+def _connector_subnets(
+    subnets: Sequence[SubnetInfo], excluded_azs: Collection[str] = ()
+) -> list[SubnetInfo]:
+    """The subnets for the connectors, one per AZ (fewer than two: not enough).
+
+    Behind NAT gateways when those cover two AZs, else whatever private subnet has a way
+    out, a NAT gateway first.
     """
-    for route in routes:
-        if route.get("DestinationCidrBlock") != "0.0.0.0/0":
-            continue
-        nat = route.get("NatGatewayId")
-        if nat:
-            return "nat"
-        gw = route.get("GatewayId") or ""
-        if gw.startswith("nat-"):
-            return "nat"
-        if gw.startswith("igw-"):
-            return "igw"
-        return "none"
-    return "none"
+    usable = sorted(
+        (s for s in subnets if s.kind == PRIVATE and s.az not in excluded_azs),
+        key=lambda s: (s.az, s.via != VIA_NAT_GATEWAY, s.subnet_id),
+    )
+    by_az: dict[str, SubnetInfo] = {}
+    for candidates in ([s for s in usable if s.via == VIA_NAT_GATEWAY], usable):
+        by_az = {}
+        for subnet in candidates:
+            by_az.setdefault(subnet.az, subnet)
+        if len(by_az) >= 2:
+            break
+    return list(by_az.values())
+
+
+def _outbound_note(subnets: Sequence[SubnetInfo]) -> str:
+    """What the operator must know about a way out that is not a NAT gateway ("" if all are):
+    the route shows where the traffic goes, not whether it is let through."""
+    others = sorted({s.via for s in subnets} - {VIA_NAT_GATEWAY})
+    if not others:
+        return ""
+    return (
+        f" Their outbound route is {' and '.join(others)}. It must let the connectors reach "
+        "the internet on ports 443 and 5432."
+    )
 
 
 def verify_subnet_egress(
     ec2_client: BotoSessionLike, subnet_ids: list[str]
 ) -> tuple[bool, str]:
-    """Verify that user-supplied subnets have NAT egress (pre-flight check).
+    """Verify that user-supplied subnets have an outbound route (pre-flight check).
 
     MSK Connect assigns private IPs only — connectors in IGW-only (public)
     subnets cannot reach Secrets Manager, STS, or any HTTPS AWS endpoint. This
     read-only check prevents a 10-minute deploy that silently fails with
     "Network is unreachable".
 
-    Returns ``(True, "")`` when all subnets have NAT egress, or
+    Returns ``(True, "")`` when all subnets have one, or
     ``(False, reason)`` with a user-facing explanation when any don't.
     """
     subnet_ids = [s.strip() for s in subnet_ids if s.strip()]
@@ -122,34 +181,18 @@ def verify_subnet_egress(
     except Exception as exc:
         raise Ec2MetadataError(f"describe_route_tables failed: {exc}") from exc
 
-    route_tables = rt_resp.get("RouteTables", []) or []
-    explicit: dict[str, str] = {}
-    main_egress_by_vpc: dict[str, str] = {}
-    for rt in route_tables:
-        egress = _classify_egress(rt.get("Routes", []) or [])
-        vpc_id = rt.get("VpcId", "")
-        for assoc in rt.get("Associations", []) or []:
-            if assoc.get("Main"):
-                main_egress_by_vpc[vpc_id] = egress
-            sid = assoc.get("SubnetId")
-            if sid:
-                explicit[sid] = egress
-
-    bad_subnets: list[str] = []
-    for s in subnets:
-        sid = s["SubnetId"]
-        vpc = s["VpcId"]
-        egress = explicit.get(sid, main_egress_by_vpc.get(vpc, "none"))
-        if egress != "nat":
-            bad_subnets.append(sid)
-
+    egress_of = _egress_of(rt_resp.get("RouteTables", []) or [])
+    bad_subnets = [
+        s["SubnetId"] for s in subnets if egress_of(s["SubnetId"], s["VpcId"])[0] != PRIVATE
+    ]
     if bad_subnets:
         return False, (
-            f"Subnet(s) {', '.join(bad_subnets)} do not have NAT gateway egress. "
-            "MSK Connect connectors need NAT to reach Secrets Manager and other "
-            "AWS services. Either leave the subnet field blank (the stack will "
-            "create its own private subnets with NAT), or provide subnets that "
-            "route 0.0.0.0/0 through a NAT gateway."
+            f"Subnet(s) {', '.join(bad_subnets)} have no outbound route that the connectors "
+            "can use. MSK Connect gives a connector no public IP address, so a route to an "
+            "internet gateway does not work for it. Either leave the subnet field blank (the "
+            "stack will create its own private subnets with NAT), or provide subnets that "
+            "route 0.0.0.0/0 to a NAT gateway, a transit gateway, a firewall endpoint or a "
+            "virtual private gateway."
         )
     return True, ""
 
@@ -160,12 +203,12 @@ def select_connector_subnets(
     *,
     excluded_azs: Optional[set[str]] = None,
 ) -> SubnetSelection:
-    """Auto-select NAT-egress connector subnets for ``vpc_id`` (one per AZ, >=2).
+    """Auto-select connector subnets with an outbound route for ``vpc_id`` (one per AZ, >=2).
 
     Reads the VPC's subnets and route tables, classifies each subnet's egress via
     its associated route table (explicit subnet association first, otherwise the
-    VPC's main route table), keeps the NAT-egress subnets, and picks one per
-    distinct AZ. Auto-selects only when >=2 AZs are covered; otherwise returns
+    VPC's main route table), and picks one private subnet with a way out per distinct
+    AZ (:func:`_connector_subnets`). Auto-selects only when >=2 AZs are covered; otherwise returns
     ``can_auto_select=False`` with a reason so the caller can ask for manual
     subnet ids. Read-only; raises :class:`Ec2MetadataError` only on an API error.
 
@@ -179,21 +222,8 @@ def select_connector_subnets(
     vpc_id = (vpc_id or "").strip()
     if not vpc_id:
         return SubnetSelection(subnet_ids=None, reason="No VPC id provided.")
-    try:
-        subnets_resp = ec2_client.describe_subnets(  # type: ignore[attr-defined]
-            Filters=[{"Name": "vpc-id", "Values": [vpc_id]}]
-        )
-        rt_resp = ec2_client.describe_route_tables(  # type: ignore[attr-defined]
-            Filters=[{"Name": "vpc-id", "Values": [vpc_id]}]
-        )
-    except Exception as exc:  # noqa: BLE001 - surface as a typed error
-        raise Ec2MetadataError(
-            f"Could not read subnets/route tables for VPC '{vpc_id}': "
-            f"{str(exc).splitlines()[0]}"
-        ) from exc
-
-    subnets = subnets_resp.get("Subnets", []) or []
-    if not subnets:
+    classified, _cidrs, _routed = _classify_vpc_subnets(ec2_client, vpc_id)
+    if not classified:
         return SubnetSelection(
             subnet_ids=None,
             reason=(
@@ -201,94 +231,49 @@ def select_connector_subnets(
                 "same region as your Aurora DSQL cluster."
             ),
         )
-
-    # Map each subnet to its route table's egress: explicit association wins, else
-    # the VPC main route table covers any subnet without an explicit association.
-    route_tables = rt_resp.get("RouteTables", []) or []
-    explicit: dict[str, str] = {}  # subnet_id -> egress_type
-    main_egress = "none"
-    for rt in route_tables:
-        egress = _classify_egress(rt.get("Routes", []) or [])
-        is_main = False
-        for assoc in rt.get("Associations", []) or []:
-            if assoc.get("Main"):
-                is_main = True
-            sid = assoc.get("SubnetId")
-            if sid:
-                explicit[sid] = egress
-        if is_main:
-            main_egress = egress
-
-    classified: list[SubnetInfo] = []
-    for s in subnets:
-        sid = s.get("SubnetId")
-        az = s.get("AvailabilityZone", "")
-        if not sid:
-            continue
-        egress = explicit.get(sid, main_egress)
-        classified.append(SubnetInfo(subnet_id=sid, az=az, egress_type=egress))
-
-    nat_subnets = [s for s in classified if s.egress_type == "nat"]
-    # Drop AZs a prior deploy proved MSK Serverless does not support here.
-    eligible = [s for s in nat_subnets if s.az not in excluded]
-    # One NAT subnet per distinct AZ (sorted for deterministic selection).
-    by_az: dict[str, SubnetInfo] = {}
-    for s in sorted(eligible, key=lambda x: (x.az, x.subnet_id)):
-        by_az.setdefault(s.az, s)
-    chosen = list(by_az.values())
-    az_count = len(by_az)
+    # Without the AZs a prior deploy proved MSK Serverless does not support here.
+    chosen = _connector_subnets(classified, excluded)
+    az_count = len(chosen)
     excluded_note = (
         f" (excluding {', '.join(sorted(excluded))})" if excluded else ""
     )
 
     if az_count >= 2:
-        ids = ",".join(s.subnet_id for s in chosen)
         return SubnetSelection(
-            subnet_ids=ids,
-            subnets=eligible,
+            subnet_ids=",".join(s.subnet_id for s in chosen),
+            subnets=chosen,
             az_count=az_count,
             can_auto_select=True,
             reason=(
-                f"Auto-selected {len(chosen)} NAT-egress subnets across "
-                f"{az_count} availability zones{excluded_note}."
+                f"Auto-selected {az_count} private subnets with an outbound route across "
+                f"{az_count} availability zones{excluded_note}.{_outbound_note(chosen)}"
             ),
         )
 
-    if excluded and az_count <= 1:
+    if excluded:
         # Excluding the MSK-unsupported AZ(s) left too few AZs to place the
         # cluster. Surface this distinctly so the user knows the retry gave up
-        # (rather than the VPC never having had NAT egress).
-        return SubnetSelection(
-            subnet_ids=None,
-            subnets=eligible,
-            az_count=az_count,
-            can_auto_select=False,
-            reason=(
-                "After excluding availability zones MSK Serverless does not "
-                f"support ({', '.join(sorted(excluded))}), only {az_count} "
-                "NAT-egress AZ(s) remain; MSK Connect needs >=2. Add a "
-                "NAT-routed subnet in another supported AZ, or enter subnet ids "
-                "manually."
-            ),
-        )
-
-    if az_count == 1:
+        # (rather than the VPC never having had egress).
         reason = (
-            "Found NAT-egress subnets in only 1 availability zone; MSK Connect "
-            "needs >=2. Add a NAT-routed subnet in another AZ, or enter subnet "
-            "ids manually."
+            "After excluding availability zones MSK Serverless does not "
+            f"support ({', '.join(sorted(excluded))}), only {az_count} "
+            "AZ(s) with an outbound route remain; MSK Connect needs >=2. Add a "
+            "NAT-routed private subnet in another supported AZ."
+        )
+    elif az_count == 1:
+        reason = (
+            "Found private subnets with an outbound route in only 1 availability zone; MSK "
+            "Connect needs >=2. Add a NAT-routed private subnet in another AZ."
         )
     else:
         reason = (
-            f"No NAT-gateway-routed subnets found in VPC '{vpc_id}'. The "
-            "connectors need NAT egress to reach DSQL, Secrets Manager, STS "
-            "and CloudWatch. Add a NAT gateway (in >=2 AZs), or — if you use "
-            "a Transit Gateway or VPC peering for egress — enter subnet ids "
-            "manually."
+            f"No private subnet with an outbound route found in VPC '{vpc_id}'. The "
+            "connectors need one to reach DSQL, Secrets Manager, STS and CloudWatch. Add "
+            "NAT-routed private subnets in >=2 AZs."
         )
     return SubnetSelection(
         subnet_ids=None,
-        subnets=nat_subnets,
+        subnets=chosen,
         az_count=az_count,
         can_auto_select=False,
         reason=reason,
@@ -305,10 +290,10 @@ class CdcNetworkDiagnosis:
     """Outcome of diagnosing a VPC's egress for the CDC connectors.
 
     ``mode`` is the recommended action:
-      * ``"discovered"`` -- the VPC already has NAT-egress private subnets in >=2
-        AZs; ``connector_subnet_ids`` is the comma-separated set to reuse as-is
+      * ``"discovered"`` -- the VPC already has private subnets with an outbound route in
+        >=2 AZs; ``connector_subnet_ids`` is the comma-separated set to reuse as-is
         (no new resources).
-      * ``"create"`` -- no NAT-egress subnets, but an IGW-routed public subnet and
+      * ``"create"`` -- no such subnets, but an IGW-routed public subnet and
         free /24 space exist, so the cdc-stack can create its OWN private subnets +
         NAT in this VPC. ``nat_public_subnet_id`` / ``private_subnet_cidrs`` /
         ``availability_zones`` carry the computed inputs.
@@ -342,7 +327,7 @@ def _extract_routed_cidrs(route_tables: list[dict]) -> list[str]:
     *unknown* ranges (e.g. a summarized on-prem supernet) might still collide.
 
     Skips the default route (``0.0.0.0/0`` -- that is the egress path, handled by
-    :func:`_classify_egress`) and local routes (NAT/IGW/local, which stay in-VPC).
+    :func:`classify_route_table`) and local routes (NAT/IGW/local, which stay in-VPC).
     """
     routed: list[str] = []
     for rt in route_tables:
@@ -367,7 +352,8 @@ def _classify_vpc_subnets(
 ) -> tuple[list[SubnetInfo], dict[str, str], list[str]]:
     """Return ``(classified_subnets, subnet_cidrs, routed_cidrs)`` for a VPC.
 
-    Shared by :func:`diagnose_cdc_network`: reads subnets + route tables once,
+    Shared by :func:`select_connector_subnets` and :func:`diagnose_cdc_network`: reads
+    subnets + route tables once,
     classifies each subnet's egress (explicit association first, else the VPC main
     route table). ``subnet_cidrs`` maps subnet id -> CIDR block (for free-range
     carving). ``routed_cidrs`` are off-VPC destinations (TGW/peering/VGW) the carve
@@ -390,29 +376,15 @@ def _classify_vpc_subnets(
 
     subnets = subnets_resp.get("Subnets", []) or []
     route_tables = rt_resp.get("RouteTables", []) or []
-    explicit: dict[str, str] = {}
-    main_egress = "none"
-    for rt in route_tables:
-        egress = _classify_egress(rt.get("Routes", []) or [])
-        is_main = False
-        for assoc in rt.get("Associations", []) or []:
-            if assoc.get("Main"):
-                is_main = True
-            sid = assoc.get("SubnetId")
-            if sid:
-                explicit[sid] = egress
-        if is_main:
-            main_egress = egress
-
+    egress_of = _egress_of(route_tables)
     classified: list[SubnetInfo] = []
     cidrs: dict[str, str] = {}
     for s in subnets:
         sid = s.get("SubnetId")
-        az = s.get("AvailabilityZone", "")
         if not sid:
             continue
         classified.append(
-            SubnetInfo(subnet_id=sid, az=az, egress_type=explicit.get(sid, main_egress))
+            SubnetInfo(sid, s.get("AvailabilityZone", ""), *egress_of(sid, s.get("VpcId", "")))
         )
         cidr = s.get("CidrBlock")
         if cidr:
@@ -505,7 +477,7 @@ def diagnose_cdc_network(
     """Diagnose a VPC's egress and recommend discover / create / blocked.
 
     The "VpcId only" deploy path: given just a VPC, decide whether the connectors
-    can use existing NAT-egress subnets (discovered), whether the cdc-stack should
+    can use existing subnets with an outbound route (discovered), whether the cdc-stack should
     create its own private subnets + NAT (create), or whether neither is possible
     (blocked -> the UI offers the manual subnet override). Read-only; raises
     :class:`Ec2MetadataError` only on an API error.
@@ -539,28 +511,22 @@ def diagnose_cdc_network(
             ),
         )
 
-    # --- A. discovered: existing NAT-egress subnets in >=2 AZs -----------------
-    nat_by_az: dict[str, SubnetInfo] = {}
-    for s in sorted(
-        (x for x in classified if x.egress_type == "nat"),
-        key=lambda x: (x.az, x.subnet_id),
-    ):
-        nat_by_az.setdefault(s.az, s)
-    if len(nat_by_az) >= 2:
-        ids = ",".join(s.subnet_id for s in nat_by_az.values())
+    # --- A. discovered: private subnets with an outbound route in >=2 AZs -------
+    found = _connector_subnets(classified)
+    if len(found) >= 2:
         return CdcNetworkDiagnosis(
             mode="discovered",
-            connector_subnet_ids=ids,
-            availability_zones=list(nat_by_az.keys()),
+            connector_subnet_ids=",".join(s.subnet_id for s in found),
+            availability_zones=[s.az for s in found],
             reason=(
-                f"Found existing NAT-egress subnets in {len(nat_by_az)} AZs; "
-                "the connectors will use them (no new resources)."
+                f"Found private subnets with an outbound route in {len(found)} AZs; "
+                f"the connectors will use them (no new resources).{_outbound_note(found)}"
             ),
         )
 
     # --- B. create: an IGW public subnet + free /24 space + >=2 AZs ------------
     igw_subnets = sorted(
-        (x for x in classified if x.egress_type == "igw"),
+        (x for x in classified if x.kind == PUBLIC),
         key=lambda x: (x.az, x.subnet_id),
     )
     all_azs = sorted({x.az for x in classified if x.az})
@@ -568,11 +534,10 @@ def diagnose_cdc_network(
         return CdcNetworkDiagnosis(
             mode="blocked",
             reason=(
-                f"VPC '{vpc_id}' has no NAT-egress subnets and no public "
-                "(internet-gateway-routed) subnet to place a NAT gateway in. Add a "
-                "public subnet with an internet gateway, or enter connector subnet "
-                "ids manually (e.g. if you use a Transit Gateway / VPC peering for "
-                "egress)."
+                f"VPC '{vpc_id}' has no private subnets with an outbound route in >=2 AZs, "
+                "and no public (internet-gateway-routed) subnet to place a NAT gateway in. "
+                "Add a public subnet with an internet gateway, or route 0.0.0.0/0 of two "
+                "private subnets in different AZs to a NAT gateway or a transit gateway."
             ),
         )
     if len(all_azs) < 2:
@@ -580,8 +545,7 @@ def diagnose_cdc_network(
             mode="blocked",
             reason=(
                 f"VPC '{vpc_id}' has subnets in only {len(all_azs)} AZ; MSK "
-                "Serverless needs >=2. Add a subnet in a second AZ, or enter "
-                "connector subnet ids manually."
+                "Serverless needs >=2. Add a subnet in a second AZ."
             ),
         )
     vpc_cidrs = _vpc_cidr_blocks(ec2_client, vpc_id)
@@ -624,8 +588,8 @@ def diagnose_cdc_network(
         availability_zones=azs,
         routed_cidr_warning=routed_warning,
         reason=(
-            f"No existing NAT egress; the stack will create a NAT gateway in "
-            f"{nat_subnet.az} ({nat_subnet.subnet_id}) and two private subnets "
+            "No existing outbound route for the connectors; the stack will create a NAT "
+            f"gateway in {nat_subnet.az} ({nat_subnet.subnet_id}) and two private subnets "
             f"{free[0]} ({azs[0]}) / {free[1]} ({azs[1]}). A NAT gateway bills "
             "hourly and is removed when you delete the CDC infrastructure."
         ),
@@ -633,8 +597,13 @@ def diagnose_cdc_network(
 
 
 __all__ = [
+    "PUBLIC",
+    "PRIVATE",
+    "NO_EGRESS",
+    "VIA_FIREWALL",
     "Ec2MetadataError",
     "SubnetInfo",
+    "classify_route_table",
     "SubnetSelection",
     "CdcNetworkDiagnosis",
     "build_ec2_client",
