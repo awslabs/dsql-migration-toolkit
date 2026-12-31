@@ -1469,7 +1469,7 @@ Resources:
             LogGroup:
               Ref: ConnectorLogGroup
       ConnectorConfiguration:
-        # Debezium's MySQL connector with the two additions below (connectors/source-converters).
+        # Debezium's MySQL connector with additions (connectors/source-converters).
         connector.class: dev.dsqlmigrator.source.MySqlSourceConnector
         # The connector creates the CDC topics before its first task starts, with the
         # partitions and the message size each needs. Both connectors do, with the same
@@ -1700,20 +1700,9 @@ Resources:
         # DateTime.MinValue (0001-01-01) streamed as 2001-01-01 while Full Load wrote
         # 0001-01-01. `false` leaves the conversion to the database, as Debezium documents.
         enable.time.adjuster: "false"
-        # Source-reboot resilience. When the source RDS/Aurora instance reboots
-        # (routine maintenance patch, failover, instance-class change), the binlog
-        # stream is cut mid-event: Debezium raises a RETRIABLE error and restarts
-        # the task after a 10 s backoff -- but that single restart then hits
-        # "Error reading MySQL variables: Communications link failure" because the
-        # source is still booting, and with errors.retry.timeout at its DEFAULT (0 =
-        # do not retry) Kafka Connect KILLS the task ("will not recover until
-        # manually restarted") -- a permanent stall (SourceRecordWriteRate=0)
-        # requiring a Stop/Start to recover. That is unacceptable for a long-running
-        # CDC pipeline (reboots are routine). Mirroring the sink's setting, retry
-        # retriable errors for up to 10 min so the task keeps reattempting across the
-        # reboot window and resumes from the committed binlog offset once the source
-        # is back -- gapless, no human intervention. (2026-07-08: observed a permanent
-        # source stall after a 2->8 vCPU scale-up reboot; this is the fix.)
+        # A source that reboots or fails over: the connector's task tries again for 30 minutes
+        # by itself (AwaySource in connectors/source-converters). These settings are for the
+        # errors of the converters and the write to Kafka.
         errors.retry.timeout: "600000"
         errors.retry.delay.max.ms: "60000"
         errors.log.enable: "true"
@@ -1991,8 +1980,7 @@ Resources:
         datatype.propagate.source.type: ".*\\.(inet|\"?hstore\"?|bit|bpchar)"
         binary.handling.mode: bytes
         time.precision.mode: adaptive_time_microseconds
-        # Same source-reboot resilience as the MySQL source (RETRIABLE errors retried
-        # for up to 10 min so a failover/patch reboot resumes without a manual Start).
+        # As for the MySQL source above: a reboot is not handled by these settings.
         errors.retry.timeout: "600000"
         errors.retry.delay.max.ms: "60000"
         errors.log.enable: "true"
@@ -2238,7 +2226,8 @@ Resources:
   # (the connector pauses + redelivers and stays RUNNING rather than dying),
   # ErroredTaskCount fires only for genuinely-fatal states (a poison record with no
   # DLQ, or a fatal source error). A sink that is retrying indefinitely (DSQL down
-  # for a long time) is NOT caught by ErroredTaskCount; that is a known limitation,
+  # for a long time) is NOT caught by ErroredTaskCount, nor is a source that is away until
+  # the source connector gives up after 30 minutes; that is a known limitation,
   # not covered here to avoid false positives on legitimately-idle sources.
   DebeziumSourceErroredTaskAlarm:
     Type: AWS::CloudWatch::Alarm

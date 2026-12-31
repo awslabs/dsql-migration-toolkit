@@ -1182,8 +1182,9 @@ _DSQL_SINK_PLUGIN_RELPATH = "connectors/plugins/dsql-sink-plugin.zip"
 #     (start.position.*) unless Kafka holds one of it that is at or past it. It decides at
 #     every start of its task, so a restart before its first stored position loses nothing.
 #   * it streams from MySQL 8.4 with gtid_mode=ON (Debezium 2.7.4 reads the position there with a
-#     statement that 8.4 no longer has), and a source that is away when the task starts, such as
-#     during a reboot or failover, makes it try again instead of stopping it for good.
+#     statement that 8.4 no longer has).
+#   * both source connectors try again for 30 minutes when the source is away as their task starts,
+#     such as during a reboot or failover, instead of stopping for good at the first try.
 #   The first two need the template of the same version, whose source connectors are the classes
 #   dev.dsqlmigrator.source.*. A stack deployed earlier keeps its own template and plugins
 #   (core.cdc cdc_stack_is_older). The sink writes every change as v64 does.

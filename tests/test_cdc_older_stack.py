@@ -64,8 +64,8 @@ def test_an_older_stack_is_one_that_declares_the_lambda_artifact(
     (_LAMBDA, _wm(), None),
     ({**_LAMBDA, "DeploySink": "false"}, _wm(), None),
     ({**_LAMBDA, "EngineType": "postgres", "DeploySink": "false"}, None, None),
-    ({**_EXTERNAL, "DeploySink": "false"}, _wm(), "did not start it"),
-    ({**_EXTERNAL, "DeploySink": "false", "EngineType": "postgres"}, None, "did not start it"),
+    ({**_EXTERNAL, "DeploySink": "false"}, _wm(), "CDC has not started on it"),
+    ({**_EXTERNAL, "DeploySink": "false", "EngineType": "postgres"}, None, "CDC has not started on it"),
     ({**_EXTERNAL, "EngineType": "postgres"}, None, None),
     ({**_EXTERNAL, **_POINT}, None, None),
     ({**_EXTERNAL, **_POINT}, _wm(), None),
@@ -84,6 +84,8 @@ def test_only_an_older_external_stack_that_nobody_would_prepare_is_refused(
         return
     assert says in refusal and "'dsql-cdc-stack'" in refusal
     assert "No connectors were changed." in refusal and "Delete CDC infrastructure" in refusal
+    # What the delete costs a PostgreSQL source.
+    assert ("drops the replication slot" in refusal) is (parameters.get("EngineType") == "postgres")
 
 
 @pytest.mark.parametrize("filled, parameters, missing, sent", [
@@ -168,7 +170,7 @@ def test_a_running_source_connector_gets_no_new_start_position() -> None:
 
 
 @pytest.mark.parametrize("parameters, says", [
-    (_deployed(SeedMode="External", DeploySink="false"), "did not start it"),
+    (_deployed(SeedMode="External", DeploySink="false"), "CDC has not started on it"),
     (_deployed(SeedMode="External", **_POINT), "cannot move it to the new start point"),
     ({k: v for k, v in _deployed().items() if k != "SinkTopics"}, "needs: SinkTopics."),
 ])

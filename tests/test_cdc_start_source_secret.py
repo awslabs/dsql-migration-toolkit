@@ -280,7 +280,7 @@ def test_the_start_job_refuses_it_before_it_changes_anything(monkeypatch):
 def test_the_deployer_refuses_it_for_a_caller_without_the_page():
     deployer = stages._FakeDeployer(discovery_params=dict(EXTERNAL))
     _lines, on_log = stages._logs()
-    with pytest.raises(CdcDeployError, match="did not start it"):
+    with pytest.raises(CdcDeployError, match="CDC has not started on it"):
         run_cdc_start(
             stages._FakeHandle(), stack_name=STACK, params=stages._start_params(),
             deployer=deployer, on_log=on_log, sleep=lambda _s: None)

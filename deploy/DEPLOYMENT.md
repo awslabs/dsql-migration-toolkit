@@ -384,6 +384,8 @@ these cases:
 - **It was never started,** and its source is PostgreSQL or a single EC2 host deployed it.
 - **The new start point is later than the recorded one,** and a single EC2 host deployed it for a
   MySQL source.
+- **It does not have a setting that this Start needs,** such as **Require TLS** on CDC infrastructure
+  deployed before v0.1.604.
 
 With a MySQL source, unless a single EC2 host deployed it, deleting it takes 15–25 minutes, because
 AWS first removes the network interfaces of its Lambda function.

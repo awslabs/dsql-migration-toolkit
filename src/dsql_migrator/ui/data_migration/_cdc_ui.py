@@ -4795,7 +4795,19 @@ def _cdc_prep_ready_badge(migration_state) -> tuple[str, str]:
     if status and not is_stable_stack_status(status):
         badge_text, tone, _header, _body = cdc_unstable_message(status)
         return (badge_text, quasar_color(tone))
+    if _prep_older_stack_refusal(migration_state):
+        return ("Deploy again", quasar_color("error"))
     return ("Ready", "positive")
+
+
+def _prep_older_stack_refusal(migration_state) -> Optional[str]:
+    """Why Start CDC will refuse the deployed stack, known before any start point is. Said on
+    the Prerequisites step: to deploy again costs nothing there, and after a PostgreSQL Full
+    Load it costs the load's replication slot."""
+    return older_stack_start_refusal(
+        getattr(migration_state, "cdc_stack_name", CDC_DEFAULT_STACK_NAME),
+        getattr(migration_state, "cdc_deployed_parameters", None), None,
+    )
 
 
 def cdc_infra_prep_state(migration_state, job_manager) -> str:
@@ -4903,6 +4915,7 @@ def _render_cdc_infra_prep_section(
         if _raw_status and not is_stable_stack_status(_raw_status):
             _badge, _tone, _header, _body = cdc_unstable_message(
                 _raw_status,
+                has_seeder_lambda=cdc_stack_has_lambda(migration_state, stack),
                 stack_name=stack,
                 region=_session_region(session),
             )
@@ -4919,6 +4932,10 @@ def _render_cdc_infra_prep_section(
         # Before the Full Load is the cheapest moment to learn that the stack reads another
         # source, so it is not announced as ready for this migration.
         if render_own_cdc_source(ui, migration_state, session, refresh) is not None:
+            return
+        _older = _prep_older_stack_refusal(migration_state)
+        if _older:
+            render_notice(ui, tone="error", header=OLDER_STACK_START_HEADER, body=_older)
             return
         # "after the Full Load" is false for CDC only -- there is no Full Load in that
         # plan, and the operator's next action is Start CDC on the (now-expanded) CDC

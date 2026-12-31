@@ -80,9 +80,3 @@ Bundled artifacts:
   If these terms are unsuitable for your redistribution scenario, remove the
   bundled jar and have your build/deploy step download it from the upstream
   source instead; the tool's Full Load path does not require it.
-
-------------------------------------------------------------------------------
-
-The AWS CloudFormation custom-resource helper deploy/cdc-stack/lambda/cfnresponse.py
-is Copyright Amazon.com, Inc. or its affiliates and is licensed under MIT-0
-(see its file header).

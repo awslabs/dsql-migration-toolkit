@@ -520,7 +520,8 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 > CDC를 시작하려면 v0.1.612 이상을 다시 실행하세요.
 >
 > **v0.1.617 이하 버전은 이 템플릿으로 CDC 인프라를 배포할 수 없습니다.** 그 버전에서 CDC를 쓰려면 템플릿도 그
-> 버전의 것으로 되돌리세요.
+> 버전의 것으로 되돌리세요. **더 나중 버전이 배포한 CDC 인프라는** 어느 템플릿을 쓰든 **시작할 수도 없습니다.**
+> **Stop CDC**와 **Delete CDC infrastructure**는 동작합니다. CDC를 시작하려면 나중 버전을 다시 실행하세요.
 
 ## AI 어시스트 변환 활성화 (Optional)
 

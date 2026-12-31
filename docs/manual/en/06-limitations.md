@@ -424,8 +424,8 @@ CloudFormation parameter, and CloudFormation limits its value to 4,096 bytes.
 #### A topic left by an earlier Start CDC
 
 A topic from an earlier run on the same cluster can collide with a new one. This can happen
-after Start over with another table set. Start CDC then fails before it creates a
-connector.
+after Start over with another table set. Start CDC then fails while it creates the
+connectors, and CloudFormation rolls the update back.
 
 The error or the activity log names the topic. On CDC infrastructure deployed before
 version 0.1.589, the activity log may not. To fix it, delete the CDC infrastructure and
@@ -1166,7 +1166,7 @@ unless the last column says that you do not need one.
 
 | Stack | Effect | What else to do |
 |---|---|---|
-| 0.1.565 or earlier, source with `gtid_mode=ON` | Every Start sends the whole retained binlog again. | No redeploy needed. See [below](#gtid_modeon-and-01565-or-earlier). |
+| 0.1.565 or earlier, source with `gtid_mode=ON` | Every Start sends the whole retained binlog again. | See [below](#gtid_modeon-and-01565-or-earlier). |
 | 0.1.566 or earlier | Start CDC cannot always refuse a start point that does not fit `gtid_mode`. | If `gtid_mode` is not `ON`, do not turn it on until cut over. |
 | 0.1.580 or earlier | A selected name also captures tables that differ only in letter case. | See [below](#letter-case-and-01580-or-earlier). |
 | Before 0.1.589 | A table with a `.` in its name is refused. | None. |
@@ -1180,6 +1180,8 @@ unless the last column says that you do not need one.
 | Before 0.1.612 (CDC plugins v63) | Rows with some `JSON`, `bit varying`, array or `interval` values are missing. Other values are written changed. | See the 0.1.612 note below. |
 | Before 0.1.617 (CDC plugins v64) | PostgreSQL tables whose primary key has `INCLUDE` columns are not replicated: inserts and updates are dead-lettered, and deletes can be lost. | Reload these tables. |
 | Before 0.1.617 (CDC plugins v64) | Some PostgreSQL sources stop CDC for every table, or `bytea` values are written changed. | See the 0.1.617 note below. |
+| Before 0.1.618 (CDC plugins v65) | CDC cannot start on MySQL 8.4 with `gtid_mode=ON`. | None. |
+| Before 0.1.618 (CDC plugins v65) | A reboot or failover of the source can stop CDC until you stop and start it. | None. |
 
 - **0.1.566 or earlier.** The stack has no record of the `gtid_mode` it last ran with. Start
   points recorded by 0.1.565 or earlier have none either.
@@ -1236,17 +1238,17 @@ stops every Start, even one older than the start point.
 
 **To fix it**
 
-1. Choose **Stop CDC**, then **Start CDC** once. CDC continues from where it stopped, with
-   no gap while the CDC topics still hold the changes that were not applied
-   ([§4.3](04-cdc-and-dsql-constraints.md#43-the-gapless-full-load--cdc-handoff)).
+1. Do one of the following:
+   - Choose **Stop CDC**, set the source's `gtid_mode` to `ON_PERMISSIVE` until cut over, and
+     choose **Start CDC**. CDC continues from where it stopped, with no gap while the CDC topics
+     still hold the changes that were not applied
+     ([§4.3](04-cdc-and-dsql-constraints.md#43-the-gapless-full-load--cdc-handoff)).
+   - **Delete CDC infrastructure** and deploy it again. Read
+     [what a redeploy after the load costs](#what-a-redeploy-after-the-load-costs) first.
 2. Validate with CHECKSUM before cut over.
 
-**If that Start fails** with *the source has purged binary logs CDC's GTID set does not
-cover*, do one of the following:
-
-- Stop CDC, set the source's `gtid_mode` to `ON_PERMISSIVE` until cut over, and Start CDC
-  again.
-- [Move CDC to a new start point](#moving-cdc-to-a-new-start-point).
+You do not need this if a version from 0.1.566 to 0.1.617 has started this CDC since: that Start
+fixed it.
 
 A Manual start point saved by such a version comes back without its GTID set. Choose
 **Fetch current position** again.

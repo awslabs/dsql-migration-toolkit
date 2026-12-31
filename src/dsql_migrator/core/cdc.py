@@ -561,6 +561,16 @@ _OLDER_STACK_REMEDY = (
 )
 
 
+def _older_stack_remedy(parameters: "Mapping[str, object]") -> str:
+    if str(parameters.get("EngineType") or "") != "postgres":
+        return _OLDER_STACK_REMEDY
+    return (
+        f"{_OLDER_STACK_REMEDY} The delete also drops the replication slot: if the Full Load "
+        "has already run, Start CDC then copies every table again, or you run the Full Load "
+        "again with Drop & reload first."
+    )
+
+
 def older_stack_start_refusal(
     stack_name: str,
     parameters: "Optional[Mapping[str, object]]",
@@ -578,8 +588,9 @@ def older_stack_start_refusal(
         return None
     if not cdc_stack_params_started(params):
         return (
-            f"An earlier version of the tool deployed '{stack_name}' and did not start it. This "
-            f"version cannot create the CDC topics for it. {_OLDER_STACK_REMEDY}"
+            f"An earlier version of the tool deployed '{stack_name}', and CDC has not started "
+            "on it. This version cannot create the CDC topics for it. "
+            f"{_older_stack_remedy(params)}"
         )
     if watermark is None or not watermark.binlog_file or watermark.binlog_position is None:
         return None
@@ -611,7 +622,8 @@ def older_stack_parameter_refusal(
         return None
     return (
         f"An earlier version of the tool deployed '{stack_name}', and it does not have these "
-        f"settings, which this Start CDC needs: {', '.join(missing)}. {_OLDER_STACK_REMEDY}"
+        f"settings, which this Start CDC needs: {', '.join(missing)}. "
+        f"{_older_stack_remedy(parameters or {})}"
     )
 
 

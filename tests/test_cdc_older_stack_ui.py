@@ -103,6 +103,36 @@ def test_the_card_names_the_setting_an_older_stack_does_not_have(monkeypatch) ->
     assert ui.start_disabled is True
 
 
+def _prep_section(state, status) -> str:
+    """What the Prerequisites step says about this deployed stack."""
+    state.set_cdc_stack_phase("infra", status=status)
+    ui = _RecordingUi()
+    _cdc_ui._render_cdc_infra_prep_section(
+        ui, state, _JM(_W1), lambda: None, inventory=_inventory(), session=None
+    )
+    return " ".join(ui.texts)
+
+
+def test_the_prerequisites_step_does_not_call_a_stack_ready_that_cannot_start() -> None:
+    text = _prep_section(_state(_older("External", {}, EngineType="postgres")), "CREATE_COMPLETE")
+    assert OLDER_STACK_START_HEADER in text and "drops the replication slot" in text
+    assert "is ready" not in text and "Deploy again" in text
+    for parameters in (None, {"EngineType": "mysql"}, _older("Lambda", {})):
+        text = _prep_section(_state(parameters), "CREATE_COMPLETE")
+        assert "is ready" in text and OLDER_STACK_START_HEADER not in text
+
+
+@pytest.mark.parametrize("seed_mode, says, other", [
+    ("Lambda", _LONG, _SHORT), ("External", _SHORT, _LONG),
+])
+def test_the_prerequisites_step_says_how_long_the_delete_takes(seed_mode, says, other) -> None:
+    state = _state(_older(seed_mode, {}))
+    if seed_mode == "Lambda":
+        state.set_cdc_lambda_stacks({state.cdc_stack_name})
+    text = _prep_section(state, "DELETE_IN_PROGRESS")
+    assert says in text and other not in text
+
+
 def _start(monkeypatch, state, **kw) -> dict:
     # In a context of its own: the capture records notices instead of rendering them.
     with monkeypatch.context() as patch:

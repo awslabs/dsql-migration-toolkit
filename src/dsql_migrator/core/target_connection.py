@@ -713,7 +713,7 @@ def granted_dsql_cluster_arn() -> Optional[str]:
 
     The app cannot read its own task role (no ``iam:Simulate*``), so the grant is
     *attested* by the template through an env var -- the same pattern as
-    ``DSQL_MIGRATOR_SOURCE_SECRET_ARN`` and ``DSQL_MIGRATOR_CDC_MSK_ACCESS``.
+    ``DSQL_MIGRATOR_SOURCE_SECRET_ARN``.
     """
     raw = os.environ.get(GRANTED_CLUSTER_ENV)
     return None if raw is None else raw.strip()

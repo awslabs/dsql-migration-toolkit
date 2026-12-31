@@ -1954,6 +1954,12 @@ def _image_value(job: _Deploy, values: dict[str, Value]) -> None:
             f"The stack runs its own image, {current}, which is kept. To change it: --set "
             "ContainerImageUri=<image>."
         )
+        if "MskEgressCidr" in (job.previous or {}):
+            job.notes.append(
+                "If that image is v0.1.617 or earlier, it cannot deploy CDC infrastructure with "
+                "this template, nor start CDC from PostgreSQL. If you use CDC, answer no and give "
+                "a copy of this version's image."
+            )
         return
     if current == published:
         return
@@ -2131,6 +2137,8 @@ def _apply(
     if not job.fargate:
         changes = _host_restarts_only(changes)
     risky = _show_changes(ask, changes)
+    if _updates_an_older_host(job):
+        risky.append("the host's access to Kafka, which its Start CDC needs")
     _say_what_the_host_runs(job, values, changes)
     if job.previous is not None and changes:
         ask.say(
@@ -2212,6 +2220,11 @@ def _host_restarts_only(changes: Sequence[Mapping[str, Any]]) -> list[Mapping[st
     return [{**c, "Replacement": "False"} if settled(c) else c for c in changes]
 
 
+def _updates_an_older_host(job: _Deploy) -> bool:
+    """Is this the update of a host whose stack v0.1.617 or earlier deployed?"""
+    return not job.fargate and "MskEgressCidr" in (job.previous or {})
+
+
 def _say_what_the_host_runs(
     job: _Deploy, values: Mapping[str, Value], changes: Sequence[Mapping[str, Any]]
 ) -> None:
@@ -2243,8 +2256,8 @@ def _say_what_the_host_runs(
             "Note: the host installs the app and its settings at first boot only: this update "
             "does not move it to a newer version. Deploy a new stack for that."
         )
-        if "MskEgressCidr" in job.previous:
-            # The app of such a host connects to Kafka itself, which this template no longer lets it.
+        if _updates_an_older_host(job):
+            # The app of such a host connects to Kafka itself, which this template does not allow.
             job.ask.say(
                 "WARNING: this host runs v0.1.617 or earlier, and this update takes away the "
                 "access to Kafka that its Start CDC needs. If you use CDC on this host, answer "

@@ -564,7 +564,9 @@ this account?* in the security notes below.
 > again.
 >
 > **v0.1.617 and earlier cannot deploy CDC infrastructure with this template.** To use CDC with one of
-> them, go back to the template of that version too.
+> them, go back to the template of that version too. **They also cannot start CDC infrastructure that a
+> later version deployed,** with either template. **Stop CDC** and **Delete CDC infrastructure** work.
+> To start CDC, run the later version again.
 
 ## Enable AI-assisted conversion (optional)
 

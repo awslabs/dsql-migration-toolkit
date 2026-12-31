@@ -60,7 +60,9 @@ def test_the_update_section_says_which_older_cdc_infrastructure_starts_again(lan
 
     section = _update_section(lang)
     assert "v0.1.617" in section and "Lambda" in section
-    assert len(re.findall(r"^- \*\*", section, re.M)) == 2  # never started, a later start point
+    # Never started, a later start point, a setting it does not have.
+    assert len(re.findall(r"^- \*\*", section, re.M)) == 3
+    assert "Require TLS" in re.sub(r"\s+", " ", section)
     older = re.findall(r"\d+-\d+", cdc_teardown_estimate(has_seeder_lambda=True))[0]
     assert older in section.replace("–", "-")
     newer = re.findall(r"\d+-\d+", cdc_teardown_estimate(has_seeder_lambda=False))[0]

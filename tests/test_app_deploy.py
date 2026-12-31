@@ -1810,6 +1810,27 @@ def test_an_update_of_a_host_that_reaches_kafka_itself_warns_about_cdc(
     before = ask.text.split("Applying.")[0]
     assert ("this update takes away the access to Kafka" in before) is older
     assert "MskEgressCidr" not in aws.sent()
+    if older:
+        stack["Parameters"].append(
+            {"ParameterKey": "MskEgressCidr", "ParameterValue": "0.0.0.0/0"}
+        )
+        done = aws.names().count("execute_change_set")
+        with pytest.raises(DeployError, match="because of --yes.*the host's access to Kafka"):
+            _deploy(aws, Person(), target="ec2", yes=True)
+        assert aws.names().count("execute_change_set") == done
+
+
+@pytest.mark.parametrize("older", [True, False])
+def test_an_older_image_of_ones_own_cannot_do_cdc_with_this_template(
+    aws: FakeAws, older: bool
+) -> None:
+    kept = "111122223333.dkr.ecr.us-east-1.amazonaws.com/tool:0.1.617"
+    _deployed(aws, ContainerImageUri=kept, **({"MskEgressCidr": "0.0.0.0/0"} if older else {}))
+    aws.changes = [_change("Modify", "Service", "AWS::ECS::Service")]
+    ask = Person(True)
+    _deploy(aws, ask)
+    assert f"its own image, {kept}, which is kept" in ask.text
+    assert ("cannot deploy CDC infrastructure with this template" in ask.text) is older
 
 
 def test_the_port_forward_line_of_an_older_stack_can_be_pasted(aws: FakeAws) -> None:

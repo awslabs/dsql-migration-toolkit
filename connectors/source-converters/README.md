@@ -15,10 +15,10 @@ The connector classes are Debezium's own connectors with these additions:
 
 | Class | What it adds | Setting |
 |---|---|---|
-| `dev.dsqlmigrator.source.MySqlSourceConnector` | It creates the CDC topics. Without a stored offset, or with one that is before the start position, it starts at the start position. | `prepare.topics*` and `start.position.*` |
-| `dev.dsqlmigrator.source.PostgresSourceConnector` | It creates the CDC topics. | `prepare.topics*` |
+| `dev.dsqlmigrator.source.MySqlSourceConnector` | It creates the CDC topics. Without a stored offset, or with one that is before the start position, it starts at the start position. It works with MySQL 8.4 with `gtid_mode=ON`, and tries again for 30 minutes when the source is away as its task starts | `prepare.topics*` and `start.position.*` for the first two; the others always |
+| `dev.dsqlmigrator.source.PostgresSourceConnector` | It creates the CDC topics, and tries again in the same way | `prepare.topics*` for the first; the other always |
 
-Without these settings, each works as Debezium's own. The sink connector creates the same topics, so
+Without these settings, neither creates topics or sets a start position. The sink connector creates the same topics, so
 `TopicPrep.java` is in both modules: change both copies together.
 
 Both source plugins, `connectors/plugins/debezium-mysql-plugin.zip` and

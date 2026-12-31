@@ -400,11 +400,6 @@ _CH06_ROUTES = {
         "ko": "되돌리고 CDC를 다시 시작합니다. 또는 [CDC를 새 시작 지점으로 옮깁니다](#cdc를-새-시작-지점으로-옮기기)",
         "ja": "CDC をもう一度開始します。または、[CDC を新しい開始位置に移します](#cdc-を新しい開始位置に移す)",
     },
-    "purged": {
-        "en": 'and Start CDC again. - [Move CDC to a new start point](#moving-cdc-to-a-new-start-point)',
-        "ko": "Start CDC를 다시 실행합니다. - [CDC를 새 시작 지점으로 옮깁니다](#cdc를-새-시작-지점으로-옮기기)",
-        "ja": "CDC をもう一度開始します。 - [CDC を新しい開始位置に移します](#cdc-を新しい開始位置に移す)",
-    },
 }
 _CH06_ROUTES_STALE = {
     "en": (

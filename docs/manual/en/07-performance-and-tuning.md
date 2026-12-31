@@ -289,8 +289,15 @@ infrastructure and deploy it again. After the load, this also deletes the stream
 
 #### When the source restarts
 
-You do not need to stop and start CDC. The source connector retries for up to 10 minutes during a reboot,
+You do not need to stop and start CDC. The source connector retries for up to 30 minutes during a reboot,
 a failover or an instance resize. It then continues from where it stopped, with no gap.
+
+If the source is away for longer, the CDC step shows the source connector as **FAILED**. When the
+source is back, choose **Stop CDC**, then **Start CDC**. There is no gap while the source still keeps
+the binlog, or the replication slot, from the point where CDC stopped.
+
+This needs CDC infrastructure deployed by v0.1.618 or later. On an earlier one, the source connector can
+fail during a reboot. Stop and start CDC then.
 
 ### Size the task (ECS Fargate)
 

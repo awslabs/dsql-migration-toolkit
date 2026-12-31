@@ -88,8 +88,7 @@ def granted_source_secret_arn() -> Optional[str]:
     """The secret ARN this deployment can read, ``""`` for none, ``None`` if unknown.
 
     The app cannot observe its own task role (no ``iam:Simulate*``), so the grant is
-    *attested* by the template through an env var -- the same pattern as
-    ``DSQL_MIGRATOR_CDC_MSK_ACCESS``. Distinguishing "granted nothing" (``""``) from
+    *attested* by the template through an env var. Distinguishing "granted nothing" (``""``) from
     "cannot tell" (``None``) matters: the first is a definite, actionable statement
     and the second must stay silent rather than guess.
     """
@@ -109,9 +108,7 @@ def _access_denied_message(secret_id: str) -> str:
     deployment had been granted NOTHING.
 
     ``DSQL_MIGRATOR_SOURCE_SECRET_ARN`` closes that: the template passes the granted
-    ARN (empty when the parameter was left unset), exactly as
-    ``DSQL_MIGRATOR_CDC_MSK_ACCESS`` attests the MSK grant the app equally cannot
-    observe. Unset entirely means a laptop/EC2 run where the ambient credentials really
+    ARN (empty when the parameter was left unset). Unset entirely means a laptop/EC2 run where the ambient credentials really
     are the thing to fix, so the original wording stands there.
     """
     granted = granted_source_secret_arn()

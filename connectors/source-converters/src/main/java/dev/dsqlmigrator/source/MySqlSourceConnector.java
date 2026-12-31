@@ -11,10 +11,8 @@ import io.debezium.connector.mysql.MySqlConnectorTask;
 import io.debezium.connector.mysql.MySqlOffsetContext;
 import io.debezium.connector.mysql.MySqlPartition;
 import io.debezium.pipeline.ChangeEventSourceCoordinator;
-import java.sql.SQLException;
 import java.util.Map;
 import org.apache.kafka.connect.connector.Task;
-import org.apache.kafka.connect.errors.RetriableException;
 import org.apache.kafka.connect.source.SourceTaskContext;
 
 /**
@@ -37,6 +35,7 @@ public class MySqlSourceConnector extends MySqlConnector {
   /** Debezium's task, with the start position in front of its stored offsets. */
   public static class SourceTask extends MySqlConnectorTask {
 
+    private final AwaySource source = new AwaySource();
     private SourceTaskContext runtime;
 
     @Override
@@ -52,29 +51,17 @@ public class MySqlSourceConnector extends MySqlConnector {
         Configuration config) {
       context = MySqlStartPosition.wrap(runtime, config);
       try {
-        return super.start(
-            config.edit().with(MySqlConnectorConfig.JDBC_DRIVER, MySqlDriver.class.getName()).build());
+        var coordinator =
+            super.start(
+                config
+                    .edit()
+                    .with(MySqlConnectorConfig.JDBC_DRIVER, MySqlDriver.class.getName())
+                    .build());
+        source.started();
+        return coordinator;
       } catch (RuntimeException e) {
-        if (isConnectionError(e)) {
-          throw new RetriableException("The source database does not answer: it is tried again.", e);
-        }
-        throw e;
+        throw source.failed(e, System.nanoTime());
       }
-    }
-
-    /**
-     * For Debezium a source that is away while the task starts is a final error, so a reboot or a
-     * failover, which it notices as a lost connection first, would stop CDC for good.
-     */
-    static boolean isConnectionError(Throwable error) {
-      for (Throwable e = error; e != null; e = e.getCause()) {
-        if (e instanceof SQLException sql
-            && sql.getSQLState() != null
-            && sql.getSQLState().startsWith("08")) {
-          return true;
-        }
-      }
-      return false;
     }
   }
 }
