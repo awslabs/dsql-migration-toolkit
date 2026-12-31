@@ -1844,6 +1844,9 @@ def main() -> None:
         host=config.app_host,
         port=config.app_port,
         title="Aurora DSQL Migration Toolkit",
+        # The page's lang attribute, for screen readers and the browser's translation offer.
+        # NiceGUI leaves it out by default.
+        language="en-US",
         reload=False,
         show=False,
         storage_secret=storage_secret,
@@ -1856,6 +1859,9 @@ def main() -> None:
         # job runs server-side. A longer window reconnects to the same task and
         # keeps the long-running CDC/Full-Load session visible.
         reconnect_timeout=60.0,
+        # Without a WebSocket the page polls, and at a stop the server would wait up to 46 s
+        # for the open poll: past the 30 s that ECS gives, so before the state is flushed.
+        timeout_graceful_shutdown=5,
     )
 
 
