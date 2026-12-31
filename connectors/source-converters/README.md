@@ -25,3 +25,20 @@ You rebuild it only after you change this module. You need JDK 17 or later and M
    `SINK_PLUGIN_BUMPS` in `src/dsql_migrator/core/cdc.py`. A deployed CDC stack takes the new
    plugins only with a new version.
 3. Commit both ZIPs. A test compares the sources with the jar in them.
+
+## Change the PostgreSQL driver
+
+`pom.xml` names the PostgreSQL JDBC driver that the PostgreSQL source plugin holds. A test compares
+the two, so a new version in `pom.xml` alone does not pass.
+
+Debezium 2.7.4 was made for driver 42.6. With 42.7 it needs changes, without which CDC can lose a
+committed row or not start. `patch_postgres_plugin.py` makes them, and says why.
+
+1. Set `postgresql.version` in `pom.xml`, and add the SHA-256 of that driver to
+   `patch_postgres_plugin.py`.
+2. Set `JAVA_HOME` to JDK 21.0.3 (Eclipse Temurin), which Debezium was built with, and run
+   `python3 connectors/source-converters/patch_postgres_plugin.py`. It stops when the JDK does not
+   give Debezium's own classes.
+3. Run the plugin in a Kafka Connect worker, with `snapshot.mode` at `initial` and at `never`. No
+   test in this repository does that.
+4. Raise `PLUGIN_VERSION` as in step 2 above, and commit the ZIP.

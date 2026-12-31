@@ -3520,11 +3520,14 @@ def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
     from dsql_migrator.core.cdc import (
         plugin_writes_by_column_type,
         plugin_writes_full_load_forms,
+        plugin_writes_include_keys,
         plugin_writes_inet_netmask,
         plugin_writes_source_text,
     )
 
     cases = []
+    if postgres and not plugin_writes_include_keys(deployed):
+        cases.append("a primary key with INCLUDE columns (every change)")
     if not plugin_writes_by_column_type(deployed):
         cases.append(
             "a text column whose type you changed in Schema Conversion (to uuid, JSON, a date "
@@ -3605,8 +3608,9 @@ def _render_cdc_plugin_advisory(ui, migration_state, session=None) -> None:
     plugin already writes every change as the bundled one does (only dead-letter reasons
     gained detail since, core.cdc ``plugin_writes_as_bundled``) gets an ``info`` notice that
     says the redeploy is optional: that redeploy also drops the stream position. It names
-    those changes in the words of core.cdc ``SINK_PLUGIN_BUMPS``. The ``session``'s source
-    engine counts: a bump can change what the sink writes from PostgreSQL only.
+    those changes in the words of core.cdc ``SINK_PLUGIN_BUMPS``; without any, there is no
+    notice. The ``session``'s source engine counts: a bump can change what the sink writes from
+    PostgreSQL only.
     """
     from dsql_migrator.core.cdc import (
         dead_letter_changes_since,
@@ -3621,7 +3625,9 @@ def _render_cdc_plugin_advisory(ui, migration_state, session=None) -> None:
         return
     changes = dead_letter_changes_since(deployed, PLUGIN_VERSION)
     postgres = _cdc_source_type(session) is SourceType.POSTGRES
-    if plugin_writes_as_bundled(deployed, postgres=postgres) and changes:
+    if plugin_writes_as_bundled(deployed, postgres=postgres) and changes is not None:
+        if not changes:
+            return
         render_notice(
             ui,
             tone="info",

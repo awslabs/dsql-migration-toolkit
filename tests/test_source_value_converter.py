@@ -24,12 +24,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from dsql_migrator.core import s3_provision
+from dsql_migrator.core import cdc, s3_provision
 from dsql_migrator.core.cdc import (
     CDC_PARAMETER_BYTE_LIMIT,
     CDC_SOURCE_TEXT_COLUMNS_PARAM,
     CDC_SOURCE_VALUE_CONVERTER_PARAM,
-    SINK_PLUGIN_BUMPS,
     choose_source_text,
     mysql_value_converter,
     plugin_value_tier,
@@ -160,13 +159,21 @@ def test_only_the_source_connectors_use_the_parameters() -> None:
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def _bundled_v63(monkeypatch):
+    """This tool as it bundled v63 (v64: tests/test_postgres_plugin_driver.py)."""
+    bumps = cdc.SINK_PLUGIN_BUMPS
+    monkeypatch.setattr(s3_provision, "PLUGIN_VERSION", "v63")
+    monkeypatch.setattr(cdc, "SINK_PLUGIN_BUMPS", bumps[: bumps.index(("v63", None)) + 1])
+
+
 def test_the_v63_history_note() -> None:
     source = Path(s3_provision.__file__).read_text("utf-8")
-    note = source.split("\n# v63 (", 1)[1].split("\nPLUGIN_VERSION", 1)[0]
+    note = source.split("\n# v63 (", 1)[1].split("\n# v64 (", 1)[0]
     note = " ".join(line.lstrip("# ") for line in note.splitlines())
     for fact in ("SourceValueConverter", "needs Delete + Deploy CDC infrastructure"):
         assert fact in note, fact
-    assert s3_provision.PLUGIN_VERSION == "v63" and SINK_PLUGIN_BUMPS[-1] == ("v63", None)
+    assert ("v63", None) in cdc.SINK_PLUGIN_BUMPS
 
 
 @pytest.mark.parametrize("deployed, tier", [
@@ -187,7 +194,9 @@ def test_the_tier_of_a_plugin_version(deployed, tier) -> None:
                            "a column of a domain over bit(1), char(n), inet or hstore stored as "
                            "text", "an interval column changed to time")),
 ])
-def test_a_v62_stack_is_told_what_a_redeploy_changes(monkeypatch, source_type, cases) -> None:
+def test_a_v62_stack_is_told_what_a_redeploy_changes(
+    monkeypatch, _bundled_v63, source_type, cases
+) -> None:
     (hit,) = _advisories(monkeypatch, "v62", source_type)
     assert hit["tone"] == "warning"
     assert hit["header"] == "This CDC infrastructure runs older CDC plugins"

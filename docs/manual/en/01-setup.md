@@ -409,6 +409,9 @@ that last ran before ([§6.2](06-limitations.md#mysql-gtid_mode)).
    - `CREATE` on the database, and ownership of the tables you migrate. PostgreSQL requires
      both to create a publication. Membership in the role that owns the tables is enough.
 
+   If the source sets `scram_iterations` above 100,000, lower it before you set the user's
+   password. CDC cannot log in otherwise. PostgreSQL uses 4,096 by default.
+
 4. Check that every table you migrate has a usable `REPLICA IDENTITY`. See
    [Check the REPLICA IDENTITY](#check-the-replica-identity).
 

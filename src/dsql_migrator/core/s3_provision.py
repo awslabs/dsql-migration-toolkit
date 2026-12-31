@@ -1159,10 +1159,26 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #   stream from its start point (MySQL re-reads from the watermark; the PostgreSQL slot is
 #   recreated). A table with a bit varying, numeric, array or money key held as text that an
 #   older plugin's CDC wrote to is reloaded (Drop & reload) first.
+# v64 (a newer driver in the PostgreSQL source plugin): debezium-postgres-plugin.zip's CONTENT
+#   changed --
+#   * PostgreSQL JDBC driver 42.6.1 -> 42.7.15. 42.6.1 lets a source server ask for any amount of
+#     work at the login (CVE-2026-42198): the source connector then hangs with a busy CPU.
+#   * two classes of Debezium 2.7.4, which was made for driver 42.6, are changed for it
+#     (connectors/source-converters/patch_postgres_plugin.py): the driver does not confirm a
+#     position to the source by itself, which could lose a committed row after a worker failure;
+#     the driver's name of the database is left out of a table's name, as before; and the
+#     connection still asks for float values in full.
+#   * 42.6.1 put the INCLUDE columns of a primary key into the record key, so each insert and
+#     update of such a table was dead-lettered, and a delete could match no row. 42.7.15 does not
+#     (core.cdc INCLUDE_KEY_MIN_PLUGIN_VERSION).
+#   The MySQL ZIP, the sink ZIP, the seeder Lambda, the worker configuration and the template are
+#   unchanged, so a MySQL stack on v63 misses nothing and gets no notice. Picking up v64 needs
+#   Delete + Deploy CDC infrastructure (Start CDC does not re-register the plugins), which also
+#   restarts the stream from its start point (the PostgreSQL slot is recreated).
 # Every bump also adds its row to core.cdc SINK_PLUGIN_BUMPS: whether a stack deployed with the
-# version before writes every change the same (only dead-letter text changed, and in which
-# words), which decides the CDC step's older-plugin notice. A test fails until it does.
-PLUGIN_VERSION = "v63"
+# version before writes every change the same, and what it misses then, which decides the CDC
+# step's older-plugin notice. A test fails until it does.
+PLUGIN_VERSION = "v64"
 
 
 class S3ProvisionError(RuntimeError):

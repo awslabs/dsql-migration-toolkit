@@ -27,9 +27,11 @@ Bundled artifacts:
   License: Apache License 2.0
   https://github.com/debezium/debezium
   (shipped as connectors/plugins/debezium-postgres-plugin.zip; the upstream
-   LICENSE.txt and LICENSE-3rd-PARTIES.txt are retained inside the ZIP.)
+   LICENSE.txt and LICENSE-3rd-PARTIES.txt are retained inside the ZIP. This
+   project changed two classes of the connector's jar: see
+   META-INF/dsql-migration-toolkit-changes.txt in that jar.)
 
-- PostgreSQL JDBC Driver (pgjdbc), version 42.6.1
+- PostgreSQL JDBC Driver (pgjdbc), version 42.7.15
   License: BSD 2-Clause
   https://github.com/pgjdbc/pgjdbc
 

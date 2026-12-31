@@ -1109,6 +1109,7 @@ PostgreSQL 13부터 18까지 지원합니다. 17과 18에서는 네 가지를 �
 | 싱크 플러그인 v61 이전 | Schema Conversion에서 타입을 바꾼 컬럼의 변경이 dead letter가 될 수 있습니다. | [해당하는 컬럼](04-cdc-and-dsql-constraints.md#타입을-바꾼-컬럼)을 참고하세요. |
 | 싱크 플러그인 v62 이전 | 일부 값을 Full Load와 다른 형태로 쓰거나 dead letter로 보냅니다. | 아래의 설명을 보세요. |
 | 0.1.612 이전(CDC 플러그인 v63 이전) | `JSON`, `bit varying`, 배열, `interval` 값이 있는 일부 행이 빠집니다. 다른 일부 값은 바꿔서 씁니다. | 아래의 마지막 설명을 보세요. |
+| 0.1.617 이전(CDC 플러그인 v64 이전) | 기본 키에 `INCLUDE` 컬럼이 있는 PostgreSQL 테이블이 복제되지 않습니다. insert와 update는 dead letter가 되고, delete는 빠질 수 있습니다. | 이런 테이블을 다시 적재하세요. |
 
 - **0.1.566 이하.** 스택에 마지막으로 실행했을 때의 `gtid_mode` 기록이 없습니다. 0.1.565 이하가 기록한
   시작 지점에도 없습니다.

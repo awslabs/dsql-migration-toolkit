@@ -476,7 +476,7 @@ def test_every_sink_plugin_bump_says_whether_an_older_stack_writes_the_same() ->
         "a dead letter for a value its Aurora DSQL column cannot hold names the column",
     )
     for deployed in ("v57", "v9", "v59", "v60", None, "", "latest"):
-        assert cdc.dead_letter_changes_since(deployed, "v59") == (), deployed
+        assert cdc.dead_letter_changes_since(deployed, "v59") is None, deployed
 
 
 def test_the_info_notice_is_told_from_the_bumps(

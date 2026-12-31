@@ -2265,6 +2265,10 @@ FULL_LOAD_FORM_MIN_PLUGIN_VERSION = "v62"
 # sends the setting to no older stack: its source connector would fail on it
 # (:func:`choose_source_text`).
 SOURCE_TEXT_MIN_PLUGIN_VERSION = "v63"
+# The first plugins whose PostgreSQL source connector leaves the INCLUDE columns of a primary key
+# out of the record key. With an older one, each insert and update of such a table is
+# dead-lettered, and a delete can match no row.
+INCLUDE_KEY_MIN_PLUGIN_VERSION = "v64"
 # The sink plugin bumps from the newest one that changed what the sink writes up to the
 # bundled one, oldest first, with what a stack deployed with the version before each misses.
 # ``None``: the bump changed what the sink writes, so the CDC step's older-plugin notice warns
@@ -2273,8 +2277,8 @@ SOURCE_TEXT_MIN_PLUGIN_VERSION = "v63"
 # with every core.s3_provision PLUGIN_VERSION bump: a test fails until the last row is that
 # version, and until then the notice warns every older stack, as for a bump that changed what
 # the sink writes. A bump that changed what the sink writes from a PostgreSQL source only has a
-# text (what a MySQL stack misses) and is in POSTGRES_WRITE_BUMPS, which counts it as ``None``
-# for a PostgreSQL stack.
+# text (what a MySQL stack misses, ``""`` for nothing) and is in POSTGRES_WRITE_BUMPS, which
+# counts it as ``None`` for a PostgreSQL stack.
 SINK_PLUGIN_BUMPS: "tuple[tuple[str, Optional[str]], ...]" = (
     ("v58", None),  # binds an inet, cidr, macaddr or macaddr8 value untyped
     ("v59", "a dead letter for a value its Aurora DSQL column cannot hold names the column"),
@@ -2283,8 +2287,10 @@ SINK_PLUGIN_BUMPS: "tuple[tuple[str, Optional[str]], ...]" = (
     ("v61", None),  # writes a value by its column's type; keeps unchanged arrays and hstore
     ("v62", None),  # writes labels, JSON, hstore, bits, floats, char(n), uuid bytes as Full Load
     ("v63", None),  # writes JSON, bit varying, arrays, money and domains in the source's text
+    ("v64", ""),
 )
-POSTGRES_WRITE_BUMPS = frozenset({"v60"})  # an inet value held as text gets its netmask
+# v60: an inet value held as text gets its netmask. v64: a primary key can have INCLUDE columns.
+POSTGRES_WRITE_BUMPS = frozenset({"v60", "v64"})
 # The oldest sink plugin version that writes every change as the bundled one does, whatever
 # the source: the newest bump above that changed what the sink writes, so a MySQL stack
 # deployed with it or later needs no redeploy (:func:`plugin_writes_as_bundled`, which also
@@ -2357,6 +2363,16 @@ def plugin_writes_inet_netmask(plugin_version: object) -> bool:
     any other shape are ``False``: an older sink writes ``1.2.3.4``. Pure.
     """
     return _plugin_at_least(plugin_version, INET_NETMASK_MIN_PLUGIN_VERSION)
+
+
+def plugin_writes_include_keys(plugin_version: object) -> bool:
+    """Does a stack whose ``PluginVersion`` parameter is ``plugin_version`` write a PostgreSQL
+    table whose primary key has ``INCLUDE`` columns?
+
+    ``v<N>`` with N at least :data:`INCLUDE_KEY_MIN_PLUGIN_VERSION`'s. ``None``, ``""`` and any
+    other shape are ``False``. Pure.
+    """
+    return _plugin_at_least(plugin_version, INCLUDE_KEY_MIN_PLUGIN_VERSION)
 
 
 def plugin_writes_by_column_type(plugin_version: object) -> bool:
@@ -2435,21 +2451,24 @@ def plugin_writes_as_bundled(plugin_version: object, *, postgres: bool = False) 
     return all(_plugin_at_least(plugin_version, version) for version in needed)
 
 
-def dead_letter_changes_since(plugin_version: object, bundled: object) -> "tuple[str, ...]":
+def dead_letter_changes_since(
+    plugin_version: object, bundled: object
+) -> "Optional[tuple[str, ...]]":
     """What a stack on sink plugin ``plugin_version`` misses against ``bundled`` (both
     ``v<N>``) when every bump after it up to ``bundled`` changed only the text of a dead
-    letter: each bump's words in :data:`SINK_PLUGIN_BUMPS`, oldest first. ``()`` when a bump
-    in between changed what the sink writes or has no row (the older-plugin notice then
-    warns), when ``plugin_version`` is not older, and for any other shape. Pure."""
+    letter: each bump's words in :data:`SINK_PLUGIN_BUMPS`, oldest first, ``()`` when it misses
+    nothing. ``None`` when a bump in between changed what the sink writes or has no row (the
+    older-plugin notice then warns), when ``plugin_version`` is not older, and for any other
+    shape. Pure."""
     found = _PLUGIN_VERSION_RE.fullmatch(str(plugin_version or "").strip())
     ours = _PLUGIN_VERSION_RE.fullmatch(str(bundled or "").strip())
     if not (found and ours):
-        return ()
+        return None
     texts = dict(SINK_PLUGIN_BUMPS)
-    changes = tuple(
+    changes = [
         texts.get(f"v{n}") for n in range(int(found.group(1)) + 1, int(ours.group(1)) + 1)
-    )
-    return changes if changes and all(changes) else ()
+    ]
+    return tuple(filter(None, changes)) if changes and None not in changes else None
 
 
 def plugin_version_is_older(deployed: object, bundled: object) -> bool:

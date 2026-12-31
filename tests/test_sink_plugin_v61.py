@@ -76,7 +76,7 @@ def test_an_older_plugin_does_not_write_as_v61_does(_bundled_v61) -> None:
         assert not cdc.plugin_writes_by_column_type(deployed), deployed
         assert not cdc.plugin_writes_as_bundled(deployed), deployed
     assert cdc.plugin_writes_by_column_type("v61") and cdc.plugin_writes_as_bundled("v61")
-    assert cdc.dead_letter_changes_since("v60", "v61") == ()
+    assert cdc.dead_letter_changes_since("v60", "v61") is None
 
 
 @pytest.mark.parametrize("deployed", ["v58", "v59", "v60"])

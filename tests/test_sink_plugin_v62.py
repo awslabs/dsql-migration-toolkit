@@ -94,7 +94,7 @@ def test_an_older_plugin_does_not_write_as_v62_does(_bundled_v62) -> None:
         assert not cdc.plugin_writes_as_bundled(deployed), deployed
     assert cdc.plugin_writes_full_load_forms("v62") and cdc.plugin_writes_as_bundled("v62")
     assert cdc.plugin_writes_full_load_forms(s3_provision.PLUGIN_VERSION)
-    assert cdc.dead_letter_changes_since("v61", "v62") == ()
+    assert cdc.dead_letter_changes_since("v61", "v62") is None
 
 
 _BYTEA_STOP = "one value that is not valid there stops CDC for every table"

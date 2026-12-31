@@ -78,13 +78,16 @@ The Debezium distribution retains its upstream `LICENSE.txt` (Apache-2.0) inside
 | Component | Version | License | Upstream |
 |---|---|---|---|
 | Debezium (API, core, connector-postgres) | 2.7.4.Final | Apache-2.0 | https://github.com/debezium/debezium |
-| PostgreSQL JDBC Driver (pgjdbc) | 42.6.1 | BSD-2-Clause | https://github.com/pgjdbc/pgjdbc |
-| com.ongres SCRAM / stringprep (inside the pgjdbc jar) | 2.1 / 1.1 | BSD-2-Clause | https://github.com/ongres/scram |
+| PostgreSQL JDBC Driver (pgjdbc) | 42.7.15 | BSD-2-Clause | https://github.com/pgjdbc/pgjdbc |
+| com.ongres SCRAM / stringprep (inside the pgjdbc jar) | 3.2 / 2.2 | BSD-2-Clause | https://github.com/ongres/scram |
 | protobuf-java | 3.25.5 | BSD-3-Clause | https://github.com/protocolbuffers/protobuf |
 | msk-config-providers | 0.4.0 | Apache-2.0 | https://github.com/aws-samples/msk-config-providers |
 
 The Debezium distribution retains its upstream `LICENSE.txt` (Apache-2.0) and
-`LICENSE-3rd-PARTIES.txt` inside the ZIP.
+`LICENSE-3rd-PARTIES.txt` inside the ZIP. This project changed two classes of the
+`debezium-connector-postgres` jar for the newer driver;
+`META-INF/dsql-migration-toolkit-changes.txt` in the jar names them, and
+`connectors/source-converters/patch_postgres_plugin.py` makes the jar.
 
 ### First-party jar in both source plugins (`dsql-source-converters.jar`)
 

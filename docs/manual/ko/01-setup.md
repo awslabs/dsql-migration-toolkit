@@ -387,6 +387,9 @@ RDS for MySQL은 로그를 보존하지 않습니다.
    - 데이터베이스에 대한 `CREATE`와 마이그레이션하는 테이블의 소유권. PostgreSQL에서 publication을 만들려면
      둘 다 필요합니다. 테이블을 소유한 역할의 멤버여도 됩니다.
 
+   소스의 `scram_iterations`가 100,000보다 크면, 값을 낮춘 다음에 사용자의 암호를 설정합니다. 그러지 않으면
+   CDC가 로그인하지 못합니다. PostgreSQL의 기본값은 4,096입니다.
+
 4. 마이그레이션하는 모든 테이블에 쓸 수 있는 `REPLICA IDENTITY`가 있는지 확인합니다.
    [REPLICA IDENTITY 확인하기](#replica-identity-확인하기)를 참고하세요.
 

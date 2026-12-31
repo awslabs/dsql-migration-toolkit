@@ -1178,6 +1178,7 @@ unless the last column says that you do not need one.
 | Before sink plugin v61 | Changes to a column whose type you changed in Schema Conversion can be dead-lettered. | See [the columns this affects](04-cdc-and-dsql-constraints.md#columns-whose-type-you-changed). |
 | Before sink plugin v62 | Some values are written in another form than Full Load writes, or are dead-lettered. | See the note below. |
 | Before 0.1.612 (CDC plugins v63) | Rows with some `JSON`, `bit varying`, array or `interval` values are missing. Other values are written changed. | See the last note below. |
+| Before 0.1.617 (CDC plugins v64) | PostgreSQL tables whose primary key has `INCLUDE` columns are not replicated: inserts and updates are dead-lettered, and deletes can be lost. | Reload these tables. |
 
 - **0.1.566 or earlier.** The stack has no record of the `gtid_mode` it last ran with. Start
   points recorded by 0.1.565 or earlier have none either.

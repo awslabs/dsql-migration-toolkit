@@ -42,6 +42,7 @@ def _bundled_v60(monkeypatch):
     """This tool as it bundled v60: the constants its older-plugin notice is told from."""
     monkeypatch.setattr(s3_provision, "PLUGIN_VERSION", "v60")
     monkeypatch.setattr(cdc, "SINK_PLUGIN_BUMPS", cdc.SINK_PLUGIN_BUMPS[:3])
+    monkeypatch.setattr(cdc, "POSTGRES_WRITE_BUMPS", cdc.POSTGRES_WRITE_BUMPS - {"v64"})
     monkeypatch.setattr(cdc, "BUNDLED_WRITES_MIN_PLUGIN_VERSION", "v58")
 
 
