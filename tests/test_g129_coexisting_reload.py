@@ -366,6 +366,25 @@ def test_start_cdc_waits_while_the_full_load_runs(status) -> None:
     assert done.start_disabled is False and START_LOAD_RUNNING_HEADER not in done.texts
 
 
+def test_start_cdc_waits_while_the_checks_of_an_automatic_start_run() -> None:
+    from dsql_migrator.ui.data_migration import MigrationType
+    from tests.test_ui_data_migration import _StartButtonUi
+
+    state = _start_state()
+    state.migration_type = MigrationType.FULL_LOAD_AND_CDC
+    state.cdc_auto_start.arm()
+    ui = _StartButtonUi()
+    _cdc_ui._render_cdc_start_button(ui, state, _JM(_load("DONE")), lambda: None,
+                                     inventory=None, session=None)
+    assert ui.start_disabled is True
+    # What stopped it is on the page, and the operator starts CDC from there.
+    state.cdc_auto_start.hold(("Foreign keys block CDC", ""))
+    ui = _StartButtonUi()
+    _cdc_ui._render_cdc_start_button(ui, state, _JM(_load("DONE")), lambda: None,
+                                     inventory=None, session=None)
+    assert ui.start_disabled is False
+
+
 def test_an_automatic_start_says_the_wait_once() -> None:
     # Its own notice, right above the button, says that CDC waits for the load.
     from dsql_migrator.ui.data_migration._cdc_auto_start import CdcAutoStart

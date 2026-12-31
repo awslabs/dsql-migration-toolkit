@@ -11,7 +11,7 @@ This release (2027-01-01) can start CDC by itself after the Full Load, keeps a b
 
 ### Added
 
-- **CDC can start by itself when the Full Load is done.** The Full Load dialog of a Full load + CDC migration offers it. If the CDC infrastructure is missing, its deploy dialog opens when the load has started. You can close the browser. The tool first makes the checks of the Start CDC dialog. If one fails or warns, CDC does not start, and the CDC step says why.
+- **CDC can start by itself when the Full Load is done.** The Full Load dialog of a Full load + CDC migration and the deploy dialog of the CDC infrastructure offer it. It is selected: clear it to start CDC yourself. You can close the browser. The tool first makes the checks of the Start CDC dialog. If one fails or warns, CDC does not start, and the page says why.
 
 ### Changed
 

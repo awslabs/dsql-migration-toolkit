@@ -444,8 +444,10 @@ binlog가 이미 없어졌다면 **Drop & reload**로 Re-run Full Load를 실행
 2. 점검 아래의 **CDC streaming infrastructure**를 펼치거나 CDC 단계를 엽니다. Full load + CDC라면 Full
    Load가 실행되는 동안에도 배포할 수 있습니다.
 3. VPC ID를 입력하고 나머지 값을 확인합니다.
-4. **Deploy CDC infrastructure**를 선택합니다. 알림과 비용을 검토한 뒤 **Deploy**를 선택합니다. 보통
-   2–5분이 걸리지만 20분까지 잡아 두세요. 아직 아무것도 스트리밍하지 않습니다.
+4. **Deploy CDC infrastructure**를 선택하고 알림과 비용을 검토합니다. 대화 상자에 **Start CDC when …**
+   확인란이 있고 CDC를 직접 시작하고 싶다면 선택을 해제합니다.
+5. **Deploy**를 선택합니다. 보통 2–5분이 걸리지만 20분까지 잡아 두세요. CDC가 시작되기 전에는 아무것도
+   스트리밍하지 않습니다.
 
 > [!TIP]
 > Full load + CDC라면 Full Load를 시작할 때 인프라를 배포하세요. 그러면 적재가 끝났을 때 인프라가 준비되어

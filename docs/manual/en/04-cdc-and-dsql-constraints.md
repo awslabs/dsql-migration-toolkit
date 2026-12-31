@@ -474,9 +474,10 @@ Serverless cluster, its networking in your VPC, the connector plugins and an IAM
 2. Open **CDC streaming infrastructure** below the checks, or open the CDC step. With Full
    load + CDC you can deploy while the Full Load runs.
 3. Enter your VPC ID, and check the other values.
-4. Choose **Deploy CDC infrastructure**. Review the notices and the cost, then choose
-   **Deploy**. This usually takes 2–5 minutes, but allow 20.
-   Nothing streams yet.
+4. Choose **Deploy CDC infrastructure**, and review the notices and the cost. If the dialog has
+   a **Start CDC when …** check box, clear it if you want to start CDC yourself.
+5. Choose **Deploy**. This usually takes 2–5 minutes, but allow 20. Nothing streams until CDC
+   starts.
 
 > [!TIP]
 > With Full load + CDC, deploy the infrastructure when you start the Full Load. It is then ready

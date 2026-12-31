@@ -98,6 +98,7 @@ from dsql_migrator.core.cdc_coords import (
     parse_binlog_coordinate,
     validate_gtid,
 )
+from dsql_migrator.core.dsql_metadata import parse_dsql_cluster_id
 from dsql_migrator.core.job_manager import (
     JobNotFoundError,
     is_interrupted_by_restart,
@@ -271,6 +272,7 @@ from dsql_migrator.ui.data_migration._cdc_auto_start import (
     auto_start_of,
     follow_job,
     render_auto_start,
+    waits_for,
 )
 from dsql_migrator.ui.data_migration._cdc_log import _log_cdc_event
 # Which source a stack reads, against this session's (its imports are core and leaf modules).
@@ -3606,7 +3608,16 @@ def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
 
 
 def _render_cdc_plugin_advisory(ui, migration_state, session=None) -> None:
-    """Warn while the deployed cdc-stack runs older plugins than this version bundles.
+    """The notice of :func:`cdc_plugin_advisory`, where there is one."""
+    advisory = cdc_plugin_advisory(migration_state, session)
+    if advisory is not None:
+        tone, header, body = advisory
+        render_notice(ui, tone=tone, header=header, body=body)
+
+
+def cdc_plugin_advisory(migration_state, session=None) -> Optional[tuple[str, str, str]]:
+    """(tone, header, body) while the deployed cdc-stack runs older plugins than this version
+    bundles: a warning, or an info where the difference does not matter.
 
     Start CDC never re-registers the plugins, so such a stack keeps them -- and every
     defect fixed since -- until Delete + Deploy CDC infrastructure. The version is the one
@@ -3628,17 +3639,16 @@ def _render_cdc_plugin_advisory(ui, migration_state, session=None) -> None:
 
     deployed = getattr(migration_state, "cdc_deployed_plugin_version", None)
     if not plugin_version_is_older(deployed, PLUGIN_VERSION):
-        return
+        return None
     changes = dead_letter_changes_since(deployed, PLUGIN_VERSION)
     postgres = _cdc_source_type(session) is SourceType.POSTGRES
     if plugin_writes_as_bundled(deployed, postgres=postgres) and changes is not None:
         if not changes:
-            return
-        render_notice(
-            ui,
-            tone="info",
-            header="This CDC infrastructure runs older CDC plugins",
-            body=(
+            return None
+        return (
+            "info",
+            "This CDC infrastructure runs older CDC plugins",
+            (
                 f"It was deployed with CDC plugins {deployed}, and this version of the tool "
                 f"bundles {PLUGIN_VERSION}. No action is needed: this pipeline writes every "
                 f"change the same way on {deployed}, and the changes since then only add "
@@ -3649,7 +3659,6 @@ def _render_cdc_plugin_advisory(ui, migration_state, session=None) -> None:
                 "what deleting also removes."
             ),
         )
-        return
     # A plugin older than NETWORK_TYPE_MIN_PLUGIN_VERSION: Start CDC refuses a table with a
     # network-address column (cdc_network_type_refusal), which the redeploy also fixes.
     network = (
@@ -3664,11 +3673,10 @@ def _render_cdc_plugin_advisory(ui, migration_state, session=None) -> None:
         if plugin_streams_network_types(deployed)
         else ""
     )
-    render_notice(
-        ui,
-        tone="warning",
-        header="This CDC infrastructure runs older CDC plugins",
-        body=(
+    return (
+        "warning",
+        "This CDC infrastructure runs older CDC plugins",
+        (
             f"It was deployed with CDC plugins {deployed}, and this version of the tool "
             f"bundles {PLUGIN_VERSION}. Start CDC keeps the plugins a stack was deployed "
             f"with, so the fixes made since {deployed} do not reach this pipeline"
@@ -4267,7 +4275,7 @@ def _render_cdc_start_button(
         # A normal state, not a failure: Start becomes available when the load ends. The notice
         # of the automatic start, right above, already says that CDC waits for the load.
         _auto = auto_start_of(migration_state)
-        if not _auto.armed or _auto.held is not None:
+        if not _auto.armed:
             render_notice(
                 ui, tone="info", header=START_LOAD_RUNNING_HEADER, body=START_LOAD_RUNNING_BODY
             )
@@ -4719,22 +4727,14 @@ def _render_cdc_start_button(
     if _ambiguity:
         render_notice(ui, tone="warning", header="CDC capture needs attention", body=_ambiguity)
     if _capture.inexact:
-        _names = ", ".join(_capture.inexact[:5]) + (
-            f" and {len(_capture.inexact) - 5} more" if len(_capture.inexact) > 5 else ""
-        )
         render_notice(
-            ui,
-            tone="warning",
-            header="The deployed CDC stack may not exclude these columns exactly",
-            body=(
-                f"{_names}: the stack was deployed by a version that sent each exclusion "
-                "as an unescaped pattern, and a regex character or a same-name column "
-                "differing only in case makes it match nothing or more than that "
-                "column. It is kept as deployed so a running pipeline is not changed. "
-                "To match exactly, delete the CDC infrastructure and deploy it again."
-            ),
+            ui, tone="warning", header=CAPTURE_INEXACT_HEADER,
+            body=capture_inexact_body(_capture),
         )
 
+    _starts_by_itself = auto_start_of(migration_state).armed and (
+        waits_for(migration_state, job_manager, session) is None
+    )
     start_btn = ui.button(  # type: ignore[attr-defined]
         "Start CDC", on_click=_confirm, icon="play_arrow"
     ).props("color=primary")
@@ -4749,6 +4749,10 @@ def _render_cdc_start_button(
         # G129: the notice above says why; Start comes back when the load ends.
         start_btn.props("disable")
         start_btn.tooltip(START_LOAD_RUNNING_BODY)
+    elif _starts_by_itself:
+        # Its checks run now, and end in a start or in the reason why not.
+        start_btn.props("disable")
+        start_btn.tooltip("CDC is about to start by itself")
     elif _capture_error:
         start_btn.props("disable")
         start_btn.tooltip(_capture_error)
@@ -6751,8 +6755,9 @@ async def _open_cdc_infra_dialog(
         # "Full load + CDC" deploy (the recommended flow: deploy, then load) has no watermark
         # yet and WILL be gapless, so alarming it would be a false warning on the happy path;
         # the same reasoning excludes a stand-alone CDC-only start, where nothing was read
-        # here to re-read.
-        _rs_reason = pg_resnapshot_reason(
+        # here to re-read, and a load that still runs (deploying then is the recommended way):
+        # its slot is used once it is done.
+        _rs_reason = None if full_load_running(job) else pg_resnapshot_reason(
             job,
             source_type=_cdc_source_type(session),
             start_mode=migration_state.cdc_start_mode(),
@@ -6868,10 +6873,11 @@ async def _open_cdc_infra_dialog(
                 ui.label(_disclosure[1]).classes("text-xs font-mono wrap-anywhere")  # type: ignore[attr-defined]
 
         if _deploy_offers_auto_start(migration_state, session, job):
-            # Unticked only where the operator unticked it when they started this load.
+            # Unticked only where the operator unticked it when they started this load: a
+            # deploy that failed turned it off too, but not by their choice.
             _auto_choice = ui.checkbox(  # type: ignore[attr-defined]
                 LOAD_AND_DEPLOY_CHOICE_LABEL if full_load_running(job) else DEPLOY_CHOICE_LABEL,
-                value=_auto.armed or not full_load_running(job),
+                value=_auto.armed or _auto.held is not None or not full_load_running(job),
             )
 
         with ui.row().classes("justify-end gap-2 w-full"):  # type: ignore[attr-defined]
@@ -8884,6 +8890,65 @@ async def _cdc_start_checks(
     )
 
 
+CAPTURE_INEXACT_HEADER = "The deployed CDC stack may not exclude these columns exactly"
+
+
+def capture_inexact_body(capture) -> str:
+    """The body under :data:`CAPTURE_INEXACT_HEADER` for ``capture.inexact``. Pure."""
+    names = ", ".join(capture.inexact[:5]) + (
+        f" and {len(capture.inexact) - 5} more" if len(capture.inexact) > 5 else ""
+    )
+    return (
+        f"{names}: the stack was deployed by a version that sent each exclusion "
+        "as an unescaped pattern, and a regex character or a same-name column "
+        "differing only in case makes it match nothing or more than that "
+        "column. It is kept as deployed so a running pipeline is not changed. "
+        "To match exactly, delete the CDC infrastructure and deploy it again."
+    )
+
+
+def _other_cluster_hold(migration_state, session) -> Optional[tuple[str, str]]:
+    """The target connection was changed: the deployed infrastructure (its ``DsqlClusterArn``)
+    writes to another Aurora DSQL cluster than the one this session is connected to."""
+    parameters = getattr(migration_state, "cdc_deployed_parameters", None) or {}
+    deployed = str(parameters.get("DsqlClusterArn") or "").strip().rsplit("/", 1)[-1]
+    connected = parse_dsql_cluster_id(
+        getattr(session.target_config, "cluster_endpoint", None) or ""
+    )
+    if not deployed or not connected or deployed.lower() == connected.lower():
+        return None
+    return (
+        "The CDC infrastructure writes to another Aurora DSQL cluster",
+        f"It was deployed for {deployed}, and the target connection is {connected}. If the Full "
+        f"Load wrote to {deployed}, connect to it again on the Connect step. Otherwise deploy "
+        f"CDC infrastructure for {connected}.",
+    )
+
+
+def _dropped_rows_hold(migration_state, job, captured) -> Optional[tuple[str, str]]:
+    """A captured table lost rows in the load, and the operator has not accepted that. A retry
+    that left such a table alone ends DONE, so the load's status does not say it."""
+    if getattr(migration_state, "accept_quarantined_rows", False):
+        return None
+    names = {table.name for table in captured}
+    dropped = [
+        (chunk.chunk_id, chunk.rows_quarantined)
+        for chunk in getattr(job, "chunks", None) or ()
+        if chunk.chunk_id in names and (getattr(chunk, "rows_quarantined", 0) or 0) > 0
+    ]
+    if not dropped:
+        return None
+    tables = ", ".join(name for name, _rows in dropped[:5]) + (
+        f" and {len(dropped) - 5} more" if len(dropped) > 5 else ""
+    )
+    rows = sum(rows for _name, rows in dropped)
+    return (
+        "The Full Load did not load every row",
+        f"Aurora DSQL rejected {rows:,} row(s) of {tables}. On the Full Load step, reload the "
+        "table or accept the missing rows.",
+    )
+
+
 async def cdc_start_hold(
     migration_state, job_manager, *, session, inventory
 ) -> Optional[tuple[str, str]]:
@@ -8923,14 +8988,22 @@ async def cdc_start_hold(
         return pg_resnapshot_notice(
             resnapshot, brief=True, recopied=drop_reload_condition_due(migration_state, job)
         )[:2]
-    ambiguity = capture_ambiguity_warning(
-        cdc_capture_exclusions(
-            migration_state, inventory,
-            _cdc_tables_for_config(migration_state, inventory, watermark),
-        )
+    captured = _cdc_tables_for_config(migration_state, inventory, watermark)
+    hold = (
+        _other_cluster_hold(migration_state, session)
+        or _dropped_rows_hold(migration_state, job, captured)
     )
+    if hold is not None:
+        return hold
+    advisory = cdc_plugin_advisory(migration_state, session)
+    if advisory is not None and advisory[0] != "info":
+        return advisory[1:]
+    capture = cdc_capture_exclusions(migration_state, inventory, captured)
+    ambiguity = capture_ambiguity_warning(capture)
     if ambiguity:
         return "CDC capture needs attention", ambiguity
+    if capture.inexact:
+        return CAPTURE_INEXACT_HEADER, capture_inexact_body(capture)
     checks = await _cdc_start_checks(
         migration_state, session=session, job_manager=job_manager, inventory=inventory
     )
@@ -8968,7 +9041,9 @@ def _first_hold(checks: _CdcStartChecks, migration_type) -> Optional[tuple[str, 
     ):
         if notice is not None:
             return notice[0], notice[1]
-    if checks.overlay_changes:
+    if checks.overlay_changes is _OVERLAY_UNREAD:
+        return OVERLAY_UNREAD_NOTICE
+    if getattr(checks.overlay_changes, "statements", None):
         return (
             "Start CDC changes columns on Aurora DSQL",
             "The Start CDC dialog shows the statements that it runs for the excluded columns.",
@@ -9775,6 +9850,11 @@ def _sink_mcu_count() -> int:
 
 # The CDC Start dialog could not read the target for the overlay statements.
 _OVERLAY_UNREAD = object()
+OVERLAY_UNREAD_NOTICE = (
+    "Could not read the Aurora DSQL target",
+    "The changes to the excluded columns cannot be listed here. Start CDC reads the target "
+    "itself before creating any connector and stops, changing nothing, if it cannot make them.",
+)
 
 
 def _has_captured_overlay(migration_state, inventory, captured) -> bool:
@@ -9791,16 +9871,8 @@ def _render_cdc_overlay_changes(ui, overlay_changes) -> None:
     if overlay_changes is None:
         return
     if overlay_changes is _OVERLAY_UNREAD:
-        _render_notice(
-            ui,
-            tone="warning",
-            header="Could not read the Aurora DSQL target",
-            body=(
-                "The changes to the excluded columns cannot be listed here. Start CDC "
-                "reads the target itself before creating any connector and stops, "
-                "changing nothing, if it cannot make them."
-            ),
-        )
+        header, body = OVERLAY_UNREAD_NOTICE
+        _render_notice(ui, tone="warning", header=header, body=body)
         return
     statements = list(getattr(overlay_changes, "statements", ()) or ())
     with_rows = tuple(getattr(overlay_changes, "tables_with_rows", ()) or ())
@@ -12047,10 +12119,7 @@ async def _start_cdc_infra_deploy(
         _logged_cdc_lifecycle(_action, detail=_detail, work=work)
     )
     migration_state.set_cdc_deploy_job_id(job_id, kind="infra")
-    follow_job(
-        migration_state, job_manager, job_id,
-        session=session, inventory=inventory, refresh=refresh,
-    )
+    follow_job(migration_state, job_manager, job_id, session=session, inventory=inventory)
     _log_cdc_event(_action, detail=_detail)
     ui.notify(  # type: ignore[attr-defined]
         f"Infrastructure deploy started ({CDC_DEPLOY_TIME}).", type="positive", position="top"

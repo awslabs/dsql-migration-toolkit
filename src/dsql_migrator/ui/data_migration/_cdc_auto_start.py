@@ -25,7 +25,7 @@ from dsql_migrator.ui.design import notice_container, render_notice
 
 _LOGGER = logging.getLogger(__name__)
 
-#: How often a page looks again while CDC is about to start.
+#: How often a page looks again while the automatic start is on.
 _POLL_SECONDS = 2.0
 
 CHOICE_LABEL = "Start CDC when the load is done"
@@ -36,9 +36,14 @@ HELD_HEADER = "CDC did not start by itself"
 #: Why CDC did not start: a header and a body, as a notice shows them.
 Hold = tuple[str, str]
 
+_NOT_DEPLOYED: Hold = (
+    "The CDC infrastructure was not deployed",
+    "The activity log has the reason. Deploy it on the CDC step.",
+)
+
 
 class CdcAutoStart:
-    """Whether CDC starts by itself in this migration, and what stopped it."""
+    """Whether CDC starts by itself in this migration, or what stopped it (never both)."""
 
     def __init__(self) -> None:
         self.armed = False
@@ -53,6 +58,10 @@ class CdcAutoStart:
     def disarm(self) -> None:
         self.arm(False)
 
+    def hold(self, why: Hold) -> None:
+        """CDC did not start: say ``why``, and leave the start to the operator from here on."""
+        self.armed, self.held = False, why
+
 
 def auto_start_of(migration_state) -> CdcAutoStart:
     """The migration's :class:`CdcAutoStart` (an unarmed one for a state without it)."""
@@ -65,15 +74,17 @@ def auto_start_of(migration_state) -> CdcAutoStart:
 
 
 def follow_job(
-    migration_state, job_manager, job_id: Optional[str], *, session, inventory, refresh
+    migration_state, job_manager, job_id: Optional[str], *, session, inventory
 ) -> None:
-    """Try the automatic start when ``job_id`` (a Full Load or an infrastructure deploy) ends."""
+    """Try the automatic start when ``job_id`` (a Full Load or an infrastructure deploy) ends.
+
+    It redraws no page: another step may be open then, with a form half filled in. An open
+    page sees the change itself (:func:`render_auto_start`)."""
     when_done = getattr(job_manager, "when_done", None)
     if job_id is None or when_done is None:
         return
     start = partial(
-        try_start, migration_state, job_manager,
-        session=session, inventory=inventory, refresh=refresh,
+        try_start, migration_state, job_manager, session=session, inventory=inventory
     )
     when_done(job_id, partial(_run_on_main_loop, start))
 
@@ -89,10 +100,12 @@ def _run_on_main_loop(start: Callable[[], Any]) -> None:
         )
 
 
-async def try_start(migration_state, job_manager, *, session, inventory, refresh) -> None:
+async def try_start(migration_state, job_manager, *, session, inventory) -> None:
     """Start CDC if the operator asked for it and everything is ready; else say why not.
 
     Does nothing while the load or the deploy still runs: that job's end calls it again.
+    Must run in a task of its own (:func:`_run_on_main_loop`): in a page's timer, leaving the
+    page would cancel a check halfway, and a check without an answer reads as "nothing found".
     """
     auto = auto_start_of(migration_state)
     if not auto.armed:
@@ -105,8 +118,7 @@ async def try_start(migration_state, job_manager, *, session, inventory, refresh
         while auto.armed:
             auto.again = False
             held = await _start_or_hold(
-                migration_state, job_manager, auto,
-                session=session, inventory=inventory, refresh=refresh,
+                migration_state, job_manager, auto, session=session, inventory=inventory
             )
             if not auto.again:
                 break
@@ -116,23 +128,21 @@ async def try_start(migration_state, job_manager, *, session, inventory, refresh
     finally:
         auto.checking = False
     if auto.armed and held is not None:
-        auto.held = held
+        auto.hold(held)
         _log(HELD_HEADER, ActivityStatus.WARNING, ". ".join(filter(None, held)))
-    try:
-        refresh()
-    except Exception:  # noqa: BLE001 - its page may be closed; an open one polls
-        pass
 
 
 async def _start_or_hold(
-    migration_state, job_manager, auto: CdcAutoStart, *, session, inventory, refresh
+    migration_state, job_manager, auto: CdcAutoStart, *, session, inventory
 ) -> Optional[Hold]:
     """Start CDC, or return why it must not start. ``None`` also when it has to wait."""
     from nicegui import run
 
     from dsql_migrator.ui.data_migration import _cdc_status, _cdc_ui
 
-    if waits_for(migration_state, job_manager, session, probed=False) is not None:
+    waits = waits_for(migration_state, job_manager, session, probed=False)
+    failed = infra_failed(migration_state, job_manager)
+    if waits is not None and not failed:
         return None
     migration_state._cdc_discovery_monotonic = None  # read the stack now, not from the cache
     await run.io_bound(_cdc_status._ensure_cdc_controller, migration_state, session)
@@ -144,13 +154,15 @@ async def _start_or_hold(
         return "The CDC infrastructure could not be read", str(error)
     phase = getattr(migration_state, "cdc_stack_phase", None)
     if phase == "absent":
-        return None
+        return _NOT_DEPLOYED if failed else None
     if phase != "infra":
         status = getattr(migration_state, "cdc_stack_phase_status", None) or "unknown"
         return (
             "The CDC infrastructure is not ready",
             f"Its CloudFormation status is {status}. The CDC step says how to continue.",
         )
+    if waits is not None:
+        return None  # the infrastructure is there after all; the load still runs
     hold = await _cdc_ui.cdc_start_hold(
         migration_state, job_manager, session=session, inventory=inventory
     )
@@ -160,7 +172,7 @@ async def _start_or_hold(
         return None  # turned off, or started over, while the checks ran
     refusals: list[Hold] = []
     started = _cdc_ui._start_cdc_deploy(
-        None, migration_state, job_manager, refresh, inventory=inventory, session=session,
+        None, migration_state, job_manager, lambda: None, inventory=inventory, session=session,
         on_refused=lambda header, body: refusals.append((header, body)),
     )
     if started:
@@ -216,6 +228,26 @@ def waits_for(migration_state, job_manager, session, *, probed: bool = True) -> 
     return " and ".join(waits) or None
 
 
+def infra_failed(migration_state, job_manager) -> bool:
+    """Whether the deploy of the infrastructure failed, by its job or its CloudFormation
+    status as last read. Waiting for the load's end would only hide that. Pure."""
+    from dsql_migrator.ui.data_migration._cdc_state import cdc_infra_deploy_in_flight
+    from dsql_migrator.ui.data_migration._cdc_status import _current_job
+
+    if cdc_infra_deploy_in_flight(migration_state, job_manager):
+        return False  # deployed again
+    phase = getattr(migration_state, "cdc_stack_phase", None)
+    if phase == "unstable":
+        status = getattr(migration_state, "cdc_stack_phase_status", None) or ""
+        return "ROLLBACK" in status or "FAILED" in status
+    if phase in ("infra", "running"):
+        return False
+    if getattr(migration_state, "cdc_action_kind", None) != "infra":
+        return False
+    job = _current_job(job_manager, getattr(migration_state, "cdc_deploy_job_id", None))
+    return getattr(job, "status", None) in ("FAILED", "CANCELLED")
+
+
 def _load_is_done(migration_state, job_manager, session) -> bool:
     """Whether the Full Load is complete. Its job says so; the step too, once a page has seen
     that the operator accepted the skipped rows or unticked the tables that failed."""
@@ -262,8 +294,6 @@ def render_auto_start(
 ) -> None:
     """What the automatic start waits for, or why it did not start CDC."""
     auto = auto_start_of(migration_state)
-    if not auto.armed:
-        return
     if auto.held is not None:
         header, body = auto.held
         render_notice(
@@ -274,33 +304,33 @@ def render_auto_start(
             ),
         )
         return
-    waits = waits_for(migration_state, job_manager, session)
-    if waits is None:
-        render_notice(
-            ui, tone="info", busy=True, header="CDC is about to start",
-            body="The tool makes the checks of Start CDC.",
-        )
-
-        async def _look_again() -> None:
-            # The end of the job started the checks. This is for the case that nothing did,
-            # such as infrastructure that this session attached to after the load.
-            if not auto.checking:
-                await try_start(
-                    migration_state, job_manager,
-                    session=session, inventory=inventory, refresh=refresh,
-                )
-            else:
-                refresh()
-
-        ui.timer(_POLL_SECONDS, _look_again, once=True)
+    if not auto.armed:
         return
+    waits = waits_for(migration_state, job_manager, session)
 
     def _turn_off() -> None:
         auto.disarm()
         refresh()
 
     with notice_container(
-        ui, tone="info", header=f"CDC starts by itself when {waits}",
+        ui, tone="info", icon="hourglass_top" if waits is None else "",
+        header=(
+            "CDC is about to start" if waits is None else f"CDC starts by itself when {waits}"
+        ),
         body="You can close the browser. The tool makes the checks of Start CDC first.",
     ):
         ui.button("Turn off", on_click=_turn_off).props("flat dense no-caps")
+
+    def _look_again() -> None:
+        if auto.checking:
+            return
+        if not auto.armed or waits_for(migration_state, job_manager, session) != waits:
+            refresh()
+        elif waits is None or infra_failed(migration_state, job_manager):
+            # The end of a job starts the checks. This is for the case that nothing did, such as
+            # infrastructure that this session attached to after the load.
+            _run_on_main_loop(partial(
+                try_start, migration_state, job_manager, session=session, inventory=inventory,
+            ))
+
+    ui.timer(_POLL_SECONDS, _look_again)

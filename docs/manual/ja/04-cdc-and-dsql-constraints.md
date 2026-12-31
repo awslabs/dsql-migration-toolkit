@@ -360,7 +360,8 @@ binlog がすでにない場合は、**Re-run Full Load** を **Drop & reload** 
 1. Data Migration ステップで、CDC の前提条件チェックを実行します。
 2. チェックの下にある **CDC streaming infrastructure** を開くか、CDC ステップを開きます。Full load + CDC では、Full Load の実行中にもデプロイできます。
 3. VPC ID を入力し、ほかの値を確認します。
-4. **Deploy CDC infrastructure** を選択します。通知とコストを確認し、**Deploy** を選択します。通常は 2–5 分で終わりますが、20 分は見込んでおいてください。この時点では、まだ何もストリーミングされません。
+4. **Deploy CDC infrastructure** を選択し、通知とコストを確認します。ダイアログに **Start CDC when …** のチェックボックスがあり、CDC を自分で開始したい場合は、選択を解除します。
+5. **Deploy** を選択します。通常は 2–5 分で終わりますが、20 分は見込んでおいてください。CDC が始まるまでは、何もストリーミングされません。
 
 > [!TIP]
 > Full load + CDC では、Full Load を開始するときにインフラをデプロイしてください。ロードが終わった時点で、インフラの準備ができています。CDC を開始するまでの費用は、CDC の実行中のおよそ半分です。

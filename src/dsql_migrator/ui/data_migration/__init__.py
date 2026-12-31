@@ -2185,7 +2185,7 @@ def build_data_migration_screen(
             def _follow_load() -> None:
                 follow_job(
                     migration_state, job_manager, migration_state.job_id,
-                    session=session, inventory=inventory, refresh=refresh,
+                    session=session, inventory=inventory,
                 )
 
             def start_full_load() -> None:

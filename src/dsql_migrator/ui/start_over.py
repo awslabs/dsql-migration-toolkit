@@ -345,8 +345,8 @@ def _open_start_over_dialog(
                     ),
                     "Tears down "
                     + ("every stack listed" if plural else "the whole stack")
-                    + " — stops MSK / NAT billing, but recreating it later takes "
-                    "~5 min plus a Start CDC pass.",
+                    + " — stops MSK / NAT billing. Deploying CDC again later takes "
+                    f"{CDC_DEPLOY_TIME}, plus Start CDC.",
                 ),
                 "none": (
                     "Leave CDC untouched",
