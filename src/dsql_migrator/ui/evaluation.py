@@ -33,6 +33,7 @@ independent of NiceGUI so they can be unit tested directly; only
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 import re
 import threading
@@ -1197,6 +1198,10 @@ async def rebase_refresh(
     base: "Optional[EvaluationResult]" = old_result
     for _attempt in range(REFRESH_REBASE_ATTEMPTS):
         refreshed = await recompute(base)  # type: ignore[arg-type]
+        if refreshed is None:
+            # NiceGUI's run.io_bound gives None for a cancelled call (4.0 raises this): stored,
+            # it would wipe the Evaluation result.
+            raise asyncio.CancelledError
         if set_result_if_unchanged(eval_state, base, refreshed):
             return True
         base = refresh_rebase(eval_state, old_result, half)

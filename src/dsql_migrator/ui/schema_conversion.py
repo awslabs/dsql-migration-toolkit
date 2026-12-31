@@ -3631,10 +3631,15 @@ def build_schema_conversion_screen(
                 try:
                     new_target = await _run.io_bound(browser.browse, target_conn)
                 except Exception as exc:  # noqa: BLE001
+                    conv_state.pending_target_refresh = False
                     ui.notify(  # type: ignore[attr-defined]
                         f"Could not refresh target: {exc}", type="negative"
                     )
                     return
+                if new_target is None:
+                    # The screen was left or redrawn during the read, which cancels it (see
+                    # rebase_refresh). A refresh after an Apply stays pending for the next draw.
+                    raise asyncio.CancelledError
                 # The target catalog just changed, so drop the cached applier (its browsed
                 # existence snapshot is now stale) -- the next apply rebuilds and re-browses.
                 _applier_cache.clear()
@@ -3665,6 +3670,7 @@ def build_schema_conversion_screen(
                         from dsql_migrator.ui.evaluation import refresh_stepped_aside_text
 
                         stepped_aside = refresh_stepped_aside_text(eval_state) or ""
+                conv_state.pending_target_refresh = False
                 if announce:
                     if stepped_aside is None:
                         ui.notify("Target browser refreshed.", type="positive")  # type: ignore[attr-defined]
@@ -3955,11 +3961,10 @@ def build_schema_conversion_screen(
                         )
 
                 # Auto-refresh the target browser once after a successful apply so
-                # newly created objects appear without a manual refresh. The flag
-                # is one-shot (cleared here) and the refresh runs on a one-shot
+                # newly created objects appear without a manual refresh. refresh_target
+                # clears the flag when its read has ended, and it runs on a one-shot
                 # timer because it is async (a live target browse).
                 if conv_state.pending_target_refresh and session.has_target():
-                    conv_state.pending_target_refresh = False
                     ui.timer(  # type: ignore[attr-defined]
                         0.1, refresh_target, once=True, immediate=False
                     )

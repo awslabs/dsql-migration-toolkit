@@ -9,6 +9,8 @@ import sys
 import types
 from types import SimpleNamespace
 
+import pytest
+
 from dsql_migrator.core.models import ColumnDef, TableDef
 from tests.test_g66_cdc_generated_time_review import _GENERATED_DDL, _catalog_factory, _orders
 
@@ -178,6 +180,21 @@ def test_rebase_refresh_applies_over_the_result_it_read_from() -> None:
     applied, bases = _rebase(state, old, "inventory", [None])
     assert applied is True and bases == [old]
     assert state.result.rebased_from is old
+
+
+def test_a_cancelled_refresh_does_not_wipe_the_evaluation_result() -> None:
+    # Leaving the screen cancels the work, and NiceGUI's run.io_bound then gives None.
+    from dsql_migrator.ui.evaluation import rebase_refresh
+
+    old = SimpleNamespace(inventory=object(), target_inventory=object())
+    state = _RebaseState(old)
+
+    async def cancelled(_base):
+        return None
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(rebase_refresh(state, old, "target_inventory", cancelled))
+    assert state.result is old
 
 
 def test_rebase_refresh_reapplies_over_the_other_halfs_refresh() -> None:
