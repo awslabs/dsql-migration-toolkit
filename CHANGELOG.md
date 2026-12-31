@@ -5,6 +5,27 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.615
+
+This release (2026-12-31) updates the web UI framework to NiceGUI 3.19.0. The web UI also opens where a proxy blocks WebSocket.
+
+### Changed
+
+- **The app uses NiceGUI 3.19.0.** The screens and the migration steps stay the same.
+
+### Fixed
+
+- **The web UI opens where a proxy or a firewall blocks WebSocket.** Before, the page stayed blank.
+- **The app frees the memory of a connection that ends right after it opens.** Before, the memory use could grow until the app restarted.
+- **A field keeps every character that you type while the page updates it.** Before, some could get lost.
+
+### Upgrade notes
+
+- **From v0.1.608 or later, only the image changes.** From v0.1.607 or earlier, update the app stack as the v0.1.608 notes say.
+- **Single EC2 host: deploy a new stack** under another `--stack-name`. A host installs the app only at its first boot. If you run `deploy` on an existing EC2 stack instead, the host can restart once and keeps its version.
+- **On your machine, `uv run` installs the new NiceGUI.** If you installed the tool with `pip`, install it again.
+- **CDC: the plugins stay v63, and there is nothing to deploy again.**
+
 ## v0.1.614
 
 This release (2026-12-31) updates the driver for PostgreSQL and Aurora DSQL, and the web UI starts on Python 3.10 and 3.11 again.
