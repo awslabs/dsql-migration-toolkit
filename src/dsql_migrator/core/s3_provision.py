@@ -1190,10 +1190,16 @@ _DSQL_SINK_PLUGIN_RELPATH = "connectors/plugins/dsql-sink-plugin.zip"
 #   The first two need the template of the same version, whose source connectors are the classes
 #   dev.dsqlmigrator.source.*. A stack deployed earlier keeps its own template and plugins
 #   (core.cdc cdc_stack_is_older). The sink writes every change as v64 does.
+# v66 (topic retention): all three ZIPs' CONTENT changed --
+#   * a connector creates the CDC topics with the settings of prepare.topics.config.*, with which
+#     the template keeps a change for 30 days and without a limit by size. MSK Serverless
+#     otherwise deletes it after 7 days, or above 250 GiB in a partition, although the sink has
+#     not applied it. Older plugins ignore the property, and topics that exist keep theirs.
+#   The connectors read, order and write every change as v65 does.
 # Every bump also adds its row to core.cdc SINK_PLUGIN_BUMPS: whether a stack deployed with the
 # version before writes every change the same, and what it misses then, which decides the CDC
 # step's older-plugin notice. A test fails until it does.
-PLUGIN_VERSION = "v65"
+PLUGIN_VERSION = "v66"
 
 
 class S3ProvisionError(RuntimeError):

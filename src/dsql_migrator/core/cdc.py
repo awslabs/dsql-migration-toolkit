@@ -2254,6 +2254,7 @@ SINK_PLUGIN_BUMPS: "tuple[tuple[str, Optional[str]], ...]" = (
     ("v63", None),  # writes JSON, bit varying, arrays, money and domains in the source's text
     ("v64", ""),
     ("v65", ""),  # creates the CDC topics itself
+    ("v66", ""),  # ...with a longer retention
 )
 # v60: an inet value held as text gets its netmask. v64: a primary key can have INCLUDE columns.
 POSTGRES_WRITE_BUMPS = frozenset({"v60", "v64"})

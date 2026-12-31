@@ -1472,7 +1472,7 @@ Resources:
         # Debezium's MySQL connector with additions (connectors/source-converters).
         connector.class: dev.dsqlmigrator.source.MySqlSourceConnector
         # The connector creates the CDC topics before its first task starts, with the
-        # partitions and the message size each needs. Both connectors do, with the same
+        # partitions, message size and retention each needs. Both connectors do, with the same
         # settings: whichever is first creates them.
         prepare.topics:
           Ref: SinkTopics
@@ -1485,6 +1485,10 @@ Resources:
             - Ref: AWS::NoValue
         prepare.topics.max.message.bytes:
           Fn::Sub: "${MaxMessageBytes}"
+        # 30 days, and no limit by size: MSK Serverless deletes a change after 7 days, or
+        # above 250 GiB in a partition, whether or not the sink has applied it.
+        prepare.topics.config.retention.ms: "2592000000"
+        prepare.topics.config.retention.bytes: "-1"
         prepare.topics.dlq:
           Ref: DlqTopicName
         prepare.topics.admin.bootstrap.servers:
@@ -1822,7 +1826,7 @@ Resources:
         # Debezium's PostgreSQL connector with the addition below (connectors/source-converters).
         connector.class: dev.dsqlmigrator.source.PostgresSourceConnector
         # The connector creates the CDC topics before its first task starts, with the
-        # partitions and the message size each needs. Both connectors do, with the same
+        # partitions, message size and retention each needs. Both connectors do, with the same
         # settings: whichever is first creates them.
         prepare.topics:
           Ref: SinkTopics
@@ -1835,6 +1839,10 @@ Resources:
             - Ref: AWS::NoValue
         prepare.topics.max.message.bytes:
           Fn::Sub: "${MaxMessageBytes}"
+        # 30 days, and no limit by size: MSK Serverless deletes a change after 7 days, or
+        # above 250 GiB in a partition, whether or not the sink has applied it.
+        prepare.topics.config.retention.ms: "2592000000"
+        prepare.topics.config.retention.bytes: "-1"
         prepare.topics.dlq:
           Ref: DlqTopicName
         prepare.topics.admin.bootstrap.servers:
@@ -2111,7 +2119,7 @@ Resources:
         # matches DsqlSinkConnector.java in that subproject.
         connector.class: dev.dsqlmigrator.connect.DsqlSinkConnector
         # The connector creates the CDC topics before its first task starts, with the
-        # partitions and the message size each needs. Both connectors do, with the same
+        # partitions, message size and retention each needs. Both connectors do, with the same
         # settings: whichever is first creates them.
         prepare.topics:
           Ref: SinkTopics
@@ -2124,6 +2132,10 @@ Resources:
             - Ref: AWS::NoValue
         prepare.topics.max.message.bytes:
           Fn::Sub: "${MaxMessageBytes}"
+        # 30 days, and no limit by size: MSK Serverless deletes a change after 7 days, or
+        # above 250 GiB in a partition, whether or not the sink has applied it.
+        prepare.topics.config.retention.ms: "2592000000"
+        prepare.topics.config.retention.bytes: "-1"
         prepare.topics.dlq:
           Ref: DlqTopicName
         prepare.topics.admin.bootstrap.servers:

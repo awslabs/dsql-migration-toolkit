@@ -68,6 +68,8 @@ def test_the_three_connectors_prepare_the_same_topics(template) -> None:
             "Fn::If": ["HasSinkTopicPartitions", {"Ref": "SinkTopicPartitions"}, _NO_VALUE]
         },
         "prepare.topics.max.message.bytes": {"Fn::Sub": "${MaxMessageBytes}"},
+        "prepare.topics.config.retention.ms": "2592000000",
+        "prepare.topics.config.retention.bytes": "-1",
         "prepare.topics.dlq": {"Ref": "DlqTopicName"},
         "prepare.topics.admin.bootstrap.servers": {"Ref": "MskBootstrapServers"},
         "prepare.topics.admin.security.protocol": "SASL_SSL",
@@ -86,9 +88,9 @@ def test_the_three_connectors_prepare_the_same_topics(template) -> None:
 def test_the_connectors_read_every_prepare_property(template) -> None:
     for module in ("source", "sink"):
         names = _java_constants(module, "dev/dsqlmigrator/topics/TopicPrep.java")
-        admin = names.pop("ADMIN_PREFIX")
+        prefixes = (names.pop("ADMIN_PREFIX"), names.pop("SETTINGS_PREFIX"))
         used = _prepare(_config(template, "DsqlSinkConnector"))
-        assert {k for k in used if not k.startswith(admin)} == set(names.values()), module
+        assert {k for k in used if not k.startswith(prefixes)} == set(names.values()), module
 
 
 def test_both_plugins_have_the_same_topic_creation() -> None:

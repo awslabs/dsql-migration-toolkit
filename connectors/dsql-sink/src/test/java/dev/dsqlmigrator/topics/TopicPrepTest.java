@@ -9,6 +9,10 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -17,19 +21,17 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import org.apache.kafka.clients.admin.CreateTopicsOptions;
+import org.apache.kafka.clients.admin.Admin;
 import org.apache.kafka.clients.admin.CreateTopicsResult;
-import org.apache.kafka.clients.admin.DescribeTopicsOptions;
 import org.apache.kafka.clients.admin.DescribeTopicsResult;
-import org.apache.kafka.clients.admin.MockAdminClient;
+import org.apache.kafka.clients.admin.ListTopicsResult;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.admin.TopicDescription;
+import org.apache.kafka.clients.admin.TopicListing;
 import org.apache.kafka.common.KafkaFuture;
-import org.apache.kafka.common.Node;
-import org.apache.kafka.common.TopicCollection;
-import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.errors.InvalidTopicException;
 import org.apache.kafka.common.errors.ThrottlingQuotaExceededException;
+import org.apache.kafka.common.errors.TimeoutException;
 import org.apache.kafka.common.errors.TopicAuthorizationException;
 import org.apache.kafka.common.errors.TopicExistsException;
 import org.apache.kafka.common.internals.KafkaFutureImpl;
@@ -57,25 +59,26 @@ class TopicPrepTest {
   }
 
   @Test
-  void createsEveryTopicWithItsPartitionsAndSizeLimit() throws Exception {
+  void createsEveryTopicWithItsPartitionsAndSettings() throws Exception {
+    config.put(TopicPrep.SETTINGS_PREFIX + "retention.ms", " 2592000000 ");
+    config.put(TopicPrep.SETTINGS_PREFIX + "retention.bytes", "-1");
+
     run(LONG);
 
     assertEquals(List.of("c.shop.a", "c.shop.b", "c.shop.c", "c.dlq"), kafka.requested);
     assertEquals(Map.of("c.shop.a", 2, "c.shop.b", 8, "c.shop.c", 1, "c.dlq", 1), kafka.partitions());
-    for (String topic : kafka.requested) {
-      ConfigResource resource = new ConfigResource(ConfigResource.Type.TOPIC, topic);
-      assertEquals(
-          "4194304",
-          kafka
-              .describeConfigs(List.of(resource))
-              .all()
-              .get()
-              .get(resource)
-              .get("max.message.bytes")
-              .value());
-    }
+    Map<String, String> settings =
+        Map.of("max.message.bytes", "4194304", "retention.ms", "2592000000", "retention.bytes", "-1");
+    kafka.topics.values().forEach(topic -> assertEquals(settings, topic.configs()));
     assertEquals(Map.of("bootstrap.servers", "broker:9098"), kafka.settings);
     assertTrue(kafka.closed);
+  }
+
+  @Test
+  void leavesASettingThatIsNotGivenToKafka() {
+    config.remove(TopicPrep.MAX_MESSAGE_BYTES);
+
+    TopicPrep.plan(config).values().forEach(t -> assertEquals(Map.of(), t.configs()));
   }
 
   @Test
@@ -85,8 +88,7 @@ class TopicPrepTest {
 
   @Test
   void leavesAnExistingTopicAsItIs() throws Exception {
-    kafka.createTopics(List.of(new NewTopic("c.shop.b", 3, (short) 1))).all().get();
-    kafka.requested.clear();
+    kafka.topics.put("c.shop.b", new NewTopic("c.shop.b", 3, (short) 1));
 
     run(LONG);
 
@@ -133,7 +135,7 @@ class TopicPrepTest {
 
   @Test
   void asksAgainAfterAFailureThatPasses() {
-    kafka.timeoutNextRequest(1);
+    kafka.unlisted = new TimeoutException("no answer");
     kafka.failures.add(new ThrottlingQuotaExceededException("throttled"));
 
     run(LONG);
@@ -216,80 +218,94 @@ class TopicPrepTest {
     assertTrue(kafka.closed);
   }
 
-  /** One broker in memory that can refuse to create a topic. */
-  private static final class Kafka extends MockAdminClient {
+  /** One broker in memory that can refuse to create a topic. Only what TopicPrep asks it. */
+  private static final class Kafka implements InvocationHandler {
 
-    private static final Node BROKER = new Node(0, "broker", 9098);
-
+    final Map<String, NewTopic> topics = new HashMap<>();
     final List<String> requested = new ArrayList<>();
     final Deque<RuntimeException> failures = new ArrayDeque<>();
     final Map<String, Long> firstAsked = new HashMap<>();
     Map<String, Object> settings;
     Duration refusedFor = Duration.ZERO;
+    RuntimeException unlisted;
     RuntimeException unreadable;
     boolean otherIsFaster;
     boolean closed;
 
-    Kafka() {
-      super(List.of(BROKER), BROKER);
-    }
-
-    Kafka open(Map<String, Object> settings) {
+    Admin open(Map<String, Object> settings) {
       this.settings = settings;
-      return this;
+      return (Admin)
+          Proxy.newProxyInstance(Admin.class.getClassLoader(), new Class<?>[] {Admin.class}, this);
     }
 
     @Override
-    public synchronized CreateTopicsResult createTopics(
-        Collection<NewTopic> topics, CreateTopicsOptions options) {
-      NewTopic topic = topics.iterator().next();
-      assertEquals(1, topics.size());
+    @SuppressWarnings("unchecked")
+    public Object invoke(Object admin, Method method, Object[] args) throws Exception {
+      switch (method.getName()) {
+        case "listTopics":
+          return list();
+        case "createTopics":
+          assertEquals(1, ((Collection<NewTopic>) args[0]).size());
+          return create(((Collection<NewTopic>) args[0]).iterator().next());
+        case "describeTopics":
+          return describe((Collection<String>) args[0]);
+        case "close":
+          closed = true;
+          return null;
+        default:
+          throw new UnsupportedOperationException(method.toString());
+      }
+    }
+
+    private ListTopicsResult list() throws ReflectiveOperationException {
+      Map<String, TopicListing> found = new HashMap<>();
+      topics.keySet().forEach(name -> found.put(name, new TopicListing(name, null, false)));
+      Constructor<ListTopicsResult> result =
+          ListTopicsResult.class.getDeclaredConstructor(KafkaFuture.class);
+      result.setAccessible(true);
+      RuntimeException failure = unlisted;
+      unlisted = null;
+      return result.newInstance(answer(found, failure));
+    }
+
+    private CreateTopicsResult create(NewTopic topic) {
       requested.add(topic.name());
       long now = System.nanoTime();
       long asked = firstAsked.computeIfAbsent(topic.name(), name -> now);
+      RuntimeException failure = null;
       if (now - asked < refusedFor.toNanos()) {
-        return failed(topic, new ThrottlingQuotaExceededException("throttled"));
+        failure = new ThrottlingQuotaExceededException("throttled");
+      } else if (!failures.isEmpty()) {
+        failure = failures.remove();
+      } else {
+        topics.put(topic.name(), topic);
+        failure = otherIsFaster ? new TopicExistsException("exists") : null;
       }
-      if (!failures.isEmpty()) {
-        return failed(topic, failures.remove());
-      }
-      CreateTopicsResult created = super.createTopics(topics, options);
-      return otherIsFaster ? failed(topic, new TopicExistsException("exists")) : created;
+      return new CreateTopicsResult(Map.of(topic.name(), answer(null, failure))) {};
     }
 
-    @Override
-    public synchronized DescribeTopicsResult describeTopics(
-        TopicCollection topics, DescribeTopicsOptions options) {
-      if (unreadable == null) {
-        return super.describeTopics(topics, options);
-      }
+    private DescribeTopicsResult describe(Collection<String> names) {
       Map<String, KafkaFuture<TopicDescription>> answers = new HashMap<>();
-      for (String name : ((TopicCollection.TopicNameCollection) topics).topicNames()) {
-        KafkaFutureImpl<TopicDescription> answer = new KafkaFutureImpl<>();
-        answer.completeExceptionally(unreadable);
-        answers.put(name, answer);
+      for (String name : names) {
+        answers.put(name, answer(new TopicDescription(name, false, List.of()), unreadable));
       }
       return new DescribeTopicsResult(null, answers) {};
     }
 
-    private static CreateTopicsResult failed(NewTopic topic, RuntimeException failure) {
-      KafkaFutureImpl<CreateTopicsResult.TopicMetadataAndConfig> future = new KafkaFutureImpl<>();
-      future.completeExceptionally(failure);
-      return new CreateTopicsResult(Map.of(topic.name(), future)) {};
-    }
-
-    Map<String, Integer> partitions() throws Exception {
-      Map<String, Integer> partitions = new HashMap<>();
-      for (TopicDescription topic :
-          describeTopics(listTopics().names().get()).allTopicNames().get().values()) {
-        partitions.put(topic.name(), topic.partitions().size());
+    private static <T> KafkaFuture<T> answer(T value, RuntimeException failure) {
+      KafkaFutureImpl<T> future = new KafkaFutureImpl<>();
+      if (failure == null) {
+        future.complete(value);
+      } else {
+        future.completeExceptionally(failure);
       }
-      return partitions;
+      return future;
     }
 
-    @Override
-    public void close(Duration timeout) {
-      closed = true;
+    Map<String, Integer> partitions() {
+      Map<String, Integer> partitions = new HashMap<>();
+      topics.forEach((name, topic) -> partitions.put(name, topic.numPartitions()));
+      return partitions;
     }
   }
 }

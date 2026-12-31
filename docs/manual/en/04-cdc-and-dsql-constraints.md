@@ -588,9 +588,12 @@ position, so the next Start continues from there. No row is read again.
 
 > [!WARNING]
 > Do not leave CDC stopped for long. The changes that the sink had not applied exist only
-> in the MSK topics, so a restart is gapless only while the topics still retain them. By
-> default, MSK Serverless keeps topic data for 7 days, and at most 250 GiB per partition.
-> Start CDC does not check this.
+> in the MSK topics, so a restart is gapless only while the topics still retain them. They
+> keep a change for 30 days. A stack deployed with 0.1.618 or earlier keeps it for 7 days,
+> and at most 250 GiB per partition. Start CDC does not check this.
+>
+> After more than 7 days without a running sink, the next Start can apply all the retained
+> changes again. When CDC has caught up, validate with **Row count + checksum**.
 
 Also mind these points:
 

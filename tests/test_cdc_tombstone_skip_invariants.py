@@ -12,8 +12,8 @@ nothing only while
   row would stay on Aurora DSQL;
 - no data topic is compacted. Compaction keeps only the latest record of a key, so it could
   drop the op=d and keep the tombstone (and later drop that too). The template sets no
-  ``cleanup.policy``, and the connectors create each data topic and the DLQ topic with
-  ``max.message.bytes`` only (TopicPrep.java).
+  ``cleanup.policy``, and the connectors create each data topic and the DLQ topic with the
+  message size and the settings the template names, which are the two retention settings.
 
 The invariant tests are guards: they pass before and after v57, and fail when a later change
 breaks an invariant. The last test pins the template's comments to the v57 sink. Doubles only:
@@ -58,13 +58,20 @@ def test_the_template_compacts_no_topic(template_text: str) -> None:
         assert not [key for key in config if "cleanup" in key], name
 
 
-def test_the_connectors_set_only_the_message_size_of_a_topic() -> None:
+def test_the_connectors_set_only_the_size_and_the_retention_of_a_topic(template_text: str) -> None:
     for module in ("source-converters", "dsql-sink"):
         text = (
             _CONNECTORS / module / "src/main/java/dev/dsqlmigrator/topics/TopicPrep.java"
         ).read_text(encoding="utf-8")
         assert text.count(".configs(") == 1, module
-        assert '.configs(Map.of("max.message.bytes", maxBytes))' in text, module
+        assert text.count("settings.put(") == 2, module
+        assert 'settings.put("max.message.bytes", maxBytes)' in text, module
+        assert "withPrefix(config, SETTINGS_PREFIX).forEach(" in text, module
+    for name, config in _connector_configs(template_text).items():
+        prefix = "prepare.topics.config."
+        assert {key[len(prefix):] for key in config if key.startswith(prefix)} == {
+            "retention.ms", "retention.bytes",
+        }, name
 
 
 def test_the_template_comments_describe_the_v57_sink(template_text: str) -> None:

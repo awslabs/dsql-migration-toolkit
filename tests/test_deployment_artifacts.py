@@ -268,6 +268,22 @@ def test_target_group_is_named_so_an_alb_replacement_can_be_upgraded(
     )
 
 
+def test_a_busy_task_is_not_replaced_for_a_few_missed_health_checks(template: dict) -> None:
+    # ECS replaces a task that its target group calls unhealthy, which ends a running Full
+    # Load. Two missed checks (30 s) were enough while the load used every CPU.
+    tg = template["Resources"]["TargetGroup"]["Properties"]
+    assert tg["HealthCheckIntervalSeconds"] * tg["UnhealthyThresholdCount"] >= 120
+    assert 5 < tg["HealthCheckTimeoutSeconds"] < tg["HealthCheckIntervalSeconds"]
+    # A new task is in service as soon as before.
+    assert tg["HealthCheckIntervalSeconds"] * tg["HealthyThresholdCount"] <= 30
+
+
+def test_container_insights_is_off_whatever_the_account_default_is(template: dict) -> None:
+    assert template["Resources"]["Cluster"]["Properties"]["ClusterSettings"] == [
+        {"Name": "containerInsights", "Value": "disabled"}
+    ]
+
+
 def test_alb_and_target_group_are_named_together(template: dict) -> None:
     # The coupling IS the fix: a named ALB with an unnamed target group is the broken
     # upgrade path, and an unnamed ALB re-breaks Cognito login. Pin them as a pair so
@@ -2631,6 +2647,10 @@ def test_the_committed_sink_zip_contains_the_current_java_sources() -> None:
     # A marker a shaded dependency also holds proves nothing blob-wide, so it is looked for
     # in the class that owns it.
     class_markers = {
+        # v66: with the topic settings of the template, such as the retention.
+        "topic settings": (
+            "dev/dsqlmigrator/topics/TopicPrep.class", b"prepare.topics.config."
+        ),
         # v65: the sink creates the CDC topics before its first task starts.
         "topics created by the connector": (
             "dev/dsqlmigrator/connect/DsqlSinkConnector.class", b"dev/dsqlmigrator/topics/TopicPrep"
@@ -3422,8 +3442,9 @@ def test_plugin_v52_history_records_the_g22_rebuild() -> None:
     # v55 A7, v56 T1, v57 dotted table names, v58 network-address types, v59 the column a
     # 22001 / 22003 refused, v60 inet held as text, v61 a value written by its column's type,
     # v62 a value written as Full Load writes it, v63 a value in the source's own text, v64 a
-    # newer PostgreSQL driver, v65 topics and start position set by the connectors (s3_provision's history lists every bump).
-    assert 'PLUGIN_VERSION = "v65"' in text
+    # newer PostgreSQL driver, v65 topics and start position set by the connectors, v66
+    # topic retention (s3_provision's history lists every bump).
+    assert 'PLUGIN_VERSION = "v66"' in text
     assert "rebuilt in place (G22" in history
     assert "XX000" in history
     # G22 also changed paths other than XX000 (a failed error-path rollback drops the

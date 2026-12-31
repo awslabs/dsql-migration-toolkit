@@ -44,6 +44,9 @@ public final class TopicPrep {
   /** The {@code max.message.bytes} of every topic. */
   public static final String MAX_MESSAGE_BYTES = "prepare.topics.max.message.bytes";
 
+  /** What follows this prefix is a Kafka setting of every topic, for example retention.ms. */
+  public static final String SETTINGS_PREFIX = "prepare.topics.config.";
+
   /** The sink's dead letter topic. It has one partition. */
   public static final String DEAD_LETTER_TOPIC = "prepare.topics.dlq";
 
@@ -73,7 +76,7 @@ public final class TopicPrep {
     if (plan.isEmpty()) {
       return;
     }
-    Admin admin = clients.apply(adminConfig(config));
+    Admin admin = clients.apply(new HashMap<>(withPrefix(config, ADMIN_PREFIX)));
     try {
       Map<String, NewTopic> missing = new LinkedHashMap<>(plan);
       long end = System.nanoTime() + limit.toNanos();
@@ -167,10 +170,14 @@ public final class TopicPrep {
   }
 
   private static NewTopic topic(String name, int partitions, Map<String, String> config) {
-    // MSK Serverless sets the replication factor itself.
-    NewTopic topic = new NewTopic(name, Optional.of(partitions), Optional.empty());
+    Map<String, String> settings = new HashMap<>();
+    withPrefix(config, SETTINGS_PREFIX).forEach((key, value) -> settings.put(key, value.trim()));
     String maxBytes = config.getOrDefault(MAX_MESSAGE_BYTES, "").trim();
-    return maxBytes.isEmpty() ? topic : topic.configs(Map.of("max.message.bytes", maxBytes));
+    if (!maxBytes.isEmpty()) {
+      settings.put("max.message.bytes", maxBytes);
+    }
+    // MSK Serverless sets the replication factor itself.
+    return new NewTopic(name, Optional.of(partitions), Optional.empty()).configs(settings);
   }
 
   private static Map<String, Integer> partitionsByTopic(String entries) {
@@ -189,14 +196,14 @@ public final class TopicPrep {
     return partitions;
   }
 
-  private static Map<String, Object> adminConfig(Map<String, String> config) {
-    Map<String, Object> admin = new HashMap<>();
+  private static Map<String, String> withPrefix(Map<String, String> config, String prefix) {
+    Map<String, String> found = new HashMap<>();
     config.forEach(
         (key, value) -> {
-          if (key.startsWith(ADMIN_PREFIX)) {
-            admin.put(key.substring(ADMIN_PREFIX.length()), value);
+          if (key.startsWith(prefix)) {
+            found.put(key.substring(prefix.length()), value);
           }
         });
-    return admin;
+    return found;
   }
 }
