@@ -1060,7 +1060,7 @@ def _fix_held_notices(
                 continue
             names = _fix_names([h.column for h in group])
             rules = sorted({str(h.rule) for h in group if h.rule})
-            quoted = f" ({_fix_names([f"'{r}'" for r in rules])})" if rules else ""
+            quoted = " (" + _fix_names([f"'{r}'" for r in rules]) + ")" if rules else ""
             out.append((
                 f"Not added: your exclusion rules match {names}",
                 f"Your saved exclusion rules{quoted} match {names}, which the source added "
