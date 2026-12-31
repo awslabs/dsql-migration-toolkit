@@ -136,11 +136,7 @@ In particular **keep `HttpsEgressCidr` at `0.0.0.0/0`** — it's the task's
 outbound CIDR for reaching AWS APIs (DSQL, Secrets Manager, ECR, CloudWatch, and RDS
 if the source's password is in Secrets Manager) via NAT/IGW; only tighten it if you front
 all of those with VPC endpoints (PrivateLink), otherwise the task can't pull its image or
-reach DSQL and fails to start.
-`MskEgressCidr` is deliberately separate: a PostgreSQL source's cdc-stack is seeded
-by the app itself over MSK port **9098**, which resolves *inside* the CDC VPC — so
-that destination gets its own parameter and must not be folded into
-`HttpsEgressCidr`. → **Next**.
+reach DSQL and fails to start. → **Next**.
 
 > [!TIP]
 > **Which subnets to pick.** The dropdown lists **every subnet in the region**
@@ -342,7 +338,6 @@ Key outputs: `LoadBalancerDns`, `AppUrl`, `ClusterName`, `ServiceName`,
 | `SourceDbCidr` | no* | `""` | Source DB CIDR (use if no SG id). *One of this / `SourceDbSecurityGroupId` is required. |
 | `SourceDbPort` | no | `3306` | Source DB port — **`3306` for MySQL, `5432` for PostgreSQL** (override the default for a PostgreSQL source). |
 | `HttpsEgressCidr` | no | `0.0.0.0/0` | Destination CIDR for the task's outbound 443 (AWS APIs: DSQL token, Secrets Manager, ECR, CloudWatch, Bedrock, and RDS if the source's password is in Secrets Manager) and 5432 (DSQL). **Recommended: leave the `0.0.0.0/0` default** — the task reaches public AWS endpoints via NAT/IGW. Only tighten (e.g. to your VPC CIDR) when you front *all* those services with interface VPC endpoints (PrivateLink); tightening without them blocks image pull / DSQL and the task fails to start. |
-| `MskEgressCidr` | no | `0.0.0.0/0` | Destination CIDR for the task's outbound **9098** to MSK Serverless (IAM/TLS SASL). **Required for a PostgreSQL source:** its cdc-stack is always `SeedMode=External`, so the *app* — not a seeder Lambda — creates the CDC Kafka topics and seeds the start offset itself. Kept separate from `HttpsEgressCidr` on purpose: that one is for *public* AWS endpoints, while the MSK bootstrap resolves inside the CDC VPC, so narrowing `HttpsEgressCidr` must not silently break CDC. Leave the default, or narrow to the CIDR of the VPC you will deploy the CDC infrastructure into. |
 | `EnableCognitoAuth` | no | `false` | ALB authenticates via Cognito (OIDC). Defaults to `false`: an internal ALB (or one scoped to your CIDR) is the access gate and the operator already holds the IAM/DB permissions, so no login is needed. **Required (enforced) only when `AllowedIngressCidr=0.0.0.0/0`.** Needs **both** `CognitoDomainPrefix` and `CognitoAdminEmail` when `true`. |
 | `AppDomainName` | no | `""` | DNS name fronting the ALB (must match the cert). Leave **empty** to use the ALB's own DNS name as the Cognito callback host — then no custom domain or Route 53 record is needed. |
 | `CognitoDomainPrefix` | if Cognito | `""` | Globally-unique Cognito hosted-UI prefix (`https://<prefix>.auth.<region>.amazoncognito.com`). |
@@ -513,22 +508,14 @@ first; if another account owns the bucket you deployed from, see *Ran an earlier
 this account?* in the security notes below.
 
 > [!IMPORTANT]
-> **Upgrading to v0.1.503 or later with a PostgreSQL source needs the FULL template**
-> (the `deploy` command always applies it; by hand, `--template-file
-> deploy/cloudformation.yaml`) — not an image-only
-> `ContainerImageUri` override on the existing template. A PostgreSQL cdc-stack is
-> always seeded by the app itself over MSK port 9098, which needs two things only the
-> template can grant: the `MskEgress` security-group rule and the task role's
-> `cdc-external-seed` policy. Until the template is updated the tool **refuses** the
-> CDC infrastructure deploy up front (with the remedy in the message) instead of
-> creating a billable MSK Serverless cluster it could never seed. `MskEgressCidr` has
-> a default, so no new input is required. MySQL is unaffected either way.
->
 > **Update the template with every new version, not only the image.** An image-only update keeps
 > the old template, and with it the old permissions and ECS settings. For example, only the
 > current template lets ECS give up on a task that cannot start and put the version before back,
 > and lets the app finish the rollback of a CDC stack that is stuck in `UPDATE_ROLLBACK_FAILED`.
 > These changes replace no resource that holds data.
+>
+> **If you ever set `MskEgressCidr`,** leave it out of `--parameter-overrides`, and out of `[set]` in
+> `deploy.toml`: the template does not have this parameter.
 
 > [!WARNING]
 > The control plane runs as a **single task**, so expect a brief interruption
@@ -575,6 +562,9 @@ this account?* in the security notes below.
 > the template (`SourceValueConverter`, `SourceTextColumns`), and the infrastructure stays as it
 > is. **Stop CDC** and **Delete CDC infrastructure** work. To start CDC, run v0.1.612 or later
 > again.
+>
+> **v0.1.617 and earlier cannot deploy CDC infrastructure with this template.** To use CDC with one of
+> them, go back to the template of that version too.
 
 ## Enable AI-assisted conversion (optional)
 
@@ -658,7 +648,7 @@ account yet*, accept the agreement as above and verify again.
 > 1. **cdc-stack first (if you ever deployed CDC)** — this is the costly one
 >    (Amazon MSK / MSK Connect / NAT). Remove it **while the app is still up**, from
 >    the UI: **Start over (at the bottom of the sidebar) → "Delete all CDC infrastructure"** (the app
->    drives the `cdc-stack` deletion, ~15–25 min). If the app is already gone, follow
+>    drives the `cdc-stack` deletion, 2–5 min). If the app is already gone, follow
 >    [Remove the CDC infrastructure without the app](#remove-the-cdc-infrastructure-without-the-app)
 >    below: a `delete-stack` alone leaves the source secret and, on a PostgreSQL source, a
 >    replication slot that keeps WAL there.
@@ -794,13 +784,12 @@ not own these, so deleting it leaves them behind:
 
 | Parameter | Required | Default | What it is |
 | --- | --- | --- | --- |
-| `VpcId` | yes | — | VPC of the source DB / MSK (same region as DSQL). |
-| `HostSubnetId` | yes | — | A **NAT-egress private subnet** of `VpcId`, co-located with the MSK. |
+| `VpcId` | yes | — | VPC of the source DB (same region as DSQL). |
+| `HostSubnetId` | yes | — | A **NAT-egress private subnet** of `VpcId`. |
 | `DsqlClusterArn` | yes | — | Target DSQL cluster (scopes `dsql:DbConnect`). |
 | `SourceDbSecurityGroupId` / `SourceDbCidr` | one required | `""` | Opens host egress to the source DB (SG preferred over a raw CIDR). |
 | `SourceMode` | no | `git` | `git` (clone `SourceRepoUrl@SourceRepoRef` over public HTTPS) or `s3` (tarball from `SourceS3Uri`). |
 | `SourceS3Uri` | if `s3` | `""` | `s3://…/source.tar.gz` of the repo root — the temporary "run my local copy" path. The bucket must be this account's: the host's download asserts it. `SourceMode=s3` adds to the host role a grant of `s3:GetObject` on this one object. |
-| `MskEgressCidr` | no | `0.0.0.0/0` | CIDR the host may reach MSK on 9098 for the in-process seed. Leave the default, or narrow it to a range that covers every subnet of the CDC infrastructure, such as the CIDR of its VPC. With a narrower range, such as the host's own subnet, Start CDC can fail. |
 | `InstanceType` | no | `t3.large` | Control-plane host size. |
 | `StateVolumeSizeGiB` | no | `20` | Retained EBS volume for the saved sessions, job state and activity log. It does not hold table data, so the default is enough whatever the size of the tables. |
 | `SourceSecretArn` | no | `""` | Only to reuse an existing source-creds secret (else enter username/password in the UI). |
@@ -834,7 +823,7 @@ the parameters above, and name the stack `dsql-migration-toolkit-ec2`.
 export AWS_REGION=us-east-1
 export ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
 export VPC_ID=vpc-0a1b2c3d4e5f6a7b8
-# HostSubnetId: a NAT-egress private subnet in VPC_ID, co-located with the MSK
+# HostSubnetId: a NAT-egress private subnet in VPC_ID
 export HOST_SUBNET_ID=subnet-0123456789abcdef0
 export DSQL_CLUSTER_ARN=arn:aws:dsql:us-east-1:123456789012:cluster/f0a1b2c3d4e5f6a7b8c9d0e1f2
 export SOURCE_DB_SG=sg-0a1b2c3d4e5f6a7b8
@@ -908,7 +897,7 @@ The stack does not change the source's security group:
 >   this account?* in the ECS Fargate security notes: its checks apply to a host too.
 >
 > `EnableAiAssist`, `BedrockModelArns`, `SourceDbSecurityGroupId`, `SourceDbCidr`,
-> `SourceDbPort`, `HttpsEgressCidr` and `MskEgressCidr` take effect on the update (they
+> `SourceDbPort` and `HttpsEgressCidr` take effect on the update (they
 > set IAM policies and security-group rules), and so does `InstanceType`, with a
 > restart. A larger `StateVolumeSizeGiB` grows the volume but not its file system: run
 > `sudo xfs_growfs /var/lib/dsql-migrator` on the host. Check the change set before you
@@ -1001,16 +990,6 @@ The stack does not change the source's security group:
 
 </details>
 
-### Admit the host to MSK on 9098 (CDC only)
-
-For CDC the host seeds Kafka in-process, so it must reach MSK Serverless on 9098 — the
-cdc-stack admits it via its `HostSubnetCidr` parameter (which adds the connector-SG
-ingress). **On this EC2 host that's automatic:** the host derives its own subnet CIDR at
-boot and the tool passes it when you **Deploy CDC infrastructure** from the UI — you set
-nothing. (You'd only pass `HostSubnetCidr` by hand if you deploy the cdc-stack yourself,
-outside the tool.) Either way, if the host can't reach MSK, **Start CDC fails loudly
-before creating any connector** (`CdcDeployError`) — never a silent gap.
-
 ### Teardown by hand
 
 ```bash
@@ -1055,7 +1034,7 @@ aws s3api head-bucket --bucket "mysql-dsql-migrator-plugins-<account>-<region>" 
 <summary><b>Architecture diagram</b> — full topology (app-stack + optional CDC on MSK Connect)</summary>
 
 <div align="center">
-  <a href="../docs/images/architecture-aws.png"><img src="../docs/images/architecture-aws.png" alt="Full AWS architecture — the operator reaches the ECS Fargate control-plane app through an HTTPS ALB (optional Cognito); the app drives Full Load to Aurora DSQL and, for the optional CDC pipeline, deploys the cdc-stack whose Debezium source + custom DSQL sink connectors run on MSK Connect (plugins from S3), streaming through Amazon MSK to Aurora DSQL, with an in-VPC offset-seeder Lambda for a gapless handoff" width="900"></a>
+  <a href="../docs/images/architecture-aws.png"><img src="../docs/images/architecture-aws.png" alt="Full AWS architecture — the operator reaches the ECS Fargate control-plane app through an HTTPS ALB (optional Cognito); the app drives Full Load to Aurora DSQL and, for the optional CDC pipeline, deploys the cdc-stack whose Debezium source + custom DSQL sink connectors run on MSK Connect (plugins from S3), streaming through Amazon MSK to Aurora DSQL" width="900"></a>
 </div>
 
 </details>
@@ -1091,9 +1070,8 @@ to both stacks. Debezium is open-source software running *on* MSK Connect.
 
 > **Important** — **EC2 (from-source) deploy** uses **Amazon EC2 + a retained EBS volume + AWS Systems
 > Manager** (Session Manager) in place of ECS / ECR / ALB / Cognito, and keeps **app
-> state on that EBS volume instead of S3**. In that mode CDC seeds Kafka in-process, so
-> the **AWS Lambda** offset-seeder below is **not** created. (CDC still auto-provisions
-> the S3 plugin bucket above for the connector artifacts.) See [Run on a single EC2 host (from source, Lambda-free)](DEPLOYMENT.md#run-on-a-single-ec2-host-from-source-lambda-free).
+> state on that EBS volume instead of S3**. (CDC still auto-provisions
+> the S3 plugin bucket above for the connector artifacts.) See [Run on a single EC2 host (from source)](DEPLOYMENT.md#run-on-a-single-ec2-host-from-source).
 
 **Optional CDC data plane (cdc-stack)**
 
@@ -1101,7 +1079,6 @@ to both stacks. Debezium is open-source software running *on* MSK Connect.
 | --- | --- |
 | Amazon MSK (Serverless) | Kafka backbone: per-table topics partitioned by PK, plus a DLQ topic. |
 | Amazon MSK Connect | Managed Kafka Connect hosting the Debezium source and our custom DSQL sink connector (JSON converter, `schemas.enable=true` — no schema registry). |
-| AWS Lambda | In-VPC offset seeder (CFN custom resource) auto-seeding the Debezium watermark for a gapless handoff. **MySQL only** — a PostgreSQL stack resumes from its replication slot, so it creates no seeder. |
 | Amazon VPC | CDC runs in the VPC you provide (typically the source's) to reach the source privately — optionally in its own subnets + NAT that the stack creates there. |
 
 </details>
@@ -1173,9 +1150,8 @@ Full background on the tuning knobs: manual
     The app keeps the session and job state there, and the CDC files.
   - **CDC, whether or not you use it:** create, read, update and delete the source secrets under
     `mysql-dsql-migrator/cdc/`; describe the account's VPC networking, Amazon RDS databases and MSK
-    Connect connectors; read CloudWatch metrics and the connectors' logs; connect to the Amazon MSK
-    clusters of the CDC infrastructure, to create topics and to set where CDC starts; and assume
-    the CDC deploy role.
+    Connect connectors; read CloudWatch metrics and the connectors' logs; and assume the CDC
+    deploy role.
 - **The CDC deploy role** (`<stack name>-cdc-deploy`) can create, update and delete the CDC
   infrastructure, including IAM roles and VPC networking. The stack always creates it. Only the
   task role can assume it, and the app does so only for operations on the CDC stack. Most of its
@@ -1257,8 +1233,8 @@ Full background on the tuning knobs: manual
   `aws s3api list-buckets` no later than that first use (S3 can move this date later when the
   bucket changes, such as a bucket policy edit, so a later date proves nothing). A 404 clears
   the name only if nothing used it. If another account owns either name, or you cannot clear
-  it, treat what came from it as untrusted: the CDC infrastructure's connector plugins, offset
-  seeder and template (the plugin bucket), the app stack's template (the template bucket),
+  it, treat what came from it as untrusted: the CDC infrastructure's connector plugins
+  and template (the plugin bucket), the app stack's template (the template bucket),
   and, on ECS Fargate, the job and session state restored from the plugin bucket and the
   record of dropped DEFAULTs (the overlay ledger) read from it. That code and state acted on
   both databases: the connector plugins ran with a role that can read the source secret and
@@ -1276,8 +1252,8 @@ Full background on the tuning knobs: manual
   copy.
 - **Network**: the ALB accepts 443 only from `AllowedIngressCidr`; the task
   accepts traffic only from the ALB; task egress is scoped to the source DB
-  (`SourceDbPort`), outbound 443 (AWS endpoints), 5432 (the Aurora DSQL
-  endpoint), and 9098 (Amazon MSK, for CDC; `MskEgressCidr`). Prefer an `internal` ALB.
+  (`SourceDbPort`), outbound 443 (AWS endpoints), and 5432 (the Aurora DSQL
+  endpoint). Prefer an `internal` ALB.
 - **Credentials are never stored** in the template or image; the app reads the
   source secret at runtime and authenticates to DSQL with short-lived IAM
   tokens.

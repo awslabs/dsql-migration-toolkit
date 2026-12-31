@@ -59,7 +59,7 @@ Amazon RDS と Aurora のデータベースを、Amazon Aurora DSQL に移行し
 単一の EC2 ホストは、次のような場合に役立ちます。
 
 - VPC に接続する VPN も、ドメイン名もない。
-- アカウントの制約で、コンテナまたは AWS Lambda を使えない。
+- アカウントの制約で、コンテナを使えない。
 
 それぞれの手順は、[第 1 章](01-setup.md) と [デプロイガイド](../../../deploy/DEPLOYMENT.ja.md) を参照してください。
 
@@ -219,8 +219,7 @@ CDC を停止して、後で再開できます。ただし、停止中も費用�
 |---|---|---|
 | **Deploy CDC infrastructure** | 約 5 分。20 分を見込んでください。 | MSK Serverless クラスター |
 | **Start CDC** | 約 5 分。30 分を見込んでください。 | 2 つの MSK Connect コネクタ |
-| **Delete CDC infrastructure** (MySQL ソース) | 15–25 分 | AWS による、Lambda 関数のネットワークインターフェイスの削除 |
-| **Delete CDC infrastructure** (PostgreSQL ソース、または単一の EC2 ホスト) | 2–5 分 | スタックの削除のみ。Lambda 関数はありません。 |
+| **Delete CDC infrastructure** | 2–5 分 | スタックのリソースの削除 |
 
 各操作の結果と所要時間は、アクティビティログに記録されます。
 
@@ -497,7 +496,7 @@ CDC を使う移行では、次の順に進めます。
 CDC 用の権限とは、次のリソースを作成、更新、削除する権限です。
 
 - CloudFormation スタック、EC2 のネットワークリソース、IAM ロール
-- MSK、MSK Connect、Lambda のリソース
+- MSK と MSK Connect のリソース
 - CloudWatch と S3 のリソース
 - Secrets Manager のソースシークレット
 

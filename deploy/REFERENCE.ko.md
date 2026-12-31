@@ -130,10 +130,7 @@ AWS_REGION=<region> deploy/create_test_cert.sh
 `0.0.0.0/0` 그대로 두세요** — 태스크가 NAT/IGW로 AWS API(DSQL·Secrets Manager·ECR·CloudWatch,
 소스 비밀번호가 Secrets Manager에 있으면 RDS도)에 나가는 아웃바운드 CIDR입니다. 이 서비스들을 전부
 VPC 엔드포인트(PrivateLink)로 둘 때만 좁히고, 그렇지 않은데 좁히면 이미지 pull/DSQL이 막혀 태스크가
-기동 실패합니다.
-`MskEgressCidr`를 따로 둔 것은 의도적입니다 — PostgreSQL 소스의 cdc-stack은 앱이 직접
-MSK **9098** 포트로 시드하고, 그 주소는 CDC VPC *내부*로 해석되므로 별도 파라미터를
-쓰며 `HttpsEgressCidr`에 합치면 안 됩니다. → **Next**.
+기동 실패합니다. → **Next**.
 
 > [!TIP]
 > **어떤 서브넷을 고를까.** 드롭다운은 (내 VpcId 것만이 아니라) **리전의 모든 서브넷**을
@@ -321,7 +318,6 @@ aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
 | `SourceDbCidr` | no* | `""` | 소스 DB CIDR(SG id 없을 때 사용). *이것/`SourceDbSecurityGroupId` 중 하나 필수. |
 | `SourceDbPort` | no | `3306` | 소스 DB 포트 — **`3306`은 MySQL, `5432`는 PostgreSQL** (PostgreSQL 소스는 기본값을 재정의). |
 | `HttpsEgressCidr` | no | `0.0.0.0/0` | 태스크 아웃바운드 443(AWS API: DSQL 토큰·Secrets Manager·ECR·CloudWatch·Bedrock, 소스 비밀번호가 Secrets Manager에 있으면 RDS도) + 5432(DSQL)의 **대상** CIDR. **권장: 기본값 `0.0.0.0/0` 그대로** — 태스크가 NAT/IGW로 퍼블릭 AWS 엔드포인트에 도달. 좁히기(예: 내 VPC CIDR)는 위 서비스들을 *전부* 인터페이스 VPC 엔드포인트(PrivateLink)로 둘 때만; 엔드포인트 없이 좁히면 이미지 pull/DSQL이 막혀 태스크가 기동 실패합니다. |
-| `MskEgressCidr` | no | `0.0.0.0/0` | 태스크 아웃바운드 **9098**(MSK Serverless, IAM/TLS SASL)의 대상 CIDR. **PostgreSQL 소스에서는 필수** — PostgreSQL cdc-stack은 항상 `SeedMode=External`이라 시더 Lambda가 아니라 *앱이 직접* CDC Kafka 토픽을 만들고 시작 오프셋을 시드합니다. `HttpsEgressCidr`와 분리한 이유: 그쪽은 *퍼블릭* AWS 엔드포인트용이고 MSK 부트스트랩은 CDC VPC 내부로 해석되므로, `HttpsEgressCidr`를 좁혀도 CDC가 조용히 깨지지 않게 하려는 것입니다. 기본값 그대로 두거나, CDC 인프라를 배포할 VPC의 CIDR로 좁히세요. |
 | `EnableCognitoAuth` | no | `false` | ALB가 Cognito(OIDC)로 인증. 기본 `false`: internal ALB(또는 내 CIDR로 범위 제한한 ALB)가 접근 게이트이고 운영자가 이미 IAM/DB 권한을 보유하므로 로그인 불필요. **`AllowedIngressCidr=0.0.0.0/0`일 때만 필수(강제됨).** `true`면 `CognitoDomainPrefix`와 `CognitoAdminEmail` **둘 다** 필요. |
 | `AppDomainName` | no | `""` | ALB 앞단 DNS 이름(인증서와 일치해야 함). **비워 두면** ALB 자체 DNS 이름을 Cognito 콜백 호스트로 사용 — 커스텀 도메인이나 Route 53 레코드가 필요 없습니다. |
 | `CognitoDomainPrefix` | Cognito 시 | `""` | 전역 유니크 Cognito hosted-UI prefix (`https://<prefix>.auth.<region>.amazoncognito.com`). |
@@ -477,19 +473,13 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 아래 보안 노트의 *이 계정에서 이전 버전을 실행했다면?을* 보세요.
 
 > [!IMPORTANT]
-> **PostgreSQL 소스에서 v0.1.503 이상으로 올릴 때는 전체 템플릿**(`deploy` 명령은 항상 이것을
-> 적용하고, 직접 할 때는 `--template-file deploy/cloudformation.yaml`)**이 필요합니다** — 기존 템플릿에
-> `ContainerImageUri`만 덮어쓰는 이미지-only 갱신으로는 부족합니다. PostgreSQL cdc-stack은
-> 항상 앱이 직접 MSK 9098 포트로 시드하는데, 여기엔 템플릿만 줄 수 있는 두 가지가
-> 필요합니다 — `MskEgress` 보안 그룹 규칙과 태스크 역할의 `cdc-external-seed` 정책.
-> 템플릿을 갱신하기 전에는, 시드할 수 없는 과금 MSK Serverless 클러스터를 만드는 대신
-> 도구가 CDC 인프라 배포를 **사전에 거부**합니다(메시지에 해결 방법 포함).
-> `MskEgressCidr`에는 기본값이 있어 새로 입력할 것은 없습니다. MySQL은 어느 쪽이든 무관합니다.
->
 > **새 버전으로 올릴 때마다 이미지만이 아니라 템플릿도 업데이트하세요.** 이미지만 바꾸면 이전 템플릿이
 > 그대로 남아, 권한과 ECS 설정도 이전 것을 씁니다. 예를 들어 시작하지 못하는 태스크를 ECS가 포기하고 이전
 > 버전으로 되돌리는 것, 그리고 `UPDATE_ROLLBACK_FAILED`에서 멈춘 CDC 스택의 롤백을 앱이 끝내는 것은 현재
 > 템플릿에서만 됩니다. 이 변경으로 데이터를 가진 리소스가 교체되지는 않습니다.
+>
+> **`MskEgressCidr`를 지정한 적이 있다면** `--parameter-overrides`와 `deploy.toml`의 `[set]`에서 빼세요.
+> 템플릿에 없는 파라미터입니다.
 
 > [!WARNING]
 > 컨트롤 플레인은 **단일 태스크**로 실행되므로 교체 중 짧은 중단이 있습니다. 마이그레이션된 데이터,
@@ -528,6 +518,9 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 > 템플릿에 없는 파라미터(`SourceValueConverter`, `SourceTextColumns`)가 있다는 CloudFormation 오류로 Start
 > CDC가 실패하며, 인프라는 그대로 유지됩니다. **Stop CDC**와 **Delete CDC infrastructure**는 동작합니다.
 > CDC를 시작하려면 v0.1.612 이상을 다시 실행하세요.
+>
+> **v0.1.617 이하 버전은 이 템플릿으로 CDC 인프라를 배포할 수 없습니다.** 그 버전에서 CDC를 쓰려면 템플릿도 그
+> 버전의 것으로 되돌리세요.
 
 ## AI 어시스트 변환 활성화 (Optional)
 
@@ -603,7 +596,7 @@ UI에서 AI를 켜고 **Verify AI access**를 실행하세요. 모델이 지금 
 >
 > 1. **cdc-stack 먼저 (CDC를 배포한 적이 있다면)** — 비용의 핵심입니다(Amazon MSK / MSK Connect /
 >    NAT). **앱이 떠 있는 동안** UI에서 제거하세요: **Start over(사이드바 맨 아래) → "Delete all CDC
->    infrastructure"** (앱이 `cdc-stack` 삭제를 구동, ~15–25분). 앱이 이미 없으면 아래
+>    infrastructure"** (앱이 `cdc-stack` 삭제를 구동, 2–5분). 앱이 이미 없으면 아래
 >    [앱 없이 CDC 인프라 제거하기](#앱-없이-cdc-인프라-제거하기)를 따르세요. `delete-stack`만 실행하면
 >    소스 시크릿이 남고, PostgreSQL 소스에는 WAL을 붙잡는 복제 슬롯도 남습니다.
 >
@@ -729,13 +722,12 @@ CDC 인프라를 배포한 앱이 이미 없을 때만 이 절차를 쓰세요. 
 
 | 파라미터 | 필수 | 기본값 | 무엇인가 |
 | --- | --- | --- | --- |
-| `VpcId` | 예 | — | 소스 DB / MSK의 VPC(DSQL과 동일 리전). |
-| `HostSubnetId` | 예 | — | `VpcId`의 **NAT-egress 프라이빗 서브넷**, MSK와 같은 위치. |
+| `VpcId` | 예 | — | 소스 DB의 VPC(DSQL과 동일 리전). |
+| `HostSubnetId` | 예 | — | `VpcId`의 **NAT-egress 프라이빗 서브넷**. |
 | `DsqlClusterArn` | 예 | — | 타깃 DSQL 클러스터(`dsql:DbConnect` 범위). |
 | `SourceDbSecurityGroupId` / `SourceDbCidr` | 하나 필수 | `""` | 소스 DB로의 호스트 egress를 개방(원시 CIDR보다 SG 선호). |
 | `SourceMode` | 아니오 | `git` | `git`(공개 HTTPS로 `SourceRepoUrl@SourceRepoRef` 클론) 또는 `s3`(`SourceS3Uri` tarball). |
 | `SourceS3Uri` | `s3`면 필수 | `""` | 저장소 루트의 `s3://…/source.tar.gz` — 임시 "내 로컬 복사본 실행" 경로. 버킷은 이 계정의 것이어야 합니다: 호스트의 다운로드가 그것을 확인합니다. `SourceMode=s3`는 호스트 역할에 이 객체 하나에 대한 `s3:GetObject` 권한을 추가합니다. |
-| `MskEgressCidr` | 아니오 | `0.0.0.0/0` | 인프로세스 시드를 위해 호스트가 MSK 9098에 도달할 CIDR. 기본값 그대로 두거나, CDC 인프라의 모든 서브넷을 포함하는 범위(예: 그 VPC의 CIDR)로 좁히세요. 호스트의 서브넷처럼 더 좁은 범위를 쓰면 Start CDC가 실패할 수 있습니다. |
 | `InstanceType` | 아니오 | `t3.large` | 컨트롤 플레인 호스트 크기. |
 | `StateVolumeSizeGiB` | 아니오 | `20` | 저장된 세션, 작업 상태, 활동 로그를 두는 보존형 EBS 볼륨. 테이블 데이터는 저장하지 않으므로 테이블 크기와 관계없이 기본값이면 충분합니다. |
 | `SourceSecretArn` | 아니오 | `""` | 기존 소스 자격증명 시크릿 재사용 시에만(그 외에는 UI에서 사용자/비밀번호 입력). |
@@ -768,7 +760,7 @@ Console이 템플릿을 대신 스테이징하므로 S3 버킷 불필요). 절�
 export AWS_REGION=us-east-1
 export ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
 export VPC_ID=vpc-0a1b2c3d4e5f6a7b8
-# HostSubnetId: VPC_ID 안의 NAT-egress 프라이빗 서브넷, MSK와 같은 위치
+# HostSubnetId: VPC_ID 안의 NAT-egress 프라이빗 서브넷
 export HOST_SUBNET_ID=subnet-0123456789abcdef0
 export DSQL_CLUSTER_ARN=arn:aws:dsql:us-east-1:123456789012:cluster/f0a1b2c3d4e5f6a7b8c9d0e1f2
 export SOURCE_DB_SG=sg-0a1b2c3d4e5f6a7b8
@@ -839,7 +831,7 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 >   먼저 ECS Fargate 보안 노트의 *이 계정에서 이전 버전을 실행했다면?을* 따르세요: 그 확인은 호스트에도 해당합니다.
 >
 > `EnableAiAssist`, `BedrockModelArns`, `SourceDbSecurityGroupId`, `SourceDbCidr`,
-> `SourceDbPort`, `HttpsEgressCidr`, `MskEgressCidr`는 업데이트 때 적용되고(IAM 정책과 보안 그룹
+> `SourceDbPort`, `HttpsEgressCidr`는 업데이트 때 적용되고(IAM 정책과 보안 그룹
 > 규칙을 정함), `InstanceType`도 재시작과 함께 적용됩니다. `StateVolumeSizeGiB`를 키우면 볼륨은
 > 커지지만 파일 시스템은 그대로입니다: 호스트에서 `sudo xfs_growfs /var/lib/dsql-migrator`를
 > 실행하세요. 업데이트를 실행하기 전에 변경 세트를 확인하세요: AWS가 더 새로운 Amazon Linux 2023
@@ -927,15 +919,6 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 
 </details>
 
-### 호스트를 MSK 9098에 허용 (CDC만)
-
-CDC에서는 호스트가 Kafka를 인프로세스로 시드하므로 MSK Serverless 9098에 도달해야 합니다 —
-cdc-stack의 `HostSubnetCidr` 파라미터가 호스트를 허용합니다(커넥터 SG 인그레스 추가). **이 EC2
-호스트에선 자동입니다:** 호스트가 부팅 때 자기 서브넷 CIDR을 도출하고, UI에서 **CDC 인프라 배포**를
-누르면 도구가 그 값을 넣어줍니다 — 따로 설정할 게 없습니다. (cdc-stack을 도구 밖에서 직접 배포할
-때만 `HostSubnetCidr`을 수동으로 넘깁니다.) 어느 경우든 호스트가 MSK에 도달할 수 없으면 **Start
-CDC가 커넥터를 만들기 전에 명확히 실패**(`CdcDeployError`)합니다 — 조용한 갭은 없습니다.
-
 ### 직접 정리하기
 
 ```bash
@@ -977,7 +960,7 @@ aws s3api head-bucket --bucket "mysql-dsql-migrator-plugins-<account>-<region>" 
 <summary><b>아키텍처 다이어그램</b> — 전체 토폴로지(app-stack + 선택적 CDC on MSK Connect)</summary>
 
 <div align="center">
-  <a href="../docs/images/architecture-aws.png"><img src="../docs/images/architecture-aws.png" alt="전체 AWS 아키텍처 — 운영자가 HTTPS ALB(선택적 Cognito)를 통해 ECS Fargate 컨트롤 플레인 앱에 접속하고, 앱이 Aurora DSQL로 Full Load를 수행하며, 선택적 CDC 파이프라인에서는 cdc-stack을 배포해 Debezium 소스 + 커스텀 DSQL 싱크 커넥터가 MSK Connect에서(S3의 플러그인 로드) 실행되어 Amazon MSK를 거쳐 Aurora DSQL로 스트리밍하고, gapless 핸드오프를 위한 VPC 내 offset-seeder Lambda가 있음" width="900"></a>
+  <a href="../docs/images/architecture-aws.png"><img src="../docs/images/architecture-aws.png" alt="전체 AWS 아키텍처 — 운영자가 HTTPS ALB(선택적 Cognito)를 통해 ECS Fargate 컨트롤 플레인 앱에 접속하고, 앱이 Aurora DSQL로 Full Load를 수행하며, 선택적 CDC 파이프라인에서는 cdc-stack을 배포해 Debezium 소스 + 커스텀 DSQL 싱크 커넥터가 MSK Connect에서(S3의 플러그인 로드) 실행되어 Amazon MSK를 거쳐 Aurora DSQL로 스트리밍함" width="900"></a>
 </div>
 
 </details>
@@ -1012,10 +995,9 @@ Debezium은 MSK Connect *위에서* 실행되는 오픈소스 소프트웨어입
 > 쓰는 선택적 빌드 도구(`deploy/codebuild.yaml`)입니다.
 
 > **중요** — **EC2(소스 실행) 배포**는 ECS / ECR / ALB / Cognito 대신 **Amazon EC2 + 보존형 EBS 볼륨 +
-> AWS Systems Manager**(Session Manager)를 쓰고, **앱 상태를 S3 대신 그 EBS 볼륨에 둡니다.** 이
-> 모드에서 CDC는 Kafka를 인프로세스로 시드하므로 아래의 **AWS Lambda** 오프셋 시더를 만들지
-> 않습니다. (CDC는 커넥터 아티팩트를 위해 위의 S3 플러그인 버킷을 여전히 자동 프로비저닝합니다.)
-> [단일 EC2 호스트에서 실행 (소스에서, Lambda-free)](DEPLOYMENT.ko.md#단일-ec2-호스트에서-실행-소스에서-lambda-free) 참고.
+> AWS Systems Manager**(Session Manager)를 쓰고, **앱 상태를 S3 대신 그 EBS 볼륨에 둡니다.**
+> (CDC는 커넥터 아티팩트를 위해 위의 S3 플러그인 버킷을 여전히 자동 프로비저닝합니다.)
+> [단일 EC2 호스트에서 실행 (소스에서)](DEPLOYMENT.ko.md#단일-ec2-호스트에서-실행-소스에서) 참고.
 
 **선택적 CDC 데이터 플레인 (cdc-stack)**
 
@@ -1023,7 +1005,6 @@ Debezium은 MSK Connect *위에서* 실행되는 오픈소스 소프트웨어입
 | --- | --- |
 | Amazon MSK (Serverless) | Kafka 백본: PK로 파티셔닝된 테이블당 토픽 + DLQ 토픽. |
 | Amazon MSK Connect | Debezium 소스와 커스텀 DSQL 싱크 커넥터를 호스팅하는 관리형 Kafka Connect(JSON 컨버터, `schemas.enable=true` — 스키마 레지스트리 불필요). |
-| AWS Lambda | in-VPC 오프셋 시더(CFN 커스텀 리소스) — 무손실 핸드오프를 위해 Debezium 워터마크를 자동 시드. **MySQL 전용** — PostgreSQL 스택은 복제 슬롯에서 이어받으므로 시더를 만들지 않습니다. |
 | Amazon VPC | CDC는 제공한 VPC(보통 소스의 VPC)에서 실행되어 소스에 프라이빗하게 도달 — 필요 시 스택이 그 안에 전용 서브넷 + NAT를 생성. |
 
 </details>
@@ -1089,8 +1070,7 @@ access** 사전 점검도 제공합니다. 각 모델은 AWS 계정에서 한 �
     여기에 둡니다.
   - **CDC(사용하지 않아도 부여됨):** `mysql-dsql-migrator/cdc/` 아래 소스 시크릿의 생성·읽기·업데이트·삭제,
     계정의 VPC 네트워크와 Amazon RDS 데이터베이스와 MSK Connect 커넥터 조회, CloudWatch 지표와 커넥터 로그
-    읽기, CDC 인프라의 Amazon MSK 클러스터에 연결해 토픽을 만들고 CDC 시작 위치를 설정하는 것, 그리고 CDC
-    배포 역할 맡기.
+    읽기, 그리고 CDC 배포 역할 맡기.
 - **CDC 배포 역할**(`<스택 이름>-cdc-deploy`)은 IAM 역할과 VPC 네트워크를 포함한 CDC 인프라를 만들고
   업데이트하고 삭제할 수 있습니다. 스택은 이 역할을 항상 만듭니다. task role만 이 역할을 맡을 수 있고, 앱은 CDC
   스택을 다루는 작업에만 맡습니다. 권한은 대부분 이름이 `dsql-cdc-*`나 `mysql-dsql-cdc-*`인 리소스로
@@ -1150,7 +1130,7 @@ access** 사전 점검도 제공합니다. 각 모델은 AWS 계정에서 한 �
   `CreationDate`로 알 수 있음(S3는 버킷 정책 편집 같은 버킷 변경 때 이 날짜를 뒤로 옮길 수 있으므로, 더
   늦은 날짜로는 아무것도 증명되지 않음). 404는 그 이름을 아무것도 사용하지 않았을 때만 안전함. 둘 중
   하나라도 다른 계정이 소유하거나 안전하다고 확인할 수 없다면 거기서 온 것을 신뢰하지 말 것: CDC 인프라의
-  커넥터 플러그인·오프셋 시더·템플릿(플러그인 버킷), 앱 스택의 템플릿(템플릿 버킷), 그리고 ECS Fargate에서
+  커넥터 플러그인·템플릿(플러그인 버킷), 앱 스택의 템플릿(템플릿 버킷), 그리고 ECS Fargate에서
   플러그인 버킷에서 복원된 작업·세션 상태와 거기서 읽은 제거된 DEFAULT의 기록(오버레이 원장). 그 코드와
   상태는 두 데이터베이스 모두에 작용했음: 커넥터 플러그인은 소스 시크릿을 읽고 Aurora DSQL 클러스터에
   `admin`으로 연결할 수 있는 역할로 실행되었고, Full Load는 복원된 세션의 편집된 타깃 DDL을 적용하며,
@@ -1163,7 +1143,7 @@ access** 사전 점검도 제공합니다. 각 모델은 AWS 계정에서 한 �
   CloudWatch 미러(**검증** 섹션)를 켜기.
 - **네트워크**: ALB는 `AllowedIngressCidr`로부터만 443 수락; 태스크는 ALB로부터만 트래픽 수락;
   태스크 egress는 소스 DB(`SourceDbPort`), 아웃바운드 443(AWS 엔드포인트), 5432(Aurora DSQL
-  엔드포인트), 9098(CDC용 Amazon MSK; `MskEgressCidr`)로 범위 제한. `internal` ALB 선호.
+  엔드포인트)로 범위 제한. `internal` ALB 선호.
 - **자격증명은 절대 저장 안 됨** — 템플릿이나 이미지에. 앱이 런타임에 소스 시크릿을 읽고 단기 IAM
   토큰으로 DSQL에 인증.
 - **컨테이너 이미지 CVE (perl).** 앱 이미지를 스캔하면 아직 열려 있는 `perl` CVE가 표시될 수 있습니다.

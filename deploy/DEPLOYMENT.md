@@ -18,11 +18,10 @@ Pick one — each mode has its own section below.
   in your VPC, image pulled from **ECR**, so the data path stays in AWS (not your laptop).
   The ALB is **`internal`** by default; **Cognito** (OIDC) login is an opt-in add-on for
   public exposure.
-- **[Run on a single EC2 host](#run-on-a-single-ec2-host-from-source-lambda-free)** —
+- **[Run on a single EC2 host](#run-on-a-single-ec2-host-from-source)** —
   runs the app **from source** (`git` + `uv` + a **systemd** service), reached over an
-  **SSM port-forward** (no ALB, no inbound rule); state on a retained EBS volume, CDC seeded
-  **in-process** (no offset-seeder Lambda). For accounts that can't use
-  **containers/ECR** or **AWS Lambda**, or when you have neither a VPN into the VPC nor a domain:
+  **SSM port-forward** (no ALB, no inbound rule); state on a retained EBS volume. For accounts
+  that can't use **containers/ECR**, or when you have neither a VPN into the VPC nor a domain:
   see [how you will open the app](#first-how-will-you-open-the-app).
 
 Parameters, deploying by hand, environment variables and security notes are in the
@@ -139,7 +138,7 @@ a laptop outside the VPC**, and a deployed stack cannot switch between internal 
 | --- | --- | --- |
 | A VPN or Direct Connect into the VPC | The command below. If your address there is outside the VPC's own range, add `--allow-cidr <VPN range>`. It **replaces** the VPC's range, so give one range that covers everyone | The printed URL. **There is no sign-in: anyone in the allowed range can open the app** |
 | A domain you own | [`--public`](#public-access-with-a-cognito-sign-in) | From anywhere, behind a Cognito sign-in |
-| Neither | [`--target ec2`](#run-on-a-single-ec2-host-from-source-lambda-free), a single EC2 host | `http://localhost:8080` over an SSM port-forward. No VPN, domain or certificate |
+| Neither | [`--target ec2`](#run-on-a-single-ec2-host-from-source), a single EC2 host | `http://localhost:8080` over an SSM port-forward. No VPN, domain or certificate |
 
 One command creates the stack. Run it from a checkout of this repository, v0.1.603 or later:
 
@@ -378,6 +377,17 @@ cluster and any CDC infrastructure are not touched, and the same browser returns
 on; enter the database credentials again on Connect. See
 [what survives an update, and rolling back](REFERENCE.md#update-by-hand-what-survives-and-rolling-back) before you go back to an older version.
 
+**CDC infrastructure that v0.1.617 or earlier deployed** keeps streaming through the update, and you
+can stop it, start it again and delete it. Start CDC asks you to delete it and deploy it again in
+these cases:
+
+- **It was never started,** and its source is PostgreSQL or a single EC2 host deployed it.
+- **The new start point is later than the recorded one,** and a single EC2 host deployed it for a
+  MySQL source.
+
+With a MySQL source, unless a single EC2 host deployed it, deleting it takes 15–25 minutes, because
+AWS first removes the network interfaces of its Lambda function.
+
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
 ### Turn on AI assist (optional)
@@ -398,8 +408,7 @@ permissions accepts the model's agreement once per account; then turn AI on in t
 Remove things in this order, so that nothing is left running and billing:
 
 1. **The CDC infrastructure**, if you deployed it. It costs the most. Delete it while the app is
-   still up: **Start over (at the bottom of the sidebar) → Delete all CDC infrastructure** (15–25 minutes for a MySQL source, 2–5 for
-   PostgreSQL). If the app is already gone,
+   still up: **Start over (at the bottom of the sidebar) → Delete all CDC infrastructure** (2–5 minutes). If the app is already gone,
    [remove it by hand](REFERENCE.md#remove-the-cdc-infrastructure-without-the-app).
 
    **PostgreSQL source with Full load + CDC:** if you never deployed the CDC infrastructure, still
@@ -439,24 +448,22 @@ Remove things in this order, so that nothing is left running and billing:
 
 <br>
 
-## Run on a single EC2 host (from source, Lambda-free)
+## Run on a single EC2 host (from source)
 
-For accounts that **cannot use containers/ECR or AWS Lambda**, and for opening the app **with no
+For accounts that **cannot use containers/ECR**, and for opening the app **with no
 VPN and no domain**. The same control-plane
 app runs on **one in-VPC EC2 host, from source**, as a **`systemd` service** — no image
 build, no ECR, no ALB. You reach the UI over an **SSM port-forward** (the host has no
 inbound rule). State (the Full Load job / session) lives on a
-**retained EBS volume** — it survives a reboot and needs **no S3 bucket**. For CDC it
-seeds Kafka **in-process**, so — unlike Fargate — it creates **no offset-seeder Lambda**
-(`SeedMode=External`).
+**retained EBS volume** — it survives a reboot and needs **no S3 bucket**.
 
 Template: **`deploy/cloudformation-ec2.yaml`**.
 
 <details>
-<summary><b>Architecture diagram</b> — single EC2 host, in-process CDC seed (SeedMode=External)</summary>
+<summary><b>Architecture diagram</b> — single EC2 host</summary>
 
 <div align="center">
-  <a href="../docs/images/architecture-aws-ec2.png"><img src="../docs/images/architecture-aws-ec2.png" alt="Single EC2 host architecture — the migration tool runs from source on one in-VPC EC2 host reached over an SSM port-forward (no ALB), drives Full Load to Aurora DSQL and seeds CDC in-process to MSK, with the Debezium source + custom DSQL sink connectors on MSK Connect loading plugins from S3" width="820"></a>
+  <a href="../docs/images/architecture-aws-ec2.png"><img src="../docs/images/architecture-aws-ec2.png" alt="Single EC2 host architecture — the migration tool runs from source on one in-VPC EC2 host reached over an SSM port-forward (no ALB), drives Full Load to Aurora DSQL, with the Debezium source + custom DSQL sink connectors on MSK Connect loading plugins from S3" width="820"></a>
 </div>
 
 </details>
@@ -465,8 +472,7 @@ Template: **`deploy/cloudformation-ec2.yaml`**.
 
 ### When to use it
 
-- ✅ Your account/policy **forbids running containers or pulling from ECR**, or
-  **forbids AWS Lambda**.
+- ✅ Your account/policy **forbids running containers or pulling from ECR**.
 - ✅ You have **no VPN into the VPC and no domain**: the UI opens on `localhost` over SSM.
 - ✅ You still want the **private in-VPC data path** (source → host → DSQL) that
   Fargate gives — not routing data through a laptop.
@@ -494,10 +500,9 @@ Template: **`deploy/cloudformation-ec2.yaml`**.
 - **An Aurora DSQL cluster** in the source's region. The
   [ECS Fargate prerequisites](#1-prerequisites) link to how to create one, and have the commands
   that set `AWS_REGION` and find the cluster's ARN and the source's identifier.
-- **A subnet with internet egress**, in the source's VPC (and, for CDC, the VPC of the MSK
-  cluster). At **first boot the host pulls `uv`, CPython and Python wheels and clones the repo
-  from the public internet** (astral.sh · PyPI · GitHub), so VPC endpoints alone are not
-  enough. A private subnet behind a NAT gateway is best.
+- **A subnet with internet egress**, in the source's VPC. At **first boot the host pulls `uv`,
+  CPython and Python wheels and clones the repo from the public internet** (astral.sh · PyPI ·
+  GitHub), so VPC endpoints alone are not enough. A private subnet behind a NAT gateway is best.
 - **A way for the host to fetch the app source.** By default (`SourceMode=git`) it clones
   the public repo over HTTPS — no credentials. If the host's network can't reach the
   repo, upload a tarball of your checkout to a bucket this account owns and use
@@ -526,14 +531,11 @@ differences:
 - There is no load balancer, so there is no certificate, `--public` or `--allow-cidr`.
 - The default stack name is `dsql-migration-toolkit-ec2`. Give it to `status` and `destroy`
   with `--stack-name`, also [if the deploy fails or you stop it](#if-the-deploy-fails-or-you-stop-it).
-- `--set SourceMode=s3 --set SourceS3Uri=s3://<bucket>/<key>` runs your own tarball, and
-  `--set MskEgressCidr=<VPC CIDR>` narrows the host's egress to MSK for CDC.
+- `--set SourceMode=s3 --set SourceS3Uri=s3://<bucket>/<key>` runs your own tarball.
 
 It ends with the port-forward command that [opens the UI](#3-reach-the-ui-ssm-port-forward).
 **Wait about 4 minutes before you run it:** the command returns while the host is still on its
-first boot. The host installs Python 3.12 + wheels over 443, runs
-`uv sync --extra cdc-external` (which brings in `kafka-python` + the MSK IAM signer for
-the in-process seed), then starts the service. Progress is in
+first boot. The host installs Python 3.12 + wheels over 443, then starts the service. Progress is in
 `/var/log/dsql-migrator-userdata.log` (readable by root only, so use `sudo`) on the host.
 
 **Then [let the source accept the host's subnet](#let-the-source-accept-the-app)**, as on ECS
@@ -585,6 +587,8 @@ uv run dsql-migration-toolkit deploy --target ec2 --set InstanceType=t3.xlarge
   boot only. For a newer version, deploy a new stack with another `--stack-name` (it does not have
   this host's saved sessions), then `destroy` this one.
 - **It does bring the newer template's permissions**, such as those of the CDC and AI features.
+- **Do not update a host that installed v0.1.617 or earlier if you use CDC on it.** That version
+  cannot start CDC with the newer template. Deploy a new stack instead.
 - **It stops before an update that would replace the host**, which happens once AWS has published a
   newer Amazon Linux image: the new host could not attach the state volume.
 - **Some settings also need a change on the host.** See

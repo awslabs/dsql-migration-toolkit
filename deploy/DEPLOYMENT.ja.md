@@ -17,10 +17,10 @@ _言語: [English](DEPLOYMENT.md) | [한국어](DEPLOYMENT.ko.md) | **日本語*
   VPC 内の単一タスク **ECS Fargate** サービスが **HTTPS ALB** の背後で動作し、イメージは **ECR**
   から取得するため、データ経路は AWS 内にとどまります（ノート PC を経由しません）。ALB は既定で
   **`internal`** で、**Cognito**（OIDC）ログインは公開時のみ使う opt-in の追加機能です。
-- **[単一 EC2 ホストで実行](#単一-ec2-ホストで実行-ソースからlambda-free)** — アプリを
+- **[単一 EC2 ホストで実行](#単一-ec2-ホストで実行-ソースから)** — アプリを
   **ソースから**（`git` + `uv` + **systemd** サービス）実行し、**SSM ポートフォワード**で接続します
-  （ALB もインバウンドルールもなし）。状態は保持型 EBS ボリューム、CDC は**インプロセスで**シード
-  （オフセットシーダー Lambda なし）。アカウントが**コンテナ/ECR** や **AWS Lambda** を使えない場合、または
+  （ALB もインバウンドルールもなし）。状態は保持型 EBS ボリュームに保存します。
+  アカウントが**コンテナ/ECR** を使えない場合、または
   VPC への VPN もドメインもない場合に選びます（[アプリの開き方](#最初に決めること-アプリの開き方)を参照）。
 
 パラメータ、手動でのデプロイ、環境変数、セキュリティに関する注記は[デプロイリファレンス](REFERENCE.ja.md)にあります。
@@ -134,7 +134,7 @@ DSQL リージョンへのアウトバウンド HTTPS + AWS 認証情報が必�
 | --- | --- | --- |
 | VPC への VPN または Direct Connect | 下のコマンド。接続元のアドレスが VPC 自身の範囲外なら、`--allow-cidr <VPN の範囲>` を付けます。この値は VPC の範囲を **置き換える** ため、全員を含む範囲を 1 つ指定してください | 表示された URL。**サインインはなく、許可した範囲にいる人なら誰でもアプリを開けます** |
 | 所有するドメイン | [`--public`](#cognito-サインインを付けて公開する) | どこからでも。手前に Cognito のサインインが入ります |
-| どちらもない | [`--target ec2`](#単一-ec2-ホストで実行-ソースからlambda-free)（単一 EC2 ホスト） | SSM ポートフォワード経由で `http://localhost:8080`。VPN もドメインも証明書も不要です |
+| どちらもない | [`--target ec2`](#単一-ec2-ホストで実行-ソースから)（単一 EC2 ホスト） | SSM ポートフォワード経由で `http://localhost:8080`。VPN もドメインも証明書も不要です |
 
 コマンド 1 つでスタックを作成します。このリポジトリの v0.1.603 以降のチェックアウトで実行してください。
 
@@ -368,6 +368,17 @@ uv run dsql-migration-toolkit deploy
 そのままで、同じブラウザで開き直すと元のステップに戻ります。データベースの認証情報だけは Connect で入力し直して
 ください。以前のバージョンに戻す前に、[更新後に残るものとロールバック](REFERENCE.ja.md#手動での更新残るものロールバック)を確認してください。
 
+**v0.1.617 以前のバージョンでデプロイした CDC インフラ**は、更新中もストリーミングを続け、更新後も停止、再開、削除が
+できます。ただし、次の場合は、CDC インフラを削除してデプロイし直すよう Start CDC が案内します。
+
+- **一度も開始していない場合。** PostgreSQL ソースの CDC インフラと、単一 EC2 ホストからデプロイした CDC インフラが
+  該当します。
+- **新しい開始位置が、記録された位置より後の場合。** MySQL ソース用に単一 EC2 ホストからデプロイした CDC インフラが
+  該当します。
+
+MySQL ソースの場合、単一 EC2 ホストからデプロイしたものを除き、削除に 15–25 分かかります。AWS が先に Lambda 関数の
+ネットワークインターフェイスを削除するためです。
+
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
 ### AI アシストを有効にする (オプション)
@@ -388,7 +399,7 @@ AI アシストは、ご自身の AWS 認証情報を使って Amazon Bedrock �
 
 1. **CDC インフラ** (デプロイした場合)。最もコストがかかります。アプリが動いている間に、**Start over (サイドバーの一番下) →
    Delete all CDC infrastructure** で削除します
-   (MySQL ソースは 15–25 分、PostgreSQL は 2–5 分)。アプリがすでにない場合は、
+   (2–5 分)。アプリがすでにない場合は、
    [手動で削除してください](REFERENCE.ja.md#アプリなしで-cdc-インフラを削除する)。
 
    **PostgreSQL ソースで Full load + CDC を実行した場合:** CDC インフラをデプロイしていなくても、アプリが
@@ -428,23 +439,22 @@ AI アシストは、ご自身の AWS 認証情報を使って Amazon Bedrock �
 
 <br>
 
-## 単一 EC2 ホストで実行 (ソースから、Lambda-free)
+## 単一 EC2 ホストで実行 (ソースから)
 
-**コンテナ/ECR や AWS Lambda を使えないアカウント**向けです。**VPN もドメインもない** 環境でアプリを開きたい
+**コンテナ/ECR を使えないアカウント**向けです。**VPN もドメインもない** 環境でアプリを開きたい
 場合にも使えます。同じコントロールプレーンアプリが、
 VPC 内の **EC2 ホスト 1 台でソースのまま**、**systemd サービス**として動作します — イメージビルドも
 ECR も ALB もありません。UI には **SSM ポートフォワード**で接続します（ホストには
 インバウンドルールがありません）。状態（Full Load ジョブ / セッション）は**保持型 EBS ボリューム**
-にあり、再起動後も保持され、**S3 バケットは不要です。** CDC では Kafka を**インプロセスで**シード
-するため、Fargate と異なり**オフセットシーダー Lambda を作成しません**（`SeedMode=External`）。
+にあり、再起動後も保持され、**S3 バケットは不要です。**
 
 テンプレート: **`deploy/cloudformation-ec2.yaml`**。
 
 <details>
-<summary><b>アーキテクチャ図</b> — 単一 EC2 ホスト、インプロセス CDC シード（SeedMode=External）</summary>
+<summary><b>アーキテクチャ図</b> — 単一 EC2 ホスト</summary>
 
 <div align="center">
-  <a href="../docs/images/architecture-aws-ec2.png"><img src="../docs/images/architecture-aws-ec2.png" alt="単一 EC2 ホストのアーキテクチャ — 移行ツールが VPC 内の EC2 ホスト 1 台でソースのまま動作し、SSM ポートフォワードで接続（ALB なし）、Aurora DSQL への Full Load とインプロセスの CDC シードを MSK に対して行い、Debezium ソース + カスタム DSQL シンクコネクタが MSK Connect で S3 からプラグインをロード" width="820"></a>
+  <a href="../docs/images/architecture-aws-ec2.png"><img src="../docs/images/architecture-aws-ec2.png" alt="単一 EC2 ホストのアーキテクチャ — 移行ツールが VPC 内の EC2 ホスト 1 台でソースのまま動作し、SSM ポートフォワードで接続（ALB なし）、Aurora DSQL への Full Load を行い、Debezium ソース + カスタム DSQL シンクコネクタが MSK Connect で S3 からプラグインをロード" width="820"></a>
 </div>
 
 </details>
@@ -453,8 +463,7 @@ ECR も ALB もありません。UI には **SSM ポートフォワード**で�
 
 ### いつ使うか
 
-- ✅ アカウント/ポリシーが**コンテナ実行や ECR からの pull を禁止**している、または **AWS Lambda を
-  禁止**している場合。
+- ✅ アカウント/ポリシーが**コンテナ実行や ECR からの pull を禁止**している場合。
 - ✅ **VPC への VPN もドメインもない** 場合 — UI は SSM 経由で `localhost` に開きます。
 - ✅ それでも Fargate と同じ **VPC 内のプライベートなデータ経路**（ソース → ホスト → DSQL）が欲しく、
   データをノート PC 経由にしたくない場合。
@@ -480,7 +489,7 @@ ECR も ALB もありません。UI には **SSM ポートフォワード**で�
   `ssmmessages:OpenDataChannel`（対象は自分のセッション）も必要です。
 - **ソースと同じリージョンの Aurora DSQL クラスター** — 作成方法へのリンクと、`AWS_REGION` を設定してクラスターの
   ARN とソースの識別子を調べるコマンドは、[ECS Fargate の前提条件](#1-前提条件) にあります。
-- **インターネットへ出られるサブネット** — ソースと同じ VPC（CDC を使う場合は MSK とも同じ VPC）に必要です。
+- **インターネットへ出られるサブネット** — ソースと同じ VPC に必要です。
   ホストは**初回起動時に `uv`、CPython、Python ホイールの取得とリポジトリのクローンをすべて公開
   インターネット**（astral.sh · PyPI · GitHub）から行うため、VPC エンドポイントだけでは不十分です。NAT
   ゲートウェイのあるプライベートサブネットが最適です。
@@ -511,14 +520,13 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<クラスター ARN>"
 - ロードバランサーがないため、証明書、`--public`、`--allow-cidr` もありません。
 - デフォルトのスタック名は `dsql-migration-toolkit-ec2` です。`status` と `destroy` には `--stack-name` でこの
   名前を指定してください。[デプロイが失敗したときや中断したとき](#デプロイが失敗したときまたは中断したとき) も同じです。
-- 自分で用意した tarball を実行するには `--set SourceMode=s3 --set SourceS3Uri=s3://<bucket>/<key>` を、CDC で
-  ホストから MSK への egress を絞るには `--set MskEgressCidr=<VPC CIDR>` を使います。
+- 自分で用意した tarball を実行するには `--set SourceMode=s3 --set SourceS3Uri=s3://<bucket>/<key>` を
+  使います。
 
 最後に、[UI を開く](#3-ui-に接続する-ssm-ポートフォワード) ためのポートフォワードコマンドを表示します。
 **このコマンドは、4 分ほど待ってから実行してください。** `deploy` が終わった時点では、ホストはまだ初回起動の途中です。
-ホストは 443 経由で Python 3.12 と wheel をインストールし、
-`uv sync --extra cdc-external`（インプロセスシードに必要な `kafka-python` と MSK IAM 署名機を含む）
-を実行してからサービスを開始します。進捗はホストの `/var/log/dsql-migrator-userdata.log` にあります
+ホストは 443 経由で Python 3.12 と wheel をインストールしてから、
+サービスを開始します。進捗はホストの `/var/log/dsql-migrator-userdata.log` にあります
 （root だけが読めるので `sudo` で見てください）。
 
 **続けて、[ソースでホストのサブネットからの接続を許可](#ソースでアプリからの接続を許可する) してください。** 手順は
@@ -569,6 +577,8 @@ uv run dsql-migration-toolkit deploy --target ec2 --set InstanceType=t3.xlarge
   バージョンにするには、別の `--stack-name` で新しいスタックをデプロイし (このホストに保存されたセッションは
   引き継がれません)、このスタックを `destroy` で削除します。
 - **新しいテンプレートの権限は反映されます。** CDC や AI 機能の権限などです。
+- **v0.1.617 以前のバージョンをインストールしたホストで CDC を使う場合は、更新しないでください。** そのバージョンは、
+  新しいテンプレートでは CDC を開始できません。代わりに新しいスタックをデプロイしてください。
 - **ホストを置き換えることになる更新は、適用前に停止します。** AWS が新しい Amazon Linux イメージを公開した後の
   更新がこれに当たります。新しいホストが状態ボリュームを接続できないためです。
 - **一部の設定はホスト側でも変更が必要です。** [更新で変わるもの](REFERENCE.ja.md#更新がホストで変えるもの)を参照してください。

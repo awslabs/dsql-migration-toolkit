@@ -73,7 +73,7 @@ same in all three.
 The single EC2 host helps in two situations:
 
 - You have no VPN into the VPC and no domain name.
-- Your account cannot use containers or AWS Lambda.
+- Your account cannot use containers.
 
 To set up each option, see [Chapter 1](01-setup.md) and the
 [deployment guide](../../../deploy/DEPLOYMENT.md).
@@ -302,8 +302,7 @@ removing resources.
 |---|---|---|
 | **Deploy CDC infrastructure** | About 5 minutes. Allow 20. | The MSK Serverless cluster |
 | **Start CDC** | About 5 minutes. Allow 30. | The two MSK Connect connectors |
-| **Delete CDC infrastructure**, MySQL source | 15–25 minutes | AWS removing a Lambda function's network interfaces |
-| **Delete CDC infrastructure**, PostgreSQL source or single EC2 host | 2–5 minutes | The stack only. It has no Lambda function. |
+| **Delete CDC infrastructure** | 2–5 minutes | The removal of the stack's resources |
 
 The activity log records the result and the elapsed time of each operation.
 
@@ -652,7 +651,7 @@ This table lists the permissions for each feature. A Full Load needs none of the
 The CDC set is the right to create, update and delete:
 
 - CloudFormation stacks, EC2 networking and IAM roles
-- MSK, MSK Connect and Lambda resources
+- MSK and MSK Connect resources
 - CloudWatch and S3 resources
 - the source secret in Secrets Manager
 

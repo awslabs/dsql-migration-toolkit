@@ -18,7 +18,7 @@ three places.
 |---|---|---|---|
 | **[Locally](#12-run-the-tool-locally)** | Evaluation and smaller migrations | `http://127.0.0.1:8080` | Files on your machine |
 | **[ECS Fargate](#13-run-the-tool-on-aws-ecs-fargate)** | Real migrations. This is the usual choice. | The address of a load balancer, over a VPN or Direct Connect, or from the internet behind a sign-in | Amazon S3. It survives a task replacement. |
-| **[Single EC2 host](#14-run-on-a-single-ec2-host-from-source)** | No VPN and no domain, or an account that cannot use containers, Amazon ECR or AWS Lambda | `http://localhost:8080`, over an SSM port-forward | An EBS volume that is kept when the host is replaced |
+| **[Single EC2 host](#14-run-on-a-single-ec2-host-from-source)** | No VPN and no domain, or an account that cannot use containers or Amazon ECR | `http://localhost:8080`, over an SSM port-forward | An EBS volume that is kept when the host is replaced |
 
 **Topics**
 
@@ -96,7 +96,7 @@ You need an Aurora DSQL cluster, which the tool does not create for you. See
 
 See the prerequisites in the Deployment guide for
 [ECS Fargate](../../../deploy/DEPLOYMENT.md#1-prerequisites) or for
-[a single EC2 host](../../../deploy/DEPLOYMENT.md#run-on-a-single-ec2-host-from-source-lambda-free).
+[a single EC2 host](../../../deploy/DEPLOYMENT.md#run-on-a-single-ec2-host-from-source).
 
 ## 1.2 Run the tool locally
 
@@ -216,8 +216,7 @@ If the task is replaced, your work is kept, but a running Full Load is interrupt
 ## 1.4 Run on a single EC2 host (from source)
 
 The tool runs on one EC2 host in the source's VPC, installed from source. You open it through
-AWS Systems Manager (SSM), so you need no load balancer, certificate, VPN or domain. CDC works
-too, without AWS Lambda.
+AWS Systems Manager (SSM), so you need no load balancer, certificate, VPN or domain.
 
 Your machine needs the AWS CLI with the
 [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html).
@@ -241,7 +240,7 @@ The host's subnet needs outbound internet access.
 5. Open `http://localhost:8080`, and go to [§1.5](#15-connect-to-your-source-and-target).
 
 To update or remove the host, see the
-[Deployment guide](../../../deploy/DEPLOYMENT.md#run-on-a-single-ec2-host-from-source-lambda-free).
+[Deployment guide](../../../deploy/DEPLOYMENT.md#run-on-a-single-ec2-host-from-source).
 
 ## 1.5 Connect to your source and target
 

@@ -521,7 +521,7 @@ To change locked exclusions, find your situation in one of the next two tables.
 | Situation | How to change the exclusions |
 |---|---|
 | The stack is being created | Wait until it is created. Then use the row below that matches. |
-| The stack is being deleted | Wait until it is deleted (15–25 minutes for a MySQL source, 2–5 minutes for PostgreSQL or a tool on a single EC2 host). |
+| The stack is being deleted | Wait until it is deleted (2–5 minutes). |
 | A Full Load ran | Follow [the procedure below](#change-exclusions-when-a-cdc-stack-exists). |
 | No Full Load ran, Full load + CDC | Delete the stack, change the rules, deploy again and Start Full Load. If CDC already streamed, choose to drop and recreate the tables in the Start Full Load dialog. |
 | No Full Load ran, CDC only | Read [the cost](#the-cost-of-deleting-a-cdc-only-stack) first. Then delete the stack, change the rules, deploy again and Start CDC. After CDC has streamed, you can change only the column rules. |

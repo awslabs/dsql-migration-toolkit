@@ -15,7 +15,7 @@ _언어: [English](../en/01-setup.md) | **한국어** | [日本語](../ja/01-set
 |---|---|---|---|
 | **[로컬](#12-로컬에서-실행)** | 평가와 비교적 작은 마이그레이션 | `http://127.0.0.1:8080` | 내 컴퓨터의 파일 |
 | **[ECS Fargate](#13-aws에서-실행-ecs-fargate)** | 실제 마이그레이션. 보통 이 방법을 씁니다. | 로드 밸런서의 주소. VPN이나 Direct Connect로 접속하거나, 로그인을 앞에 두고 인터넷에서 접속합니다. | Amazon S3. 태스크가 교체돼도 유지됩니다. |
-| **[단일 EC2 호스트](#14-단일-ec2-호스트에서-실행-소스에서)** | VPN도 도메인도 없는 경우. 또는 컨테이너, Amazon ECR, AWS Lambda를 쓸 수 없는 계정 | SSM 포트포워드로 `http://localhost:8080` | EBS 볼륨. 호스트가 교체돼도 유지됩니다. |
+| **[단일 EC2 호스트](#14-단일-ec2-호스트에서-실행-소스에서)** | VPN도 도메인도 없는 경우. 또는 컨테이너나 Amazon ECR을 쓸 수 없는 계정 | SSM 포트포워드로 `http://localhost:8080` | EBS 볼륨. 호스트가 교체돼도 유지됩니다. |
 
 **이 페이지의 내용**
 
@@ -91,7 +91,7 @@ Aurora DSQL 클러스터가 필요합니다. 도구가 대신 만들어 주지�
 
 배포 가이드의 사전 요구사항을 참고하세요.
 [ECS Fargate](../../../deploy/DEPLOYMENT.ko.md#1-사전-요구사항)와
-[단일 EC2 호스트](../../../deploy/DEPLOYMENT.ko.md#단일-ec2-호스트에서-실행-소스에서-lambda-free)의 요구사항이
+[단일 EC2 호스트](../../../deploy/DEPLOYMENT.ko.md#단일-ec2-호스트에서-실행-소스에서)의 요구사항이
 따로 있습니다.
 
 ## 1.2 로컬에서 실행
@@ -206,7 +206,7 @@ unfinished tables**를 선택하세요. 끝나지 않은 테이블을 각각 처
 ## 1.4 단일 EC2 호스트에서 실행 (소스에서)
 
 소스의 VPC에 있는 EC2 호스트 한 대에 도구를 소스 코드로 설치해 실행합니다. AWS Systems Manager(SSM)로
-접속하므로 로드 밸런서, 인증서, VPN, 도메인이 필요 없습니다. CDC도 AWS Lambda 없이 동작합니다.
+접속하므로 로드 밸런서, 인증서, VPN, 도메인이 필요 없습니다.
 
 내 컴퓨터에는 AWS CLI와
 [Session Manager 플러그인](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)이
@@ -230,7 +230,7 @@ unfinished tables**를 선택하세요. 끝나지 않은 테이블을 각각 처
 5. `http://localhost:8080`을 열고 [§1.5](#15-소스와-타깃-연결)로 갑니다.
 
 호스트를 업데이트하거나 삭제하는 방법은
-[배포 가이드](../../../deploy/DEPLOYMENT.ko.md#단일-ec2-호스트에서-실행-소스에서-lambda-free)에 있습니다.
+[배포 가이드](../../../deploy/DEPLOYMENT.ko.md#단일-ec2-호스트에서-실행-소스에서)에 있습니다.
 
 ## 1.5 소스와 타깃 연결
 

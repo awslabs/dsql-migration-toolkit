@@ -51,10 +51,10 @@ converts what converts deterministically, loads the data, optionally keeps it in
 
 | | **Local** | **ECS Fargate** | **EC2 (from source)** |
 |---|---|---|---|
-| Best for | Evaluation, small migrations | Real / large-scale migrations | No VPN and no domain, or no containers/ECR or Lambda allowed |
+| Best for | Evaluation, small migrations | Real / large-scale migrations | No VPN and no domain, or no containers/ECR allowed |
 | Setup | `uv sync` + run | One command, no image build | One command, no image |
 | Data path | Through your machine | Stays in AWS | Stays in AWS |
-| Guide | below | [Deploy on ECS Fargate](deploy/DEPLOYMENT.md#deploy-on-ecs-fargate) | [Run on a single EC2 host](deploy/DEPLOYMENT.md#run-on-a-single-ec2-host-from-source-lambda-free) |
+| Guide | below | [Deploy on ECS Fargate](deploy/DEPLOYMENT.md#deploy-on-ecs-fargate) | [Run on a single EC2 host](deploy/DEPLOYMENT.md#run-on-a-single-ec2-host-from-source) |
 
 To run it locally, with AWS credentials in your shell and network access to both databases:
 
@@ -79,7 +79,7 @@ the VPC or over a VPN, unless you
 uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" --source "<RDS identifier>"
 ```
 
-**A single EC2 host** (if you have no VPN and no domain, or cannot use containers/ECR or Lambda).
+**A single EC2 host** (if you have no VPN and no domain, or cannot use containers/ECR).
 The app opens on `localhost` over an SSM port-forward:
 
 ```bash

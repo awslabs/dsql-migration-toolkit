@@ -17,10 +17,10 @@ UI이며 **어디서 실행하느냐**만 다릅니다. 선택적 스트리밍 *
   단일 태스크 **ECS Fargate** 서비스가 **HTTPS ALB** 뒤에서 돌고 이미지는 **ECR**에서 가져오므로,
   데이터 경로가 내 노트북이 아니라 AWS 안에 머뭅니다. ALB는 기본 **`internal`이며** **Cognito**(OIDC)
   로그인은 공개 노출 시에만 쓰는 opt-in 추가 기능입니다.
-- **[단일 EC2 호스트에서 실행](#단일-ec2-호스트에서-실행-소스에서-lambda-free)** — 앱을
+- **[단일 EC2 호스트에서 실행](#단일-ec2-호스트에서-실행-소스에서)** — 앱을
   **소스에서**(`git` + `uv` + **systemd** 서비스) 실행하고 **SSM 포트포워드**로 접속합니다(ALB·인바운드
-  규칙 없음). 상태는 보존형 EBS 볼륨, CDC는 **인프로세스로** 시드(오프셋 시더 Lambda 없음). 계정이
-  **컨테이너/ECR**나 **AWS Lambda**를 쓸 수 없을 때, 또는 VPC에 연결된 VPN도 보유 도메인도 없을 때
+  규칙 없음). 상태는 보존형 EBS 볼륨에 둡니다. 계정이
+  **컨테이너/ECR**를 쓸 수 없을 때, 또는 VPC에 연결된 VPN도 보유 도메인도 없을 때
   씁니다. [앱을 어떻게 열지](#먼저-앱을-어떻게-열지-정하기)를 보세요.
 
 파라미터, 직접 배포하는 방법, 환경 변수, 보안 노트는 [배포 참고 문서](REFERENCE.ko.md)에 있습니다.
@@ -130,7 +130,7 @@ AWS 자격증명이 있어야 합니다. 인프라 없음 — 평가 / 소규모
 | --- | --- | --- |
 | VPC에 연결된 VPN 또는 Direct Connect | 아래 명령. 접속하는 내 주소가 VPC의 주소 범위 밖이면 `--allow-cidr <VPN 범위>`를 추가하세요. 이 값은 VPC의 범위를 **대체**하므로, 접속할 사람을 모두 포함하는 범위 하나를 넣으세요 | 출력된 URL. **로그인이 없습니다. 허용한 범위 안에서는 누구나 앱을 열 수 있습니다** |
 | 보유한 도메인 | [`--public`](#cognito-로그인으로-공개하기) | 어디서나. 앞에 Cognito 로그인을 둡니다 |
-| 둘 다 없음 | [`--target ec2`](#단일-ec2-호스트에서-실행-소스에서-lambda-free), 단일 EC2 호스트 | SSM 포트포워드로 `http://localhost:8080`. VPN, 도메인, 인증서가 필요 없습니다 |
+| 둘 다 없음 | [`--target ec2`](#단일-ec2-호스트에서-실행-소스에서), 단일 EC2 호스트 | SSM 포트포워드로 `http://localhost:8080`. VPN, 도메인, 인증서가 필요 없습니다 |
 
 명령 하나로 스택을 만듭니다. 이 저장소의 v0.1.603 이상 체크아웃에서 실행하세요.
 
@@ -363,6 +363,17 @@ uv run dsql-migration-toolkit deploy
 다시 입력하세요. 이전 버전으로 되돌리기 전에는
 [업데이트 후 유지되는 것과 롤백](REFERENCE.ko.md#직접-업데이트하기-유지되는-것-롤백)을 먼저 보세요.
 
+**v0.1.617 이하 버전으로 배포한 CDC 인프라**는 업데이트하는 동안에도 계속 스트리밍하며, 업데이트한 뒤에도
+정지하고 다시 시작하고 삭제할 수 있습니다. 다만 다음 경우에는 Start CDC가 CDC 인프라를 삭제하고 다시 배포하라고
+안내합니다.
+
+- **한 번도 시작하지 않은 경우.** PostgreSQL 소스이거나 단일 EC2 호스트에서 배포한 CDC 인프라가 해당합니다.
+- **새 시작 지점이 기록된 지점보다 뒤인 경우.** MySQL 소스용으로 단일 EC2 호스트에서 배포한 CDC 인프라가
+  해당합니다.
+
+MySQL 소스라면, 단일 EC2 호스트에서 배포한 것이 아닌 한 삭제에 15–25분이 걸립니다. AWS가 Lambda 함수의
+네트워크 인터페이스를 먼저 제거하기 때문입니다.
+
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
 ### AI 어시스트 켜기 (선택)
@@ -382,7 +393,7 @@ AI 어시스트는 내 AWS 자격증명으로 Amazon Bedrock에서만 동작합�
 남아서 과금되는 것이 없도록 이 순서로 제거하세요.
 
 1. **CDC 인프라**(배포했다면). 비용이 가장 큽니다. 앱이 떠 있는 동안 **Start over(사이드바 맨 아래) → Delete all
-   CDC infrastructure**로 삭제하세요(MySQL 소스는 15–25분, PostgreSQL은 2–5분). 앱이 이미
+   CDC infrastructure**로 삭제하세요(2–5분). 앱이 이미
    없다면 [직접 제거하세요](REFERENCE.ko.md#앱-없이-cdc-인프라-제거하기).
 
    **PostgreSQL 소스에서 Full load + CDC를 실행했다면** CDC 인프라를 배포하지 않았어도 앱이 떠 있는 동안
@@ -422,23 +433,22 @@ AI 어시스트는 내 AWS 자격증명으로 Amazon Bedrock에서만 동작합�
 
 <br>
 
-## 단일 EC2 호스트에서 실행 (소스에서, Lambda-free)
+## 단일 EC2 호스트에서 실행 (소스에서)
 
-**컨테이너/ECR나 AWS Lambda를 쓸 수 없는 계정**, 또는 **VPN도 도메인도 없이** 앱을 열어야 할 때를 위한
+**컨테이너/ECR를 쓸 수 없는 계정**, 또는 **VPN도 도메인도 없이** 앱을 열어야 할 때를 위한
 방식입니다. 같은 컨트롤 플레인 앱이 VPC
 안의 **EC2 호스트 하나에서 소스 그대로**, **systemd 서비스**로 실행됩니다 — 이미지 빌드도 ECR도
 ALB도 없습니다. UI에는 **SSM 포트포워드**로 접속합니다(호스트에 인바운드 규칙이 없음).
 상태(Full Load 작업 / 세션)는 **보존형 EBS 볼륨**에 있어 재부팅 후에도 유지되며 **S3 버킷이 필요
-없습니다.** CDC는 Kafka를 **인프로세스로** 시드하므로, Fargate와 달리 **오프셋 시더 Lambda를
-만들지 않습니다**(`SeedMode=External`).
+없습니다.**
 
 템플릿: **`deploy/cloudformation-ec2.yaml`**.
 
 <details>
-<summary><b>아키텍처 다이어그램</b> — 단일 EC2 호스트, 인프로세스 CDC 시드(SeedMode=External)</summary>
+<summary><b>아키텍처 다이어그램</b> — 단일 EC2 호스트</summary>
 
 <div align="center">
-  <a href="../docs/images/architecture-aws-ec2.png"><img src="../docs/images/architecture-aws-ec2.png" alt="단일 EC2 호스트 아키텍처 — 마이그레이션 도구가 VPC 내 EC2 호스트 1대에서 소스 그대로 실행되고 SSM 포트포워드로 접속(ALB 없음), Aurora DSQL로 Full Load를 수행하고 MSK로 CDC를 인프로세스 시드하며, Debezium 소스 + 커스텀 DSQL 싱크 커넥터가 MSK Connect에서 S3의 플러그인을 로드" width="820"></a>
+  <a href="../docs/images/architecture-aws-ec2.png"><img src="../docs/images/architecture-aws-ec2.png" alt="단일 EC2 호스트 아키텍처 — 마이그레이션 도구가 VPC 내 EC2 호스트 1대에서 소스 그대로 실행되고 SSM 포트포워드로 접속(ALB 없음), Aurora DSQL로 Full Load를 수행하며, Debezium 소스 + 커스텀 DSQL 싱크 커넥터가 MSK Connect에서 S3의 플러그인을 로드" width="820"></a>
 </div>
 
 </details>
@@ -447,7 +457,7 @@ ALB도 없습니다. UI에는 **SSM 포트포워드**로 접속합니다(호스�
 
 ### 언제 쓰나
 
-- ✅ 계정/정책이 **컨테이너 실행이나 ECR pull을 금지**하거나 **AWS Lambda를 금지**할 때.
+- ✅ 계정/정책이 **컨테이너 실행이나 ECR pull을 금지**할 때.
 - ✅ **VPC에 연결된 VPN도 도메인도 없을** 때. UI를 SSM을 통해 `localhost`에서 엽니다.
 - ✅ 그래도 Fargate처럼 **VPC 안의 프라이빗 데이터 경로**(소스 → 호스트 → DSQL)를 원하고, 데이터를
   노트북으로 우회시키고 싶지 않을 때.
@@ -473,9 +483,8 @@ ALB도 없습니다. UI에는 **SSM 포트포워드**로 접속합니다(호스�
   `ssmmessages:OpenDataChannel`(자신의 세션)도 필요합니다.
 - **소스와 같은 리전의 Aurora DSQL 클러스터** — 만드는 방법과, `AWS_REGION`을 정하고 클러스터의 ARN과
   소스의 식별자를 찾는 명령은 [ECS Fargate의 사전 요구사항](#1-사전-요구사항)에 있습니다.
-- **인터넷으로 나갈 수 있는 서브넷** — 소스와 같은 VPC에 있어야 합니다(CDC를 쓰면 MSK와도 같은
-  VPC). 호스트는 **첫 부팅 때 `uv`, CPython, Python 휠을 받고 저장소를 클론하는 일을 모두 공개
-  인터넷**(astral.sh · PyPI · GitHub)에서 하므로 VPC 엔드포인트만으로는 부족합니다. NAT 게이트웨이가
+- **인터넷으로 나갈 수 있는 서브넷** — 소스와 같은 VPC에 있어야 합니다. 호스트는 **첫 부팅 때
+  `uv`, CPython, Python 휠을 받고 저장소를 클론하는 일을 모두 공개 인터넷**(astral.sh · PyPI · GitHub)에서 하므로 VPC 엔드포인트만으로는 부족합니다. NAT 게이트웨이가
   있는 프라이빗 서브넷이 가장 좋습니다.
 - **호스트가 앱 소스를 가져오는 방법.** 기본값(`SourceMode=git`)은 공개 저장소를 HTTPS로
   클론합니다 — 자격증명 불필요. 호스트 네트워크가 저장소에 닿지 못하면, 체크아웃 tarball을
@@ -503,12 +512,11 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<클러스터 ARN>" --
 - 로드 밸런서가 없으므로 인증서, `--public`, `--allow-cidr`도 없습니다.
 - 기본 스택 이름은 `dsql-migration-toolkit-ec2`입니다. `status`와 `destroy`에는 `--stack-name`으로 이
   이름을 주세요. [배포가 실패하거나 중단했을 때](#배포가-실패하거나-중단했을-때)도 마찬가지입니다.
-- 직접 만든 tarball을 실행하려면 `--set SourceMode=s3 --set SourceS3Uri=s3://<bucket>/<key>`를, CDC에서
-  호스트의 MSK egress 범위를 좁히려면 `--set MskEgressCidr=<VPC CIDR>`를 쓰세요.
+- 직접 만든 tarball을 실행하려면 `--set SourceMode=s3 --set SourceS3Uri=s3://<bucket>/<key>`를 쓰세요.
 
 끝나면 [UI를 여는](#3-ui-접속-ssm-포트포워드) 포트포워드 명령을 출력합니다. **이 명령은
 약 4분 기다린 뒤에 실행하세요.** `deploy`가 끝난 시점에 호스트는 아직 첫 부팅 중입니다. 호스트는
-443으로 Python 3.12와 휠을 설치하고, `uv sync --extra cdc-external`(인프로세스 시드용 `kafka-python`과 MSK IAM 서명기 포함)을 실행한 뒤 서비스를 시작합니다. 진행 상황은 호스트의
+443으로 Python 3.12와 휠을 설치한 뒤 서비스를 시작합니다. 진행 상황은 호스트의
 `/var/log/dsql-migrator-userdata.log`에 있습니다(root만 읽을 수 있으니 `sudo`로 보세요).
 
 **그다음** ECS Fargate와 마찬가지로
@@ -558,6 +566,8 @@ uv run dsql-migration-toolkit deploy --target ec2 --set InstanceType=t3.xlarge
   `--stack-name`으로 새 스택을 배포한 다음(이 호스트에 저장된 세션은 옮겨지지 않습니다) 이 스택을
   `destroy`로 삭제하세요.
 - **새 템플릿의 권한은 적용됩니다.** CDC와 AI 기능의 권한 등입니다.
+- **v0.1.617 이하 버전을 설치한 호스트에서 CDC를 쓴다면 업데이트하지 마세요.** 그 버전은 새 템플릿에서 CDC를
+  시작할 수 없습니다. 대신 새 스택을 배포하세요.
 - **호스트를 교체하게 되는 업데이트는 적용 전에 멈춥니다.** AWS가 새 Amazon Linux 이미지를 내놓은 뒤의
   업데이트가 그렇습니다. 새 호스트가 상태 볼륨을 연결할 수 없기 때문입니다.
 - **일부 설정은 호스트에서도 바꿔야 합니다.** [업데이트가 바꾸는 것](REFERENCE.ko.md#업데이트가-호스트에서-바꾸는-것)을 보세요.
