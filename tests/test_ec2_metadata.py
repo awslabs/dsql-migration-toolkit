@@ -26,7 +26,10 @@ class _FakeEc2:
     def describe_subnets(self, **kw):
         if "describe_subnets" in self._raise_on:
             raise RuntimeError("denied")
-        return {"Subnets": self._subnets}
+        named = kw.get("SubnetIds")
+        return {
+            "Subnets": [s for s in self._subnets if named is None or s["SubnetId"] in named]
+        }
 
     def describe_route_tables(self, **kw):
         if "describe_route_tables" in self._raise_on:
@@ -561,3 +564,73 @@ def test_no_text_sends_the_operator_to_the_manual_entry_for_a_route_it_refuses()
             select_connector_subnets(client, "vpc-1").reason,
         ):
             assert "manually" not in text and "peering" not in text, text
+
+
+def _with_public_subnet(*routes_per_subnet, edge_routes=()):
+    """:func:`_two_zones` plus a public subnet, and a route table on the internet gateway."""
+    subnets, tables, vpcs = _two_zones(*routes_per_subnet)
+    subnets.append({**_csubnet("subnet-pub", "us-east-1a", "10.0.100.0/24"), "VpcId": "vpc-1"})
+    tables.append(
+        {"VpcId": "vpc-1", "Associations": [{"SubnetId": "subnet-pub"}], "Routes": [_igw_route()]}
+    )
+    if edge_routes:
+        tables.append(
+            {
+                "VpcId": "vpc-1",
+                "Associations": [{"GatewayId": "igw-1"}],
+                "Routes": [
+                    {"DestinationCidrBlock": "10.0.0.0/16", "GatewayId": "local"}, *edge_routes
+                ],
+            }
+        )
+    return subnets, tables, vpcs
+
+
+@pytest.mark.parametrize("target, name", _OTHER_WAYS_OUT)
+def test_the_stack_makes_its_own_nat_gateway_before_it_trusts_another_way_out(target, name) -> None:
+    client = _FakeEc2Vpc(*_with_public_subnet(_default(**target), _default(**target)))
+
+    diagnosis = diagnose_cdc_network(client, "vpc-1")
+
+    assert (diagnosis.mode, diagnosis.nat_public_subnet_id) == ("create", "subnet-pub")
+    # ...and says how to take the other way: the manual entry accepts these subnets.
+    assert name in diagnosis.reason and "subnet-a, subnet-b" in diagnosis.reason
+    assert verify_subnet_egress(client, ["subnet-a", "subnet-b"]) == (True, "")
+
+
+def test_nat_gateways_in_two_zones_are_used_beside_a_public_subnet() -> None:
+    client = _FakeEc2Vpc(*_with_public_subnet(_nat_route(), _nat_route()))
+
+    diagnosis = diagnose_cdc_network(client, "vpc-1")
+
+    assert (diagnosis.mode, diagnosis.connector_subnet_ids) == ("discovered", "subnet-a,subnet-b")
+
+
+@pytest.mark.parametrize("public_subnet", [True, False])
+def test_a_public_subnet_behind_a_firewall_is_not_one_for_the_connectors(public_subnet) -> None:
+    # The internet gateway's own route table sends the subnets' ranges to the firewall: their
+    # hosts get out with a public address, which a connector does not have.
+    firewall = _default(GatewayId="vpce-1")
+    subnets, tables, vpcs = _with_public_subnet(
+        firewall,
+        firewall,
+        edge_routes=[
+            {"DestinationCidrBlock": f"10.0.{n}.0/24", "GatewayId": "vpce-1"} for n in (0, 1)
+        ],
+    )
+    if not public_subnet:
+        subnets = [s for s in subnets if s["SubnetId"] != "subnet-pub"]
+    client = _FakeEc2Vpc(subnets, tables, vpcs)
+
+    assert diagnose_cdc_network(client, "vpc-1").mode == ("create" if public_subnet else "blocked")
+    assert select_connector_subnets(client, "vpc-1").can_auto_select is False
+    ok, reason = verify_subnet_egress(client, ["subnet-a", "subnet-b"])
+    assert not ok and "subnet-a, subnet-b" in reason and "firewall" in reason
+
+
+def test_a_carrier_gateway_is_not_a_way_out_for_a_connector() -> None:
+    route = _default(CarrierGatewayId="cagw-1")
+    client = _FakeEc2Vpc(*_two_zones(route, route))
+
+    assert diagnose_cdc_network(client, "vpc-1").mode == "blocked"
+    assert verify_subnet_egress(client, ["subnet-a"])[0] is False

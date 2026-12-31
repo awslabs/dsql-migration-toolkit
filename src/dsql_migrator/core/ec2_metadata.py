@@ -11,8 +11,10 @@ tables and picks such subnets, one per Availability Zone (MSK Serverless wants
 a list of subnet ids.
 
 The outbound route is a NAT gateway in most VPCs. A transit gateway, a firewall
-endpoint, a virtual private gateway or a NAT instance does the same job, and is
-used when the NAT gateways do not cover two AZs.
+endpoint, a virtual private gateway or a NAT instance can do the same job. The
+tool cannot see whether it lets the traffic through, so it is used when the NAT
+gateways do not cover two AZs and the stack cannot make a NAT gateway of its own,
+or when the operator enters the subnets.
 
 Everything is read-only (``ec2:DescribeSubnets`` + ``ec2:DescribeRouteTables``)
 and shares the single profile-aware boto3 session, mirroring
@@ -24,7 +26,7 @@ from __future__ import annotations
 
 import ipaddress
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 
 from dsql_migrator.core.aws_session import BotoSessionLike, build_session
@@ -36,6 +38,7 @@ class Ec2MetadataError(RuntimeError):
 
 #: What a route table gives the subnets it serves.
 PUBLIC, PRIVATE, NO_EGRESS = "public", "private", "none"
+VIA_INTERNET_GATEWAY = "an internet gateway"
 VIA_NAT_GATEWAY = "a NAT gateway"
 VIA_FIREWALL = "a firewall endpoint"
 
@@ -47,7 +50,9 @@ def classify_route_table(routes: Sequence[Mapping[str, Any]]) -> tuple[str, str]
             continue
         gateway = str(route.get("GatewayId") or "")
         if gateway.startswith("igw-"):
-            return PUBLIC, "an internet gateway"
+            return PUBLIC, VIA_INTERNET_GATEWAY
+        if route.get("CarrierGatewayId"):
+            return PUBLIC, "a carrier gateway"
         if route.get("NatGatewayId"):
             return PRIVATE, VIA_NAT_GATEWAY
         if route.get("TransitGatewayId"):
@@ -97,11 +102,19 @@ def build_ec2_client(
     return build_session(aws_profile).client("ec2", region_name=region)
 
 
-def _egress_of(route_tables: Sequence[Mapping[str, Any]]) -> Callable[[str, str], tuple[str, str]]:
-    """``(subnet_id, vpc_id) -> (kind, via)``: from the route table the subnet is associated
-    with, else from its VPC's main one."""
+def _egress_of(
+    route_tables: Sequence[Mapping[str, Any]],
+) -> Callable[[Mapping[str, Any]], tuple[str, str]]:
+    """``subnet -> (kind, via)``: from the route table the subnet is associated with, else
+    from its VPC's main one.
+
+    A subnet that the internet gateway sends traffic to through a firewall (a route table
+    associated with the gateway names its range) is a public one: its hosts need a public
+    address to get out, and a connector has none.
+    """
     explicit: dict[str, tuple[str, str]] = {}
     main: dict[str, tuple[str, str]] = {}
+    from_internet: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
     for table in route_tables:
         egress = classify_route_table(table.get("Routes") or [])
         for association in table.get("Associations") or []:
@@ -109,9 +122,32 @@ def _egress_of(route_tables: Sequence[Mapping[str, Any]]) -> Callable[[str, str]
                 main[table.get("VpcId", "")] = egress
             if association.get("SubnetId"):
                 explicit[association["SubnetId"]] = egress
-    return lambda subnet_id, vpc_id: explicit.get(
-        subnet_id, main.get(vpc_id, (NO_EGRESS, ""))
-    )
+            if str(association.get("GatewayId") or "").startswith("igw-"):
+                from_internet += [
+                    network
+                    for route in table.get("Routes") or []
+                    if route.get("GatewayId") != "local"
+                    and (network := _network(route.get("DestinationCidrBlock"))) is not None
+                ]
+
+    def egress_of(subnet: Mapping[str, Any]) -> tuple[str, str]:
+        kind, via = explicit.get(
+            subnet.get("SubnetId", ""), main.get(subnet.get("VpcId", ""), (NO_EGRESS, ""))
+        )
+        own = _network(subnet.get("CidrBlock"))
+        if kind == PRIVATE and via != VIA_NAT_GATEWAY and own is not None:
+            if any(own.version == n.version and own.subnet_of(n) for n in from_internet):
+                return PUBLIC, via
+        return kind, via
+
+    return egress_of
+
+
+def _network(cidr: Any) -> Optional[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    try:
+        return ipaddress.ip_network(str(cidr or ""), strict=False)
+    except ValueError:
+        return None
 
 
 def _connector_subnets(
@@ -183,13 +219,13 @@ def verify_subnet_egress(
 
     egress_of = _egress_of(rt_resp.get("RouteTables", []) or [])
     bad_subnets = [
-        s["SubnetId"] for s in subnets if egress_of(s["SubnetId"], s["VpcId"])[0] != PRIVATE
+        s["SubnetId"] for s in subnets if egress_of(s)[0] != PRIVATE
     ]
     if bad_subnets:
         return False, (
             f"Subnet(s) {', '.join(bad_subnets)} have no outbound route that the connectors "
             "can use. MSK Connect gives a connector no public IP address, so a route to an "
-            "internet gateway does not work for it. Either leave the subnet field blank (the "
+            "internet gateway does not work for it, not even through a firewall. Either leave the subnet field blank (the "
             "stack will create its own private subnets with NAT), or provide subnets that "
             "route 0.0.0.0/0 to a NAT gateway, a transit gateway, a firewall endpoint or a "
             "virtual private gateway."
@@ -384,7 +420,7 @@ def _classify_vpc_subnets(
         if not sid:
             continue
         classified.append(
-            SubnetInfo(sid, s.get("AvailabilityZone", ""), *egress_of(sid, s.get("VpcId", "")))
+            SubnetInfo(sid, s.get("AvailabilityZone", ""), *egress_of(s))
         )
         cidr = s.get("CidrBlock")
         if cidr:
@@ -511,22 +547,52 @@ def diagnose_cdc_network(
             ),
         )
 
-    # --- A. discovered: private subnets with an outbound route in >=2 AZs -------
+    # --- A. discovered: private subnets behind NAT gateways in >=2 AZs ----------
     found = _connector_subnets(classified)
-    if len(found) >= 2:
-        return CdcNetworkDiagnosis(
-            mode="discovered",
-            connector_subnet_ids=",".join(s.subnet_id for s in found),
-            availability_zones=[s.az for s in found],
-            reason=(
-                f"Found private subnets with an outbound route in {len(found)} AZs; "
-                f"the connectors will use them (no new resources).{_outbound_note(found)}"
-            ),
-        )
+    if len(found) >= 2 and all(s.via == VIA_NAT_GATEWAY for s in found):
+        return _discovered(found)
 
-    # --- B. create: an IGW public subnet + free /24 space + >=2 AZs ------------
+    # --- B. create, when the VPC allows it: that way out is known to work. Else C. the
+    # private subnets with another way out, which only the operator can vouch for.
+    created = _diagnose_own_network(ec2_client, vpc_id, classified, cidrs, routed_cidrs)
+    if len(found) < 2:
+        return created
+    if created.mode == "blocked":
+        return _discovered(found)
+    return replace(
+        created,
+        reason=(
+            f"{created.reason} To use your own subnets behind "
+            f"{' and '.join(sorted({s.via for s in found}))} instead, enter their IDs: "
+            f"{', '.join(s.subnet_id for s in found)}."
+        ),
+    )
+
+
+def _discovered(found: Sequence[SubnetInfo]) -> CdcNetworkDiagnosis:
+    """The connectors use the VPC's own subnets."""
+    return CdcNetworkDiagnosis(
+        mode="discovered",
+        connector_subnet_ids=",".join(s.subnet_id for s in found),
+        availability_zones=[s.az for s in found],
+        reason=(
+            f"Found private subnets with an outbound route in {len(found)} AZs; "
+            f"the connectors will use them (no new resources).{_outbound_note(found)}"
+        ),
+    )
+
+
+def _diagnose_own_network(
+    ec2_client: BotoSessionLike,
+    vpc_id: str,
+    classified: Sequence[SubnetInfo],
+    cidrs: Mapping[str, str],
+    routed_cidrs: Sequence[str],
+) -> CdcNetworkDiagnosis:
+    """Whether the stack can make its own NAT gateway and subnets: "create" (a public subnet,
+    two AZs and free /24 ranges) or "blocked"."""
     igw_subnets = sorted(
-        (x for x in classified if x.kind == PUBLIC),
+        (x for x in classified if x.kind == PUBLIC and x.via == VIA_INTERNET_GATEWAY),
         key=lambda x: (x.az, x.subnet_id),
     )
     all_azs = sorted({x.az for x in classified if x.az})
@@ -552,7 +618,7 @@ def diagnose_cdc_network(
     # Avoid carving over existing subnets AND over ranges the VPC routes off-VPC
     # (TGW/peering/VPN) -- those would create a routing ambiguity for the new subnet.
     free = _find_free_subnet_cidrs(
-        vpc_cidrs, list(cidrs.values()) + routed_cidrs, count=2
+        vpc_cidrs, [*cidrs.values(), *routed_cidrs], count=2
     )
     if len(free) < 2:
         return CdcNetworkDiagnosis(
@@ -588,7 +654,7 @@ def diagnose_cdc_network(
         availability_zones=azs,
         routed_cidr_warning=routed_warning,
         reason=(
-            "No existing outbound route for the connectors; the stack will create a NAT "
+            "No NAT gateway for the connectors in two AZs; the stack will create a NAT "
             f"gateway in {nat_subnet.az} ({nat_subnet.subnet_id}) and two private subnets "
             f"{free[0]} ({azs[0]}) / {free[1]} ({azs[1]}). A NAT gateway bills "
             "hourly and is removed when you delete the CDC infrastructure."

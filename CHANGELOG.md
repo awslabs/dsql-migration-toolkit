@@ -11,8 +11,8 @@ This release (2027-01-01) keeps a busy Full Load from being cut off, and lets CD
 
 ### Changed
 
-- **CDC uses private subnets with any way out of the VPC.** This can be a NAT gateway, a NAT instance, a transit gateway, a virtual private gateway or a firewall endpoint. Before, only a NAT gateway counted.
-- **CDC keeps changes in Kafka for 30 days, with no size limit.** So CDC can stay stopped for longer. Before, it was 7 days and at most 250 GiB per partition. MSK bills the storage.
+- **CDC can use private subnets with any way out of the VPC.** This can be a NAT instance, a transit gateway, a virtual private gateway or a firewall endpoint. The tool uses them when you enter the subnets, or when it finds no NAT gateway and cannot create one. Before, only a NAT gateway counted.
+- **CDC keeps changes in Kafka for 30 days, with no size limit.** Before, it was 7 days and at most 250 GiB per partition. MSK bills the storage. To start CDC again after a long stop, a MySQL source must also still have its binary log from the time of the stop. RDS for MySQL keeps it for at most 7 days.
 - **The app's ECS cluster has Container Insights off.** This lowers the CloudWatch cost. The CPU and memory metrics of the service stay. If an account rule asks for Container Insights, turn it on for the cluster after the update.
 
 ### Fixed
