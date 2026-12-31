@@ -5,6 +5,26 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.619
+
+This release (2027-01-01) keeps a busy Full Load from being cut off, and lets CDC use more kinds of private networks.
+
+### Changed
+
+- **CDC uses private subnets with any way out of the VPC.** This can be a NAT gateway, a NAT instance, a transit gateway, a virtual private gateway or a firewall endpoint. Before, only a NAT gateway counted.
+- **CDC keeps changes in Kafka for 30 days, with no size limit.** So CDC can stay stopped for longer. Before, it was 7 days and at most 250 GiB per partition. MSK bills the storage.
+- **The app's ECS cluster has Container Insights off.** This lowers the CloudWatch cost. The CPU and memory metrics of the service stay. If an account rule asks for Container Insights, turn it on for the cluster after the update.
+
+### Fixed
+
+- **A Full Load that uses every CPU no longer makes ECS replace the app's task.** Before, the app could answer the load balancer's health check too late, and the load ended in the middle. Now the load leaves the CPU to the web pages first, and ECS waits about 150 seconds.
+
+### Upgrade notes
+
+- **Update the app stack with `deploy` or the new template.** With only the new image, the health check and Container Insights stay as they are.
+- **Single EC2 host: deploy a new stack** under another `--stack-name`. A host installs the app only at its first boot. If you run `deploy` on an existing EC2 stack instead, the host can restart once and keeps its version.
+- **CDC: the plugins are now v66.** CDC infrastructure that an earlier version deployed goes on as before, and its topics keep changes for 7 days. To get 30 days, choose **Delete CDC infrastructure** and deploy it again. After a Full Load, this has a cost: see [section 6.2](docs/manual/en/06-limitations.md#what-a-redeploy-after-the-load-costs).
+
 ## v0.1.618
 
 This release (2027-01-01) removes the Lambda function from the CDC infrastructure. The CDC connectors now create the Kafka topics and set the start position themselves.

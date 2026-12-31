@@ -54,7 +54,7 @@ storage, egress) — not estimable up front; see the calculator.
 
 | Resource | Rough cost |
 |---|---|
-| **Amazon MSK Serverless** (1 cluster) | ~$0.75/hr base **+ partition-hours/storage** |
+| **Amazon MSK Serverless** (1 cluster) | ~$0.75/hr base **+ partition-hours/storage** (the topics keep 30 days of changes) |
 | **MSK Connect** (source + sink) | ~6 MCU × $0.11 ≈ $0.66/hr |
 | NAT gateway (only if the stack creates its own) | ~$0.045/hr + per-GB data processing |
 
