@@ -274,9 +274,10 @@ def _show_build_failure(client: object) -> None:
     from dsql_migrator.ui.design import render_notice
 
     # What the build drew before it raised: the header and drawers sit beside the page
-    # container in the layout, the screens inside its content.
+    # container in the layout, the screens inside its content. Deleting the sidebar deletes
+    # its dialog too, which is a child of the layout as well.
     for child in list(client.layout):  # type: ignore[attr-defined]
-        if child is not client.page_container:  # type: ignore[attr-defined]
+        if child is not client.page_container and not child.is_deleted:  # type: ignore[attr-defined]
             child.delete()
     client.content.clear()  # type: ignore[attr-defined]
     with client.content:  # type: ignore[attr-defined]

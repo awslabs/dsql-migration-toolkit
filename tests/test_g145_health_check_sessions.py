@@ -145,8 +145,10 @@ def test_health_checks_leave_no_session_and_a_browser_gets_its_page(tmp_path) ->
     assert result["aws_refused"] == []
 
 
-def test_a_page_that_fails_to_build_shows_an_error_instead_of_a_blank_page(tmp_path) -> None:
-    result = _drive(tmp_path, "--broken", n=1)
+@pytest.mark.parametrize("flag", ["--broken", "--broken-late"])
+def test_a_page_that_fails_to_build_shows_an_error_instead_of_a_blank_page(tmp_path, flag) -> None:
+    # Late: the sidebar is there, whose deletion deletes its dialog, another child of the page.
+    result = _drive(tmp_path, flag, n=1)
     # The health check answers before the build, so it cannot see a broken build (the
     # upgrade notes say to open the app in a browser after an update).
     assert result["statuses"] == [200]

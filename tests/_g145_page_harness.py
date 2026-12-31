@@ -15,8 +15,9 @@ the app's real page in NiceGUI's in-process user simulation (no server, no socke
    in the browser again: the page should bring the saved session back;
 5. opens ``/`` again with a source password in the session, and reads every element that the
    page sends to the browser: no password may be in one;
-6. with ``--broken``, replaces ``build_page`` with one that raises and opens ``/`` in a
-   simulated browser, which should see the error notice.
+6. with ``--broken``, replaces ``build_page`` with one that raises -- with ``--broken-late``,
+   after it drew the whole page -- and opens ``/`` in a simulated browser, which should see
+   the error notice.
 
 Every AWS request is refused, and all state goes to the directory given as the first
 argument. Prints one JSON object.
@@ -29,7 +30,8 @@ import json
 import os
 import sys
 
-WORK, N, BROKEN = sys.argv[1], int(sys.argv[2]), "--broken" in sys.argv[3:]
+WORK, N, BROKEN_LATE = sys.argv[1], int(sys.argv[2]), "--broken-late" in sys.argv[3:]
+BROKEN = BROKEN_LATE or "--broken" in sys.argv[3:]
 os.environ.update(
     {
         "NICEGUI_USER_SIMULATION": "true",
@@ -154,7 +156,11 @@ async def _passwords_sent(user: User) -> dict:
 async def run() -> dict:
     result: dict = {}
     if BROKEN:
-        def _raise(*_a, **_k) -> None:
+        real_build = app_module.build_page
+
+        def _raise(*args, **kwargs) -> None:
+            if BROKEN_LATE:
+                real_build(*args, **kwargs)
             raise RuntimeError("simulated build failure")
 
         app_module.build_page = _raise
