@@ -19,10 +19,14 @@ import java.util.List;
 import java.util.Map;
 import org.apache.kafka.clients.admin.CreateTopicsOptions;
 import org.apache.kafka.clients.admin.CreateTopicsResult;
+import org.apache.kafka.clients.admin.DescribeTopicsOptions;
+import org.apache.kafka.clients.admin.DescribeTopicsResult;
 import org.apache.kafka.clients.admin.MockAdminClient;
 import org.apache.kafka.clients.admin.NewTopic;
 import org.apache.kafka.clients.admin.TopicDescription;
+import org.apache.kafka.common.KafkaFuture;
 import org.apache.kafka.common.Node;
+import org.apache.kafka.common.TopicCollection;
 import org.apache.kafka.common.config.ConfigResource;
 import org.apache.kafka.common.errors.InvalidTopicException;
 import org.apache.kafka.common.errors.ThrottlingQuotaExceededException;
@@ -183,6 +187,16 @@ class TopicPrepTest {
   }
 
   @Test
+  void aMissingPermissionToReadTheTopicsFailsAtOnceToo() {
+    kafka.unreadable = new TopicAuthorizationException("denied");
+
+    ConnectException e = assertThrows(ConnectException.class, () -> run(LONG));
+
+    assertTrue(e.getMessage().contains("read the CDC topics."), e.getMessage());
+    assertSame(kafka.unreadable, e.getCause());
+  }
+
+  @Test
   void anInterruptEndsTheWait() throws Exception {
     kafka.refusedFor = LONG;
     ConnectException[] thrown = new ConnectException[1];
@@ -212,6 +226,7 @@ class TopicPrepTest {
     final Map<String, Long> firstAsked = new HashMap<>();
     Map<String, Object> settings;
     Duration refusedFor = Duration.ZERO;
+    RuntimeException unreadable;
     boolean otherIsFaster;
     boolean closed;
 
@@ -240,6 +255,21 @@ class TopicPrepTest {
       }
       CreateTopicsResult created = super.createTopics(topics, options);
       return otherIsFaster ? failed(topic, new TopicExistsException("exists")) : created;
+    }
+
+    @Override
+    public synchronized DescribeTopicsResult describeTopics(
+        TopicCollection topics, DescribeTopicsOptions options) {
+      if (unreadable == null) {
+        return super.describeTopics(topics, options);
+      }
+      Map<String, KafkaFuture<TopicDescription>> answers = new HashMap<>();
+      for (String name : ((TopicCollection.TopicNameCollection) topics).topicNames()) {
+        KafkaFutureImpl<TopicDescription> answer = new KafkaFutureImpl<>();
+        answer.completeExceptionally(unreadable);
+        answers.put(name, answer);
+      }
+      return new DescribeTopicsResult(null, answers) {};
     }
 
     private static CreateTopicsResult failed(NewTopic topic, RuntimeException failure) {

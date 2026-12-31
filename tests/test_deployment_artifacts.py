@@ -750,7 +750,11 @@ def test_the_cdc_deploy_role_runs_an_older_stacks_lambda_but_creates_none(name: 
     ]
     assert "function:dsql-cdc-*" in str(function["Resource"])
     assert "function:mysql-dsql-cdc-*" in str(function["Resource"])
-    assert by_sid["IamOlderCdcStackManagedPolicy"]["Action"] == "iam:DetachRolePolicy"
+    detach = by_sid["IamOlderCdcStackManagedPolicy"]
+    assert detach["Action"] == "iam:DetachRolePolicy"
+    assert detach["Condition"]["ArnEquals"]["iam:PolicyARN"]["Fn::Sub"].endswith(
+        ":iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+    )
     passed_to = by_sid["IamPassRoleToCdcServices"]["Condition"]["StringEquals"][
         "iam:PassedToService"
     ]
@@ -2627,6 +2631,10 @@ def test_the_committed_sink_zip_contains_the_current_java_sources() -> None:
     # A marker a shaded dependency also holds proves nothing blob-wide, so it is looked for
     # in the class that owns it.
     class_markers = {
+        # v65: the sink creates the CDC topics before its first task starts.
+        "topics created by the connector": (
+            "dev/dsqlmigrator/connect/DsqlSinkConnector.class", b"dev/dsqlmigrator/topics/TopicPrep"
+        ),
         # v63: a bit varying arrives as its digits and a numeric without a precision with its own
         # scale, NaN and Infinity; a key is the value its column stores where that is a rounded
         # one, and a delete leaves a row that another source row has written since: after a

@@ -166,7 +166,7 @@ class MySqlStartPositionTest {
             "start.position.gtids", gtids));
   }
 
-  private static SourceTaskContext context(Map<String, Object> stored) {
+  static SourceTaskContext context(Map<String, Object> stored) {
     Map<String, String> configs = Map.of("name", "source");
     return new SourceTaskContext() {
       @Override

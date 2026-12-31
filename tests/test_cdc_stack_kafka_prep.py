@@ -142,20 +142,21 @@ def test_the_source_offsets_survive_a_stop(template) -> None:
 
 def test_the_connector_role_may_create_and_read_the_topics(template) -> None:
     policies = template["Resources"]["ConnectorExecutionRole"]["Properties"]["Policies"]
-    actions = {
-        action
+    by_sid = {
+        statement["Sid"]: statement
         for policy in policies
         for statement in policy["PolicyDocument"]["Statement"]
-        for action in (
-            statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]]
-        )
     }
+    assert "kafka-cluster:Connect" in str(by_sid)
+    topics = by_sid["MskTopics"]
     assert {
-        "kafka-cluster:Connect",
         "kafka-cluster:CreateTopic",
         "kafka-cluster:DescribeTopic",
+        "kafka-cluster:DescribeTopicDynamicConfiguration",
         "kafka-cluster:AlterTopicDynamicConfiguration",
-    } <= actions
+    } <= set(topics["Action"])
+    # Every topic of the stack's cluster: one per table, the dead letters and the offsets.
+    assert topics["Resource"]["Fn::Sub"].endswith(":topic/${AWS::StackName}-msk/*")
 
 
 def test_nothing_else_prepares_kafka(template) -> None:

@@ -14,7 +14,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from dsql_migrator.core.cdc import OLDER_STACK_START_HEADER, cdc_teardown_estimate
+from dsql_migrator.core.cdc import (
+    OLDER_STACK_START_HEADER,
+    cdc_teardown_estimate,
+    with_source_text,
+)
 from dsql_migrator.core.models import SourceType, TableSelection
 from dsql_migrator.ui.data_migration import DataMigrationState, DataMigrationStore, _cdc_ui
 from dsql_migrator.ui.data_migration import _cdc_status as st
@@ -103,6 +107,42 @@ def test_the_card_names_the_setting_an_older_stack_does_not_have(monkeypatch) ->
     assert ui.start_disabled is True
 
 
+def _stopped_on_the_host(declared) -> dict:
+    """A stack that a single EC2 host started before the start point of ``_W1``."""
+    return _older(
+        "External", declared, DeploySink="true", WatermarkBinlogFile="mysql-bin.000080",
+        WatermarkBinlogPos="4",
+    )
+
+
+@pytest.mark.parametrize("tables", [["orders"], []])
+def test_the_card_does_not_offer_a_later_start_point_that_nothing_would_set(
+    monkeypatch, tables
+) -> None:
+    state = _state(_stopped_on_the_host(_sent(monkeypatch)))
+    state.set_selection(TableSelection(selected_tables=tables))
+    text = " ".join(_start_card(state).texts)
+    assert OLDER_STACK_START_HEADER in text
+    assert "cannot move it to the new start point" in text
+
+
+def test_the_card_compares_what_the_stacks_plugins_are_sent(monkeypatch) -> None:
+    declared = _sent(monkeypatch)
+    build = _cdc_ui._cdc_start_connector_params
+
+    def converting(*args, **kwargs):
+        source, sink, params = build(*args, **kwargs)
+        return source, sink, with_source_text(params, "mysql80")
+
+    monkeypatch.setattr(_cdc_ui, "_cdc_start_connector_params", converting)
+    for plugins, starts in (("v62", True), ("v64", False)):
+        parameters = _older("Lambda", declared, PluginVersion=plugins)
+        parameters.pop("SourceValueConverter", None)
+        parameters.pop("SourceTextColumns", None)
+        text = " ".join(_start_card(_state(parameters)).texts)
+        assert (OLDER_STACK_START_HEADER not in text) is starts, plugins
+
+
 def _prep_section(state, status) -> str:
     """What the Prerequisites step says about this deployed stack."""
     state.set_cdc_stack_phase("infra", status=status)
@@ -167,6 +207,13 @@ def test_the_job_refuses_an_older_stack_the_page_had_not_read(monkeypatch) -> No
     # The card says it from now on.
     assert state.cdc_deployed_parameters == parameters
     assert OLDER_STACK_START_HEADER in " ".join(_start_card(state).texts)
+
+
+def test_the_job_refuses_a_later_start_point_that_nothing_would_set(monkeypatch) -> None:
+    parameters = _stopped_on_the_host(_sent(monkeypatch))
+    run = _start(monkeypatch, _state(), describe_params=parameters)
+    assert run["submitted"] and run["kwargs"] == {}
+    assert "cannot move it to the new start point" in str(run["error"])
 
 
 def test_an_older_stack_that_can_start_keeps_its_own_template(monkeypatch) -> None:

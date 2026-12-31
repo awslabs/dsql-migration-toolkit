@@ -3150,7 +3150,9 @@ def test_a_start_reports_topics_that_cannot_be_created_while_the_stack_is_still_
     deployer = _FakeDeployer(
         stack_statuses=("UPDATE_IN_PROGRESS",) * 4 + ("UPDATE_ROLLBACK_COMPLETE",)
     )
-    msg, logs = _run_start_with_reader(deployer, _AppReader({SINK: _REFUSED_TOPIC_TAIL}))
+    reader = _AppReader({SINK: _REFUSED_TOPIC_TAIL})
+    msg, logs = _run_start_with_reader(deployer, reader)
+    assert reader.since and None not in reader.since  # not what an earlier Start left there
     early = [line for line in logs if cdc_deployer._TOPIC_FAILURE_WAIT_NOTE in line]
     assert len(early) == 1  # once, not at every read
     assert "Kafka refused to create a CDC topic (shop.app.a_b)" in early[0]

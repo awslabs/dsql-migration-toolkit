@@ -16,6 +16,7 @@ import pytest
 from dsql_migrator.core import cdc
 from dsql_migrator.core.cdc_stack_deployer import CdcDeployError
 from dsql_migrator.core.models import Watermark
+from tests import test_cdc_deploy_stages as stages
 from tests.test_cdc_deploy_stages import SINK, SRC, _FakeDeployer, _start_params, _start_with_mode
 
 _KEYS = ("WatermarkBinlogFile", "WatermarkBinlogPos", "WatermarkGtids", "WatermarkTsSec")
@@ -149,6 +150,19 @@ def test_an_older_stack_starts_with_its_own_template_and_parameters() -> None:
     assert set(sent) <= set(parameters)
     assert [sent[k] for k in _KEYS[:3]] == ["", "", ""]  # its Lambda wants them at every Start
     assert any("keeps its own template" in line for line in log)
+
+
+def test_an_older_stack_without_the_newer_parameters_starts_too(monkeypatch) -> None:
+    """Its plugins know neither parameter, so what this version would send is routed for them
+    before it is compared with the template."""
+    params = cdc.with_source_text(_start_params(), "mysql80")
+    params = params.model_copy(update={"filled": [*params.filled, ("SinkKeyColumns", "")]})
+    monkeypatch.setattr(stages, "_start_params", lambda: params)
+    newer = ("SourceValueConverter", "SourceTextColumns", "SinkKeyColumns")
+    parameters = {k: v for k, v in _deployed(PluginVersion="v53").items() if k not in newer}
+    deployer = _FakeDeployer(connector_states=_STATES, discovery_params=parameters)
+    _start_with_mode(deployer, start_gtid_mode=None)
+    assert deployer.updates and set(dict(deployer.updates[0])) <= set(parameters)
 
 
 def test_a_new_stack_is_sent_the_bundled_template() -> None:
