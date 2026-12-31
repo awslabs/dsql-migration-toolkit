@@ -351,8 +351,12 @@ def main() -> int:
                     help="skip the source connect check (DSQL check only)")
     args = ap.parse_args()
 
+    import psycopg
+
+    # The driver that the gate tests: this environment's, which `uv sync` updates.
     print(f"release gate — DSQL {cfg('TARGET_ENDPOINT') or '<unset>'}"
-          f" (roundtrip={args.roundtrip})", flush=True)
+          f" (roundtrip={args.roundtrip}, psycopg {psycopg.__version__},"
+          f" libpq {psycopg.pq.version()})", flush=True)
     checks = [("dsql", lambda: check_dsql(args.roundtrip))]
     if not args.skip_source:
         checks.append(("source", check_source))
