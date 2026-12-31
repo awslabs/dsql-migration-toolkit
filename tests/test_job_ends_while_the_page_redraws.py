@@ -80,10 +80,15 @@ class _LiveUi:
 
 
 @pytest.mark.parametrize("ended", ["DONE", "FAILED", None])
-def test_a_cdc_operation_that_ends_during_a_redraw_redraws_the_card(monkeypatch, ended) -> None:
+@pytest.mark.parametrize("first_draw", ["RUNNING", "ended"])
+def test_a_cdc_operation_that_ends_during_a_redraw_redraws_the_card(
+    monkeypatch, ended, first_draw
+) -> None:
     for name in ("render_notice", "_render_deploy_stages", "_render_deploy_log"):
         monkeypatch.setattr(_cdc_ui, name, lambda *_a, **_k: None)
-    statuses = ["RUNNING", "RUNNING"]  # the first draw, and the read of the first poll
+    # The first draw of the live region, and the read of the first poll. Or the job ends before
+    # that first draw, after the card read that it runs.
+    statuses = ["RUNNING", "RUNNING"] if first_draw == "RUNNING" else []
 
     def _get_status(job_id):
         status = statuses.pop(0) if statuses else ended
@@ -98,8 +103,11 @@ def test_a_cdc_operation_that_ends_during_a_redraw_redraws_the_card(monkeypatch,
     state.set_cdc_deploy_job_id("job-1", kind="infra")
     redraws: list = []
     ui = _LiveUi()
-    _cdc_ui._render_cdc_deploy_live(ui, state, jobs, lambda: redraws.append(1))
-    ui.polls.pop()()
+    _cdc_ui._render_cdc_deploy_live(
+        ui, state, jobs, lambda: redraws.append(1), card_running=True
+    )
+    if statuses:
+        ui.polls.pop()()
     assert redraws == [] and len(ui.polls) == 1, "one more poll must follow"
     ui.polls.pop()()
     assert redraws == [1] and ui.polls == []

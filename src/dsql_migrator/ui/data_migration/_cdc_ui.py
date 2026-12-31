@@ -3361,7 +3361,9 @@ def _render_cdc_start_action(
             deploy_job is not None, deploying, deploy_job_error, phase
         )
         if deploy_job is not None and not interrupted_superseded:
-            _render_cdc_deploy_live(ui, migration_state, job_manager, refresh)
+            _render_cdc_deploy_live(
+                ui, migration_state, job_manager, refresh, card_running=deploying
+            )
             if deploying:
                 return  # all action buttons hidden while an operation runs
 
@@ -4840,7 +4842,7 @@ def _render_cdc_infra_prep_section(
                 "is kept and shown when you return."
             ),
         )
-        _render_cdc_deploy_live(ui, migration_state, job_manager, refresh)
+        _render_cdc_deploy_live(ui, migration_state, job_manager, refresh, card_running=True)
         return
 
     if prep == "ready":
@@ -12228,7 +12230,9 @@ def _start_cdc_delete(
     ui.notify("Delete CDC infrastructure submitted.", type="warning", position="top")  # type: ignore[attr-defined]
     refresh()
 
-def _render_cdc_deploy_live(ui, migration_state, job_manager, refresh) -> None:
+def _render_cdc_deploy_live(
+    ui, migration_state, job_manager, refresh, *, card_running: bool = False
+) -> None:
     """Render the active lifecycle job's stages + event log; poll while running.
 
     The displayed stage labels + terminal messages adapt to which operation
@@ -12242,10 +12246,10 @@ def _render_cdc_deploy_live(ui, migration_state, job_manager, refresh) -> None:
     # snap an opened log shut every few seconds, so anchor the open/closed state on
     # the session-scoped migration state (survives every level of re-render).
     log_state = migration_state.cdc_deploy_log_ui_state
-    # Whether the card around this region was drawn while the job ran. If the job ends (or its
-    # record is lost) between a poll's read and this region's redraw, one more poll redraws
-    # the card.
-    card_behind = {"value": False}
+    # Whether the card around this region was drawn while the job ran (``card_running``: the
+    # caller's own read says so). If the job ends (or its record is lost) between that read, or
+    # a poll's, and this region's draw, one more poll redraws the card.
+    card_behind = {"value": card_running}
 
     @ui.refreshable
     def _deploy_live() -> None:  # type: ignore[misc]

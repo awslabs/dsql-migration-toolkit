@@ -23247,7 +23247,7 @@ def test_the_live_region_rearms_its_poll_while_only_the_fk_job_runs() -> None:
     from dsql_migrator.ui.data_migration import _full_load_ui as flu
 
     src = inspect.getsource(flu._render_full_load_step)
-    assert "if running or fk_running:" in src, (
+    assert "if running or fk_running or " in src, (
         "the live region must re-arm its poll while the foreign-key job runs, not only "
         "while the load does"
     )
