@@ -7,7 +7,7 @@ All notable changes to this project are recorded here. This project follows
 
 ## v0.1.617
 
-This release (2026-12-31) updates the database driver that CDC uses to read a PostgreSQL source, and CDC writes tables whose primary key has `INCLUDE` columns.
+This release (2026-12-31) updates the database driver that CDC uses to read a PostgreSQL source, and repairs CDC for PostgreSQL sources that stopped it or lost rows.
 
 ### Changed
 
@@ -16,12 +16,18 @@ This release (2026-12-31) updates the database driver that CDC uses to read a Po
 ### Fixed
 
 - **CDC writes a PostgreSQL table whose primary key has `INCLUDE` columns.** Before, every insert and update of such a table went to the dead-letter queue, and a delete could be lost without an entry there.
+- **CDC writes the right `bytea` values when the source has `bytea_output=escape`.** Before, it wrote a changed value wrong, or stopped for every table. Full Load now writes a `bytea` or `bytea[]` value that you hold as `text` in the hex form too, as CDC does.
+- **These PostgreSQL sources no longer stop CDC for every table:**
+  - Two tables with similar names, such as `t_1` and `t11`, that have a column of the same name.
+  - A `time with time zone` value whose offset has seconds, such as `12:00:00+08:27:52`.
+  - A domain over an enum type, even if no table uses it.
+  - A NULL inside an array of an enum type in a `NOT NULL` column. In another column, the whole array arrived as NULL.
 
 ### Upgrade notes
 
 - **From v0.1.608 or later, only the image changes.** From v0.1.607 or earlier, update the app stack as the v0.1.608 notes say.
 - **Single EC2 host: deploy a new stack** under another `--stack-name`. A host installs the app only at its first boot. If you run `deploy` on an existing EC2 stack instead, the host can restart once and keeps its version.
-- **CDC from PostgreSQL: the plugins are now v64.** CDC that runs on v63 goes on as before. To use v64, choose **Delete CDC infrastructure** and deploy it again. You must do this if a table's primary key has `INCLUDE` columns; then load that table again. The next Start CDC copies every table again: see [section 6.2](docs/manual/en/06-limitations.md#what-a-redeploy-after-the-load-costs).
+- **CDC from PostgreSQL: the plugins are now v64.** CDC that runs on v63 goes on as before. To use v64, choose **Delete CDC infrastructure** and deploy it again. You must do this if one of the cases under **Fixed** applies to your source. Then load these tables again: those whose primary key has `INCLUDE` columns, those with a `bytea` column if `bytea_output` is `escape`, and those with an array of an enum that holds a NULL. The next Start CDC copies every table again: see [section 6.2](docs/manual/en/06-limitations.md#what-a-redeploy-after-the-load-costs).
 - **CDC with v64 cannot log in to PostgreSQL when the user's password has more than 100,000 SCRAM iterations.** PostgreSQL uses 4,096 unless you changed `scram_iterations`. Lower it, and set the password again.
 - **CDC from MySQL: there is nothing to deploy again.**
 

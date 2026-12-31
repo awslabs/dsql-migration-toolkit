@@ -7,7 +7,7 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 
 ## v0.1.617
 
-CDC가 PostgreSQL 소스를 읽을 때 쓰는 데이터베이스 드라이버를 올리고, 기본 키에 `INCLUDE` 컬럼이 있는 테이블도 CDC가 쓰게 한 릴리스(2026-12-31)입니다.
+CDC가 PostgreSQL 소스를 읽을 때 쓰는 데이터베이스 드라이버를 올리고, CDC가 멈추거나 행이 빠지던 PostgreSQL 소스의 문제를 고친 릴리스(2026-12-31)입니다.
 
 ### 변경
 
@@ -16,12 +16,18 @@ CDC가 PostgreSQL 소스를 읽을 때 쓰는 데이터베이스 드라이버를
 ### 수정
 
 - **기본 키에 `INCLUDE` 컬럼이 있는 PostgreSQL 테이블을 CDC가 씁니다.** 지금까지는 이런 테이블의 insert와 update가 모두 데드 레터 큐로 갔고, delete는 큐에 기록도 없이 빠질 수 있었습니다.
+- **소스가 `bytea_output=escape`여도 CDC가 `bytea` 값을 올바르게 씁니다.** 지금까지는 바뀐 값을 잘못 쓰거나 모든 테이블의 CDC가 멈췄습니다. `text`로 저장하는 `bytea`나 `bytea[]` 값은 이제 Full Load도 CDC처럼 16진수 형태로 씁니다.
+- **다음 PostgreSQL 소스에서 더는 모든 테이블의 CDC가 멈추지 않습니다.**
+  - `t_1`과 `t11`처럼 이름이 비슷하고, 이름이 같은 컬럼이 있는 두 테이블.
+  - `12:00:00+08:27:52`처럼 오프셋에 초가 있는 `time with time zone` 값.
+  - Enum 타입의 도메인. 이 도메인을 쓰는 테이블이 없어도 멈췄습니다.
+  - `NOT NULL` 컬럼에 저장된 enum 배열의 NULL 원소. NULL을 허용하는 컬럼에서는 배열 전체가 NULL이 됐습니다.
 
 ### 업그레이드 참고
 
 - **v0.1.608부터는 이미지만 바뀝니다.** v0.1.607 이하에서는 v0.1.608의 참고대로 앱 스택을 업데이트하세요.
 - **단일 EC2 호스트는** 다른 `--stack-name`으로 **새 스택을 배포하세요.** 호스트는 처음 부팅할 때만 앱을 설치합니다. 기존 EC2 스택에 `deploy`를 실행하면 호스트가 한 번 재시작할 수 있고, 앱 버전은 그대로입니다.
-- **PostgreSQL 소스의 CDC: 플러그인이 v64로 바뀌었습니다.** v63으로 실행 중인 CDC는 그대로 동작합니다. v64를 쓰려면 **Delete CDC infrastructure**를 선택하고 다시 배포하세요. 기본 키에 `INCLUDE` 컬럼이 있는 테이블이 있으면 꼭 해야 하고, 그다음 그 테이블을 다시 적재하세요. 다음 Start CDC는 모든 테이블을 다시 복사합니다. [6.2절](docs/manual/ko/06-limitations.md#적재한-뒤-다시-배포하는-대가)을 참고하세요.
+- **PostgreSQL 소스의 CDC: 플러그인이 v64로 바뀌었습니다.** v63으로 실행 중인 CDC는 그대로 동작합니다. v64를 쓰려면 **Delete CDC infrastructure**를 선택하고 다시 배포하세요. 소스가 **수정**에 적힌 경우에 해당하면 꼭 해야 합니다. 그다음 기본 키에 `INCLUDE` 컬럼이 있는 테이블, `bytea_output`이 `escape`이면 `bytea` 컬럼이 있는 테이블, NULL 원소가 있는 enum 배열이 저장된 테이블을 다시 적재하세요. 다음 Start CDC는 모든 테이블을 다시 복사합니다. [6.2절](docs/manual/ko/06-limitations.md#적재한-뒤-다시-배포하는-대가)을 참고하세요.
 - **사용자 암호의 SCRAM 반복 횟수가 100,000을 넘으면 v64의 CDC가 PostgreSQL에 로그인하지 못합니다.** `scram_iterations`를 바꾸지 않았다면 PostgreSQL은 4,096을 씁니다. 바꿨다면 값을 낮추고 암호를 다시 설정하세요.
 - **MySQL 소스의 CDC: 다시 배포할 것은 없습니다.**
 
