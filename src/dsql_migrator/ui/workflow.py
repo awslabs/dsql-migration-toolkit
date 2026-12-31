@@ -205,8 +205,9 @@ class StepAction:
     """A step's main button when it is not "Run" / "Re-run": e.g. "Continue to CDC"."""
 
     label: str
-    # Not compared: each read of a view makes a new function (the page compares views to see
-    # whether its header is out of date).
+    # Changes the session's state; the page is drawn again after it. Not compared: each read of
+    # a view makes a new function, and the page compares views to see whether its header is
+    # out of date.
     on_click: Callable[[], None] = field(compare=False)
     # Why the button is disabled, or None.
     disabled_reason: Optional[str] = None
@@ -2118,7 +2119,10 @@ def build_workflow_sidebar(
                         ) or step is WorkflowStep.CUT_OVER
                         if shown.action is not None:
                             main = ui.button(
-                                shown.action.label, on_click=shown.action.on_click
+                                shown.action.label,
+                                on_click=lambda act=shown.action.on_click: (
+                                    act(), refresh_all()
+                                ),
                             ).props("color=primary")
                             if shown.action.disabled_reason:
                                 main.disable()

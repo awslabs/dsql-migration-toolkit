@@ -2027,3 +2027,13 @@ def test_the_header_redraw_runs_even_when_the_builder_raised() -> None:
     redraw = body.index("if get_status(state.workflow, step) is not status or")
     assert body.index("builder(refresh_all)") < redraw
     assert redraw > body.index("This step's screen is implemented in a later task.")
+
+
+def test_a_step_view_never_opens_or_closes_a_later_step() -> None:
+    """Display only: whatever a step shows, the gate of the next step reads its status."""
+    import inspect
+
+    from dsql_migrator.ui import workflow
+
+    for gate in (workflow.is_prerequisite_met, workflow.gating_message):
+        assert "view" not in inspect.getsource(gate).lower()

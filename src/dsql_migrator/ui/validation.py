@@ -164,6 +164,7 @@ def _default_strategist_factory(
 from dsql_migrator.ui.evaluation import EvaluationStore
 from dsql_migrator.ui.session import SessionStore
 from dsql_migrator.ui.workflow import (
+    StepView,
     WorkflowStep,
     get_status,
     with_status,
@@ -922,6 +923,12 @@ def cutover_release_state(
     if summary.unexplained_mismatched_tables or summary.errored_tables:
         return "blocked"
     return "accepted" if gap_accepted else "acceptable"
+
+
+def validation_step_view(session: object, validation_state: "ValidationState") -> Optional[StepView]:
+    """What the Validation step shows next to its title, in the sidebar and in the step bar;
+    ``None`` to show its status. The status is DONE once a validation ran, whatever it found."""
+    return None
 
 
 def summarize_validation(report: ValidationReport) -> ValidationSummary:

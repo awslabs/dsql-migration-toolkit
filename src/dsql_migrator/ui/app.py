@@ -70,6 +70,7 @@ from dsql_migrator.ui.data_migration import (
     session_source_type,
 )
 from dsql_migrator.ui.data_migration._cdc_teardown import build_cdc_teardown_hooks
+from dsql_migrator.ui.data_migration._step_view import data_migration_step_view
 from dsql_migrator.ui.evaluation import (
     EvaluationStore,
     build_evaluation_screen,
@@ -88,6 +89,7 @@ from dsql_migrator.ui.validation import (
     ValidationStore,
     build_validation_screen,
     validation_run_guard_reason,
+    validation_step_view,
 )
 from dsql_migrator.ui.cutover import build_cutover_screen
 from dsql_migrator.ui.workflow import (
@@ -1035,6 +1037,17 @@ def build_page(
             WorkflowStep.SCHEMA_CONVERSION: schema_run_guard,
             WorkflowStep.FULL_LOAD: data_migration_run_guard,
             WorkflowStep.VALIDATION: validation_run_guard,
+        },
+        step_views={
+            WorkflowStep.FULL_LOAD: lambda: data_migration_step_view(
+                SESSION_STORE.get_or_create(session_id),
+                DATA_MIGRATION_STORE.get_or_create(session_id),
+                JOB_MANAGER,
+            ),
+            WorkflowStep.VALIDATION: lambda: validation_step_view(
+                SESSION_STORE.get_or_create(session_id),
+                VALIDATION_STORE.get_or_create(session_id),
+            ),
         },
         on_state_change=_persist_session,
         nav_export=lambda select_fn: _nav.__setitem__("select", select_fn),
