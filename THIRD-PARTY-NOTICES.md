@@ -84,8 +84,8 @@ The Debezium distribution retains its upstream `LICENSE.txt` (Apache-2.0) inside
 | msk-config-providers | 0.4.0 | Apache-2.0 | https://github.com/aws-samples/msk-config-providers |
 
 The Debezium distribution retains its upstream `LICENSE.txt` (Apache-2.0) and
-`LICENSE-3rd-PARTIES.txt` inside the ZIP. This project changed two classes of the
-`debezium-connector-postgres` jar for the newer driver;
+`LICENSE-3rd-PARTIES.txt` inside the ZIP. This project changed five classes of the
+`debezium-connector-postgres` jar;
 `META-INF/dsql-migration-toolkit-changes.txt` in the jar names them, and
 `connectors/source-converters/patch_postgres_plugin.py` makes the jar.
 

@@ -3528,6 +3528,7 @@ def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
     cases = []
     if postgres and not plugin_writes_include_keys(deployed):
         cases.append("a primary key with INCLUDE columns (every change)")
+        cases.append("a bytea column, when bytea_output is escape on the source")
     if not plugin_writes_by_column_type(deployed):
         cases.append(
             "a text column whose type you changed in Schema Conversion (to uuid, JSON, a date "
@@ -3586,6 +3587,13 @@ def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
         f" It matters if a table has {'; '.join(cases)}: {deployed} sets such a change aside, "
         "writes another value or does not find the row. It writes every other change the same way."
     )
+    if postgres and not plugin_writes_include_keys(deployed):
+        text += (
+            f" {deployed} also stops CDC for every table when the source has a domain over an enum "
+            "type, a time with time zone value whose offset has seconds, or two tables with names "
+            f"such as t_1 and t11. And {deployed} writes NULL for an array of an enum that holds a "
+            "NULL, or stops when the column is NOT NULL."
+        )
     if plugin_writes_by_column_type(deployed) and not plugin_writes_full_load_forms(deployed):
         text += (
             " And if you changed a text column to bytea, one value that is not valid there stops "

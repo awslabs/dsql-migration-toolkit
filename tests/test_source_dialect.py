@@ -106,6 +106,8 @@ def test_postgres_dialect_engine_kwargs_pin_utc_and_optional_statement_timeout()
     # Validation's CHECKSUM renders the source with that SAME expression, so the loss would
     # report as MATCH -- the pin is what stops a self-masking comparison.
     assert "-c extra_float_digits=3" in opts
+    # A bytea held as text has the form that CDC writes, whatever the source's own setting is.
+    assert "-c bytea_output=hex" in opts
     assert "connect_timeout" in base["connect_args"]
     # No read timeout -> no per-statement cap and no keepalive tuning (zero overhead).
     assert "statement_timeout" not in base["connect_args"]["options"]

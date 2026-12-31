@@ -1177,8 +1177,9 @@ unless the last column says that you do not need one.
 | Before sink plugin v54 | Old dates are stored changed. See [below](#dates-before-sink-plugin-v54). | Reload the affected tables and validate them with CHECKSUM. |
 | Before sink plugin v61 | Changes to a column whose type you changed in Schema Conversion can be dead-lettered. | See [the columns this affects](04-cdc-and-dsql-constraints.md#columns-whose-type-you-changed). |
 | Before sink plugin v62 | Some values are written in another form than Full Load writes, or are dead-lettered. | See the note below. |
-| Before 0.1.612 (CDC plugins v63) | Rows with some `JSON`, `bit varying`, array or `interval` values are missing. Other values are written changed. | See the last note below. |
+| Before 0.1.612 (CDC plugins v63) | Rows with some `JSON`, `bit varying`, array or `interval` values are missing. Other values are written changed. | See the 0.1.612 note below. |
 | Before 0.1.617 (CDC plugins v64) | PostgreSQL tables whose primary key has `INCLUDE` columns are not replicated: inserts and updates are dead-lettered, and deletes can be lost. | Reload these tables. |
+| Before 0.1.617 (CDC plugins v64) | Some PostgreSQL sources stop CDC for every table, or `bytea` values are written changed. | See the 0.1.617 note below. |
 
 - **0.1.566 or earlier.** The stack has no record of the `gtid_mode` it last ran with. Start
   points recorded by 0.1.565 or earlier have none either.
@@ -1217,6 +1218,15 @@ unless the last column says that you do not need one.
     is dead-lettered.
   - **[A primary key whose new type keeps less](#primary-keys-whose-new-type-keeps-less):** a deleted row
     can stay on Aurora DSQL.
+- **Before 0.1.617, `bytea_output` set to `escape` on a PostgreSQL source.** CDC writes a changed `bytea`
+  value wrong, or stops for every table. Reload the tables that have a `bytea` column.
+- **Before 0.1.617.** CDC stops for every table when a PostgreSQL source has one of these:
+  - A selected table whose name also matches the name of another table or view when `_` stands for any
+    one character, such as `t_1` and `t11`, and both have a column of the same name.
+  - A `time with time zone` value whose offset has seconds, such as `12:00:00+08:27:52`.
+  - A domain over an enum type, in any table or in none.
+  - A NULL inside an array of an enum type in a `NOT NULL` column. In another column, CDC writes NULL for
+    the whole array: reload the table.
 
 #### `gtid_mode=ON` and 0.1.565 or earlier
 

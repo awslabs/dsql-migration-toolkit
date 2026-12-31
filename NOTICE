@@ -28,7 +28,7 @@ Bundled artifacts:
   https://github.com/debezium/debezium
   (shipped as connectors/plugins/debezium-postgres-plugin.zip; the upstream
    LICENSE.txt and LICENSE-3rd-PARTIES.txt are retained inside the ZIP. This
-   project changed two classes of the connector's jar: see
+   project changed five classes of the connector's jar: see
    META-INF/dsql-migration-toolkit-changes.txt in that jar.)
 
 - PostgreSQL JDBC Driver (pgjdbc), version 42.7.15

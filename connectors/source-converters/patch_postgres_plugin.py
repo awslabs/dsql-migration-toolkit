@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Put the PostgreSQL JDBC driver of pom.xml into the PostgreSQL source plugin ZIP, and change the
-two classes of Debezium 2.7.4 that need it.
+"""Put the PostgreSQL JDBC driver of pom.xml into the PostgreSQL source plugin ZIP, and change five
+classes of Debezium 2.7.4.
 
 Debezium 2.7.4 was made for driver 42.6. Three things changed in 42.7:
 
@@ -12,6 +12,17 @@ Debezium 2.7.4 was made for driver 42.6. Three things changed in 42.7:
   columns. This script leaves the name out where Debezium lists tables and where it reads columns.
 - The driver does not set ``extra_float_digits`` any more, so a source that sets it to 0 or less
   sends rounded float values. This script asks for 3, as driver 42.6 did.
+
+Five faults of Debezium itself stopped CDC for every table. This script repairs them:
+
+- Debezium reads a changed bytea value as hex, and a source can have ``bytea_output=escape``: the
+  value was then also stored wrong. This script asks for hex.
+- It reads a table's columns with a LIKE pattern, so ``t_1`` also gave the columns of ``t11``.
+- It cannot read a time zone offset that has seconds (``12:00:00+08:27:52``), in a change or in a
+  snapshot.
+- It cannot start if the database has a domain over an enum.
+- It does not accept a NULL in an array of an enum: the whole array arrived as NULL, or stopped the
+  connector when the column is NOT NULL.
 
 Run it only to change the driver or these classes. It needs Maven, and JDK 21 in JAVA_HOME: it first
 compiles Debezium's own sources, and stops when that does not give the classes in the plugin, byte
@@ -44,18 +55,18 @@ SHA256 = {
     f"{DEBEZIUM}-sources.jar":
         "76ce9630b5bb7ed9308a19a4df8b17c8a8600f93975b7f72cc0db20bea4b8e43",
 }
-PACKAGE = "io/debezium/connector/postgresql/connection"
+PACKAGE = "io/debezium/connector/postgresql"
 # {class: [(Debezium's text, ours)]}
 CHANGES = {
-    "PostgresReplicationConnection": [(
+    "connection/PostgresReplicationConnection": [(
         "                .withStartPosition(lsn.asLogSequenceNumber())\n",
         "                .withStartPosition(lsn.asLogSequenceNumber())\n"
         "                .withAutomaticFlush(false)\n",
     )],
-    "PostgresConnection": [(
+    "connection/PostgresConnection": [(
         '                .with("ApplicationName", connectionUsage)\n',
         '                .with("ApplicationName", connectionUsage)\n'
-        '                .withDefault("options", "-c extra_float_digits=3")\n',
+        '                .withDefault("options", "-c extra_float_digits=3 -c bytea_output=hex")\n',
     ), (
         "    @Override\n    public String quotedColumnIdString(",
         """\
@@ -75,16 +86,71 @@ CHANGES = {
 
     @Override
     public String quotedColumnIdString(""",
+    ), (
+        "        return doReadTableColumn(columnMetadata, tableId, columnNameFilter).map(ColumnEditor::create);\n",
+        """\
+        if (!tableId.schema().equals(columnMetadata.getString(2))
+                || !tableId.table().equals(columnMetadata.getString(3))) {
+            return Optional.empty();
+        }
+        return doReadTableColumn(columnMetadata, tableId, columnNameFilter).map(ColumnEditor::create);
+""",
+    )],
+    "connection/DateTimeFormat": [(
+        """\
+                .append(DateTimeFormatter.ISO_LOCAL_TIME)
+                .appendOffset("+HH:mm", "")
+                .toFormatter();
+""",
+        """\
+                .append(DateTimeFormatter.ISO_LOCAL_TIME)
+                .appendOffset("+HH:mm:ss", "")
+                .toFormatter();
+""",
+    )],
+    "PostgresValueConverter": [(
+        '            .appendPattern("[XXX][XX][X]")\n',
+        '            .appendPattern("[XXXXX][XXX][XX][X]")\n',
+    ), (
+        'return SchemaBuilder.array(io.debezium.data.Enum.builder(Strings.join(",", enumValues)));',
+        'return SchemaBuilder.array(io.debezium.data.Enum.builder(Strings.join(",", enumValues))\n'
+        "                                .optional().build());",
+    )],
+    # A domain over an enum is of category E too, without labels. It is read as its parent type.
+    "TypeRegistry": [(
+        """\
+        if (CATEGORY_ENUM.equals(category)) {
+            String[] enumValues = (String[]) rs.getArray("enum_values").getArray();
+            builder = builder.enumValues(Arrays.asList(enumValues));
+""",
+        """\
+        if (CATEGORY_ENUM.equals(category) && parentTypeOid == 0) {
+            java.sql.Array enumValues = rs.getArray("enum_values");
+            builder = builder.enumValues(enumValues == null
+                    ? java.util.Collections.emptyList()
+                    : Arrays.asList((String[]) enumValues.getArray()));
+""",
     )],
 }
 NOTICE = "META-INF/dsql-migration-toolkit-changes.txt"
 NOTICE_TEXT = """\
-The DSQL Migration Toolkit changed two classes of this jar, for PostgreSQL JDBC driver 42.7:
+The DSQL Migration Toolkit changed five classes of this jar.
+For PostgreSQL JDBC driver 42.7:
 - io.debezium.connector.postgresql.connection.PostgresReplicationConnection:
   startPgReplicationStream calls withAutomaticFlush(false).
 - io.debezium.connector.postgresql.connection.PostgresConnection:
-  addDefaultSettings asks PostgreSQL for extra_float_digits=3; resolveCatalogName returns null, and
-  readTableNames leaves out the name of the database.
+  addDefaultSettings asks PostgreSQL for extra_float_digits=3 (and bytea_output=hex, see below);
+  resolveCatalogName returns null, and readTableNames leaves out the name of the database.
+For sources that stopped the connector, or whose values arrived wrong:
+- io.debezium.connector.postgresql.connection.PostgresConnection:
+  addDefaultSettings asks PostgreSQL for bytea_output=hex, and readColumnForDecoder leaves out the
+  columns of other tables.
+- io.debezium.connector.postgresql.connection.DateTimeFormat:
+  timeWithTimeZone reads an offset that has seconds.
+- io.debezium.connector.postgresql.PostgresValueConverter:
+  TIME_WITH_TIMEZONE_FORMATTER does too, and schemaBuilder lets an array of an enum hold NULL.
+- io.debezium.connector.postgresql.TypeRegistry:
+  createTypeBuilderFromResultSet accepts a domain over an enum type, and an enum type without labels.
 Everything else is Debezium 2.7.4.Final. connectors/source-converters/patch_postgres_plugin.py makes
 this jar.
 """
@@ -134,14 +200,15 @@ def compiled(sources: "dict[str, str]", classpath: str) -> "dict[str, bytes]":
     """The class files of ``{class: Java source}``, with the compiler options Debezium uses."""
     javac = Path(os.environ["JAVA_HOME"]) / "bin/javac"
     with tempfile.TemporaryDirectory() as folder:
-        root = Path(folder, "src", PACKAGE)
-        root.mkdir(parents=True)
+        files = []
         for name, text in sources.items():
-            (root / f"{name}.java").write_text(text, encoding="utf-8")
+            files.append(Path(folder, "src", PACKAGE, f"{name}.java"))
+            files[-1].parent.mkdir(parents=True, exist_ok=True)
+            files[-1].write_text(text, encoding="utf-8")
         made = Path(folder, "classes")
         subprocess.run(
             [str(javac), "-nowarn", "-g", "--release", "11", "-proc:none", "-cp", classpath,
-             "-d", str(made), *map(str, sorted(root.glob("*.java")))],
+             "-d", str(made), *map(str, sorted(files))],
             check=True,
         )
         return {p.relative_to(made).as_posix(): p.read_bytes() for p in made.rglob("*.class")}

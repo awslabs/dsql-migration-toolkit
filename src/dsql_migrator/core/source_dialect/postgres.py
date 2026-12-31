@@ -1868,9 +1868,12 @@ class PostgresSourceDialect(SourceDialect):
         # ``extra_float_digits = 1`` and renders ``to_jsonb(12345.6789012345::float8)`` as
         # ``12345.6789012345`` -- byte-identical to this source at 3. 3 is simply the maximum,
         # so it is the value that cannot be a truncation whatever the server default is.
+        #
+        # ``bytea_output=hex``: a bytea or bytea[] held as text has the form that CDC writes
+        # (plugin v64 asks for hex too), whatever the source's own setting is.
         options = (
             "-c timezone=UTC -c datestyle=ISO -c intervalstyle=postgres -c lc_numeric=C"
-            " -c extra_float_digits=3"
+            " -c extra_float_digits=3 -c bytea_output=hex"
         )
         connect_args: dict[str, object] = {
             "connect_timeout": SOURCE_CONNECT_TIMEOUT_SECONDS,

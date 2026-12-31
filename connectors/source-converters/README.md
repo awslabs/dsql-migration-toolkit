@@ -32,7 +32,8 @@ You rebuild it only after you change this module. You need JDK 17 or later and M
 the two, so a new version in `pom.xml` alone does not pass.
 
 Debezium 2.7.4 was made for driver 42.6. With 42.7 it needs changes, without which CDC can lose a
-committed row or not start. `patch_postgres_plugin.py` makes them, and says why.
+committed row or not start. `patch_postgres_plugin.py` makes them, and says why. It also repairs five
+faults of Debezium 2.7.4 that stop CDC for every table or store a value wrong.
 
 1. Set `postgresql.version` in `pom.xml`, and add the SHA-256 of that driver to
    `patch_postgres_plugin.py`.

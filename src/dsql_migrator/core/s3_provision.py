@@ -1163,7 +1163,7 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #   changed --
 #   * PostgreSQL JDBC driver 42.6.1 -> 42.7.15. 42.6.1 lets a source server ask for any amount of
 #     work at the login (CVE-2026-42198): the source connector then hangs with a busy CPU.
-#   * two classes of Debezium 2.7.4, which was made for driver 42.6, are changed for it
+#   * Debezium 2.7.4, which was made for driver 42.6, is changed for it
 #     (connectors/source-converters/patch_postgres_plugin.py): the driver does not confirm a
 #     position to the source by itself, which could lose a committed row after a worker failure;
 #     the driver's name of the database is left out of a table's name, as before; and the
@@ -1171,6 +1171,11 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #   * 42.6.1 put the INCLUDE columns of a primary key into the record key, so each insert and
 #     update of such a table was dead-lettered, and a delete could match no row. 42.7.15 does not
 #     (core.cdc INCLUDE_KEY_MIN_PLUGIN_VERSION).
+#   * five faults of Debezium that stopped CDC for every table are repaired in the same script: a
+#     source with bytea_output=escape, whose changed bytea values were also stored wrong; two
+#     tables whose names match as a LIKE pattern (t_1 and t11); a timetz whose offset has seconds;
+#     a domain over an enum in the database; and a NULL in an array of an enum, which arrived as
+#     NULL when the column allows it.
 #   The MySQL ZIP, the sink ZIP, the seeder Lambda, the worker configuration and the template are
 #   unchanged, so a MySQL stack on v63 misses nothing and gets no notice. Picking up v64 needs
 #   Delete + Deploy CDC infrastructure (Start CDC does not re-register the plugins), which also

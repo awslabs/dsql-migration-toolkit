@@ -3,7 +3,8 @@
 The driver is named in connectors/source-converters/pom.xml and shipped in
 connectors/plugins/debezium-postgres-plugin.zip, and Debezium 2.7.4 needs changes for it: without
 them CDC can lose a committed row, or not start
-(connectors/source-converters/patch_postgres_plugin.py).
+(connectors/source-converters/patch_postgres_plugin.py). The same script repairs faults of Debezium
+that stop CDC for every table.
 """
 
 from __future__ import annotations
@@ -23,9 +24,8 @@ from tests.test_sink_plugin_v60 import _advisories
 
 _ROOT = Path(__file__).resolve().parents[1]
 _FOLDER = "debezium-connector-postgres"
-_CONNECTION = "io/debezium/connector/postgresql/connection"
 # Debezium's jar as patch_postgres_plugin.py makes it. This jar ran in Kafka Connect.
-_DEBEZIUM_SHA256 = "de8ba0e406bd8b79642602a12a12e8f7a0f0c9495cef5b59f4d19262a915c175"
+_DEBEZIUM_SHA256 = "88ae2359c23c8ee2e3c75101bf70bae212055bfc94276b60d97333efaea91831"
 
 
 @pytest.fixture(scope="module")
@@ -66,7 +66,11 @@ def test_debezium_is_changed_for_that_driver(script, plugin) -> None:
     # The jar says what was changed (Apache License 2.0, section 4 b).
     notice = jar.read(script.NOTICE).decode()
     assert notice == script.NOTICE_TEXT
-    assert all(f"{_CONNECTION.replace('/', '.')}.{name}:" in notice for name in script.CHANGES)
+    assert {name: len(changes) for name, changes in script.CHANGES.items()} == {
+        "connection/PostgresReplicationConnection": 1, "connection/PostgresConnection": 3,
+        "connection/DateTimeFormat": 1, "PostgresValueConverter": 2, "TypeRegistry": 1}
+    for name in script.CHANGES:
+        assert f"- {script.PACKAGE}/{name}:".replace("/", ".") in notice, name
 
 
 def test_only_the_replaced_entries_of_a_zip_change(script) -> None:
@@ -106,7 +110,9 @@ def test_the_v64_history_note() -> None:
     note = source.split("\n# v64 (", 1)[1].split("\nPLUGIN_VERSION", 1)[0]
     note = " ".join(line.lstrip("# ") for line in note.splitlines())
     for fact in ("42.6.1 -> 42.7.15", "could lose a committed row", "The MySQL ZIP, the sink ZIP",
-                 "INCLUDE columns of a primary key", "needs Delete + Deploy CDC infrastructure"):
+                 "INCLUDE columns of a primary key", "bytea_output=escape",
+                 "(t_1 and t11)", "offset has seconds", "a domain over an enum", "a NULL in an array of an enum",
+                 "needs Delete + Deploy CDC infrastructure"):
         assert fact in note, fact
     assert s3_provision.PLUGIN_VERSION == cdc.INCLUDE_KEY_MIN_PLUGIN_VERSION == "v64"
     assert cdc.SINK_PLUGIN_BUMPS[-1] == ("v64", "") and "v64" in cdc.POSTGRES_WRITE_BUMPS
@@ -119,8 +125,12 @@ def test_a_v63_postgresql_stack_is_told_which_tables_need_v64(monkeypatch) -> No
     assert hit["tone"] == "warning"
     assert (
         "registers v64. It matters if a table has a primary key with INCLUDE columns (every "
-        "change): v63 sets such a change aside, writes another value or does not find the row. "
-        "It writes every other change the same way."
+        "change); a bytea column, when bytea_output is escape on the source: v63 sets such a "
+        "change aside, writes another value or does not find the row. It writes every other "
+        "change the same way. v63 also stops CDC for every table when the source has a domain "
+        "over an enum type, a time with time zone value whose offset has seconds, or two tables "
+        "with names such as t_1 and t11. And v63 writes NULL for an array of an enum that holds "
+        "a NULL, or stops when the column is NOT NULL."
     ) in hit["body"]
 
 
