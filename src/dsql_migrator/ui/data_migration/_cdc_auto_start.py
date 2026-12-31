@@ -36,6 +36,7 @@ HELD_HEADER = "CDC did not start by itself"
 #: Why CDC did not start: a header and a body, as a notice shows them.
 Hold = tuple[str, str]
 
+_NOT_READY_HEADER = "The CDC infrastructure is not ready"
 _NOT_DEPLOYED: Hold = (
     "The CDC infrastructure was not deployed",
     "The activity log has the reason. Deploy it on the CDC step.",
@@ -158,7 +159,7 @@ async def _start_or_hold(
     if phase != "infra":
         status = getattr(migration_state, "cdc_stack_phase_status", None) or "unknown"
         return (
-            "The CDC infrastructure is not ready",
+            _NOT_READY_HEADER,
             f"Its CloudFormation status is {status}. The CDC step says how to continue.",
         )
     if waits is not None:
@@ -296,6 +297,10 @@ def render_auto_start(
     auto = auto_start_of(migration_state)
     if auto.held is not None:
         header, body = auto.held
+        if header == _NOT_READY_HEADER and (
+            getattr(migration_state, "cdc_stack_phase", None) == "absent"
+        ):
+            return  # that infrastructure was deleted since
         render_notice(
             ui, tone="warning", header=HELD_HEADER,
             body=" ".join(

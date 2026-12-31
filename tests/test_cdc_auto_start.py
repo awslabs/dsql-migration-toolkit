@@ -616,6 +616,15 @@ def test_the_page_says_why_it_did_not_start(monkeypatch) -> None:
     assert HELD_HEADER in text and "Foreign keys block CDC. Drop them." in text
 
 
+def test_a_failed_stack_is_not_mentioned_once_it_is_deleted(monkeypatch) -> None:
+    world = _World(monkeypatch, phase="unstable")
+    world.status = "ROLLBACK_COMPLETE"
+    world.run()
+    assert "ROLLBACK_COMPLETE" in " ".join(_page(world).texts)
+    world.state.set_cdc_stack_phase("absent")
+    assert _page(world).texts == []
+
+
 def test_an_open_page_starts_it_when_no_job_did(monkeypatch) -> None:
     # Infrastructure that this session attached to after the load: no job of its own ends.
     world, tasks = _World(monkeypatch), []
