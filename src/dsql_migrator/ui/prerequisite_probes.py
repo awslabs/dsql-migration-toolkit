@@ -14,7 +14,7 @@ Every probe is **read-only** (Property 1): the source adapter runs only
 probe, and the target adapter only validates connectivity and reads the catalog.
 Probe methods are
 defensive: any access error is turned into a "not satisfied" result (a failing
-:class:`ConnectionResult`, empty grants/variables, or ``False`` existence) so the
+:class:`ConnectionResult`, empty grants/variables, or ``None`` existence) so the
 corresponding check reports a ``FAIL`` with actionable remediation rather than
 crashing the run. Credential/token values never appear in returned detail
 strings (Property 7).
@@ -488,26 +488,22 @@ class SessionTargetProbe:
         """Return whether an IAM-token connection + ``SELECT 1`` succeeds."""
         return self._connector.test_connection()
 
-    def relation_exists(self, qualified_name: str) -> bool:
+    def relation_exists(self, qualified_name: str) -> Optional[bool]:
         """Return whether the target relation exists (browse once, then lookup).
 
-        The catalog is browsed lazily on first call and cached; a browse failure
-        yields ``False`` so the schema-ready check fails closed with guidance to
-        apply DDL first.
+        The catalog is browsed lazily on first call and cached. ``None`` when it could not
+        be read: the schema-ready check then fails and says so, not that the table is missing.
         """
         if not self._browsed:
             self._browsed = True
             try:
                 self._introspector.browse(self._config)
                 self._browse_ok = True
-            except Exception:  # noqa: BLE001 - treated as "schema not ready"
+            except Exception:  # noqa: BLE001 - reported as "could not read"
                 self._browse_ok = False
         if not self._browse_ok:
-            return False
-        try:
-            return self._introspector.object_exists(qualified_name)
-        except Exception:  # noqa: BLE001 - treated as "not present"
-            return False
+            return None
+        return self._introspector.object_exists(qualified_name)
 
     def required_columns_without_default(
         self, qualified_name: str

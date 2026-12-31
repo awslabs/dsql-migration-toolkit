@@ -725,6 +725,35 @@ def test_required_failure_blocks_progression() -> None:
     assert schema_ready.status == PrerequisiteStatus.FAIL
 
 
+def test_an_unreadable_target_is_not_reported_as_a_missing_table() -> None:
+    # The read of the target's catalog timed out: every table was "does not exist", with the
+    # advice to apply the DDL that was there already.
+    from dsql_migrator.core.models import TargetConnectionConfig
+    from dsql_migrator.ui.prerequisite_probes import SessionTargetProbe
+
+    def _timeout(_config):
+        raise TimeoutError("connection timed out")
+
+    probe = SessionTargetProbe(
+        TargetConnectionConfig(
+            cluster_endpoint="abc.dsql.us-east-1.on.aws", region="us-east-1", username="admin"
+        )
+    )
+    probe._introspector.browse = _timeout
+    probe.reachable = lambda: True
+    probe.iam_auth = lambda: ConnectionResult(success=True)
+    probe.required_columns_without_default = lambda _name: pytest.fail("not readable")
+    report = PrerequisiteChecker(source_probe=_FakeSource(), target_probe=probe).check(
+        PrerequisiteCheckRequest(mode=MigrationMode.FULL_LOAD, tables=["app.orders"]),
+        tables=[_table("app.orders")],
+    )
+    row = _result(report, PrerequisiteCheckId.TARGET_SCHEMA_READY, target="app.orders")
+    assert row.status is PrerequisiteStatus.FAIL and report.can_proceed is False
+    assert "Could not read the list of tables" in row.detail
+    assert "does not exist" not in row.detail and "Apply converted DDL" not in row.remediation
+    assert "Run the checks again" in row.remediation
+
+
 def test_cdc_missing_msk_is_info_but_does_not_block() -> None:
     # New model: MSK is created by the cdc-stack deploy AFTER the CDC step, so an
     # absent MSK is an expected, no-action-needed INFO (not a WARN that implies a

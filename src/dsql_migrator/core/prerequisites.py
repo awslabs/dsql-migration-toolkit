@@ -149,8 +149,9 @@ class TargetProbe(Protocol):
     def iam_auth(self) -> ConnectionResult:
         """Return whether an IAM-token connection + ``SELECT 1`` succeeds."""
 
-    def relation_exists(self, qualified_name: str) -> bool:
-        """Return whether the target relation for ``qualified_name`` exists."""
+    def relation_exists(self, qualified_name: str) -> Optional[bool]:
+        """Return whether the target relation for ``qualified_name`` exists; ``None`` when
+        the target's catalog could not be read."""
 
     def required_columns_without_default(
         self, qualified_name: str
@@ -460,8 +461,30 @@ def check_target_iam_auth(result: ConnectionResult) -> PrerequisiteResult:
     )
 
 
-def check_target_schema_ready(table: TableDef, exists: bool) -> PrerequisiteResult:
-    """PASS when the target table for ``table`` already exists (DDL applied)."""
+def check_target_schema_ready(
+    table: TableDef, exists: Optional[bool]
+) -> PrerequisiteResult:
+    """PASS when the target table for ``table`` already exists (DDL applied).
+
+    ``None``: the target's catalog could not be read. It still blocks, but does not say that
+    the table is missing.
+    """
+    if exists is None:
+        return PrerequisiteResult(
+            check_id=PrerequisiteCheckId.TARGET_SCHEMA_READY,
+            title="Target schema is ready for the table",
+            status=PrerequisiteStatus.FAIL,
+            required=True,
+            target=table.name,
+            detail=(
+                "Could not read the list of tables on the target, so it is unknown whether "
+                "this table exists."
+            ),
+            remediation=(
+                "Run the checks again. If this stays, check the network path to the DSQL "
+                "endpoint (port 5432) and the dsql:DbConnect/DbConnectAdmin permission."
+            ),
+        )
     return PrerequisiteResult(
         check_id=PrerequisiteCheckId.TARGET_SCHEMA_READY,
         title="Target schema is ready for the table",
