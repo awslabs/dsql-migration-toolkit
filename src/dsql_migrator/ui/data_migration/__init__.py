@@ -2119,8 +2119,8 @@ def build_data_migration_screen(
             # includes CDC and connectors exist, CDC is unambiguously the active step;
             # persist it so retries/re-renders stay put. (Only when it would otherwise
             # drift off "cdc", to avoid needless writes on steady-state polls.)
-            # Widened beyond "connectors exist": an infra create/teardown in flight, and
-            # a CDC-only session whose infrastructure is ready but not yet started, are
+            # Widened beyond "connectors exist": a teardown in flight, and a CDC-only
+            # session whose infrastructure is deployed or ready but not yet started, are
             # both CDC work with no connectors yet -- and both used to collapse the CDC
             # section right after the operator acted on it.
             _infra_job = _current_job(

@@ -7,10 +7,15 @@ All notable changes to this project are recorded here. This project follows
 
 ## v0.1.619
 
-This release (2027-01-01) keeps a busy Full Load from being cut off, and lets CDC use more kinds of private networks.
+This release (2027-01-01) can start CDC by itself after the Full Load, keeps a busy Full Load from being cut off, and lets CDC use more kinds of private networks.
+
+### Added
+
+- **CDC can start by itself when the Full Load is done.** The Full Load dialog of a Full load + CDC migration offers it. If the CDC infrastructure is missing, its deploy dialog opens when the load has started. You can close the browser. The tool first makes the checks of the Start CDC dialog. If one fails or warns, CDC does not start, and the CDC step says why.
 
 ### Changed
 
+- **The tool sees sooner that CDC is deployed or started.** It asks AWS every 5 seconds, not every 15 or 30. The screens and the manual now give the usual times: 2–5 minutes for a deploy and 5–6 for a start.
 - **CDC can use private subnets with any way out of the VPC.** This can be a NAT instance, a transit gateway, a virtual private gateway or a firewall endpoint. The tool uses them when you enter the subnets, or when it finds no NAT gateway and cannot create one. Before, only a NAT gateway counted.
 - **CDC keeps changes in Kafka for 30 days, with no size limit.** Before, it was 7 days and at most 250 GiB per partition. MSK bills the storage. To start CDC again after a long stop, a MySQL source must also still have its binary log from the time of the stop. RDS for MySQL keeps it for at most 7 days.
 - **The app's ECS cluster has Container Insights off.** This lowers the CloudWatch cost. The CPU and memory metrics of the service stay. If an account rule asks for Container Insights, turn it on for the cluster after the update.
@@ -18,6 +23,7 @@ This release (2027-01-01) keeps a busy Full Load from being cut off, and lets CD
 ### Fixed
 
 - **A Full Load that uses every CPU no longer makes ECS replace the app's task.** Before, the app could answer the load balancer's health check too late, and the load ended in the middle. Now the load leaves the CPU to the web pages first, and ECS waits about 150 seconds.
+- **The page shows the progress of the Full Load while the CDC infrastructure is deployed.** Before, it opened the CDC step again and again.
 
 ### Upgrade notes
 

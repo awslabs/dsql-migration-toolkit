@@ -7436,22 +7436,20 @@ def test_pins_the_cdc_substep_while_an_infra_create_or_teardown_is_in_flight() -
     a collapsed Prerequisites mid-operation.
 
     A teardown (or create) is CDC work with no connectors, so the connectors-only pin
-    missed it. Applies to the combined type too -- the operator is acting on CDC
-    infrastructure either way.
+    missed it. A create beside a Full Load does not pin: it hid the load's progress, and
+    "Back: Full Load" led to CDC again.
     """
     from dsql_migrator.ui.data_migration import MigrationType, should_pin_cdc_substep
 
     for kind in ("infra", "delete", "stop"):
         for mtype in (MigrationType.CDC_ONLY, MigrationType.FULL_LOAD_AND_CDC):
-            assert (
-                should_pin_cdc_substep(
-                    migration_type=mtype,
-                    has_connectors=False,
-                    infra_action_kind=kind,
-                    infra_action_running=True,
-                )
-                is True
-            ), f"{mtype} / {kind} must pin"
+            pinned = should_pin_cdc_substep(
+                migration_type=mtype,
+                has_connectors=False,
+                infra_action_kind=kind,
+                infra_action_running=True,
+            )
+            assert pinned is (kind != "infra" or mtype is MigrationType.CDC_ONLY), (mtype, kind)
     # A FINISHED action must not pin -- otherwise the view is stuck on CDC forever.
     assert (
         should_pin_cdc_substep(

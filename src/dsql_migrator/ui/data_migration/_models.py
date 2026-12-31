@@ -4276,8 +4276,12 @@ def should_pin_cdc_substep(
         return False
     if has_connectors:
         return True
-    # An in-flight infra create/teardown IS the CDC work; don't bounce away from it.
-    if infra_action_running and infra_action_kind in ("infra", "delete", "stop"):
+    # An in-flight infra create/teardown IS the CDC work; don't bounce away from it. With
+    # Full load + CDC the deploy runs beside the load, whose progress must stay in view.
+    if infra_action_running and (
+        infra_action_kind in ("delete", "stop")
+        or (infra_action_kind == "infra" and migration_type is MigrationType.CDC_ONLY)
+    ):
         return True
     # Ready but not started: Start CDC is the next action, so show it.
     return migration_type is MigrationType.CDC_ONLY and infra_prep_state == "ready"
