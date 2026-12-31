@@ -1535,6 +1535,9 @@ def _slim_worker_inputs(
     )
 
 
+# Added to a load worker's nice value (_init_worker).
+_WORKER_NICE = 5
+
 # Per-worker-process globals, set by _init_worker (ProcessPoolExecutor initializer).
 _worker_progress_queue: Optional["multiprocessing.Queue[object]"] = None
 _worker_cancel_event: Optional["multiprocessing.synchronize.Event"] = None
@@ -1553,6 +1556,10 @@ def _init_worker(
     global _worker_progress_queue, _worker_cancel_event  # noqa: PLW0603
     _worker_progress_queue = progress_queue
     _worker_cancel_event = cancel_event
+    # The workers use every CPU. The web process, which answers the screens and the load
+    # balancer's health check, goes first when both want one.
+    with contextlib.suppress(AttributeError, OSError):
+        os.nice(_WORKER_NICE)
 
 
 def _report_progress(

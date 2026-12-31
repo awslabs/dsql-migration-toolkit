@@ -27,6 +27,7 @@ from __future__ import annotations
 import concurrent.futures
 import dataclasses
 import multiprocessing
+import os
 import threading
 import time
 from concurrent.futures import ProcessPoolExecutor
@@ -796,3 +797,23 @@ def test_premise_a_spawn_pool_starts_one_process_per_submission_up_to_its_size()
         pool.shutdown(wait=True)
         for process in processes:
             process.join(60.0)
+
+
+def _nice_and_event(_unit: int) -> tuple:
+    return os.nice(0), engine._worker_cancel_event is not None
+
+
+@pytest.mark.skipif(not hasattr(os, "nice"), reason="no process priorities here")
+def test_load_workers_leave_the_cpu_to_the_web_process_first() -> None:
+    # They fill every CPU of the task. At the same priority the web process answered the load
+    # balancer's health check late, and ECS replaced the task in the middle of the load.
+    ctx = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(
+        max_workers=1, mp_context=ctx, initializer=engine._init_worker,
+        initargs=(ctx.Queue(), ctx.Event()),
+    ) as pool:
+        nice, has_event = pool.submit(_nice_and_event, 0).result(timeout=120)
+
+    # 19 is the highest value, for a test run that already has a low priority.
+    assert nice >= min(os.nice(0) + engine._WORKER_NICE, 19)
+    assert has_event

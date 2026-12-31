@@ -528,9 +528,14 @@ Resources:
     Properties:
       ClusterName:
         Fn::Sub: ${AWS::StackName}-cluster
+      # Off: its metrics cost more per month than anyone reads for one task, and the
+      # service's CPU and memory metrics are there without it. Set it to enabled here when
+      # an account rule asks for it (Security Hub ECS.12, AWS Config
+      # ecs-container-insights-enabled). Set explicitly: without it the account's default
+      # applies.
       ClusterSettings:
         - Name: containerInsights
-          Value: enabled
+          Value: disabled
 
   # Stable secret used to sign the UI's browser-session cookie
   # (DSQL_MIGRATOR_STORAGE_SECRET). Auto-generated once and held in Secrets
@@ -1629,6 +1634,11 @@ Resources:
       # mistaken for an unhealthy task and cycled. 2 passes x 15s ~= 30s to healthy.
       HealthCheckIntervalSeconds: 15
       HealthyThresholdCount: 2
+      # ...and be slow to call it unhealthy: ECS then replaces the task, which ends a
+      # running Full Load. A task whose CPUs are all busy loading can miss single checks.
+      # 10 misses x 15s = 150s.
+      HealthCheckTimeoutSeconds: 10
+      UnhealthyThresholdCount: 10
       Matcher:
         HttpCode: 200-399
       TargetGroupAttributes:
