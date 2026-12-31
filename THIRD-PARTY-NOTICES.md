@@ -107,3 +107,11 @@ the jar):
 | AWS SDK for Java 2.x (`dsql`, `cloudwatch` + transitive) | 2.31.0 | Apache-2.0 | https://github.com/aws/aws-sdk-java-v2 |
 | Netty (transitive via AWS SDK v2) | via AWS SDK | Apache-2.0 | https://github.com/netty/netty |
 | Reactive Streams (transitive via AWS SDK v2) | via AWS SDK | MIT-0 | https://github.com/reactive-streams/reactive-streams |
+
+## Font shipped with the web UI
+
+`src/dsql_migrator/ui/static/open-sans-*.woff2` (Latin letters only, weights 400 and 700):
+
+| Component | Version | License | Upstream |
+|---|---|---|---|
+| Open Sans, copyright The Open Sans Project Authors | 3.000 | OFL-1.1 (https://openfontlicense.org) | https://github.com/googlefonts/opensans |

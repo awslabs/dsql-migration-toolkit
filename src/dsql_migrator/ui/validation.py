@@ -143,7 +143,6 @@ from dsql_migrator.ui.data_migration._models import (
 )
 from dsql_migrator.ui.design import (
     badge_classes,
-    chip_group_quasar_color,
     chip_group_text_class,
     inline_hint,
     render_notice,
@@ -5390,20 +5389,15 @@ def _render_object_filter(
                     ui.label(schema).classes(  # type: ignore[attr-defined]
                         "text-[11px] font-mono " + chip_group_text_class(schema)
                     )
-                color = chip_group_quasar_color(schema)
                 with ui.row().classes("items-center gap-1.5 flex-wrap"):  # type: ignore[attr-defined]
                     for name in names:
                         _schema, obj = _split_schema(name)
                         is_on = name not in excluded
-                        # Color comes from the Quasar `color` prop (reliable on a
-                        # q-btn) -- filled when included, outline when excluded -- so
-                        # both states always show the label (an excluded chip is NOT
-                        # a blank box) and the schema color is kept. An icon also
-                        # signals the state for accessibility / color-blind users.
-                        chip_props = (
-                            f"dense no-caps size=sm color={color} "
-                            f"icon={'check' if is_on else 'add'}"
-                            + ("" if is_on else " outline")
+                        # One color for every schema (amber or red would read as a
+                        # state): blue with a check when included, grey with a plus
+                        # when excluded, so the icon tells the state without color.
+                        chip_props = "dense no-caps size=sm outline " + (
+                            "color=primary icon=check" if is_on else "color=grey-7 icon=add"
                         )
                         chip = ui.button(  # type: ignore[attr-defined]
                             obj, on_click=_toggle(name)
@@ -7457,8 +7451,7 @@ def _render_check_row(
             with ui.row().classes("items-center gap-2 no-wrap w-full"):  # type: ignore[attr-defined]
                 ui.label(label).classes("text-sm font-semibold text-gray-900")  # type: ignore[attr-defined]
                 ui.label(status).classes(  # type: ignore[attr-defined]
-                    "text-[10px] leading-tight border rounded px-2 py-0.5 "
-                    + badge_classes(tone)
+                    "text-xs " + badge_classes(tone)
                 )
                 if explainable:
                     # Same placement + style as the per-table "Explain with AI" in "Tables

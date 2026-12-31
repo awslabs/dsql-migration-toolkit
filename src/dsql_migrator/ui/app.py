@@ -1654,6 +1654,9 @@ def main() -> None:
     # every button in the app reads "Run" / "Deploy" rather than a mix of
     # "RUN" and "Run" -- a single source of truth instead of per-button no-caps.
     ui.button.default_props("no-caps")
+    from dsql_migrator.ui.design import install_theme
+
+    install_theme(app, ui)
 
     config = load_config()
 

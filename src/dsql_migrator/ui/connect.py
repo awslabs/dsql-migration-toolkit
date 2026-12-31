@@ -932,14 +932,13 @@ def build_connect_page(
                 "Source (RDS / Aurora)",
                 connection_status_badge(state.source_verified),
             )
-            source_host = ui.input("Host", value=src_host or "").classes(
-                "w-full"
-            )
-            source_port = ui.number(
-                "Port",
-                value=src_port or dialect_for(_engine["type"]).default_port,
-                format="%d",
-            ).classes("w-full")
+            with ui.row().classes("w-full gap-4 no-wrap items-start"):
+                source_host = ui.input("Host", value=src_host or "").classes("grow")
+                source_port = ui.number(
+                    "Port",
+                    value=src_port or dialect_for(_engine["type"]).default_port,
+                    format="%d",
+                ).classes("w-28")
             source_require_tls = ui.switch(
                 "Require TLS",
                 # A restored source has no password yet and must be tested again, so
@@ -978,16 +977,16 @@ def build_connect_page(
                 ),
             ).props("inline")
 
-            manual_auth = ui.column().classes("w-full gap-2")
+            manual_auth = ui.row().classes("w-full gap-4 no-wrap items-start")
             with manual_auth:
                 source_username = ui.input(
                     "Username", value=src_username or ""
-                ).classes("w-full")
+                ).classes("w-1/2")
                 # NEVER give this field a value: NiceGUI sends the value of every input to
                 # the browser each time the page is built, in clear text.
                 source_password = ui.input(
                     "Password", password=True, password_toggle_button=True
-                ).classes("w-full")
+                ).classes("w-1/2")
                 if stored_source_password(
                     state,
                     d,
@@ -1249,7 +1248,7 @@ def build_connect_page(
                 )
                 update_next_state()
 
-            source_test_button = ui.button("Test source connection")
+            source_test_button = ui.button("Test source connection").props("outline")
             source_test_button.on_click(
                 lambda: run_busy(source_test_button, on_test_source)
             )
@@ -1431,7 +1430,7 @@ def build_connect_page(
                 )
                 update_next_state()
 
-            target_test_button = ui.button("Test target connection")
+            target_test_button = ui.button("Test target connection").props("outline")
             target_test_button.on_click(
                 lambda: run_busy(target_test_button, on_test_target)
             )
@@ -1801,7 +1800,7 @@ def build_connect_page(
             # Verify button + the "auto-saved" reassurance on one row, so the
             # action and its caption sit together at the foot of the card.
             with ui.row().classes("items-center gap-3 no-wrap"):
-                ai_verify_button = ui.button("Verify AI access")
+                ai_verify_button = ui.button("Verify AI access").props("outline")
                 inline_hint(
                     ui, "Settings are saved automatically.", tone="neutral"
                 )
@@ -1851,7 +1850,8 @@ def build_connect_page(
             if on_next is not None and state.connection_ready():
                 on_next()
 
-        next_button = ui.button("Next: Evaluation", on_click=on_next_click)
+        with ui.row().classes("w-full justify-end"):
+            next_button = ui.button("Next: Evaluation", on_click=on_next_click)
         update_next_state()
 
 

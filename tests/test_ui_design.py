@@ -1707,3 +1707,19 @@ def test_every_screen_uses_the_code_box_and_no_screen_replaces_the_browsers_filt
             assert not re.search(r"(?<!`)\bui\.code\(", text), f"{path.name}: use render_code"
         # NiceGUI switches the browser's filter off for any sanitize= that is not True.
         assert "sanitize=" not in text, path.name
+
+
+def test_the_theme_is_installed_once_and_needs_no_internet() -> None:
+    from unittest.mock import MagicMock
+
+    from dsql_migrator.ui.design import install_theme
+
+    app, ui = MagicMock(), MagicMock()
+    install_theme(app, ui)
+    app.colors.assert_called_once()
+    folder = app.add_static_files.call_args.args[1]
+    css = ui.add_css.call_args.args[0].read_text(encoding="utf-8")
+    assert "http" not in css and "@import" not in css
+    fonts = re.findall(r'url\("_static/([^"]+)"\)', css)
+    assert len(fonts) == 2 and all((folder / name).is_file() for name in fonts)
+    assert css.count("{") == css.count("}")

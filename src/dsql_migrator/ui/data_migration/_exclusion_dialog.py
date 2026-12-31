@@ -65,7 +65,13 @@ from dsql_migrator.ui.data_migration._table_set_lock import (
     exclusion_lock_state,
     table_set_editable_after_load,
 )
-from dsql_migrator.ui.design import CODE_SURFACE_CLASSES, EXPANSION_PANEL_CLASSES, inline_hint, render_notice
+from dsql_migrator.ui.design import (
+    CODE_SURFACE_CLASSES,
+    CODE_THEME,
+    EXPANSION_PANEL_CLASSES,
+    inline_hint,
+    render_notice,
+)
 from dsql_migrator.ui.trigger_notices import ViewsDroppedWith, read_triggers_with_views
 
 TITLE = "Exclude tables & columns"
@@ -486,7 +492,7 @@ def _rules_editor(ui, text: str, on_change):
     :func:`_sync_example`."""
     with ui.element("div").classes("exclusion-editor-wrap w-full"):
         editor = ui.codemirror(
-            text, language=None, theme="basicLight", line_wrapping=False,
+            text, language=None, theme=CODE_THEME, line_wrapping=False,
             on_change=on_change,
         ).classes("w-full exclusion-rules-editor")
         example = ui.label(EDITOR_EXAMPLE).classes("exclusion-editor-example")
@@ -1329,7 +1335,7 @@ def _build_read_only_dialog(ui, ctx: ExclusionDialogContext, lock, *, hint=None,
                       body=lock.reason or "")
         _render_hint(ui, hint)
         _render_pending(ui, pending)
-        ui.codemirror(text, language=None, theme="basicLight", line_wrapping=False).classes(
+        ui.codemirror(text, language=None, theme=CODE_THEME, line_wrapping=False).classes(
             "w-full exclusion-rules-editor").props("disable")
         n = sum(len(c) for c in stored.values())
         tables = sum(1 for c in stored.values() if c)

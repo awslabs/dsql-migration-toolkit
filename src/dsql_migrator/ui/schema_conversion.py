@@ -125,6 +125,7 @@ from dsql_migrator.ui.design import (
     CODE_HEADER_CLASSES,
     CODE_HEADER_LABEL_CLASSES,
     CODE_SURFACE_CLASSES,
+    CODE_THEME,
     CODE_TEXT_CLASSES,
     button_spinner,
     filter_bar,
@@ -4594,7 +4595,7 @@ def _render_browser_and_preview(
             with ui.row().classes("items-center justify-between w-full no-wrap"):  # type: ignore[attr-defined]
                 ui.label(  # type: ignore[attr-defined]
                     f"Source ({'PostgreSQL' if source_type is SourceType.POSTGRES else 'MySQL'})"
-                ).classes("text-sm font-semibold text-blue-800")
+                ).classes("text-sm font-semibold text-gray-900")
                 with ui.row().classes("items-center gap-1 no-wrap"):  # type: ignore[attr-defined]
                     # Bulk selection: tick/untick every selectable object leaf at once
                     # (the per-object ticks still work for fine-grained picks).
@@ -4729,7 +4730,7 @@ def _render_browser_and_preview(
         with ui.card().classes("w-1/2 min-w-0 !shadow-sm"):  # type: ignore[attr-defined]
             with ui.row().classes("items-center justify-between w-full no-wrap"):  # type: ignore[attr-defined]
                 ui.label("Target (Aurora DSQL)").classes(  # type: ignore[attr-defined]
-                    "text-sm font-semibold text-green-800"
+                    "text-sm font-semibold text-gray-900"
                 )
                 if on_refresh_target is not None:
                     ui.button(on_click=on_refresh_target).props(  # type: ignore[attr-defined]
@@ -6387,13 +6388,13 @@ def _render_preview(
             with ui.row().classes("items-center gap-1 w-full no-wrap"):  # type: ignore[attr-defined]
                 ui.label(  # type: ignore[attr-defined]
                     f"Source DDL ({'PostgreSQL' if source_type is SourceType.POSTGRES else 'MySQL'})"
-                ).classes("text-sm font-semibold text-blue-800")
+                ).classes("text-sm font-semibold text-gray-900")
                 ui.space()  # type: ignore[attr-defined]
                 _render_copy_ddl_button(ui, preview.source_ddl, label="Source DDL")
             render_code(ui, preview.source_ddl, language="sql").classes("w-full")
             with ui.row().classes("items-center gap-1 w-full no-wrap"):  # type: ignore[attr-defined]
                 ui.label("Target DDL (Aurora DSQL)").classes(  # type: ignore[attr-defined]
-                    "text-sm font-semibold text-green-800"
+                    "text-sm font-semibold text-gray-900"
                 )
                 ui.space()  # type: ignore[attr-defined]
                 _render_copy_ddl_button(ui, preview.target_ddl, label="Target DDL")
@@ -6908,7 +6909,7 @@ def _render_ddl_pane(
         ui.codemirror(  # type: ignore[attr-defined]
             ddl,
             language=language,
-            theme="basicLight",
+            theme=CODE_THEME,
             line_wrapping=False,
         ).classes("w-full h-full ddl-pane").props("disable")
 
@@ -6950,7 +6951,7 @@ def _render_expand_ddl_button(
             ui.codemirror(  # type: ignore[attr-defined]
                 ddl,
                 language=language,
-                theme="basicLight",
+                theme=CODE_THEME,
                 line_wrapping=False,
             ).classes("w-full ddl-expanded").props("disable")
         dialog.open()
@@ -7099,7 +7100,7 @@ def _render_fk_section(ui: object, fk_ddl: str) -> None:
         ui.codemirror(  # type: ignore[attr-defined]
             fk_ddl,
             language="PostgreSQL",
-            theme="basicLight",
+            theme=CODE_THEME,
             line_wrapping=False,
         ).classes("w-full ddl-fk-pane").props("disable")
 
@@ -7290,7 +7291,7 @@ def _render_editable_target(
                     ui.codemirror(  # type: ignore[attr-defined]
                         create_ddl,
                         language="PostgreSQL",
-                        theme="basicLight",
+                        theme=CODE_THEME,
                         line_wrapping=False,
                         on_change=on_edit,
                     ).classes("w-full ddl-pane")

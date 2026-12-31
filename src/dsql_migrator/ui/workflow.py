@@ -23,7 +23,7 @@ and ``runners`` hooks.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 import os
 import re
@@ -47,8 +47,10 @@ from dsql_migrator.ui.ai_assist import (
 from dsql_migrator.ui.ai_panel import AiPanelHandle, build_ai_panel
 from dsql_migrator.ui.design import (
     CODE_TEXT_CLASSES,
+    STATE_TONES,
     inline_hint,
     render_notice,
+    render_state,
     render_status_pill,
 )
 
@@ -198,21 +200,45 @@ _STATUS_LABELS: dict[StepStatus, str] = {
     StepStatus.FAILED: "Failed",
 }
 
-# Quasar color names used for the status badge / stepper accent.
-_STATUS_COLORS: dict[StepStatus, str] = {
-    StepStatus.NOT_STARTED: "grey",
-    StepStatus.IN_PROGRESS: "primary",
-    StepStatus.DONE: "positive",
-    StepStatus.FAILED: "negative",
+@dataclass(frozen=True)
+class StepAction:
+    """A step's main button when it is not "Run" / "Re-run": e.g. "Continue to CDC"."""
+
+    label: str
+    # Not compared: each read of a view makes a new function (the page compares views to see
+    # whether its header is out of date).
+    on_click: Callable[[], None] = field(compare=False)
+    # Why the button is disabled, or None.
+    disabled_reason: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class StepView:
+    """What a step SHOWS: next to its title, in the sidebar and in the step bar.
+
+    Display only. :class:`StepStatus` stays the gate of the later steps: a validation that
+    found differences is DONE (it ran, so Cut over opens), and "Success" would still be the
+    wrong word for it. A step without a view shows its status.
+    """
+
+    label: str
+    # A tone of design.STATE_TONES: ok / warning / bad / active / neutral.
+    tone: str
+    # Shown as the filled button instead of Run / Re-run and of "Next", which is outlined then.
+    action: Optional[StepAction] = None
+
+
+_STATUS_TONES: dict[StepStatus, str] = {
+    StepStatus.NOT_STARTED: "neutral",
+    StepStatus.IN_PROGRESS: "active",
+    StepStatus.DONE: "ok",
+    StepStatus.FAILED: "bad",
 }
 
-# Material icon names used for each step's stepper icon.
-_STATUS_ICONS: dict[StepStatus, str] = {
-    StepStatus.NOT_STARTED: "radio_button_unchecked",
-    StepStatus.IN_PROGRESS: "autorenew",
-    StepStatus.DONE: "check_circle",
-    StepStatus.FAILED: "error",
-}
+
+def status_view(status: StepStatus) -> StepView:
+    """The view of a step that declares none: its status."""
+    return StepView(status_label(status), _STATUS_TONES[status])
 
 
 def step_definitions() -> tuple[StepDefinition, ...]:
@@ -319,16 +345,6 @@ def with_status(
 def status_label(status: StepStatus) -> str:
     """Return the user-facing English label for ``status``."""
     return _STATUS_LABELS[status]
-
-
-def status_color(status: StepStatus) -> str:
-    """Return the Quasar color name used to display ``status``."""
-    return _STATUS_COLORS[status]
-
-
-def status_icon(status: StepStatus) -> str:
-    """Return the Material icon name used to display ``status``."""
-    return _STATUS_ICONS[status]
 
 
 def is_prerequisite_met(state: WorkflowState, step: WorkflowStep) -> bool:
@@ -802,7 +818,7 @@ _DETAIL_ORDER = ("Endpoint", "Instance type", "Database", "Region")
 def _render_copyable_value(ui: object, *, label: str, value: str) -> None:
     """Render an endpoint/identifier as an AWS-console "code label" with a copy button.
 
-    A small uppercase caption over a bordered, single-line monospace box holding the
+    A bordered, single-line monospace box (its tooltips name the ``label``) holding the
     ``value`` and a trailing copy button (``ui.clipboard.write`` + a positive toast,
     with a graceful fallback when the browser clipboard is unavailable, e.g. non-HTTPS
     or a denied permission). The value truncates on one line -- its full string is a
@@ -824,9 +840,6 @@ def _render_copyable_value(ui: object, *, label: str, value: str) -> None:
             )
 
     with ui.column().classes("gap-1 w-full min-w-0"):  # type: ignore[attr-defined]
-        ui.label(label).classes(  # type: ignore[attr-defined]
-            "text-[9px] text-gray-400 uppercase tracking-wide"
-        )
         with ui.row().classes(  # type: ignore[attr-defined]
             "items-center gap-1 no-wrap w-full rounded-md border border-slate-200 "
             "bg-slate-50 pl-2 pr-0.5 py-0.5 min-w-0"
@@ -850,8 +863,13 @@ def _render_card_header(
     subtitle: str = "",
     badge: "Optional[tuple[str, str]]" = None,
     accent: bool = False,
+    svg: str = "",
+    svg_classes: str = "",
 ) -> None:
     """Render a diagram card's header band: a small glyph + the box's ROLE + a badge.
+
+    ``svg`` replaces the ``header_icon`` glyph with a service icon (``svg_classes``: its
+    extra classes, e.g. dimmed while not connected).
 
     ``role`` is the box's function ("Source" / "Migration Tool" / "Target"), shown bold
     -- the explicit labeling the overview calls for. An optional ``subtitle`` renders as
@@ -864,12 +882,15 @@ def _render_card_header(
     band, icon_color = (
         ("bg-blue-50 border-blue-200", "primary")
         if accent
-        else ("bg-gray-100 border-gray-200", "grey-7")
+        else ("bg-gray-50 border-gray-200", "grey-7")
     )
     with ui.row().classes(  # type: ignore[attr-defined]
         f"items-center gap-2 no-wrap w-full px-4 py-2 border-b {band}"
     ):
-        ui.icon(header_icon, color=icon_color).classes("text-lg shrink-0")  # type: ignore[attr-defined]
+        if svg:
+            ui.html(svg).classes(f"h-5 w-5 shrink-0 {svg_classes}")  # type: ignore[attr-defined]
+        else:
+            ui.icon(header_icon, color=icon_color).classes("text-lg shrink-0")  # type: ignore[attr-defined]
         ui.label(role).classes(  # type: ignore[attr-defined]
             "text-sm font-bold text-gray-800 shrink-0"
         )
@@ -917,7 +938,7 @@ def _render_endpoint_card(
     is dimmed.
     """
     with ui.card().classes(  # type: ignore[attr-defined]
-        "flex-1 min-w-0 self-stretch !shadow-none rounded-xl overflow-hidden p-0 "
+        "flex-1 min-w-0 self-stretch !shadow-none rounded-xl overflow-hidden p-0 gap-0 "
         "border border-gray-200"
     ):
         _render_card_header(
@@ -925,35 +946,22 @@ def _render_endpoint_card(
             role=role,
             header_icon=header_icon,
             badge=node.badges[0] if node.badges else None,
+            svg=node.svg or "",
+            svg_classes=(
+                "" if node.connected else "opacity-60" if node.reconnect else "opacity-30"
+            ),
         )
-        with ui.column().classes("gap-2 px-4 py-3 w-full min-w-0"):  # type: ignore[attr-defined]
-            # Engine identity: service glyph + name + version/name subline.
-            with ui.row().classes(  # type: ignore[attr-defined]
-                "items-center gap-3 no-wrap w-full min-w-0"
-            ):
-                if node.svg:
-                    svg_opacity = (
-                        ""
-                        if node.connected
-                        else (" opacity-60" if node.reconnect else " opacity-30")
-                    )
-                    ui.html(node.svg).classes("h-8 w-8 shrink-0" + svg_opacity)  # type: ignore[attr-defined]
-                else:
-                    color = (
-                        "primary"
-                        if node.connected
-                        else ("amber-7" if node.reconnect else "grey-5")
-                    )
-                    ui.icon(node.icon, color=color).classes("text-2xl shrink-0")  # type: ignore[attr-defined]
-                with ui.column().classes("gap-0 min-w-0"):  # type: ignore[attr-defined]
-                    ui.label(node.title).classes(  # type: ignore[attr-defined]
-                        "text-base font-semibold text-gray-900 leading-tight"
-                    )
-                    subline = _engine_version_subline(node)
-                    if subline:
-                        ui.label(subline).classes(  # type: ignore[attr-defined]
-                            "text-xs text-gray-500 break-all leading-tight"
-                        )
+        with ui.column().classes("gap-1 px-4 py-3 w-full min-w-0"):  # type: ignore[attr-defined]
+            # Engine identity on one line: name + version.
+            with ui.row().classes("items-baseline gap-2 no-wrap w-full min-w-0"):  # type: ignore[attr-defined]
+                ui.label(node.title).classes(  # type: ignore[attr-defined]
+                    "text-base font-semibold text-gray-900 shrink-0"
+                )
+                subline = _engine_version_subline(node)
+                if subline:
+                    ui.label(subline).classes(  # type: ignore[attr-defined]
+                        "text-xs text-gray-500 truncate min-w-0"
+                    ).tooltip(subline)  # type: ignore[attr-defined]
             # Detail fields (endpoint/cluster-id as code labels, rest as inline rows).
             # Only rendered once there is something to show (a verified connection).
             detail_rows = [
@@ -973,9 +981,7 @@ def _render_endpoint_card(
                 )
             )
             if detail_rows:
-                with ui.column().classes(  # type: ignore[attr-defined]
-                    "gap-1.5 w-full min-w-0 pt-2 border-t border-gray-100"
-                ):
+                with ui.column().classes("gap-1 w-full min-w-0"):  # type: ignore[attr-defined]
                     for label, value in detail_rows:
                         if label in _COPYABLE_DETAIL_LABELS:
                             _render_copyable_value(ui, label=label, value=value)
@@ -994,13 +1000,12 @@ def _render_endpoint_card(
 
 
 def _render_tool_card(ui: object, node: DiagramNode) -> None:
-    """Render the center Migration Tool box: a blue-accented card with a cog tile,
-    the current stage, and the AI-assist status pill.
+    """Render the center Migration Tool box: the current stage and the AI-assist status pill.
 
     The tool's badges carry the state: the ``active`` one is "Current stage: <stage>"
     (shown as the prominent stage line), the other is the AI-assist on/off pill. The
-    card border stays neutral gray like the others; its blue-tinted header band + cog
-    tile mark it as the active center of the flow.
+    card border stays neutral gray like the others; its blue-tinted header band marks it as
+    the active center of the flow.
     """
     stage: Optional[str] = None
     ai_badge: "Optional[tuple[str, str]]" = None
@@ -1010,11 +1015,11 @@ def _render_tool_card(ui: object, node: DiagramNode) -> None:
         else:
             ai_badge = (text, tone)
     with ui.card().classes(  # type: ignore[attr-defined]
-        "flex-1 min-w-0 self-stretch !shadow-none rounded-xl overflow-hidden p-0 "
+        "flex-1 min-w-0 self-stretch !shadow-none rounded-xl overflow-hidden p-0 gap-0 "
         "border border-gray-200"
     ):
-        # "Convert · Load · Validate" rides in the header as a tagline under the title;
-        # the body stays focused on the cog tile + the live stage + AI status.
+        # "Convert · Load · Validate" rides in the header as a tagline beside the title;
+        # the body stays focused on the live stage + AI status.
         _render_card_header(
             ui,
             role="Migration Tool",
@@ -1022,26 +1027,12 @@ def _render_tool_card(ui: object, node: DiagramNode) -> None:
             subtitle=node.subtitle,
             accent=True,
         )
-        with ui.column().classes(  # type: ignore[attr-defined]
-            "items-center gap-2 px-4 py-3 w-full"
-        ):
-            # Cog tile — the tool's identity glyph, centered in a rounded blue square.
-            with ui.element("div").classes(  # type: ignore[attr-defined]
-                "flex items-center justify-center h-11 w-11 rounded-lg "
-                "bg-blue-50 border border-blue-200"
-            ):
-                ui.icon("settings", color="primary").classes("text-2xl")  # type: ignore[attr-defined]
+        with ui.column().classes("gap-1 px-4 py-3 w-full"):  # type: ignore[attr-defined]
             if stage:
-                with ui.column().classes("items-center gap-0"):  # type: ignore[attr-defined]
-                    ui.label("Current stage").classes(  # type: ignore[attr-defined]
-                        "text-[10px] text-gray-400 uppercase tracking-wide"
-                    )
-                    ui.label(stage).classes(  # type: ignore[attr-defined]
-                        "text-base font-semibold text-blue-700 text-center leading-tight"
-                    )
+                ui.label("Current stage").classes("text-xs text-gray-500")  # type: ignore[attr-defined]
+                ui.label(stage).classes("text-base font-semibold text-gray-900")  # type: ignore[attr-defined]
             if ai_badge is not None:
-                with ui.element("div").classes("mt-0.5"):  # type: ignore[attr-defined]
-                    render_status_pill(ui, ai_badge[0], tone=ai_badge[1])
+                render_status_pill(ui, ai_badge[0], tone=ai_badge[1])
 
 
 def _render_flow_connector(ui: object) -> None:
@@ -1136,6 +1127,7 @@ def _render_journey_header(
     state: "object",
     current_step: "WorkflowStep",
     select: "Callable[[object], None]",
+    view_of: "Optional[Callable[[WorkflowStep], StepView]]" = None,
 ) -> None:
     """Render the shared 'one journey' header above every workflow step.
 
@@ -1165,15 +1157,16 @@ def _render_journey_header(
         "items-center gap-1 w-full no-wrap overflow-x-auto py-0.5"
     ):
         for index, st in enumerate(steps):
-            st_status = get_status(state.workflow, st)
+            shown = (
+                view_of(st) if view_of is not None
+                else status_view(get_status(state.workflow, st))
+            )
             is_current = st is current_step
-            done = st_status is StepStatus.DONE
-            # Current step: filled primary chip. Done: green check. Else: grey.
+            # The current step: a filled chip, its state is next to the title. The others:
+            # the icon and color of what they show (a green check only when all is well).
+            icon_name, icon_color, text_class = STATE_TONES[shown.tone]
             if is_current:
                 icon_name, icon_color = "adjust", "primary"
-            else:
-                icon_name = status_icon(st_status)
-                icon_color = status_color(st_status)
             chip = (
                 "items-center gap-1 no-wrap rounded-full px-2 py-0.5 cursor-pointer "
                 + ("bg-blue-50 border border-blue-300" if is_current else "hover:bg-gray-100")
@@ -1187,9 +1180,9 @@ def _render_journey_header(
                     + (
                         "font-semibold text-blue-700"
                         if is_current
-                        else "text-positive" if done else "text-gray-500"
+                        else text_class
                     )
-                )
+                ).tooltip(shown.label)
             if index < len(steps) - 1:
                 ui.icon("chevron_right", color="grey-5").classes("text-xs")  # type: ignore[attr-defined]
 
@@ -1392,6 +1385,9 @@ def build_workflow_sidebar(
     ] = None,
     runners: Optional[dict[WorkflowStep, Callable[[], None]]] = None,
     run_guards: Optional[dict[WorkflowStep, Callable[[], Optional[str]]]] = None,
+    # What a step shows when that is more than its status (StepView). Read while the page is
+    # drawn: a getter must not wait for AWS or a database. None: show the status.
+    step_views: Optional[dict[WorkflowStep, Callable[[], Optional[StepView]]]] = None,
     on_state_change: Optional[Callable[[], None]] = None,
     nav_export: Optional[Callable[[Callable[[object], None]], None]] = None,
     footer_extra: Optional[Callable[[], None]] = None,
@@ -1451,6 +1447,21 @@ def build_workflow_sidebar(
     content = step_content or {}
     step_runners = runners or {}
     step_run_guards = run_guards or {}
+    step_view_getters = step_views or {}
+
+    def view_of(step: WorkflowStep) -> StepView:
+        """What ``step`` shows now; a getter that fails must not take the page with it."""
+        getter = step_view_getters.get(step)
+        shown = None
+        if getter is not None:
+            try:
+                shown = getter()
+            except Exception:  # noqa: BLE001
+                import logging
+
+                logging.getLogger(__name__).exception("Step view failed for %s", step)
+        return shown or status_view(get_status(state.workflow, step))
+
     tools = optional_tools or {}
 
     # The currently selected view: the sentinel _CONNECT_VIEW or a WorkflowStep.
@@ -1775,7 +1786,7 @@ def build_workflow_sidebar(
                     indent: bool,
                 ) -> None:
                     step = definition.step
-                    status = get_status(workflow, step)
+                    shown = view_of(step)
                     active = selected["view"] == step
                     item_classes = "rounded-borders " + (
                         "bg-blue-50" if active else ""
@@ -1791,9 +1802,8 @@ def build_workflow_sidebar(
                             if locked:
                                 ui.icon("lock", color="grey")
                             else:
-                                ui.icon(
-                                    status_icon(status), color=status_color(status)
-                                )
+                                _icon, _color, _ = STATE_TONES[shown.tone]
+                                ui.icon(_icon, color=_color)
                         with ui.item_section():
                             prefix = f"{ordinal}. " if ordinal else ""
                             ui.item_label(f"{prefix}{definition.title}")
@@ -1810,7 +1820,7 @@ def build_workflow_sidebar(
                                 if locked
                                 else "Skipped"
                                 if skipped
-                                else status_label(status)
+                                else shown.label
                             )
                             ui.item_label(caption).props("caption")
 
@@ -1977,7 +1987,7 @@ def build_workflow_sidebar(
         ui.label(f"version {version}").classes("text-xs text-grey-6 px-4 pt-1 pb-2")
 
     # --- Main content area ----------------------------------------------------
-    with ui.column().classes("w-full max-w-6xl gap-4 p-4"):
+    with ui.column().classes("w-full max-w-6xl gap-4 px-2 pb-4"):
 
         @ui.refreshable
         def render_main() -> None:
@@ -2026,6 +2036,11 @@ def build_workflow_sidebar(
 
             following = next_step(step)
 
+            def go_on(of: WorkflowStep) -> bool:
+                """Whether "Next" is the main button: the step is done and all is well."""
+                shown = view_of(of)
+                return shown.action is None and shown.tone not in ("warning", "bad")
+
             def make_next_button() -> None:
                 """Render a "Next: <step>" button (shared by the top and bottom).
 
@@ -2041,7 +2056,8 @@ def build_workflow_sidebar(
                 next_button = ui.button(
                     f"Next: {step_title(following)}",
                     on_click=lambda s=following: select(s),
-                ).props("color=primary outline")
+                    # Filled only when going on is the right thing to do now.
+                ).props("color=primary" + ("" if go_on(step) else " outline"))
                 if get_status(state.workflow, step) is not StepStatus.DONE:
                     next_button.disable()
                     next_button.tooltip(
@@ -2059,7 +2075,7 @@ def build_workflow_sidebar(
                 # Shared "one journey" header: the progress stepper + the chosen
                 # migration type, identical on every step so the flow reads as a single
                 # guided journey instead of separate screens.
-                _render_journey_header(ui, state, step, select)
+                _render_journey_header(ui, state, step, select, view_of)
 
                 # Title + status on the left; the step actions (Run/Re-run and Next)
                 # on the right, so they stay at the top instead of below long
@@ -2076,9 +2092,8 @@ def build_workflow_sidebar(
                                     "leading-tight"
                                 )
                             ui.label(step_title(step)).classes("text-2xl font-bold")
-                        ui.badge(status_label(status)).props(
-                            f"color={status_color(status)}"
-                        )
+                        shown = view_of(step)
+                        render_state(ui, shown.label, tone=shown.tone)
                     with ui.row().classes("items-center gap-2"):
                         # A step may declare a run guard: a callable returning a
                         # disable-reason string (or None when runnable). Used e.g.
@@ -2101,10 +2116,18 @@ def build_workflow_sidebar(
                             step is WorkflowStep.EVALUATION
                             and status is StepStatus.NOT_STARTED
                         ) or step is WorkflowStep.CUT_OVER
-                        if not hide_top_run:
+                        if shown.action is not None:
+                            main = ui.button(
+                                shown.action.label, on_click=shown.action.on_click
+                            ).props("color=primary")
+                            if shown.action.disabled_reason:
+                                main.disable()
+                                main.tooltip(shown.action.disabled_reason)
+                        elif not hide_top_run:
                             run_button = ui.button(
                                 run_label, on_click=_make_runner(step)
-                            )
+                            # One filled button: after a finished step that is "Next".
+                            ).props("outline" if status is StepStatus.DONE else "")
                             if disable_reason:
                                 run_button.disable()
                                 run_button.tooltip(disable_reason)
@@ -2117,6 +2140,7 @@ def build_workflow_sidebar(
                         if status is StepStatus.DONE:
                             make_next_button()
 
+            drawn = view_of(step)
             step_header()
 
             guidance = gating_message(workflow, step)
@@ -2152,7 +2176,7 @@ def build_workflow_sidebar(
             # The header and sidebar were drawn before the builder; redraw just those when
             # it changed its own step (see step_header) -- also when it then raised, so
             # the error notice is not framed by a stale "In progress" header.
-            if get_status(state.workflow, step) is not status:
+            if get_status(state.workflow, step) is not status or view_of(step) != drawn:
                 step_header.refresh()
                 render_nav.refresh()
 
@@ -2181,8 +2205,9 @@ __all__ = [
     "get_status",
     "with_status",
     "status_label",
-    "status_color",
-    "status_icon",
+    "StepAction",
+    "StepView",
+    "status_view",
     "is_prerequisite_met",
     "gating_message",
     "build_migration_diagram",

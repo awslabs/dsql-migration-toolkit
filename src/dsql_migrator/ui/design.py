@@ -42,7 +42,38 @@ from __future__ import annotations
 
 import re
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Optional, Tuple
+
+# ---------------------------------------------------------------------------
+# The app's theme
+# ---------------------------------------------------------------------------
+
+_STATIC_DIR = Path(__file__).parent / "static"
+
+# The CodeMirror theme of every code pane (dark text on white).
+CODE_THEME = "vscodeLight"
+
+
+def install_theme(app, ui) -> None:
+    """Give the whole app the AWS Console look. Called once, before the server starts.
+
+    Quasar's brand colors (what ``color=primary`` and ``color=positive`` mean) are set here;
+    everything else is in ``static/console.css``. Its two fonts are served by the app itself,
+    so the look is the same in a network without internet access.
+    """
+    app.colors(
+        primary="#006ce0",
+        secondary="#424650",
+        accent="#7300e5",
+        positive="#00802f",
+        negative="#db0000",
+        warning="#855900",
+        info="#006ce0",
+    )
+    app.add_static_files("/_static", _STATIC_DIR)
+    ui.add_css(_STATIC_DIR / "console.css", shared=True)
+
 
 # ---------------------------------------------------------------------------
 # Alert / notice tones (Cloudscape "Alert")
@@ -419,6 +450,41 @@ def badge_classes(tone: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# A state and a tag (Cloudscape "StatusIndicator" and "Badge")
+# ---------------------------------------------------------------------------
+
+# tone -> (Material icon, Quasar color, text class). A state is told by its icon and its
+# words; the color only repeats it. ``neutral`` is "nothing happened yet".
+STATE_TONES: dict[str, Tuple[str, str, str]] = {
+    "ok": ("check_circle", "positive", "text-green-700"),
+    "warning": ("warning", "warning", "text-amber-700"),
+    "bad": ("error", "negative", "text-red-600"),
+    "active": ("autorenew", "primary", "text-blue-700"),
+    "neutral": ("radio_button_unchecked", "grey", "text-gray-500"),
+}
+
+
+def render_state(ui, text: str, *, tone: str = "neutral", classes: str = ""):
+    """A state of something ("Streaming", "3 tables differ"): an icon and colored text.
+
+    Returns the text label. For a name, a count or a category use :func:`render_tag`: a
+    primary key with a warning icon would read as a problem of its own.
+    """
+    icon, color, text_class = STATE_TONES.get(tone, STATE_TONES["neutral"])
+    with ui.row().classes(f"items-center gap-1 no-wrap {classes}".rstrip()):
+        ui.icon(icon, color=color).classes("text-base shrink-0")
+        return ui.label(text).classes(f"text-xs {text_class}")
+
+
+def render_tag(ui, text: str, *, classes: str = ""):
+    """A name, a count or a category: a small grey label that never looks like a state or a
+    link. Returns the label."""
+    return ui.label(text).classes(
+        f"text-xs text-gray-700 bg-gray-100 rounded px-2 py-0.5 {classes}".rstrip()
+    )
+
+
+# ---------------------------------------------------------------------------
 # Status indicator dot (Cloudscape "StatusIndicator" — dot + text)
 # ---------------------------------------------------------------------------
 
@@ -480,7 +546,7 @@ def render_status_pill(ui, text: str, *, tone: str = "neutral") -> None:
         f"items-center gap-1.5 no-wrap rounded-full px-2 py-0.5 {pill_bg}"
     ):
         ui.element("div").classes(f"h-2 w-2 rounded-full shrink-0 {dot_bg}")
-        ui.label(text).classes(f"text-xs font-medium {text_color}")
+        ui.label(text).classes(f"text-xs {text_color}")
 
 
 # ---------------------------------------------------------------------------
@@ -922,6 +988,8 @@ def form_field(
 
 
 __all__ = [
+    "CODE_THEME",
+    "install_theme",
     "NOTICE_STYLE",
     "notice_box_classes",
     "notice_container",
@@ -935,6 +1003,9 @@ __all__ = [
     "inline_hint",
     "BADGE_TONES",
     "badge_classes",
+    "STATE_TONES",
+    "render_state",
+    "render_tag",
     "STATUS_DOT_TONES",
     "render_status_dot",
     "STATUS_PILL_TONES",

@@ -15,6 +15,7 @@ import pytest
 
 from dsql_migrator.core.models import StepStatus, WorkflowState
 from dsql_migrator.ui.session import SessionStore
+from dsql_migrator.ui.design import STATE_TONES
 from dsql_migrator.ui.workflow import (
     WorkflowStep,
     gating_message,
@@ -24,9 +25,8 @@ from dsql_migrator.ui.workflow import (
     ordered_steps,
     prerequisite,
     previous_step,
-    status_color,
-    status_icon,
     status_label,
+    status_view,
     step_definitions,
     step_run_label,
     step_title,
@@ -231,10 +231,10 @@ def test_gating_is_advisory_not_a_hard_block() -> None:
 
 @pytest.mark.parametrize("status", list(StepStatus))
 def test_status_display_mappings_cover_every_status(status: StepStatus) -> None:
-    # Labels are English and non-empty; color/icon are defined for every status.
+    # Labels are English and non-empty; the tone has an icon and a color.
     assert status_label(status) and isinstance(status_label(status), str)
-    assert status_color(status) and isinstance(status_color(status), str)
-    assert status_icon(status) and isinstance(status_icon(status), str)
+    assert status_view(status).label == status_label(status)
+    assert all(STATE_TONES[status_view(status).tone])
 
 
 def test_status_labels_are_expected_english_strings() -> None:
@@ -663,6 +663,7 @@ class _HeaderUi:
 
     def __init__(self) -> None:
         self.texts: list[str] = []
+        self.icons: list[str] = []
 
     class _El:
         def __init__(self, ui):
@@ -677,6 +678,9 @@ class _HeaderUi:
         def on(self, *_a, **_k):
             return self
 
+        def tooltip(self, *_a, **_k):
+            return self
+
         def __enter__(self):
             return self
 
@@ -688,7 +692,8 @@ class _HeaderUi:
             self.texts.append(str(text))
         return self._El(self)
 
-    def icon(self, *_a, **_k):
+    def icon(self, name="", *_a, **_k):
+        self.icons.append(name)
         return self._El(self)
 
     def row(self, *_a, **_k):
@@ -707,6 +712,36 @@ def _render_header_texts(step) -> list[str]:
     ui = _HeaderUi()
     _render_journey_header(ui, state, step, lambda _s: None)
     return ui.texts
+
+
+def test_the_step_bar_shows_what_a_step_says_not_only_its_status() -> None:
+    """A validation that ran and found differences is DONE; its place in the bar must not be a
+    green check."""
+    from dsql_migrator.ui.session import SessionConnectionState
+    from dsql_migrator.ui.workflow import StepView, _render_journey_header
+
+    state = SessionConnectionState()
+    state.set_workflow(with_status(state.workflow, WorkflowStep.VALIDATION, StepStatus.DONE))
+    views = {WorkflowStep.VALIDATION: StepView("3 tables differ", "bad")}
+    ui = _HeaderUi()
+    _render_journey_header(
+        ui, state, WorkflowStep.EVALUATION, lambda _s: None,
+        lambda step: views.get(step) or status_view(get_status(state.workflow, step)),
+    )
+    icons = [i for i in ui.icons if i != "chevron_right"]
+    assert icons[3] == "error" and "check_circle" not in icons
+
+
+def test_a_view_is_equal_to_itself_read_again() -> None:
+    """The page redraws its header when the view changed; the button's function is new on every
+    read and must not count."""
+    from dsql_migrator.ui.workflow import StepAction, StepView
+
+    def read():
+        return StepView("Full Load done - CDC not started", "warning",
+                        StepAction("Continue to CDC", lambda: None))
+
+    assert read() == read()
 
 
 def test_header_has_a_what_next_readiness_briefing() -> None:
@@ -1971,7 +2006,7 @@ def test_a_builder_that_changes_its_own_step_redraws_only_the_header_and_sidebar
     header_src = ast.unparse(header)
     # the header reads the LIVE status and draws the stepper + badge + Run row
     assert "get_status(state.workflow, step)" in header_src
-    assert "_render_journey_header(" in header_src and "ui.badge(" in header_src
+    assert "_render_journey_header(" in header_src and "render_state(" in header_src
     after = body[body.index("builder(refresh_all)"):]
     assert "get_status(state.workflow, step) is not status" in after
     branch = after[after.index("is not status"):]
@@ -1989,6 +2024,6 @@ def test_the_header_redraw_runs_even_when_the_builder_raised() -> None:
     (trys,) = [n for n in ast.walk(fn) if isinstance(n, ast.Try) and "builder(refresh_all)" in ast.unparse(n)]
     assert "step_header.refresh()" not in ast.unparse(trys)
     body = ast.unparse(fn)
-    redraw = body.index("if get_status(state.workflow, step) is not status:")
+    redraw = body.index("if get_status(state.workflow, step) is not status or")
     assert body.index("builder(refresh_all)") < redraw
     assert redraw > body.index("This step's screen is implemented in a later task.")

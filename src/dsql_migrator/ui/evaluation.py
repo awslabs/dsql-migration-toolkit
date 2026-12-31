@@ -2757,6 +2757,7 @@ def _render_assessment_chart(ui: object, report: AssessmentReport) -> None:
                 "name": _CLASS_CHART_LABELS[cls],
                 "type": "bar",
                 "stack": "total",
+                "barWidth": 16,
                 "itemStyle": {"color": _CHART_CLASS_COLORS[cls]},
                 "data": counts_by_class[cls],
             }
@@ -2764,7 +2765,7 @@ def _render_assessment_chart(ui: object, report: AssessmentReport) -> None:
         ],
     }
     ui.label("Compatibility by object kind").classes("text-base font-semibold")  # type: ignore[attr-defined]
-    ui.echart(option).classes("w-full").style("height: 320px")  # type: ignore[attr-defined]
+    ui.echart(option).classes("w-full").style(f"height: {90 + 36 * len(data.kinds)}px")  # type: ignore[attr-defined]
 
 
 def _render_assessment(
@@ -2811,7 +2812,8 @@ def _render_assessment(
             "text-sm font-semibold text-gray-700"
         )
         for classification, count in report.summary.items():
-            color = _CLASS_BADGE_COLOR.get(classification.value, "grey")
+            # A zero is not a warning or an error: "Unsupported: 0" stays grey.
+            color = _CLASS_BADGE_COLOR.get(classification.value, "grey") if count else "grey"
             ui.badge(  # type: ignore[attr-defined]
                 f"{classification_label(classification.value)}: {count:,}"
             ).props(f"color={color}").classes("text-sm q-px-sm q-py-xs")

@@ -1,0 +1,145 @@
+/* The AWS Console (Cloudscape) look of the whole app; installed once by design.install_theme().
+   Colours, sizes and radii are the tokens of @cloudscape-design/design-tokens (light mode).
+   Three levels, in this order: the values Tailwind's classes read, Quasar's components, the
+   shapes of this app. A Quasar rule marked !important can only be beaten from an EARLIER
+   cascade layer, so those overrides sit in "@layer theme". */
+@font-face { font-family: "Open Sans"; font-weight: 400; font-display: swap; src: url("_static/open-sans-400.woff2") format("woff2"); }
+@font-face { font-family: "Open Sans"; font-weight: 700; font-display: swap; src: url("_static/open-sans-700.woff2") format("woff2"); }
+
+/* 1. Values: every bg-sky-50, text-gray-500, rounded-md ... of the app reads these. */
+:root {
+  --font-sans: "Open Sans", "Helvetica Neue", Roboto, Arial, sans-serif;
+  --font-mono: Monaco, Menlo, Consolas, "Courier Prime", Courier, "Courier New", monospace;
+  --font-weight-medium: 700; --font-weight-semibold: 700;          /* two weights only */
+  --text-base--line-height: 1.25; --text-lg--line-height: 1.222; --text-2xl--line-height: 1.25;
+  --radius-md: 8px; --radius-lg: 8px; --radius-xl: 12px;
+  --container-3xl: 50rem; --container-6xl: 90rem;                  /* a form; a page with tables */
+  --nicegui-default-gap: 12px;
+  --color-gray-50: #f9f9fa;  --color-gray-100: #ebebf0; --color-gray-200: #dedee3; --color-gray-300: #b4b4bb;
+  --color-gray-400: #656871; --color-gray-500: #656871; --color-gray-600: #424650; --color-gray-700: #424650;
+  --color-gray-800: #232b37; --color-gray-900: #0f141a;
+  --color-slate-50: #f9f9fa; --color-slate-200: #dedee3; --color-slate-600: #424650; --color-slate-800: #0f141a;
+  --color-blue-50: #f0fbff;  --color-blue-100: #d1f1ff; --color-blue-200: #b8e7ff; --color-blue-300: #75cfff;
+  --color-blue-400: #006ce0; --color-blue-500: #006ce0; --color-blue-600: #006ce0; --color-blue-700: #006ce0; --color-blue-800: #002b66;
+  --color-sky-50: #f0fbff;   --color-sky-200: #b8e7ff;  --color-sky-500: #006ce0;  --color-sky-600: #006ce0;  --color-sky-700: #006ce0;
+  --color-green-50: #effff1; --color-green-100: #d1f7d6; --color-green-200: #a8e6b2; --color-green-300: #a8e6b2;
+  --color-green-500: #00802f; --color-green-600: #00802f; --color-green-700: #00802f; --color-green-800: #00802f; --color-green-900: #00471e;
+  --color-amber-50: #fffef0; --color-amber-200: #f2dc7e; --color-amber-400: #d9b400; --color-amber-500: #855900;
+  --color-amber-600: #855900; --color-amber-700: #855900; --color-amber-800: #855900;
+  --color-red-50: #fff5f5;   --color-red-200: #ffc2c2;  --color-red-400: #db0000;  --color-red-500: #db0000;  --color-red-600: #db0000; --color-red-700: #db0000;
+}
+body { font-family: var(--font-sans); font-size: 14px; line-height: 20px; letter-spacing: 0; color: #0f141a; }
+/* Nothing under 12 px, and no capitals: a console label is a plain sentence. */
+.text-\[9px\], .text-\[10px\], .text-\[11px\] { font-size: 12px; line-height: 16px; }
+.text-\[13px\] { font-size: 14px; }
+.uppercase { text-transform: none; letter-spacing: 0; }
+
+/* 2. Quasar's components. */
+@layer theme {
+  .text-grey, .text-grey-5, .text-grey-6, .text-grey-7, .text-grey-8 { color: #656871 !important; }
+  .text-green, .text-green-6, .text-green-7 { color: #00802f !important; }
+  .text-amber, .text-amber-7, .text-amber-8 { color: #855900 !important; }
+  .text-red, .text-red-6, .text-red-7 { color: #db0000 !important; }
+  .q-card, .q-table__card { box-shadow: none !important; }
+  .q-drawer, .q-drawer .bg-grey-1 { background: #fff !important; border-color: #dedee3 !important; }
+  .q-circular-progress:is(.text-amber, [class*="text-amber"], [class*="text-warning"]), .q-circular-progress [class*="text-amber"], .q-circular-progress [class*="text-warning"] { color: #cc5f21 !important; }
+  .q-notification.bg-warning { background: #ffe347 !important; color: #0f141a !important; }
+  .q-btn.disabled:not(.q-btn--flat) { opacity: 1 !important; border-color: #dedee3 !important; color: #8c8c94 !important; }
+  .q-btn.disabled.q-btn--standard { background: #ebebf0 !important; }
+  .q-btn.bg-warning { background: #ffe347 !important; color: #0f141a !important; }
+
+  /* One look for every badge. A state is an icon and coloured text (Cloudscape
+     "StatusIndicator"); a count or a category is a small grey label ("Badge"). */
+  .q-badge, .q-item .q-badge { background: #ebebf0 !important; color: #424650 !important; border: 0 !important; }
+  .q-badge:is([class*="-primary"], [class*="-info"], [class*="-blue"]) { background: #f0fbff !important; color: #006ce0 !important; }
+  .q-badge:is([class*="-positive"], [class*="-green"], [class*="-warning"], [class*="-amber"], [class*="-negative"], [class*="-red"]) { background: none !important; padding: 0 !important; }
+  .q-badge:is([class*="-positive"], [class*="-green"]) { color: #00802f !important; }
+  .q-badge:is([class*="-warning"], [class*="-amber"]) { color: #855900 !important; }
+  .q-badge:is([class*="-negative"], [class*="-red"]):not(.q-badge--floating) { color: #db0000 !important; }
+  .q-badge--floating { background: #006ce0 !important; color: #fff !important; }
+}
+.q-badge { font-size: 12px; line-height: 16px; min-height: 20px; padding: 2px 8px; border-radius: 4px; letter-spacing: 0; }
+.q-badge:is([class*="-positive"], [class*="-green"], [class*="-warning"], [class*="-amber"], [class*="-negative"], [class*="-red"]):not(.q-badge--floating)::before {
+  font: 16px/1 "Material Icons"; font-feature-settings: "liga"; margin-right: 4px; content: "check_circle"; content: "check_circle" / "";
+}
+.q-badge:is([class*="-warning"], [class*="-amber"])::before { content: "warning" !important; content: "warning" / "" !important; }
+.q-badge:is([class*="-negative"], [class*="-red"]):not(.q-badge--floating)::before { content: "error" !important; content: "error" / "" !important; }
+
+.q-btn:not(.q-btn--round) { min-height: 32px; padding: 4px 16px; border-radius: 20px; font-size: 14px; line-height: 20px; font-weight: 700; letter-spacing: 0; }
+.q-btn::before { box-shadow: none !important; }
+.q-btn--outline::before { border-width: 2px; }
+.q-btn--dense.q-btn--outline::before { border-width: 1px; }
+.q-btn .q-icon { font-size: 18px; }
+.q-btn .on-left { margin-right: 6px; }
+.q-btn--dense:not(.q-btn--round), .q-btn.text-xs, .q-btn[style*="font-size: 10px"] { min-height: 28px !important; padding: 2px 10px; font-size: 12px !important; line-height: 16px; }
+.q-btn--dense:not(.q-btn--round) .q-icon { font-size: 16px; }
+.q-btn.bg-primary:hover { background: #002b66 !important; }
+
+/* Below Tailwind's layer, so a card that names its own border, radius or padding keeps it. */
+@layer components {
+  .q-card { border: 1px solid #c6c6cd; border-radius: 16px; padding: 16px 20px; }
+  .q-card .q-card, .q-expansion-item .q-card { border-color: #dedee3; border-radius: 8px; padding: 12px 16px; }
+  .q-dialog .q-card { border: 0; padding: 20px; }
+  .q-card.q-table__card { padding: 0; }
+  .q-table__card { border: 1px solid #dedee3; border-radius: 8px; }
+}
+.q-separator { background: #ebebf0; }
+
+.q-table thead tr, .q-table tbody td { height: 36px; }
+.q-table th { font-size: 12px; font-weight: 700; color: #424650; }
+.q-table td { font-size: 14px; }
+.q-table--horizontal-separator thead th, .q-table--horizontal-separator tbody tr:not(:last-child) > td { border-color: #ebebf0; }
+.q-table .q-badge { font-size: 14px; }
+.dsql-fit-table :is(th, td) { padding: 7px 6px; }
+.dsql-fit-table th:first-child { min-width: 200px; }
+.dsql-fit-table .q-badge { font-size: 12px; }
+
+.q-expansion-item > .q-expansion-item__container > .q-item { min-height: 40px; padding: 8px 16px; }
+.q-expansion-item__container > .q-item .q-item__label:not(.q-item__label--caption) { font-weight: 700; }
+.q-item__section--avatar { min-width: 0; padding-right: 8px; }
+.q-item__section--avatar .q-icon { font-size: 18px; }
+.q-item__label--caption { font-size: 12px; line-height: 16px; letter-spacing: 0; font-weight: 400; color: #656871; }
+.q-radio__inner, .q-checkbox__inner { font-size: 32px; }
+.q-toggle__inner { font-size: 32px; }
+.q-toggle { margin-left: -7px; }
+.q-option-group--inline { margin-left: -14px; }
+.q-tree__node-header { padding: 0 4px; margin-top: 0; }
+.nicegui-link { color: #006ce0; }
+.q-tab__label { font-size: 14px; font-weight: 700; text-transform: none; }
+
+/* Form fields: a box with its label above it. */
+.q-field__native, .q-field__input { font-size: 14px; letter-spacing: 0; color: #0f141a; }
+.q-field--outlined .q-field__control { border-radius: 8px; }
+.q-field--outlined.q-field--dense:not(.q-field--labeled, .q-textarea) :is(.q-field__control, .q-field__marginal) { height: 32px; min-height: 32px; }
+.q-field--outlined .q-field__control::before { border-color: #8c8c94; }
+.q-field--standard .q-field__control { height: 32px; min-height: 32px; padding: 0 12px; border: 1px solid #8c8c94; border-radius: 8px; background: #fff; }
+.q-field--standard .q-field__control::before, .q-field--standard .q-field__control::after { display: none; }
+.q-field--standard .q-field__control-container { padding-top: 0 !important; }
+.q-field--standard .q-field__native { padding: 0; min-height: 30px; }
+.q-field--standard .q-field__prefix, .q-field--standard .q-field__suffix { padding: 0; line-height: 30px; }
+.q-field--standard .q-field__marginal { height: 30px; font-size: 18px; }
+.q-field--standard.q-field--labeled { padding-top: 24px; }
+.q-field--standard .q-field__label { top: 0; left: -13px; max-width: none; transform: translateY(-25px) !important; font-size: 14px; line-height: 20px; font-weight: 700; letter-spacing: 0; color: #0f141a; }
+.q-field--standard.q-field--with-bottom { padding-bottom: 0; }
+.q-field--standard .q-field__bottom { position: static; transform: none; min-height: 0; padding: 4px 0 0; font-size: 12px; line-height: 16px; color: #656871; }
+.q-field__messages { line-height: 16px; }
+.q-field--standard.q-field--focused .q-field__control { border-color: #006ce0; box-shadow: 0 0 0 1px #006ce0; }
+
+/* 3. The shapes of this app: top bar, side navigation, code. */
+.q-header { min-height: 48px; padding: 4px 20px; background: #161d26 !important; color: #dedee3; }
+.q-header .text-lg { font-size: 16px; color: #f9f9fa; }
+.q-header .q-btn { font-size: 14px !important; }
+.q-drawer--left .nicegui-drawer { gap: 4px; }
+.q-drawer--left .q-separator { margin-top: 8px; }
+.q-drawer--left .q-item { min-height: 32px; padding: 4px 8px; border-radius: 8px; }
+.q-drawer--left .q-item__label--header { padding: 12px 8px 4px; font-size: 14px; font-weight: 700; color: #0f141a; }
+/* The state sits at the right of the step's name, on the same line. */
+.q-drawer--left .q-item__section--main { flex-flow: row wrap; align-items: baseline; align-content: center; justify-content: space-between; column-gap: 8px; }
+.q-drawer--left .q-item__label + .q-item__label { margin-top: 0; }
+.q-drawer--left .q-item.bg-blue-50 .q-item__label:first-child { font-weight: 700; color: #006ce0; }
+.q-drawer--left .q-item.opacity-50 { opacity: 1; }
+.q-drawer--left .q-item.opacity-50 .q-item__label { color: #8c8c94; }
+.q-drawer--left .q-item.opacity-50 ~ .q-item.opacity-50 .q-item__label--caption { display: none; }  /* said once */
+.cm-editor { font-size: 12px; }
+.cm-editor .cm-scroller { font-family: var(--font-mono); line-height: 18px; }
+.cm-editor .cm-gutters { background: #f9f9fa; color: #656871; border-right: 1px solid #ebebf0; }
