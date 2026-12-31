@@ -37,6 +37,7 @@ from __future__ import annotations
 import inspect
 import logging
 import threading
+import time
 from collections import deque
 from typing import Callable, Optional
 
@@ -223,6 +224,10 @@ def build_ai_panel(
         # Set by the Stop button to end the in-flight streaming turn early (the
         # streaming tick reads it, keeps the partial reply, and re-enables the composer).
         "stop_requested": False,
+        # What the composer was last drawn for (see _sync_ai_enabled); None: not yet.
+        "ai_state": None,
+        # How many more times the loop timer scrolls to the end (see _settle_scroll).
+        "settle": 0,
         # Thread-safe queue of activity events awaiting render. post_event may be
         # called from a BACKGROUND job thread (e.g. an assessment/schema/validation
         # run finishing), and NiceGUI can only build elements safely on the event
@@ -230,12 +235,36 @@ def build_ai_panel(
         # (_drain_events) renders them. Mirrors how the streaming tick renders.
         "pending": deque(),
     }
-    _scroll_state: dict[str, bool] = {"at_bottom": True}
+    # Whether the transcript follows new content; the last position the browser reported; and
+    # until when (monotonic) a reported end does not count, after the user turned the wheel up.
+    _scroll_state: dict[str, float] = {"at_bottom": True, "position": 0.0, "up_until": 0.0}
     # Live progress card (e.g. Full Load) rendered ONCE and updated in place by the
     # progress poller, so the panel is a live monitor without flooding the feed. Holds
     # the element refs + a signature to skip no-op re-renders. Not persisted -- a live
     # UI element; it is re-created from get_progress() after a rebuild if a job is live.
     _live_progress: dict[str, object] = {}
+
+    def _on_scroll(event: object) -> None:
+        # Only moving UP leaves the end: a reply that grows moves the end away from a
+        # position that did not change, and the transcript has to follow it. At the very end a
+        # lower position means that the content shrank.
+        position = float(event.vertical_position or 0)  # type: ignore[attr-defined]
+        percentage = event.vertical_percentage or 0  # type: ignore[attr-defined]
+        moved_up = position < _scroll_state["position"] and percentage < 0.999
+        if moved_up:
+            _scroll_state["at_bottom"] = False
+        elif percentage >= 0.95 and time.monotonic() >= _scroll_state["up_until"]:
+            _scroll_state["at_bottom"] = True
+        _scroll_state["position"] = position
+
+    def _on_wheel(event: object) -> None:
+        # The position alone cannot tell: a scroll to the end that was under way when the user
+        # turned the wheel up arrives after it.
+        delta = (event.args or {}).get("deltaY") or 0  # type: ignore[attr-defined]
+        if delta > 0:
+            _scroll_state["up_until"] = 0.0
+        elif delta < 0 and _scroll_state["position"] > 0:
+            _scroll_state.update(at_bottom=False, up_until=time.monotonic() + 1.0)
 
     _panel_css(ui)
     drawer = ui.right_drawer(  # type: ignore[attr-defined]
@@ -354,11 +383,9 @@ def build_ai_panel(
                 "w-full q-px-md q-py-sm bg-white border-b border-gray-200 gap-0"
             )
             progress_slot.set_visibility(False)  # type: ignore[attr-defined]
-            scroll = ui.scroll_area(  # type: ignore[attr-defined]
-                on_scroll=lambda e: _scroll_state.__setitem__(
-                    "at_bottom", (e.vertical_percentage or 0) >= 0.95
-                )
-            ).classes("col").style("width: 100%")
+            scroll = ui.scroll_area(on_scroll=_on_scroll).classes(  # type: ignore[attr-defined]
+                "col"
+            ).style("width: 100%").on("wheel", _on_wheel, args=["deltaY"], throttle=0.1)
             with scroll:  # type: ignore[attr-defined]
                 convo = ui.column().classes("w-full gap-3 q-pa-md")  # type: ignore[attr-defined]
             with ui.column().classes(  # type: ignore[attr-defined]
@@ -574,11 +601,19 @@ def build_ai_panel(
         # Reactive cost-safety: if AI Assist was turned OFF on Connect while the panel
         # still holds a live streamer (from when it was on), drop the streamer so no
         # further Bedrock turn can fire, and re-disable the composer. Cheap; called from
-        # the loop timer. Re-enabling AI + opening a scope restores a live streamer.
+        # the loop timer.
         if not is_enabled() and conv["streamer"] is not None:
             conv["streamer"] = None
             conv["busy"] = False
+        # ...and the other way: AI turned on, or its access verified after a denial, while the
+        # panel is open. The composer and its hint follow without a reload.
+        ai_state = (ai_availability(state), ai_unavailable_hint(state))
+        if ai_state != conv["ai_state"]:
+            conv["ai_state"] = ai_state
+            if bool(conversation.visible):
+                _ensure_general_scope()
             _apply_composer_state()
+            _refresh_model_line()
 
     def _notify_change() -> None:
         # Persist the session (the callback is dirty-checked, so this is cheap) so the
@@ -648,8 +683,22 @@ def build_ai_panel(
     def _autoscroll(force: bool = False) -> None:
         if not force and not _scroll_state.get("at_bottom", True):
             return
+        conv["settle"] = 2
+        _scroll_to_end()
+
+    def _settle_scroll() -> None:
+        # The browser measures the end before it has laid out what was just added, so the
+        # loop timer scrolls again after it.
+        if conv["settle"]:
+            conv["settle"] = int(conv["settle"]) - 1  # type: ignore[call-overload]
+            if _scroll_state["at_bottom"]:
+                _scroll_to_end()
+
+    def _scroll_to_end() -> None:
         try:
-            scroll.scroll_to(percent=1.0, duration=0.15)  # type: ignore[attr-defined]
+            # Not animated: a reply scrolls 8 times a second, and an animation that never
+            # ends takes a user who scrolls up back to the end.
+            scroll.scroll_to(percent=1.0)  # type: ignore[attr-defined]
         except Exception:  # noqa: BLE001
             pass
 
@@ -1037,6 +1086,7 @@ def build_ai_panel(
         # Cheap reactivity: notice an AI-Assist toggle-OFF and inert the composer so a
         # disabled feature can never bill the user (runs every tick, before the queue).
         _sync_ai_enabled()
+        _settle_scroll()
         queue = conv.get("pending")
         if not queue:
             return
@@ -1210,7 +1260,7 @@ def build_ai_panel(
         footer_label = conv["footer_label"]
         footer_action = conv["footer_action"]
         footer_visible = conv["footer_visible"]
-        _scroll_state["at_bottom"] = True
+        _scroll_state.update(at_bottom=True, up_until=0.0)
         _user_bubble(text)
 
         state_box: dict[str, object] = {"text": "", "done": False, "outcome": None}

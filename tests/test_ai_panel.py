@@ -40,6 +40,7 @@ class _El:
         self.is_deleted = False
         self.props_str = ""
         self.events: list[str] = []
+        self.handlers: dict = {}
         if kind in ("markdown", "code"):
             ui.rendered.append((kind, text))
 
@@ -61,6 +62,7 @@ class _El:
     def on(self, *a, **_k) -> "_El":  # noqa: ANN002
         if a and isinstance(a[0], str):
             self.events.append(a[0])
+            self.handlers[a[0]] = a[1] if len(a) > 1 else None
         return self
 
     def on_click(self, *_a, **_k) -> "_El":
@@ -180,8 +182,10 @@ class _Ui:
     def card(self, *_a, **_k) -> _El:
         return self._el("card")
 
-    def scroll_area(self, *_a, **_k) -> _El:
-        return self._el("scroll_area")
+    def scroll_area(self, *_a, on_scroll=None, **_k) -> _El:  # noqa: ANN001
+        self.on_scroll = on_scroll
+        self.scroll_el = self._el("scroll_area")
+        return self.scroll_el
 
     def label(self, text: str = "", *_a, **_k) -> _El:
         el = self._el("label", text)
@@ -737,6 +741,88 @@ def test_disabling_ai_midsession_inerts_panel_and_blocks_model_calls() -> None:
     send("please answer again")       # even a programmatic send...
     _pump(ui)
     assert calls["n"] == 1            # ...never reaches the model (no Bedrock cost)
+
+
+def test_the_open_panel_follows_a_verified_access_without_a_reload() -> None:
+    # The page was opened after a denial, so there was no model to ask: "Verify AI access"
+    # then passed, but the question box stayed disabled under the old denial text.
+    from dsql_migrator.ui.ai_assist import ai_is_usable
+
+    state = _enabled_state()
+    state.ai_conversation.visible = True
+    state.set_ai_verified(False, "DENIED-COPY")
+    ui = _Ui()
+    build_ai_panel(
+        ui, state=state,
+        general_streamer_factory=lambda: _make_streamer() if ai_is_usable(state) else None,
+    )
+    chat_input = ui.textareas[0]
+    _drain_events(ui)
+    assert chat_input.enabled is False and any(x.text == "DENIED-COPY" for x in ui.labels)
+
+    state.set_ai_verified(True)
+    _drain_events(ui)
+    assert chat_input.enabled is True
+    assert not any(x.text == "DENIED-COPY" for x in ui.labels)
+    # Nothing is drawn again while the state stays the same.
+    chat_input.enabled = "untouched"
+    _drain_events(ui)
+    assert chat_input.enabled == "untouched"
+
+
+def test_the_transcript_follows_a_growing_reply_until_the_user_scrolls_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    ui = _Ui()
+    panel = build_ai_panel(ui, state=_enabled_state())
+    scrolled: list = []
+    ui.scroll_el.scroll_to = lambda **kw: scrolled.append(kw)
+
+    def at(position: float, percentage: float) -> None:
+        ui.on_scroll(SimpleNamespace(vertical_position=position, vertical_percentage=percentage))
+
+    def follows() -> bool:
+        scrolled.clear()
+        panel.post_event(text="An event", status="info")
+        _drain_events(ui)
+        return bool(scrolled)
+
+    at(1000, 1.0)
+    assert follows()
+    at(1000, 0.6)  # the reply grew under the same position
+    assert follows()
+    at(990, 0.98)  # the user drags the bar up, still near the end
+    assert not follows()
+    at(995, 0.94)  # ...and down a little, still above the end
+    assert not follows()
+    at(1700, 0.97)
+    assert follows()
+    at(400, 1.0)  # the content shrank
+    assert follows()
+
+    def wheel(delta: float) -> None:
+        ui.scroll_el.handlers["wheel"](SimpleNamespace(args={"deltaY": delta}))
+
+    wheel(-120)
+    assert not follows()
+    at(1700, 1.0)  # a scroll to the end that was under way arrives late
+    assert not follows()
+    wheel(120)
+    at(1700, 1.0)
+    assert follows()
+
+    wheel(-120)
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now + 2)
+    at(1700, 1.0)  # later the user drags the bar to the end
+    assert follows()
+
+    at(0, 0.0)
+    at(0, 1.0)
+    wheel(-120)  # nothing to scroll: a short transcript still follows
+    assert follows()
 
 
 def test_refresh_context_updates_step_chip_except_when_pinned_to_an_object() -> None:
