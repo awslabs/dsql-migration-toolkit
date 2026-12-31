@@ -39,14 +39,16 @@ def _bullets(language: str) -> "list[list[str]]":
 
 
 @pytest.mark.parametrize("language", ("en", "ko", "ja"))
-def test_the_entry_is_on_top_and_the_languages_match(language: str) -> None:
-    assert _versions(language)[:2] == ["v0.1.613", "v0.1.612"]
+def test_the_entry_is_in_its_place_and_the_languages_match(language: str) -> None:
+    versions = _versions(language)
+    assert versions[versions.index("v0.1.613") + 1] == "v0.1.612"
     assert [len(section) for section in _bullets(language)] == [3, 1, 5]
 
 
-def test_the_entry_on_top_is_pyprojects_version() -> None:
+@pytest.mark.parametrize("language", ("en", "ko", "ja"))
+def test_the_entry_on_top_is_pyprojects_version(language: str) -> None:
     pyproject = tomllib.loads((_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert _versions("en")[0] == f"v{pyproject['project']['version']}"
+    assert _versions(language)[0] == f"v{pyproject['project']['version']}"
 
 
 @pytest.mark.parametrize("language", ("en", "ko", "ja"))

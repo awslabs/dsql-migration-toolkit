@@ -5,6 +5,26 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.614
+
+This release (2026-12-31) updates the driver for PostgreSQL and Aurora DSQL, and the web UI starts on Python 3.10 and 3.11 again.
+
+### Changed
+
+- **The app uses psycopg 3.3.11, which brings libpq 18.7 and OpenSSL 3.5.10.** The tool connects to a PostgreSQL source and to Aurora DSQL with it.
+- **The image and a new single EC2 host are built with uv 0.13.17.** The EC2 host also gets a newer Python 3.12.
+
+### Fixed
+
+- **The web UI starts on Python 3.10 and 3.11.** Before, it stopped with a `SyntaxError`. The image and the EC2 host use Python 3.12 and did not have this problem.
+
+### Upgrade notes
+
+- **From v0.1.608 or later, only the image changes.** From v0.1.607 or earlier, update the app stack as the v0.1.608 notes say.
+- **Single EC2 host: deploy a new stack** under another `--stack-name`. A host installs the app only at its first boot. If you run `deploy` on an existing EC2 stack instead, the host can restart once and keeps its version.
+- **On your machine, `uv run` installs the new driver.** If you installed the tool with `pip`, install it again.
+- **CDC: the plugins stay v63, and there is nothing to deploy again.**
+
 ## v0.1.613
 
 This release (2026-12-31) sends a source password from AWS Secrets Manager only to a database in your AWS account.
