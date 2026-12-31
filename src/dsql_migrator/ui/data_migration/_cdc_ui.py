@@ -12242,10 +12242,18 @@ def _render_cdc_deploy_live(ui, migration_state, job_manager, refresh) -> None:
     # snap an opened log shut every few seconds, so anchor the open/closed state on
     # the session-scoped migration state (survives every level of re-render).
     log_state = migration_state.cdc_deploy_log_ui_state
+    # Whether the card around this region was drawn while the job ran. If the job ends (or its
+    # record is lost) between a poll's read and this region's redraw, one more poll redraws
+    # the card.
+    card_behind = {"value": False}
 
     @ui.refreshable
     def _deploy_live() -> None:  # type: ignore[misc]
         job = _current_job(job_manager, migration_state.cdc_deploy_job_id)
+        live = job is not None and job.status in ("PENDING", "RUNNING")
+        if live or card_behind["value"]:
+            card_behind["value"] = live
+            ui.timer(_CDC_POLL_INTERVAL_SECONDS, _poll_deploy, once=True)  # type: ignore[attr-defined]
         if job is None:
             return
         kind = getattr(migration_state, "cdc_action_kind", None) or "start"
@@ -12259,8 +12267,7 @@ def _render_cdc_deploy_live(ui, migration_state, job_manager, refresh) -> None:
         log_lines = migration_state.get_cdc_deploy_log()
         _open_deploy_log_on_trouble(log_state, job.status, log_lines)
         _render_deploy_log(ui, log_lines, log_state)
-        if job.status in ("PENDING", "RUNNING"):
-            ui.timer(_CDC_POLL_INTERVAL_SECONDS, _poll_deploy, once=True)  # type: ignore[attr-defined]
+        if live:
             return
         done_msg, fail_msg = _CDC_ACTION_TERMINAL.get(
             kind, _CDC_ACTION_TERMINAL["start"]

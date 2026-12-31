@@ -1910,8 +1910,9 @@ def _render_full_load_step(
     def _live_detail() -> None:
         record = _current_job(job_manager, migration_state.job_id)
         if record is None:
-            # Its record is lost, and the page waits for the foreign-key pass to say so.
-            if bool(_call_or(foreign_keys_running, False)):
+            # Its record is lost, and the page waits for the foreign-key pass to say so -- or
+            # it was lost between a poll's read and this draw: the next poll says so.
+            if bool(_call_or(foreign_keys_running, False)) or status is StepStatus.IN_PROGRESS:
                 ui.timer(_POLL_INTERVAL_SECONDS, _poll_live, once=True)
             return
         current = _scoped(record)
@@ -2056,8 +2057,9 @@ def _render_full_load_step(
         # The FK pass is its OWN job and runs entirely AFTER the load is terminal, so gating
         # the poll on the load alone left nothing to re-arm it: the card could not advance
         # its counter and could not replace the spinner with the result. Poll while EITHER is
-        # live.
-        if running or fk_running:
+        # live. A load can also end between a poll's read and this draw: the rest of the page
+        # still says "In progress" then, and only one more poll redraws it.
+        if running or fk_running or status is StepStatus.IN_PROGRESS:
             # Re-arm a single-shot poll: it fires once, refreshes only this live
             # region (not the whole page), and the refresh renders a fresh timer.
             # once=True avoids the "parent slot deleted" crash a repeating timer
