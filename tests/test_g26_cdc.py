@@ -5,7 +5,7 @@
 A2) and of the unknown-offer refusal names the Drop & reload condition.
 
 The route was "Delete CDC infrastructure and deploy it again, then Start CDC on the new stack".
-That Start seeds the new stack from the latest Full Load's watermark. If that Full Load appended to
+That Start starts the new stack from the latest Full Load's watermark. If that Full Load appended to
 rows already on the target, which the Re-run dialog does by default with Append, those rows stay as
 they were: CDC from a watermark carries only the changes after it. An update made on the source
 before that point stays stale, a delete stays an extra row, and a ROW_COUNT validation can still
@@ -30,15 +30,16 @@ CloudFormation rolled back can be retried from its own start point again. The ro
 the stack's parameters, and the app kept the offered start offset only in memory, so after a
 restart every seed was refused (the retry too, under a header that called that same point
 newer). The decision: persist nothing; read the offer back from the stack's OWN record. The
-rolled-back update's stack events carry the offset seeder custom resource's
-``ResourceProperties`` (``CdcStartPrepResource``: ``WatermarkBinlogFile`` /
-``WatermarkBinlogPos``). The stack-phase probe reads them read-only, only for an
+rolled-back update's stack events carry the ``ResourceProperties`` of the source connector
+(``start.position.file`` / ``start.position.pos``), or on an older stack of its
+``CdcStartPrepResource`` (``WatermarkBinlogFile`` / ``WatermarkBinlogPos``). The stack-phase
+probe reads them read-only, only for an
 ``UPDATE_ROLLBACK_*`` status, from that update's forward phase (the rollback phase carries the
 restored properties), with bounded pagination that stops at the stack-level
 ``UPDATE_IN_PROGRESS``. It records the offer as this process records its own, so the same seed
 is allowed (a gapless retry), a later one refused (A2) and an earlier one refused, exactly as
-before a restart. It fails closed as before when the events cannot be read, the Start seeded in
-the app (SeedMode=External: no custom resource), or the properties are missing or malformed; that
+before a restart. It fails closed as before when the events cannot be read, no resource names a
+start position, or the properties are missing or malformed; that
 refusal's header no longer calls the refused point newer.
 """
 
@@ -316,7 +317,8 @@ def test_a_manual_point_and_full_load_and_cdc_keep_their_routes(monkeypatch) -> 
 # =================================================================================================
 
 _STACK = "dsql-cdc-stack"  # the cdc-stack a new session targets
-_SEEDER = "CdcStartPrepResource"  # the offset seeder's custom resource (cdc-stack.yaml)
+_SEEDER = "CdcStartPrepResource"  # the custom resource of an older stack
+_SOURCE = "DebeziumSourceConnector"
 _CONNECTOR = "AWS::KafkaConnect::Connector"
 _CONNECTOR_PROPS = json.dumps({"ConnectorName": "dsql-cdc-stack-debezium-source"})
 
@@ -336,6 +338,18 @@ def _props(file: str = "mysql-bin.000090", pos: str = "4") -> str:
             "WatermarkBinlogPos": pos,
             "WatermarkGtids": "",
             "WatermarkTsSec": "1760230800",
+        }
+    )
+
+
+def _source_props(file: str = "mysql-bin.000090", pos: str = "4") -> str:
+    """The source connector's ResourceProperties, with the start position a Start offered."""
+    return json.dumps(
+        {
+            "ConnectorName": "dsql-cdc-stack-debezium-source",
+            "ConnectorConfiguration": {
+                "tasks.max": "1", "start.position.file": file, "start.position.pos": pos,
+            },
         }
     )
 
@@ -368,7 +382,7 @@ _ROLLING_BACK = _stack_event(
 def _rolled_back_start(seeder=None, *, cleanup=None) -> list:
     """The events of a first Start CloudFormation rolled back, NEWEST FIRST (as
     DescribeStackEvents returns them): its update created the seeder with ``seeder`` as its
-    properties (default W1; ``False``: no seeder resource, as with SeedMode=External) and failed
+    properties (default W1; ``False``: no seeder resource) and failed
     on the source connector; the rollback deleted what it created (the cleanup's events carry
     ``cleanup``, default the same properties). Older: the infra deploy."""
     seeder = _props() if seeder is None else seeder
@@ -567,6 +581,35 @@ def test_the_offer_is_read_from_the_forward_phase_of_the_rolled_back_update() ->
     assert read(no_props, _STACK) == _OFFER
 
 
+def _source_start(offered: str, *, rollback: str) -> list:
+    """A rolled-back Start of a stack without a seeder, newest first: its source connector was
+    sent ``offered`` and failed, and the rollback carries ``rollback``."""
+    return [
+        _stack_event("UPDATE_ROLLBACK_COMPLETE"),
+        _event(_SOURCE, "UPDATE_COMPLETE", rollback, _CONNECTOR),
+        _ROLLING_BACK,
+        _event("DsqlSinkConnector", "CREATE_FAILED", _source_props("bin.000001", "1"), _CONNECTOR),
+        _event(_SOURCE, "CREATE_FAILED", offered, _CONNECTOR),
+        _event(_SOURCE, "CREATE_IN_PROGRESS", offered, _CONNECTOR),
+        _BEGAN,
+        _event(_SOURCE, "CREATE_COMPLETE", _source_props("mysql-bin.000001", "1"), _CONNECTOR),
+    ]
+
+
+@pytest.mark.parametrize("offered, offer", [
+    (_source_props(), ("mysql-bin.000090", 4)),
+    (_source_props("", ""), None),
+    (_source_props(pos="4x"), None),
+    (_CONNECTOR_PROPS, None),
+    (json.dumps({"ConnectorConfiguration": "x"}), None),
+    ("{not json", None),
+])
+def test_the_offer_is_read_from_the_source_connector(offered, offer) -> None:
+    from dsql_migrator.core.cdc_stack_deployer import rolled_back_start_offer_from_events as read
+
+    assert read(_source_start(offered, rollback=_source_props("bin.000080", "4")), _STACK) == offer
+
+
 @pytest.mark.parametrize(
     "events",
     [
@@ -588,7 +631,7 @@ def test_the_offer_is_read_from_the_forward_phase_of_the_rolled_back_update() ->
         [_stack_event("UPDATE_COMPLETE"), _event(_SEEDER, "CREATE_COMPLETE", _props()), _BEGAN],
     ],
     ids=[
-        "SeedMode=External: no seeder resource",
+        "no start position in any event",
         "properties not JSON",
         "properties not an object",
         "no position",
@@ -688,7 +731,7 @@ def test_after_a_restart_every_start_point_is_judged_as_before_it(monkeypatch) -
     (tone, _icon, header, body), line = _cdc_ui.newer_start_point_refusal(after, _W2, MYSQL)
     assert (tone, header) == ("error", NEWER_POINT_HEADER) and body.startswith(_ROLLED_BACK_LEAD)
     assert line == newer_point_line(FL_CDC)
-    # An earlier one: the earlier-offer check (the seeder never rewinds).
+    # An earlier one: the earlier-offer check (a start position never rewinds).
     reason = _cdc_ui.seed_refused_by_an_earlier_offer(after, _W0, MYSQL)
     assert reason.startswith(
         "An earlier Start already offered the start offset mysql-bin.000090:4 "
@@ -714,8 +757,8 @@ def test_after_a_restart_the_retry_from_its_start_point_is_taken_everywhere(monk
     headers = [header for _tone, header in ui.notices]
     assert NEWER_POINT_HEADER not in headers and OFFER_UNKNOWN_HEADER not in headers
     assert ui.buttons["Start CDC"].enabled is True
-    # The click and the job, judged again on the worker's describe: a seeded Start from that
-    # same point (the seeder keeps any offset that Start's connector committed at or past it).
+    # The click and the job, judged again on the worker's describe: a Start from that same
+    # point (the source connector keeps any position it stored at or past it).
     assert _cdc_ui.newer_start_point_refusal(
         state, _W1, MYSQL, stack_params=dict(_RESTORED), stack_status="UPDATE_ROLLBACK_COMPLETE",
     ) is None
@@ -755,7 +798,7 @@ def test_after_a_restart_a_later_or_earlier_start_point_is_refused(monkeypatch) 
         [_rolled_back_start(seeder=False)],
         [_rolled_back_start(seeder="{not json")],
     ],
-    ids=["events unreadable", "SeedMode=External", "malformed properties"],
+    ids=["events unreadable", "no start position", "malformed properties"],
 )
 def test_after_a_restart_an_offer_the_events_do_not_give_still_fails_closed(
     monkeypatch, pages

@@ -14,13 +14,10 @@ connector configuration:
   connectors yet (the MSK Serverless cluster takes ~15-20 min).
 * **Start CDC** (:func:`run_cdc_start`) -- a SINGLE-pass ``update_stack``: fetch
   the cluster bootstrap brokers, then set ``MskBootstrapServers`` +
-  ``DeploySink="true"`` so CloudFormation runs ``CdcStartPrepResource`` (which
-  PRE-CREATES the per-table topics, and on a gapless handoff seeds the offset) and
-  then creates the source AND sink connectors IN PARALLEL -- both DependsOn only
-  the pre-created topics, not each other. Pre-creating the topics removes the
-  empty-partition-assignment race (formerly gotcha #11, worked around by a serial
-  source-then-sink two-pass) at its source and roughly halves the connector wall
-  time. We then wait for both connectors to reach RUNNING.
+  ``DeploySink="true"`` so CloudFormation creates the source AND sink connectors IN
+  PARALLEL. Each creates the CDC topics before its tasks start, whichever comes first,
+  and the MySQL source connector takes its start position from its configuration. We
+  then wait for both connectors to reach RUNNING.
 * **Stop CDC** (:func:`run_cdc_stop`) -- ``update_stack`` setting
   ``MskBootstrapServers=""``; both connectors' template conditions
   (``HasBootstrapServers`` / ``DeploySinkConnector``) go false, so
@@ -73,7 +70,11 @@ from dsql_migrator.core.cdc import (
     choose_rekey_routing,
     choose_source_text,
     column_exclude_seen_refusal,
-    build_watermark_params,
+    cdc_stack_is_older,
+    declared_parameters,
+    older_stack_parameter_refusal,
+    older_stack_start_refusal,
+    start_position_params,
     legacy_column_exclude_key_conflicts,
     cdc_expected_connector_names,
     cdc_stack_params_started,
@@ -83,7 +84,6 @@ from dsql_migrator.core.cdc import (
     rekey_routing_log_lines,
     source_text_size_refusal,
     topic_name_refusal,
-    unseeded_start_refusal,
 )
 from dsql_migrator.core.cdc_coords import gtid_set_summary, normalize_gtid_set
 from dsql_migrator.core.models import (
@@ -124,13 +124,9 @@ CDC_INFRA_STAGES: tuple[tuple[str, str], ...] = (
     ("infra_ready", "Infrastructure ready"),
 )
 
-# Start CDC: a SINGLE-pass update creates BOTH connectors at once. The stack's
-# CdcStartPrepResource pre-creates the per-table topics (so the sink no longer hits
-# the empty-partition-assignment race and no longer has to wait for the source to
-# auto-create them). Source and sink then deploy IN PARALLEL and are waited on
-# together in one "connectors_running" stage -- roughly halving the connector wall
-# time vs the old source-then-sink two-pass. The per-connector state (source /sink
-# still CREATING vs RUNNING) is shown by the live connector-state chips.
+# Start CDC: a SINGLE-pass update creates BOTH connectors at once. They deploy IN PARALLEL
+# and are waited on together in one "connectors_running" stage. The per-connector state
+# (source / sink still CREATING vs RUNNING) is shown by the live connector-state chips.
 CDC_START_STAGES: tuple[tuple[str, str], ...] = (
     ("discover_stack", "Discovering cdc-stack"),
     ("validate_params", "Validating configuration"),
@@ -282,10 +278,11 @@ class _StageDriver:
 # unrecoverable in place. We detect the signature in CloudFormation/MSK event text
 # and turn the otherwise-opaque failure into an actionable recovery instruction.
 
-# How often to re-report an unchanged seeder-ENI wait during a delete. The wait has no
-# CloudFormation events and routinely runs ~15-20 min, so a change-only line leaves the
-# log silent for that whole stretch and the teardown reads as hung. 2 min is frequent
-# enough to prove liveness without drowning the stack events (polls are ~30s).
+# How often to re-report an unchanged wait for the network interfaces of an older stack's
+# Lambda during a delete. The wait has no CloudFormation events and routinely runs
+# ~15-20 min, so a change-only line leaves the log silent for that whole stretch and the
+# teardown reads as hung. 2 min is frequent enough to prove liveness without drowning the
+# stack events (polls are ~30s).
 _ENI_REPORT_INTERVAL_SECONDS = 120.0
 
 
@@ -304,6 +301,8 @@ from dsql_migrator.core.cdc_connector_diagnosis import (  # noqa: F401
     history_missing_after_failure,
     is_schema_history_failure,
     name_source_secret,
+    topic_creation_failure,
+    _TOPIC_CREATION_NEEDLES,
     _ANONYMOUS_GTID_GUIDANCE,
     _ANONYMOUS_GTID_NEEDLE,
     _CAUSED_BY_RE,
@@ -330,6 +329,9 @@ from dsql_migrator.core.cdc_connector_diagnosis import (  # noqa: F401
     _STACK_FRAME_RE,
     _TASK_RUN_BOUNDARY_RE,
     _TLS_NOT_OFFERED_GUIDANCE,
+    _TOPICS_NOT_ALLOWED_NEEDLE,
+    _TOPICS_NOT_CREATED_NEEDLE,
+    _TOPIC_REFUSED_NEEDLE,
     _UNKNOWN_TABLE_GUIDANCE,
     _UNMATCHED_LOG_HINT,
     _UNPARSEABLE_DDL_GUIDANCE,
@@ -345,7 +347,9 @@ from dsql_migrator.core.cdc_connector_diagnosis import (  # noqa: F401
     _mask_sql_literals,
     _null_required_field_name,
     _prose_apostrophe,
+    _refused_topic,
     _sanitized_log_line,
+    _topics_last_error,
     _without_quiet_lines,
 )
 
@@ -456,7 +460,7 @@ _CONNECTOR_RESOURCE_INDEX = {
     "DebeziumSourceConnector": 0,
     "PostgresSourceConnector": 0,
     "DsqlSinkConnector": 1,
-    "DsqlSinkConnectorExternal": 1,
+    "DsqlSinkConnectorExternal": 1,  # older stacks with SeedMode=External
 }
 
 
@@ -512,8 +516,8 @@ def _rollback_failure_message(
     connectors FAILED, only their logs are read -- a connector cancelled because another
     resource failed is not the cause: the first known failure signature wins; otherwise the
     last error line of a failed connector is repeated (masked); otherwise the message says
-    no log line was found for it. When only another resource failed (``failed_resource``:
-    the offset seeder / topic prep, say), it is named with its CloudFormation reason
+    no log line was found for it. When only another resource failed
+    (``failed_resource``), it is named with its CloudFormation reason
     (masked), and no connector log is read. With neither, the connectors' logs since the
     Start are scanned for a known signature before the bare status.
     """
@@ -552,14 +556,15 @@ def _rollback_failure_message(
 
 
 class _SeederEniReporter:
-    """Reports, per poll of a Delete wait, the seeder-ENI reclamation CloudFormation is
-    silent about, so the long tail of the teardown does not look frozen.
+    """Reports, per poll of a Delete wait, how many network interfaces of an older stack's
+    Lambda AWS still has to remove. CloudFormation is silent about them, so the long tail of
+    that teardown would look frozen. A stack without the Lambda has none: nothing is logged.
 
     One instance per wait; :meth:`report` is called on every poll and carries all the
     state the reporting needs. A line is written on a CHANGE of the pending count *and*
     periodically while it is unchanged -- the wait routinely runs ~15-20 min with no
     stack event, so a change-only line left an observed 18m30s silent gap between
-    "MskCluster DELETE_COMPLETE" and "Seeder network interfaces released.", which reads
+    "MskCluster DELETE_COMPLETE" and the released line, which reads
     as a hung teardown: the very symptom this reporting exists to cure. The re-report
     carries elapsed minutes so the operator can see it is progressing rather than stuck.
     """
@@ -595,13 +600,13 @@ class _SeederEniReporter:
                 # line stays clean.
                 elapsed = f" — {waited} min so far" if waited >= 1 else ""
                 driver.log(
-                    f"Waiting for AWS to reclaim {count} seeder network "
-                    f"{noun}{elapsed} (no CloudFormation event until done)…"
+                    f"Waiting for AWS to remove {count} network {noun} of the stack's "
+                    f"Lambda function{elapsed} (no CloudFormation event until done)…"
                 )
                 self._last_logged = now_mono
         elif changed and self._last_count > 0:
             # Only announce release if we had previously seen some pending.
-            driver.log("Seeder network interfaces released.")
+            driver.log("The network interfaces of the Lambda function are gone.")
             self._wait_started = None
             self._last_logged = None
         self._last_count = count
@@ -610,6 +615,14 @@ class _SeederEniReporter:
 class _StackNameReused(Exception):
     """The stack that was being deleted is gone, and another deployment created one of its
     name since."""
+
+
+# How often a Start reads the connectors' logs for topics they could not create.
+_TOPIC_FAILURE_CHECK_SECONDS = 180.0
+_TOPIC_FAILURE_WAIT_NOTE = (
+    "This Start ends when AWS gives the connector up, up to 25 minutes after it was created; "
+    "until then the CDC stack cannot be changed."
+)
 
 
 def _wait_stack_settles(
@@ -657,9 +670,15 @@ def _wait_stack_settles(
     seen_until = since
     saw_partition_quota = False
     failed_connectors: list[str] = []
-    # The first non-connector resource the events report FAILED (the seeder, say).
+    # The first non-connector resource the events report FAILED.
     failed_resource: Optional[tuple[str, str]] = None
     status_read_failures = 0
+    # None once the failure is reported, or when this wait creates no connectors.
+    next_log_check = (
+        _monotonic_deadline(_TOPIC_FAILURE_CHECK_SECONDS)
+        if log_tail is not None and connector_names_for_log
+        else None
+    )
     eni_reporter = _SeederEniReporter() if watch_seeder_enis else None
     while True:
         if driver.cancelled:
@@ -686,9 +705,6 @@ def _wait_stack_settles(
                         and _resource[0] not in _CONNECTOR_RESOURCE_INDEX
                     ):
                         failed_resource = _resource
-        # Delete only: report the seeder-ENI reclamation that CloudFormation is silent
-        # about, so the long tail of the teardown does not look frozen
-        # (:class:`_SeederEniReporter`).
         if eni_reporter is not None:
             eni_reporter.report(deployer, stack_name, driver)
         try:
@@ -756,6 +772,16 @@ def _wait_stack_settles(
                         raise CdcDeployError(guidance)
                 raise CdcDeployError(f"Stack operation ended in '{status}'.")
             return status
+        elif next_log_check is not None and _deadline_passed(next_log_check):
+            next_log_check = _monotonic_deadline(_TOPIC_FAILURE_CHECK_SECONDS)
+            for name in connector_names_for_log or ():
+                failure = topic_creation_failure(
+                    name, _read_connector_log(deployer, log_tail, stack_name, name, since=since)
+                )
+                if failure:
+                    driver.log(f"{failure} {_TOPIC_FAILURE_WAIT_NOTE}")
+                    next_log_check = None
+                    break
         if _deadline_passed(deadline):
             raise CdcDeployError("Stack operation timed out.")
         driver.sleep(interval)
@@ -775,7 +801,6 @@ def _patch_plugin_params(params: CdcInfraParams, upload) -> CdcInfraParams:
     updates = {
         "PluginBucketArn": upload.bucket_arn,
         "DsqlSinkPluginS3Key": upload.dsql_sink_key,
-        "LambdaSeederS3Key": upload.lambda_seeder_key,
         "PluginVersion": upload.plugin_version,
     }
     # The source plugin key is engine-specific: a MySQL param set carries
@@ -950,8 +975,7 @@ def run_cdc_infra_deploy(
     Walks :data:`CDC_INFRA_STAGES`: ensure the managed plugin S3 bucket exists and
     upload the connector artifacts THIS SOURCE ENGINE uses (the engine is derived from
     ``params``' ``EngineType``, so the uploaded set cannot disagree with the stack being
-    created -- a PostgreSQL stack references neither the MySQL source plugin nor the
-    offset-seeder Lambda), then refuse to create over an
+    created), then refuse to create over an
     existing stack (directing the user to Start, or to Delete a rolled-back one),
     then create the stack and poll until ``CREATE_COMPLETE``. The MSK Serverless
     cluster takes ~15-20 min, so ``create_timeout_seconds`` defaults to 30 min.
@@ -1092,13 +1116,9 @@ def run_cdc_infra_deploy(
                     driver, source_login, stack_name=stack_name, aws_profile=aws_profile,
                     region=region,
                 )
-            # MEASURED, not guessed. "~15-20 min" was a stale estimate from when this
-            # provisioned a PROVISIONED MSK cluster; with MSK Serverless the whole
-            # CloudFormation run is dominated by the Lambda + cluster create and finished in
-            # 3m34s and 4m07s on two real runs. Telling an operator to expect 15-20 minutes
-            # for a 4-minute job is not a harmless over-estimate: they leave the screen, and
-            # the deploy that needs them to press Start CDC next sits idle. Phrased as a
-            # typical, not a promise -- a different region/VPC can be slower.
+            # Measured (about 4 minutes on two live runs), and phrased as typical, not as a
+            # promise. An operator told to expect far longer leaves the screen, and the stack
+            # then waits for them to press Start CDC.
             driver.log(
                 "Stack creation submitted — provisioning MSK Serverless and the connector "
                 "plugins. This usually takes ~5 min."
@@ -1140,180 +1160,6 @@ def run_cdc_infra_deploy(
     except CdcDeployError as exc:
         driver.fail(exc)
         raise
-
-
-# The dev-bastion range an UNCONDITIONAL 9098 ingress admitted on every cdc-stack deployed
-# before that rule was removed (ConnectorBastionDiagnosticsIngress). Such a stack keeps the
-# rule until a Start updates its template -- and the admission gate runs BEFORE that update.
-_LEGACY_BASTION_CIDR = "172.31.0.0/20"
-_LEGACY_BASTION_RULE = "ConnectorBastionDiagnosticsIngress"
-
-
-def _legacy_bastion_may_admit(deployer: object, stack_name: str, own_ip: str) -> bool:
-    """Whether a pre-removal stack's legacy bastion rule may admit ``own_ip``: the address
-    is in its range and the stack still has (or may have: unreadable) that resource."""
-    from dsql_migrator.core.ec2_metadata import cidr_contains
-
-    if not cidr_contains(_LEGACY_BASTION_CIDR, own_ip):
-        return False
-    probe = getattr(deployer, "stack_has_resource", None)
-    if not callable(probe):
-        return True  # cannot tell: not a certainty, so do not refuse
-    try:
-        has = probe(stack_name, _LEGACY_BASTION_RULE)
-    except Exception:  # noqa: BLE001 - unreadable: not a certainty
-        return True
-    return has is not False
-
-
-def _run_external_seed(
-    *,
-    stack_name: str,
-    bootstrap: str,
-    region: str,
-    params: CdcStackParams,
-    discovery: "CdcStackDiscovery",
-    watermark: Optional[Watermark],
-    src_name: str,
-    driver: "_StageDriver",
-    seed_fn: Optional[Callable[..., str]] = None,
-    deployer: object = None,
-) -> None:
-    """Do the CDC Kafka prep in-process for SeedMode=External (the Lambda-free path).
-
-    Reads the same seed inputs the cdc-stack would have handed the in-VPC seeder
-    Lambda — the per-table topics + partition plan + DLQ + watermark — from the
-    connector params (``params.filled``) and the values carried forward on the
-    deployed stack (``discovery.current_parameters``: the partition plan +
-    ``MaxMessageBytes`` are set once at create), then calls
-    :func:`cdc_kafka_seed.seed_kafka_prep`. Fails LOUDLY (raises
-    :class:`CdcDeployError`) if the cluster is unreachable or the optional
-    ``cdc-external`` extra is missing — NEVER returns success on a failed seed,
-    which would let the connectors start with no seeded offset (a silent gap).
-
-    ``seed_fn`` is the injected test seam (defaults to the real seed function).
-    """
-    from dsql_migrator.core.cdc import CDC_DEFAULT_DLQ_TOPIC
-    from dsql_migrator.core.cdc_kafka_seed import CdcSeedError, seed_kafka_prep
-
-    filled = dict(params.filled)
-    current = discovery.current_parameters
-    # The 9098 ingress that lets THIS process reach MSK is created at INFRA-DEPLOY time
-    # from HostSubnetCidr (cdc-stack.yaml ConnectorHostDiagnosticsIngress, Condition
-    # HasHostSubnetCidr) and rides UsePreviousValue into this pass, so it cannot be
-    # added now. Judge the DEPLOYED stack, not local config: a session can Start CDC on
-    # an ADOPTED stack, or on one created from a different host, and without this the
-    # only symptom is a ~60s KafkaTimeoutError for what is really "this stack does not
-    # admit you". Refuse ONLY on a certainty -- a NON-EMPTY admitted CIDR that does not
-    # contain this address. An empty value or an unknown local address proceeds: the
-    # stack may admit this host by a hand-added rule or by SG membership
-    # (ConnectorSelfIngress), and the seed's own three-condition failure text still
-    # applies. A gate that wrongly refuses a working host is worse than the
-    # bug it guards.
-    from dsql_migrator.config import load_config
-    from dsql_migrator.core.ec2_metadata import cidr_contains, local_ipv4
-
-    admitted = (current.get("HostSubnetCidr") or "").strip()
-    own_ip = local_ipv4()
-    # An operator who SET DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR to exactly what the stack
-    # admits has attested to this host's network, and that attestation outranks an
-    # address heuristic. The in-VPC EC2 deployment (its user-data sets the value at
-    # boot) and scripts/run_pg_cdc_e2e.py both rely on it, so without this disjunct the
-    # gate could refuse a live-verified path -- and a wrong-but-routable own address
-    # (bridge-mode ECS, a multi-homed VPN laptop, a multi-ENI instance) is exactly the
-    # case the address class guard in ec2_metadata cannot catch.
-    try:
-        attested = (load_config().cdc_host_subnet_cidr or "").strip()
-    except Exception:  # noqa: BLE001 - a config problem must not gate the seed
-        attested = ""
-    _LOGGER.debug(
-        "external-seed admission: admitted=%r own_ip=%r attested=%r",
-        admitted,
-        own_ip,
-        attested,
-    )
-    if (
-        admitted
-        and own_ip
-        and admitted != attested
-        and not cidr_contains(admitted, own_ip)
-        and not _legacy_bastion_may_admit(deployer, stack_name, own_ip)
-    ):
-        raise CdcDeployError(
-            f"The cdc-stack '{stack_name}' admits {admitted} on MSK port 9098 and this "
-            f"app's address {own_ip} is not in it, so the in-process CDC seed could not "
-            "reach MSK. Start CDC from the host whose network the stack admits; or add a "
-            "TCP 9098 inbound rule for this app's range to the cdc-stack's "
-            f"ConnectorSecurityGroup (CloudFormation -> {stack_name} -> Resources) AND "
-            f"set DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR={admitted} on this app to attest "
-            "it, then restart the app and Start CDC. HostSubnetCidr itself is fixed "
-            "when the stack is created, so changing THAT needs a delete and re-deploy. "
-            "No connectors were created."
-        )
-    # Prefer the freshly-computed connector params; fall back to the values the
-    # stack already carries (the partition plan + MaxMessageBytes are set at create
-    # and carried forward via UsePreviousValue, so they live on the deployed stack).
-    sink_topics_csv = filled.get("SinkTopics") or current.get("SinkTopics", "")
-    topic_prefix = filled.get("TopicPrefix") or current.get("TopicPrefix", "")
-    dlq_topic = (
-        filled.get("DlqTopicName")
-        or current.get("DlqTopicName")
-        or CDC_DEFAULT_DLQ_TOPIC
-    )
-    default_partitions = current.get("TopicDefaultPartitions", "1")
-    sink_topic_partitions_csv = current.get("SinkTopicPartitions", "")
-    max_message_bytes = current.get("MaxMessageBytes") or None
-    offset_topic = f"{stack_name}-debezium-source-offsets"
-    sink_topics = [t.strip() for t in sink_topics_csv.split(",") if t.strip()]
-
-    driver.log(
-        "SeedMode=External: preparing CDC topics + offset in-process over the MSK "
-        "IAM bootstrap (Lambda-free)."
-    )
-    run_seed = seed_fn or seed_kafka_prep
-    try:
-        outcome = run_seed(
-            bootstrap=bootstrap,
-            region=region,
-            offset_topic=offset_topic,
-            offset_partitions=1,
-            sink_topics=sink_topics,
-            default_partitions=default_partitions,
-            sink_topic_partitions_csv=sink_topic_partitions_csv,
-            max_message_bytes=max_message_bytes,
-            dlq_topic=dlq_topic,
-            connector_name=src_name,
-            topic_prefix=topic_prefix,
-            watermark=watermark,
-            # So the operator sees the broker wait instead of a stalled step. A cluster
-            # created minutes ago reports ACTIVE before it completes a SASL/IAM handshake,
-            # and the seed now waits for that rather than failing the Start on one
-            # 30-second bootstrap timeout.
-            log=driver.log,
-        )
-    except CdcSeedError as exc:
-        raise CdcDeployError(str(exc)) from exc
-    except Exception as exc:  # noqa: BLE001 - surface any Kafka/network failure loudly
-        # Do NOT assert the three static preconditions here. This branch catches ANYTHING
-        # the seed raised, and the seed already exhausts a ~14-minute broker wait before it
-        # gives up -- that exhaustion path (CdcSeedError, above) is the one entitled to say
-        # "the path is the likely cause", and it does. Claiming it here sent a live operator
-        # auditing a VPC, a security group and an IAM policy that were all correct: the real
-        # cause was an MSK Serverless cluster minutes old whose brokers were not yet
-        # accepting a handshake, and the identical code bootstrapped in 0.17s once they were.
-        # So: name the failure, say that nothing was created and that a retry is safe, and
-        # mention warm-up as the common cause -- without ruling the path out either.
-        raise CdcDeployError(
-            "In-process CDC seed (SeedMode=External) failed before creating the "
-            f"connectors: {exc}. No connectors were created and the infrastructure is "
-            "unchanged, so Start CDC can simply be retried — and a retry is usually all "
-            "this needs: an MSK Serverless cluster reports ACTIVE before its brokers "
-            "accept a SASL/IAM handshake, so a Start run soon after the infrastructure "
-            "deploy can hit a cluster that is not ready yet. If retrying keeps failing the "
-            "same way, then check the path: this app must run inside the cdc-stack VPC, be "
-            "admitted on MSK port 9098, and hold data-plane kafka-cluster IAM."
-        ) from exc
-    driver.log(f"In-process CDC prep complete (offset seed: {outcome}).")
 
 
 def _repair_publication_via_partition_root(
@@ -1388,8 +1234,6 @@ def run_cdc_start(
     connector_timeout_seconds: float = 2700.0,
     poll_interval_seconds: float = 15.0,
     sleep: Callable[[float], None] = None,  # type: ignore[assignment]
-    seed_mode: str = "lambda",
-    seed_fn: Optional[Callable[..., str]] = None,
     # PostgreSQL only, and OPTIONAL: without them the publication repair below is skipped
     # with a WARNING rather than failing the Start, exactly as the Delete path treats a
     # missing credential for the slot drop. They are never persisted (Property 7), so a
@@ -1407,13 +1251,9 @@ def run_cdc_start(
 
     Walks :data:`CDC_START_STAGES`. Fetches the cluster bootstrap brokers, then a
     single ``update_stack`` sets ``MskBootstrapServers`` + ``DeploySink="true"`` so
-    CloudFormation runs ``CdcStartPrepResource`` (pre-creating the per-table topics
-    and, on a gapless handoff, seeding the offset) and then creates the source AND
-    sink connectors IN PARALLEL (both DependsOn only the pre-created topics, not each
-    other). We then wait for both to reach RUNNING. This roughly halves the
-    connector wall time vs the old source-then-sink two-pass, and removes the
-    empty-partition-assignment race at its source (topics exist before either
-    connector starts). The flow is config-aware idempotent: the whole pass is
+    CloudFormation creates the source AND sink connectors IN PARALLEL; each creates the CDC
+    topics before its tasks start. We then wait for both to reach RUNNING. The flow is
+    config-aware idempotent: the whole pass is
     skipped only when BOTH connectors are already RUNNING AND the desired connector
     configuration (notably the table set -> ``TableIncludeList`` / ``SinkTopics``)
     matches the deployed stack. When the configuration changed (e.g. a different set
@@ -1432,20 +1272,18 @@ def run_cdc_start(
     reaches RUNNING/FAILED, so the full timeout is only ever consumed when the
     connector genuinely never settles.
 
-    ``watermark`` is the start offset offered to the seeder -- the Full Load
-    consistency point, or an operator's Manual binlog file:position
-    (:func:`~dsql_migrator.core.cdc.cdc_seed_watermark`); ``seed_origin`` names which
-    (``"full_load"`` / ``"manual"``) for the deploy log. Its binlog coordinates are
-    passed as the cdc-stack Watermark* parameters on the SOURCE pass only, so the
-    in-VPC seeder Lambda creates + seeds the connect-offsets record before the
-    source connector is created (SeedMode=External seeds it in-process). The
-    Watermark* params are deliberately kept OUT of the config-changed comparison
-    and the shared connector overrides, so a watermark-only change never forces an
-    already-RUNNING source connector to be torn down and rebuilt (the seed is a
-    create-time concern; rewinding a live connector is exactly what the seeder's
-    no-clobber guard prevents anyway). When ``watermark`` is None or lacks binlog
-    coordinates the Watermark* params are blanked and the template's SeedOffset
-    condition stays false (legacy: start from the current binlog).
+    ``watermark`` is the start position of a MySQL source connector that has no stored one
+    at or past it: the Full Load consistency point, or an operator's Manual binlog
+    file:position (:func:`~dsql_migrator.core.cdc.cdc_seed_watermark`); ``seed_origin``
+    names which (``"full_load"`` / ``"manual"``) for the deploy log. It is sent as the
+    cdc-stack Watermark* parameters (:func:`~dsql_migrator.core.cdc.start_position_params`
+    says when) and is kept OUT of the config-changed comparison, so it alone never
+    restarts a RUNNING source connector.
+
+    ``template_body`` is the bundled template. A stack an earlier version deployed
+    (:func:`~dsql_migrator.core.cdc.cdc_stack_is_older`) keeps its own instead, is sent only
+    the parameters that one has, and is refused before anything changes when that is not
+    enough.
 
     ``log_tail`` (optional) is the app's own reader of a connector's worker log. A failed
     connector create is diagnosed from it first, so the cause is named even when the
@@ -1484,9 +1322,17 @@ def run_cdc_start(
         driver.log(f"Discovering cdc-stack '{stack_name}'…")
         discovery = deployer.discover_stack(stack_name)
         source_secret = (discovery.current_parameters or {}).get("SourceSecretName")
-        _unseeded = unseeded_start_refusal(seed_mode, stack_name, discovery.current_parameters)
-        if _unseeded:
-            raise CdcDeployError(_unseeded)
+        _older_refusal = older_stack_start_refusal(
+            stack_name, discovery.current_parameters, watermark
+        )
+        if _older_refusal:
+            raise CdcDeployError(_older_refusal)
+        if cdc_stack_is_older(discovery.current_parameters):
+            template_body = None
+            driver.log(
+                "An earlier version of the tool deployed this stack: it keeps its own "
+                "template and connector plugins."
+            )
         # The UI judged the exclusion set against the stack value its last probe read; a
         # LIVE value that differs means another session started or redeployed the stack
         # since, and sending this session's set could change capture mid-stream.
@@ -1522,6 +1368,11 @@ def run_cdc_start(
         bad = [k for k, v in params.filled if str(v).startswith(CDC_PLACEHOLDER_PREFIX)]
         if bad:
             raise CdcDeployError(f"Unfilled values in connector parameters: {bad}")
+        _older_refusal = older_stack_parameter_refusal(
+            stack_name, params.filled, discovery.current_parameters
+        )
+        if _older_refusal:
+            raise CdcDeployError(_older_refusal)
         # CloudFormation refuses a parameter value over 4,096 bytes, which would fail the
         # update mid-Start: refuse an oversized re-key value before anything is changed.
         _rekey_refusal = rekey_parameter_size_refusal(params) or source_text_size_refusal(params)
@@ -1531,7 +1382,7 @@ def run_cdc_start(
         _list_refusal = list_parameter_size_refusal(params.filled)
         if _list_refusal:
             raise CdcDeployError(_list_refusal)
-        # A captured table whose name CDC cannot stream would fail the topic pre-create, never
+        # A captured table whose name CDC cannot stream would fail the topic creation, never
         # be captured (trimmed into a legal name) or fail in the sink (a '.' inside a table
         # name on a sink plugin older than DOTTED_TABLE_MIN_PLUGIN_VERSION): refused here too.
         # Judged for the DEPLOYED sink plugin, read from THIS describe (_plugin above; a
@@ -1555,9 +1406,9 @@ def run_cdc_start(
             )
         # The template the update sends is staged in S3 (it exceeds CloudFormation's inline
         # limit), in a bucket whose owner the upload asserts. Staged once NOW, so a bucket
-        # that refuses it stops this Start before the publication repair, the in-process
-        # Kafka prep and the update change anything (the UI's Start staged it before its
-        # overlay already; the deployer then skips this one).
+        # that refuses it stops this Start before the publication repair and the update change
+        # anything (the UI's Start staged it before its overlay already; the deployer then
+        # skips this one).
         _preflight = getattr(deployer, "preflight_template", None)
         if callable(_preflight):
             _preflight(template_body)
@@ -1601,11 +1452,11 @@ def run_cdc_start(
         # so they cannot leak into config_changed; we also defensively exclude them
         # here so a watermark-only change can never bounce a RUNNING source. The
         # StartGtidMode record (G20) is excluded the same way.
-        _seed_keys = set(CDC_WATERMARK_PARAM_KEYS) | {CDC_START_GTID_MODE_PARAM}
+        _start_keys = set(CDC_WATERMARK_PARAM_KEYS) | {CDC_START_GTID_MODE_PARAM}
         connector_overrides = [
             kv
             for kv in params.filled
-            if kv[0] not in {"MskBootstrapServers", "DeploySink"} and kv[0] not in _seed_keys
+            if kv[0] not in {"MskBootstrapServers", "DeploySink"} and kv[0] not in _start_keys
         ]
         # Require TLS turned off since this stack was started with it: say so, or
         # UsePreviousValue would keep it on. A stack without it is sent nothing.
@@ -1619,26 +1470,6 @@ def run_cdc_start(
                 "the source offers it."
             )
 
-        # Watermark -> cdc-stack Watermark* params, applied on the SOURCE pass only
-        # (a create-time seed concern). Blank/absent watermark -> SeedOffset false.
-        watermark_overrides = build_watermark_params(watermark)
-        if watermark is not None and watermark.binlog_file:
-            # Neutral wording: the seeders never rewind a committed offset (no-clobber),
-            # so on a restart the offered offset may legitimately not be applied.
-            _origin = {
-                "full_load": "Full Load watermark",
-                "manual": "Manual start point",
-            }.get(seed_origin, seed_origin)
-            # The GTID set offered with it: what Debezium starts after on a gtid_mode=ON
-            # source (the same normalized value build_watermark_params sends).
-            _gtids = normalize_gtid_set(watermark.gtid_executed)
-            driver.log(
-                f"Offering CDC start offset {watermark.binlog_file}:"
-                f"{watermark.binlog_position}"
-                + (f" with GTID set {gtid_set_summary(_gtids)}" if _gtids else "")
-                + f" ({_origin}) to the seeder; not applied if "
-                "the committed offset is already at/past it."
-            )
         # MySQL only (the PostgreSQL params carry no SnapshotMode): say which schema path
         # the source connector takes, because it decides how a DDL since the start point
         # is decoded.
@@ -1659,9 +1490,7 @@ def run_cdc_start(
         )
 
         # -- Single pass: create BOTH connectors at once ----------------------
-        # CdcStartPrepResource (in the stack) pre-creates the per-table topics, so
-        # the sink no longer waits for the source; both connectors deploy in
-        # parallel. Best-effort pre-check: a read error only means "cannot confirm
+        # Best-effort pre-check: a read error only means "cannot confirm
         # RUNNING", so fall through to the (idempotent) pass. Skip the whole pass
         # only when BOTH connectors are already RUNNING with the requested config.
         try:
@@ -1691,18 +1520,39 @@ def run_cdc_start(
                 )
             driver.stage("submit_connectors", "IN_PROGRESS")
             since = _now()
-            start_pass = [
-                ("MskBootstrapServers", bootstrap),
-                ("DeploySink", "true"),
-                *watermark_overrides,
-                *connector_overrides,
-            ]
+            start_position = start_position_params(
+                watermark,
+                discovery.current_parameters,
+                source_running=src_state == _CONNECTOR_RUNNING,
+            )
+            if watermark is not None and dict(start_position).get("WatermarkBinlogFile"):
+                _origin = {
+                    "full_load": "Full Load watermark",
+                    "manual": "Manual start point",
+                }.get(seed_origin, seed_origin)
+                # On a gtid_mode=ON source Debezium starts after this set.
+                _gtids = normalize_gtid_set(watermark.gtid_executed)
+                driver.log(
+                    f"Start position {watermark.binlog_file}:{watermark.binlog_position}"
+                    + (f" with GTID set {gtid_set_summary(_gtids)}" if _gtids else "")
+                    + f" ({_origin}): the source connector starts there, unless its stored "
+                    "position is already at or past it."
+                )
+            start_pass = declared_parameters(
+                [
+                    ("MskBootstrapServers", bootstrap),
+                    ("DeploySink", "true"),
+                    *start_position,
+                    *connector_overrides,
+                ],
+                discovery.current_parameters,
+            )
             # G20: the gtid_mode this Start positions under, recorded on the stack (its own
-            # parameter: Watermark* are blanked by a Start with no start point). Never part
+            # parameter: a Start with no start point sends no Watermark*). Never part
             # of connector_overrides / config_changed, so it never bounces a connector.
-            # Only with a template that declares it: the bundled one (always sent by the
-            # UI's Start), or the stack's own when it already has the parameter -- sent with
-            # UsePreviousTemplate to an older stack it would fail the update.
+            # Only with a template that declares it: the bundled one, or the stack's own when
+            # it already has the parameter -- sent with UsePreviousTemplate to an older stack
+            # it would fail the update.
             _recorded_mode = normalize_start_gtid_mode(start_gtid_mode)
             if _recorded_mode and (
                 template_body is not None
@@ -1727,34 +1577,6 @@ def run_cdc_start(
                 driver.log(
                     "The source connector captures exactly the selected tables, letter case "
                     "included (ExactTableIncludeList): this stack has not been started before."
-                )
-            # SeedMode=External (Lambda-free): the app does the CDC Kafka prep
-            # IN-PROCESS here — pre-create the compacted offset topic + per-table
-            # data topics + DLQ topic, and seed the connect-offsets record from the
-            # watermark — BEFORE submit_update creates the connectors. This runs
-            # only in the else branch (so an idempotent both-running re-Start still
-            # skips it, doing zero Kafka I/O), and completes synchronously so the
-            # topics provably exist before either connector starts — replacing the
-            # in-VPC seeder Lambda's CdcStartPrepResource DependsOn with strict
-            # in-process topics-then-connectors ordering. The seed is itself
-            # idempotent (topic-already-exists swallowed; offset seed no-clobbered).
-            if seed_mode == "external":
-                # The template's SeedMode AllowedValues are ["Lambda","External"]
-                # (case-sensitive) and SeedByExternal = Equals(SeedMode,"External"),
-                # so the value sent to CloudFormation MUST be the capitalized token
-                # "External" -- NOT the lowercase config value we compare on above.
-                start_pass.append(("SeedMode", "External"))
-                _run_external_seed(
-                    stack_name=stack_name,
-                    bootstrap=bootstrap,
-                    region=deployer.region,
-                    params=params,
-                    discovery=discovery,
-                    watermark=watermark,
-                    src_name=src_name,
-                    driver=driver,
-                    seed_fn=seed_fn,
-                    deployer=deployer,
                 )
             changed = deployer.submit_update(
                 stack_name, start_pass, template_body=template_body
@@ -1956,8 +1778,8 @@ def _retry_failed_delete(
             ) from exc
 
     driver.log(
-        "Stack delete blocked (likely leftover Lambda ENIs); clearing detached ENIs "
-        "and retrying the delete…"
+        "Stack delete blocked (detached network interfaces are the likely cause); deleting "
+        "them and retrying the delete…"
     )
     deployer.delete_detached_enis(_failed())
     try:
@@ -2247,10 +2069,10 @@ def _delete_existing_stack(
             watch_seeder_enis=True,
         )
     except CdcDeployError:
-        # DELETE_FAILED is usually the in-VPC offset-seeder Lambda's leftover (detached)
-        # ENIs still pinning the connector subnets / SG while AWS reclaims them.
+        # DELETE_FAILED is usually the leftover (detached) ENIs of an older stack's in-VPC
+        # Lambda, still pinning the connector subnets / SG while AWS reclaims them.
         # Auto-recover instead of dead-ending the teardown and leaving billable MSK/NAT
-        # behind (previously a manual ENI cleanup + delete-stack from the CLI).
+        # behind.
         try:
             if deployer.stack_status(stack_name) != "DELETE_FAILED":
                 raise

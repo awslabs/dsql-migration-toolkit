@@ -127,7 +127,7 @@ def _cdc_only_start(monkeypatch, state):
     return _run_start_cdc_capture(
         monkeypatch, source_type=SourceType.POSTGRES, job_watermark=None,
         source_password="pw", selected=["app.orders"], inventory=_g5_inventory(),
-        catch=True, msk_access=True, state=state,
+        catch=True, state=state,
     )
 
 

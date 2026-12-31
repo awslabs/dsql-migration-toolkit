@@ -18,12 +18,11 @@ the CDC half by REUSING the tool's engine (it re-implements nothing):
                               (``Watermark.wal_lsn``/``slot_name``/``publication_name``)
                               -> written to the watermark JSON for a GAPLESS handoff.
     Stage 3  deploy-infra     ``create_stack`` the cdc-stack for a PG source
-                              (``EngineType=postgres``, ``SeedMode=External``, no binlog
-                              offset-seeder Lambda) via ``run_cdc_infra_deploy``.
+                              (``EngineType=postgres``) via ``run_cdc_infra_deploy``.
     Stage 4  workload         Small INSERT/UPDATE/DELETE on the source (a live stream).
     Stage 5  start-cdc        ``run_cdc_start`` — create the PG source + DSQL sink
                               connectors. PG resumes from the pre-created slot
-                              (``PgSnapshotMode=never``); NO connect-offsets seed.
+                              (``PgSnapshotMode=never``).
     Stage 6  cdc-check        Let CDC catch up, then compare source vs target rows.
     Stage 7  validate         The tool's Validation (CHECKSUM) for the cut-over verdict.
     Stage 8  teardown         ``run_cdc_delete`` — delete the cdc-stack, drop the slot +
@@ -31,24 +30,14 @@ the CDC half by REUSING the tool's engine (it re-implements nothing):
 
 How the PG path differs from MySQL (why run_e2e_migration.py is not reusable here)
 ----------------------------------------------------------------------------------
-* Watermark: MySQL carries binlog file:pos/GTID (``build_watermark_params`` ->
-  ``Watermark*`` params + an in-VPC Lambda seeds ``connect-offsets``). PostgreSQL
+* Watermark: MySQL carries binlog file:pos/GTID (``Watermark*`` params -> the source
+  connector's ``start.position.*``). PostgreSQL
   carries a WAL ``wal_lsn`` and the slot/publication NAMES; the slot itself pins the
-  WAL from that LSN, so the connector resumes with ``snapshot.mode=never`` and there is
-  NO offset seed. The ``Watermark*`` CFN params are empty for a PG watermark (correct).
+  WAL from that LSN, so the connector resumes with ``snapshot.mode=never`` and no
+  ``Watermark*`` CFN param is sent.
 * Engine select: ``dispatch_*`` branch on ``SourceType.POSTGRES`` -> the PG builders
   emit ``EngineType=postgres`` + ``PgSlotName``/``PgPublicationName``/``PgDatabaseName``/
-  ``PgSnapshotMode`` + ``DebeziumPostgresPluginS3Key`` and force ``SeedMode=External``.
-
-LAPTOP CAVEAT (blocker for stage 5 from outside the VPC)
---------------------------------------------------------
-PG forces ``SeedMode=External``, so ``run_cdc_start`` does the CDC Kafka prep
-IN-PROCESS over the PRIVATE MSK Serverless IAM bootstrap (port 9098) before creating the
-connectors. That is reachable ONLY from inside the cdc-stack VPC, with kafka-cluster IAM
-and the optional ``cdc-external`` extra (kafka-python) installed. Stages 0-4, 6-8 run
-fine from a laptop; ``start-cdc`` must run from an in-VPC host (and needs
-``DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR`` set at deploy-infra time so MSK admits the host on
-9098). See the report accompanying this script.
+  ``PgSnapshotMode`` + ``DebeziumPostgresPluginS3Key``.
 
 Environment (read from env; the caller exports them)
 ----------------------------------------------------
@@ -61,8 +50,7 @@ CDC       : CDC_STACK_NAME (must start with a CdcDeployRole-scoped prefix — ca
             CDC_TABLES (default t_orders,t_gen_stored,t_iv), CDC_VPC_ID (required at
             deploy-infra), CDC_CONNECTOR_SUBNET_IDS (required at deploy-infra,
             comma-separated), CDC_SOURCE_DB_SECURITY_GROUP_ID (optional),
-            DSQL_MIGRATOR_CDC_DEPLOY_ROLE_ARN (optional assume-role),
-            DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR (required for an in-VPC start-cdc).
+            DSQL_MIGRATOR_CDC_DEPLOY_ROLE_ARN (optional assume-role).
             No infra identifiers are hardcoded — supply them via env/.env.
 
 Usage (from repo root):
@@ -566,12 +554,11 @@ def _deployer():
 def stage_deploy_infra(args) -> None:
     if not args.yes:
         log(f"[plan] would create_stack the cdc-stack '{STACK_NAME}' for a PG source "
-            "(EngineType=postgres, SeedMode=External, no connectors yet). Reuses "
+            "(EngineType=postgres, no connectors yet). Reuses "
             "run_cdc_infra_deploy: ensure plugin bucket + upload artifacts, then "
             "create_stack MSK/VPC/IAM (~15-20 min). Use --yes.")
         return
     _require_creds()
-    from dsql_migrator.config import load_config
     from dsql_migrator.core.cdc import CDC_DEFAULT_TOPIC_PREFIX
     from dsql_migrator.core.cdc_deployer import run_cdc_infra_deploy
     from dsql_migrator.core.cdc_postgres import dispatch_cdc_infra_params
@@ -596,7 +583,6 @@ def stage_deploy_infra(args) -> None:
     )
     source_secret_name = cdc_source_secret_name(STACK_NAME)
 
-    cfg_app = load_config()
 
     # The watermark's per-table counts are schema-qualified (schema.table); the CFN
     # param wants bare table names, so strip the schema.
@@ -654,16 +640,12 @@ def stage_deploy_infra(args) -> None:
         stack_name=STACK_NAME,
         topic_prefix=CDC_DEFAULT_TOPIC_PREFIX,
         row_counts_by_table=row_counts,
-        host_subnet_cidr=cfg_app.cdc_host_subnet_cidr,
     )
 
     template_body = open(TEMPLATE, encoding="utf-8").read()
     deployer = _deployer()
 
     log(f"Deploying cdc-stack '{STACK_NAME}' (PG source, region {rg}) …")
-    if not cfg_app.cdc_host_subnet_cidr:
-        log("  NOTE: DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR is empty — a laptop-driven "
-            "start-cdc will NOT be able to run the External seed (MSK is VPC-private).")
 
     def work(handle) -> None:
         run_cdc_infra_deploy(
@@ -767,15 +749,12 @@ def stage_workload(args) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Stage 5: start CDC (PG source + DSQL sink connectors; SeedMode=External)
+# Stage 5: start CDC (PG source + DSQL sink connectors)
 # --------------------------------------------------------------------------- #
 def stage_start_cdc(args) -> None:
     if not args.yes:
         log("[plan] would run_cdc_start (single-pass update): create the Debezium PG "
-            "source + DSQL sink connectors. PG uses SeedMode=External, so the CDC Kafka "
-            "prep runs IN-PROCESS over the PRIVATE MSK bootstrap (port 9098) — this "
-            "stage MUST run from INSIDE the cdc-stack VPC with the 'cdc-external' extra. "
-            "Use --yes.")
+            "source + DSQL sink connectors. Use --yes.")
         return
     _require_creds()
     from dsql_migrator.core.cdc import (
@@ -787,16 +766,6 @@ def stage_start_cdc(args) -> None:
     )
     from dsql_migrator.core.target_connection import DsqlConnector
     from dsql_migrator.core.target_introspector import target_column_types
-
-    # IN-VPC REQUIREMENT (runtime notice): SeedMode=External makes run_cdc_start reach
-    # the PRIVATE MSK Serverless IAM bootstrap on port 9098 IN-PROCESS before creating
-    # the connectors. This ONLY works from inside the cdc-stack VPC (with the
-    # 'cdc-external' extra installed and DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR set at
-    # deploy-infra time so MSK admits the host on 9098). If you launched this from a
-    # laptop, expect the seed to hang/fail — run start-cdc from an in-VPC host instead.
-    log("  NOTE: start-cdc seeds over the PRIVATE MSK bootstrap (9098) IN-PROCESS — this "
-        "MUST run from INSIDE the cdc-stack VPC (needs the 'cdc-external' extra and "
-        "DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR set at deploy-infra time).")
 
     source_config, sink_config, tables, watermark = _build_pg_configs(
         allow_empty_sink=False, args=args)
@@ -823,7 +792,7 @@ def stage_start_cdc(args) -> None:
         log(f"  not sent as text, the list is full: {', '.join(left_out)}")
     params = with_source_text(params, SOURCE_VALUE_CONVERTER_POSTGRES, text_columns)
     deployer = _deployer()
-    log(f"Starting CDC on '{STACK_NAME}' (PG source, SeedMode=External) …")
+    log(f"Starting CDC on '{STACK_NAME}' (PG source) …")
 
     excluded = _args_excluded(args, tables)
 
@@ -857,11 +826,9 @@ def stage_start_cdc(args) -> None:
             stack_name=STACK_NAME,
             params=params,
             deployer=deployer,
-            # As the app does: an older stack's own template may lack a parameter sent here.
             template_body=open(TEMPLATE, encoding="utf-8").read(),
             on_log=lambda _ts, msg: log(f"  {msg}"),
             watermark=watermark,
-            seed_mode="external",
             connector_timeout_seconds=args.connector_timeout,
             # So the harness exercises the product's own publication repair -- this is the
             # vehicle that has to prove a partitioned table actually streams, and without
@@ -1082,8 +1049,7 @@ def main() -> int:
     if args.plan or not args.yes:
         log("[plan] re-run with --yes to execute. Side-effecting stages: drop-target, "
             "full-load (writes source+target), deploy-infra/start-cdc (deploy), workload "
-            "(writes source), teardown (delete). start-cdc's External seed needs an "
-            "IN-VPC host — see the module docstring.")
+            "(writes source), teardown (delete).")
     # --plan is a hard dry-run: dispatch each stage with yes forced False so no stage
     # can touch AWS/DB (every stage's plan branch returns before any import/connect).
     if args.plan:

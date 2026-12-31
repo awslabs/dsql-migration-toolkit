@@ -31,7 +31,7 @@ which:
   these anyway: it is first-keyword based, so ``SELECT pg_create_logical_replication_slot``
   slips through unaudited while ``CREATE PUBLICATION`` is wrongly blocked.)
 - is gated on ``source_type is SourceType.POSTGRES`` (a MySQL source never gets this
-  engine -- MySQL uses the binlog offset-seeder),
+  engine -- its CDC start needs no write on the source),
 - issues ONLY a fixed allowlist of statements (:data:`_ALLOWED_WRITE_PREFIXES`), asserted
   before every write, so a bug can never send arbitrary SQL down the un-guarded path,
 - takes the same in-memory :class:`~dsql_migrator.config.SecretValue` as the read path

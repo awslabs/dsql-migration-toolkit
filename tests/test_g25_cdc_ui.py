@@ -1195,7 +1195,6 @@ def _fk_refusal(monkeypatch, fk_state):
     monkeypatch.setattr(_cdcui, "_probe_cdc_blocking_foreign_keys", lambda *a, **k: fk_state)
     monkeypatch.setattr(_cdcui, "render_notice", lambda _ui, **_kw: None)
     monkeypatch.setattr(_config, "load_config", lambda *a, **k: SimpleNamespace(
-        cdc_seed_mode="lambda", cdc_host_subnet_cidr="", cdc_msk_access=True,
         cdc_sink_mcu_count=1,
     ))
     _with_job_handle(monkeypatch)
@@ -1488,7 +1487,7 @@ def test_a_postgres_resume_with_snapshot_mode_never_says_no_snapshot_runs() -> N
 
 
 def test_the_mysql_resume_surfaces_keep_their_wording() -> None:
-    # MySQL: the seeder records the offset, so the resume promise stands -- G25 round 6: with
+    # MySQL: the source connector records the offset, so the resume promise stands -- G25 round 6: with
     # the condition the topics set on it (Stop removes the sink without a drain, and the sink
     # re-applies from its last commit), never an unconditional "no gap" / "nothing re-applied".
     from dsql_migrator.ui.data_migration import _cdc_ui
@@ -1850,7 +1849,7 @@ def test_a_postgres_dead_task_card_claims_no_position_the_stack_does_not_record(
     # ...which the card shown once CDC is stopped does, with both outcomes.
     _state, start, _start_point, _stop = _pg_resume_surfaces(MigrationType.CDC_ONLY)
     assert "Ready to resume CDC" in start and _BOTH_OUTCOMES in start
-    # MySQL: the seeder records the offset, so the promise stands.
+    # MySQL: the source connector records the offset, so the promise stands.
     assert (
         "Once the cause is fixed, Stop CDC, then Start CDC: it continues from the recorded "
         "stream position."

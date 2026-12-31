@@ -41,7 +41,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from typing import (
-    TYPE_CHECKING,
     Callable,
     Container,
     Iterable,
@@ -54,7 +53,7 @@ from typing import (
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from dsql_migrator.core.cdc_coords import normalize_gtid_set
+from dsql_migrator.core.cdc_coords import normalize_gtid_set, offset_already_at_or_past
 from dsql_migrator.core.error_log import ErrorLogStore
 from dsql_migrator.core.models import (
     DataErrorRecord,
@@ -62,15 +61,11 @@ from dsql_migrator.core.models import (
     LoadKind,
     LoadStatusView,
     SchemaDriftSummary,
-    SourceType,
     TableDef,
     TableStatusRow,
     Watermark,
 )
 from dsql_migrator.core.pg_names import pg_stored_name
-
-if TYPE_CHECKING:  # pragma: no cover - typing only, keeps this module boto3-free
-    from dsql_migrator.core.ec2_metadata import HostLookup
 
 
 class CdcResumePoint(BaseModel):
@@ -78,7 +73,7 @@ class CdcResumePoint(BaseModel):
 
     Built from the :class:`~dsql_migrator.core.models.Watermark` captured at
     export start so catch-up begins precisely where the snapshot ended, or from the
-    operator's Manual start point. The start offset is keyed on the binlog
+    operator's Manual start point. A MySQL connector starts at the binlog
     ``file:position``; on a ``gtid_mode=ON`` source Debezium positions by the GTID set
     instead (it streams every transaction NOT in that set), so a point used there needs
     the GTID set executed at that position too.
@@ -152,27 +147,17 @@ class CdcResumePoint(BaseModel):
         return bool(self.gtid_executed) or has_binlog
 
     def can_seed_offset(self) -> bool:
-        """True when these coordinates can actually seed the CDC start offset.
+        """True when a MySQL source connector can start at these coordinates.
 
-        The gapless handoff works by writing the Full Load's position into MSK's
-        ``connect-offsets`` topic before the source connector starts. That offset record
-        is keyed on the binlog ``file`` + ``pos`` -- the in-VPC seeder REJECTS a watermark
-        without them (``"watermark has no binlog file:position; cannot seed offset"``),
-        and ``build_watermark_params`` returns all-empty parameters, which makes the
-        template skip the seeder entirely so the connector starts from the CURRENT binlog.
+        Its start position is a binlog ``file:position``; a GTID set is added to it and
+        cannot replace it. Without a ``file:position`` the connector starts at the CURRENT
+        binlog position, so the changes made during a Full Load would be lost: that is why
+        this is not the same question as :meth:`has_coordinates`. On a ``gtid_mode=ON``
+        source Debezium positions by the GTID set, so such a point also needs one (Start CDC
+        checks it).
 
-        A GTID set alone therefore does NOT give a gapless start: the offset is keyed on
-        the coordinate, so a GTID set cannot replace it. On a ``gtid_mode=ON`` source the
-        GTID set the seeder adds to the offset is what Debezium positions by, so a
-        seedable point there also needs it (Start CDC checks that before it seeds).
-        Keeping this distinct from
-        :meth:`has_coordinates` is what stops the UI promising "gapless from Full Load"
-        for a watermark that would silently resume from the live binlog and lose every
-        change made during the load.
-
-        This case is reachable, not theoretical: the two coordinates are read by SEPARATE
-        queries that degrade independently -- ``SHOW MASTER STATUS`` needs
-        ``REPLICATION CLIENT`` (commonly restricted on RDS/Aurora) while
+        A GTID set without a ``file:position`` does occur: ``SHOW MASTER STATUS`` needs
+        ``REPLICATION CLIENT`` (often restricted on RDS/Aurora), while
         ``@@GLOBAL.gtid_executed`` is a plain global read.
         """
         return self.binlog_file is not None and self.binlog_position is not None
@@ -186,8 +171,8 @@ class CdcResumePoint(BaseModel):
 # is Kafka Connect connectors on managed MSK Connect (design Decision Log 결정
 # 변경 8): a Debezium MySQL source connector -> Amazon MSK -> our custom DSQL Sink
 # Connector plugin -> Aurora DSQL. This tool is the **control plane**: it builds
-# connector configs, seeds the source start offset from the Full Load watermark
-# for a gapless handoff, monitors connector/task status, and surfaces connector/
+# connector configs, starts the source at the Full Load watermark for a gapless
+# handoff, monitors connector/task status, and surfaces connector/
 # DLQ errors to the downloadable error log. It does NOT implement a sink consumer
 # or any per-event apply loop (that is the Java connector plugin's job), and an
 # LLM is never on the data plane (Req 12.15). All reads here are read-only and
@@ -228,7 +213,7 @@ class DebeziumSourceConfig(BaseModel):
     :func:`mysql_snapshot_mode` (the bulk loader already loaded the rows, so neither mode
     re-reads them):
 
-    - ``recovery`` when Start seeds a NEW start offset (the Full Load watermark, a newer
+    - ``recovery`` when Start sets a NEW start position (the Full Load watermark, a newer
       Manual point, the first Start after Delete CDC infrastructure). The schema-history
       topic has never seen the binlog up to that offset, so Debezium rebuilds it from the
       source tables AS THEY ARE NOW and reads from the offset (gapless -- Property 11).
@@ -237,7 +222,7 @@ class DebeziumSourceConfig(BaseModel):
       (``Watermark.table_fingerprints``).
     - ``schema_only`` when Start RESUMES a stopped stack's committed offset: Debezium
       replays its recorded schema history up to that offset and applies later DDL in
-      binlog order, like a live change. It also starts a connector with nothing seeded.
+      binlog order, like a live change. It also starts a connector with no start position.
       It dies ("The db history topic is missing") only when an offset exists and the
       history does not; the next Start then uses ``recovery`` (after the same check).
 
@@ -527,129 +512,117 @@ def not_null_evidence(message: Optional[str]) -> tuple[Optional[str], Optional[b
     return column, sent
 
 
-# How long a cdc-stack DELETE takes, and WHY -- the single source of truth, because the
-# estimate was written out at eight UI/doc sites that disagreed with each other for the same
-# operation ("~15-25 min", "up to ~20 min", "~15-45 min", "~45 min") and every one of them was
-# ENGINE-BLIND.
-#
-# The wall clock is dominated by ONE resource: the in-VPC offset-seeder Lambda. AWS reclaims a
-# VPC-attached function's hyperplane ENIs asynchronously, and they pin the connector security
-# group and the owned subnets until they are gone -- measured at 18m30s, against MSK
-# Serverless's own 93s (both recorded in deploy/cdc-stack/cdc-stack.yaml). Everything else --
-# connectors, plugins, worker configs, the IAM role, the log group, the SG rules -- deletes in
-# well under a minute.
-#
-# That Lambda is NOT always there. Its CloudFormation condition chain requires
-# ``IsMySqlSource`` AND ``SeedMode=Lambda``, and a PostgreSQL stack is forced to the
-# no-Lambda path (``SeedByExternal = Or(SeedMode=External, IsPostgresSource)``; the app
-# hard-codes ``seed_mode="external"`` for PostgreSQL in ``build_pg_cdc_infra_params``). So a
-# PostgreSQL teardown -- and equally a MySQL teardown that seeded externally -- has no ENI
-# reclamation to wait for and finishes in a couple of minutes. Live-measured on a real
-# PostgreSQL stack: submitted 10:55:57, "CDC infrastructure deleted" 10:58:04.
-CDC_TEARDOWN_ESTIMATE_WITH_SEEDER = "~15-25 min"
-CDC_TEARDOWN_ESTIMATE_NO_SEEDER = "~2-5 min"
+# --- CDC stacks deployed by version 0.1.617 or earlier ("older stacks") -----------------
+# Their own template has a Lambda in the VPC that creates the CDC topics and sets the start
+# position (MySQL), or left both to the app (SeedMode=External: PostgreSQL, and MySQL deployed
+# from an EC2 host). Such a stack keeps that template for its whole life.
 
 
-def cdc_teardown_estimate(*, has_seeder_lambda: Optional[bool]) -> str:
-    """Return the wall-clock estimate for deleting the cdc-stack. Pure.
+def cdc_stack_is_older(parameters: "Optional[Mapping[str, object]]") -> bool:
+    """Was the stack with these deployed parameters created by version 0.1.617 or earlier?
+    ``None`` or ``{}`` (no stack, or an unread one) is ``False``. Pure."""
+    return "LambdaSeederS3Key" in (parameters or {})
 
-    ``has_seeder_lambda`` is whether the deployed stack contains the in-VPC offset-seeder
-    Lambda -- the only slow resource in the teardown. ``None`` means the caller cannot tell
-    (a surface with no engine/seed-mode in reach), and gets a range covering both, which is
-    still an improvement on the four mutually inconsistent fixed numbers it replaces.
-    """
-    if has_seeder_lambda is None:
-        return f"{CDC_TEARDOWN_ESTIMATE_NO_SEEDER.rstrip()} to {CDC_TEARDOWN_ESTIMATE_WITH_SEEDER.lstrip('~')}"
+
+def stack_has_seeder_lambda(parameters: "Optional[Mapping[str, object]]") -> bool:
+    """Does the stack with these deployed parameters hold the Lambda of an older stack? Pure."""
+    params = parameters or {}
     return (
-        CDC_TEARDOWN_ESTIMATE_WITH_SEEDER
-        if has_seeder_lambda
-        else CDC_TEARDOWN_ESTIMATE_NO_SEEDER
+        cdc_stack_is_older(params)
+        and str(params.get("EngineType") or "mysql") == "mysql"
+        and str(params.get("SeedMode") or "Lambda") == "Lambda"
     )
 
 
-def cdc_teardown_reason(*, has_seeder_lambda: Optional[bool]) -> str:
-    """Return the WHY that goes with :func:`cdc_teardown_estimate`. Pure.
+def cdc_teardown_estimate(*, has_seeder_lambda: bool) -> str:
+    """How long deleting the cdc-stack takes. Pure.
 
-    Naming the cause is what makes a long wait legible as progress rather than a hang -- and
-    saying it only when it applies is what stops a PostgreSQL operator being told to expect
-    20 minutes of ENI cleanup for a Lambda their stack never had.
+    AWS takes about 20 minutes to remove the network interfaces of a Lambda in a VPC, which
+    an older stack waits for (:func:`stack_has_seeder_lambda`); everything else is gone in
+    two or three.
     """
-    if has_seeder_lambda is False:
-        return (
-            "this stack has no in-VPC seeder Lambda, so there are no network interfaces to "
-            "wait for"
-        )
+    return "~15-25 min" if has_seeder_lambda else "~2-5 min"
+
+
+def cdc_teardown_reason(*, has_seeder_lambda: bool) -> str:
+    """Why :func:`cdc_teardown_estimate` is what it is. Pure."""
     if has_seeder_lambda:
-        return "the in-VPC seeder Lambda's network interfaces take time to detach"
-    return (
-        "a stack with the in-VPC seeder Lambda waits for its network interfaces to detach; "
-        "one without it finishes in a couple of minutes"
-    )
+        return (
+            "AWS takes that long to remove the network interfaces of the Lambda function in "
+            "this stack"
+        )
+    return "nothing in this stack is slow to delete"
 
 
-def stack_has_seeder_lambda(
-    source_type: Optional[SourceType], seed_mode: Optional[str]
-) -> bool:
-    """Does a cdc-stack for this engine/seed mode contain the offset-seeder Lambda? Pure.
-
-    Mirrors the template's own condition chain (``DeploySeederFunctionLambda`` =
-    ``IsMySqlSource`` AND ``SeedMode=Lambda``). PostgreSQL is always externally seeded, so it
-    never has the Lambda whatever the seed-mode value says.
-    """
-    if source_type is not None and source_type is not SourceType.MYSQL:
-        return False
-    return (seed_mode or "lambda").strip().lower() == "lambda"
+OLDER_STACK_START_HEADER = "Deploy the CDC infrastructure again to start CDC"
+_OLDER_STACK_REMEDY = (
+    "No connectors were changed. Choose Delete CDC infrastructure on the CDC step, deploy it "
+    "again, and then Start CDC."
+)
 
 
-def cdc_start_seed_mode(source_type: SourceType, host_seed_mode: str) -> str:
-    """Engine-aware CDC-Start SeedMode -- ONE source of truth shared with the infra build. Pure.
-
-    A PostgreSQL cdc-stack is ALWAYS created ``SeedMode=External`` (no in-VPC offset-seeder
-    Lambda; it resumes from a logical replication slot, and ``build_pg_cdc_infra_params``
-    hard-codes ``seed_mode="external"``). The External path does its Kafka prep -- creating
-    the pinned offset / DLQ / per-table data topics + seeding the offset -- **in-process at
-    Start** (``run_cdc_start``'s ``if seed_mode == "external"`` branch). So Start MUST also
-    use ``"external"`` for a PostgreSQL source, derived from the SOURCE ENGINE and NOT from
-    the host's ``cdc_seed_mode``: on a host whose ``cdc_seed_mode`` is the default (not
-    external) that branch would be skipped, the topics never created, and PG CDC never
-    streams. MySQL keeps deriving from the host config (the in-VPC EC2 host sets
-    ``external``; Fargate/local -> ``lambda``), so MySQL behavior is unchanged.
-    """
-    if source_type is SourceType.POSTGRES:
-        return "external"
-    return host_seed_mode
-
-
-UNSEEDED_START_HEADER = "This deployment of the tool cannot start this CDC stack"
-
-
-def unseeded_start_refusal(
-    seed_mode: str, stack_name: str, current_parameters: "Optional[Mapping[str, object]]"
+def older_stack_start_refusal(
+    stack_name: str,
+    parameters: "Optional[Mapping[str, object]]",
+    watermark: Optional[Watermark],
 ) -> Optional[str]:
-    """Why a first Start CDC with ``seed_mode`` would leave the start position and the CDC
-    topics to nobody, or ``None``. Pure.
+    """Why Start CDC cannot start this older stack, or ``None``. Pure.
 
-    A MySQL stack created ``SeedMode=External`` (the single EC2 host) has no seeder Lambda:
-    the app that starts it prepares Kafka itself. A Fargate or local app leaves that to the
-    Lambda, so neither happens, and the source connector fails minutes later. A Start does not
-    switch the mode: both sink variants use one connector name. A stack that was started
-    before has its topics and position, so any deployment may start it again.
+    Only a ``SeedMode=External`` stack is refused: nothing in it creates the CDC topics or
+    applies a start position. After an earlier Start it has both, so it starts again, unless
+    ``watermark`` (the start point this Start offers) is later than the one its last Start
+    recorded: its connector would ignore the new one.
     """
-    params = current_parameters or {}
-    if (
-        seed_mode == "external"
-        or str(params.get("SeedMode") or "") != "External"
-        or str(params.get("EngineType") or "mysql") != "mysql"
-        or cdc_stack_params_started(params)
+    params = parameters or {}
+    if not cdc_stack_is_older(params) or str(params.get("SeedMode") or "") != "External":
+        return None
+    if not cdc_stack_params_started(params):
+        return (
+            f"An earlier version of the tool deployed '{stack_name}' and did not start it. This "
+            f"version cannot create the CDC topics for it. {_OLDER_STACK_REMEDY}"
+        )
+    if watermark is None or not watermark.binlog_file or watermark.binlog_position is None:
+        return None
+    last = {"file": params.get("WatermarkBinlogFile"), "pos": params.get("WatermarkBinlogPos")}
+    if offset_already_at_or_past(
+        last if last["pos"] else None,
+        {"file": watermark.binlog_file, "pos": watermark.binlog_position},
     ):
         return None
     return (
-        f"'{stack_name}' was deployed by the tool on an EC2 host. For such a stack, the tool on "
-        "that host prepares the CDC topics and the start position itself, and this deployment "
-        "of the tool cannot. No connectors were created. Start CDC from the EC2 host that "
-        "deployed it. Or choose Delete CDC infrastructure on the CDC step, deploy it again "
-        "from here, and then Start CDC."
+        f"An earlier version of the tool deployed '{stack_name}', and this version cannot move "
+        f"it to the new start point {watermark.binlog_file}:{watermark.binlog_position}. "
+        f"{_OLDER_STACK_REMEDY}"
     )
+
+
+def older_stack_parameter_refusal(
+    stack_name: str,
+    filled: "Iterable[tuple[str, object]]",
+    parameters: "Optional[Mapping[str, object]]",
+) -> Optional[str]:
+    """Why Start CDC cannot send ``filled`` to this older stack, or ``None``: it sets a
+    parameter that the stack's own template does not have. A blank one is only left out
+    (:func:`declared_parameters`). Pure."""
+    if not cdc_stack_is_older(parameters):
+        return None
+    missing = [key for key, value in filled if str(value) and key not in (parameters or {})]
+    if not missing:
+        return None
+    return (
+        f"An earlier version of the tool deployed '{stack_name}', and it does not have these "
+        f"settings, which this Start CDC needs: {', '.join(missing)}. {_OLDER_STACK_REMEDY}"
+    )
+
+
+def declared_parameters(
+    filled: "Iterable[tuple[str, str]]", parameters: "Optional[Mapping[str, object]]"
+) -> list[tuple[str, str]]:
+    """``filled`` without what an older stack's template does not have; all of it for any
+    other stack. Pure."""
+    if not cdc_stack_is_older(parameters):
+        return list(filled)
+    return [(key, value) for key, value in filled if key in (parameters or {})]
 
 
 def classify_schema_drift(
@@ -1163,8 +1136,8 @@ class MysqlStartFacts(NamedTuple):
     """What a MySQL Start CDC knows about the stack it is about to start (pure data).
 
     ``resumes``: the start continues the stack's COMMITTED offset (the stack streamed,
-    was stopped, and the offered seed is at or before where it was last seeded from), so
-    nothing new is seeded. ``live_mode``: the ``SnapshotMode`` of a stack whose connectors
+    was stopped, and the offered start point is at or before the one its last Start
+    offered), so no new start position is set. ``live_mode``: the ``SnapshotMode`` of a stack whose connectors
     exist (running, or a partial pipeline Retry CDC completes), else ``None``.
     ``history_missing``: a schema_only resume of this stack already failed because its
     Debezium schema history is missing.
@@ -1194,9 +1167,9 @@ def mysql_snapshot_mode(can_seed_offset: bool, facts: Optional[MysqlStartFacts])
     3. A resume whose history is known to be missing -> ``recovery``: it rebuilds the
        history from the current tables at the committed offset (the start-point check
        runs first).
-    4. A seedable start point (binlog file:position) moves the offset FORWARD -> ``recovery``
+    4. A start point with a binlog file:position moves the offset FORWARD -> ``recovery``
        (the history never saw that binlog range), after the start-point check.
-    5. Nothing to seed -> ``schema_only`` (a new connector reads the current schema).
+    5. No start position -> ``schema_only`` (a new connector reads the current schema).
 
     ``facts=None`` (no stack facts) is today's choice exactly: rules 4 and 5. When it is
     unclear whether a start resumes, the caller must not claim it does: recovery plus the
@@ -1236,11 +1209,10 @@ def cdc_expected_connector_names(
 
 
 class CdcPipelineOrchestrator:
-    """Control plane for the managed CDC pipeline: configure, seed, monitor.
+    """Control plane for the managed CDC pipeline: configure and monitor.
 
-    Builds the Debezium source and custom DSQL sink connector configs, seeds the
-    source start offset from the Full Load watermark (gapless handoff --
-    Property 11), reports connector status (read-only), and surfaces connector/
+    Builds the Debezium source and custom DSQL sink connector configs (the source
+    starts at the Full Load watermark: gapless handoff, Property 11), reports connector status (read-only), and surfaces connector/
     DLQ errors into the single downloadable error log (Property 15). It runs no
     sink consumer/apply loop (decision-change 8) and never writes the source
     (Property 1). ``status_source``/``error_source`` are injectable read-only
@@ -1273,35 +1245,32 @@ class CdcPipelineOrchestrator:
     ) -> DebeziumSourceConfig:
         """Build the Debezium source config for the selected tables.
 
-        Maps the resolved selection to ``table.include.list`` and seeds the start
-        offset from the Full Load ``watermark`` via
-        :meth:`CdcResumePoint.from_watermark`, so streaming resumes exactly where
+        Maps the resolved selection to ``table.include.list`` and takes the start
+        position from the Full Load ``watermark`` via
+        :meth:`CdcResumePoint.from_watermark`, so streaming begins exactly where
         the snapshot ended (gapless -- Property 11).
 
         ``snapshot_mode`` comes from :func:`mysql_snapshot_mode` over whether the resume
-        point can seed an offset and the stack ``start_facts`` (``None`` = no stack facts,
-        today's choice exactly):
+        point is a start position (:meth:`CdcResumePoint.can_seed_offset`) and the stack
+        ``start_facts`` (``None`` = no stack facts):
 
-        - **A new start offset:** ``recovery`` — chosen whenever the resume point — the
-          watermark, or a Manual ``resume_override`` — can actually seed the offset
-          (:meth:`CdcResumePoint.can_seed_offset` — binlog ``file`` + ``pos`` present)
-          and the start does not resume a committed one. Debezium rebuilds its schema
+        - **A new start position:** ``recovery`` — chosen whenever the resume point — the
+          watermark, or a Manual ``resume_override`` — has a binlog ``file`` + ``pos``
+          and the start does not resume a committed offset. Debezium rebuilds its schema
           history from the source tables as they are now (without re-reading rows; the
           topic need not pre-exist -- verified in the Seoul E2E: "Snapshot step 6 -
           Persisting schema history" then "Snapshot step 7 - Skipping snapshotting of
-          data") and reads from the seeded offset. Start CDC checks first that the
+          data") and reads from the start position. Start CDC checks first that the
           captured tables still match their start-point fingerprint.
         - **A resume of a stopped stack** (``start_facts.resumes``): ``schema_only`` —
           the recorded history is replayed to the committed offset and later DDL is
           applied in binlog order. ``recovery`` only when that history is known to be
           missing (``start_facts.history_missing``).
-        - **Nothing to seed:** ``schema_only`` — Debezium reads the current source schema
-          and begins streaming from the current position. Used when nothing can seed an
-          offset: no coordinates, or a GTID set without a binlog file:position (a
-          GTID-only watermark when ``SHOW MASTER STATUS`` was restricted, or a GTID-only
-          Manual entry): choosing ``recovery`` there would leave the connector in
-          recovery with no seeded offset — a task-start failure or a silent resume
-          from the live binlog.
+        - **No start position:** ``schema_only`` — Debezium reads the current source schema
+          and begins streaming from the current position. No coordinates, or a GTID set
+          without a binlog file:position (a GTID-only watermark when ``SHOW MASTER STATUS``
+          was restricted, or a GTID-only Manual entry): ``recovery`` with no offset is a
+          task-start failure or a silent resume from the live binlog.
         - **Connectors exist** (``start_facts.live_mode``): that mode is kept, so the
           Start never re-creates running connectors just to change it.
 
@@ -1312,12 +1281,12 @@ class CdcPipelineOrchestrator:
 
         ``resume_override`` (optional) is the Manual start position the operator
         entered in the UI. When given it takes precedence over the watermark, so CDC
-        can be seeded when no Full Load watermark exists in this session or when the
-        operator needs a custom offset. Its binlog ``file:position`` is seeded together
+        can start when no Full Load watermark exists in this session or when the
+        operator needs another position. Its binlog ``file:position`` is sent together
         with its GTID set (:func:`cdc_seed_watermark`), which is what Debezium positions
-        by on a ``gtid_mode=ON`` source, so ``start_gtid`` reports that set (normalized)
-        for a seedable override and ``None`` for a GTID-only one, which seeds nothing:
-        the config states exactly what is seeded. When ``None`` the gapless watermark
+        by on a ``gtid_mode=ON`` source, so ``start_gtid`` reports that set (normalized),
+        and ``None`` for a GTID-only override, which is not a start position:
+        the config states exactly what is sent. When ``None`` the gapless watermark
         path is used.
 
         ``message_key_columns`` (optional) maps ``{db.table: [target key cols]}``
@@ -1334,35 +1303,19 @@ class CdcPipelineOrchestrator:
             if resume_override is not None
             else CdcResumePoint.from_watermark(watermark)
         )
-        # recovery: rebuilds schema-history from the tables AS THEY ARE NOW and reads
-        # from a seeded offset. Requires a seeded connect-offsets entry (the position the
-        # offset seeder writes); it REBUILDS the schema-history topic, so that topic need
-        # not pre-exist -- which is also why it mis-decodes older rows when a captured
-        # table changed after the offset (Start CDC's start-point check refuses that).
-        # schema_only: with a committed offset AND a recorded history, replays the
-        # history to the offset and applies later DDL in binlog order (a resume); with
-        # no offset, reads the current schema and starts from the CURRENT binlog
-        # position (the nothing-to-seed path). With an offset and NO history it dies at
-        # task start: "The db history topic is missing".
-        #
-        # A seedable point (can_seed_offset == binlog file+pos present -- the seeder's
-        # own precondition: it REJECTS a point without them and build_watermark_params
-        # then returns empty, so the seeder is skipped) gets recovery unless the start
-        # resumes the committed offset. A GTID-only point (SHOW MASTER STATUS restricted
-        # but @@GLOBAL.gtid_executed readable, or a GTID-only Manual entry) has no
-        # binlog file:pos, so recovery there would be recovery-with-NO-seeded-offset --
-        # a task-start failure or a silent resume from the CURRENT binlog. schema_only
-        # starts the connector cleanly; the UI refuses such a Manual entry and discloses
-        # such a watermark separately.
+        # recovery rebuilds the schema history from the tables AS THEY ARE NOW and reads from
+        # the start position, so it mis-decodes older rows when a captured table changed
+        # after it (Start CDC's start-point check refuses that). schema_only replays the
+        # recorded history to a committed offset, or, with no offset, starts at the current
+        # binlog position; with an offset and no history it dies at task start: "The db
+        # history topic is missing".
         mode = mysql_snapshot_mode(resume.can_seed_offset(), start_facts)
         return DebeziumSourceConfig(
             name=name,
             table_include_list=[table.name for table in tables],
             snapshot_mode=mode,
-            # The GTID set the seed carries with its file:position (cdc_seed_watermark),
-            # normalized as it is seeded: on a gtid_mode=ON source Debezium starts after
-            # it. A GTID-only override seeds nothing, so it reports none -- the preview
-            # must print exactly what is seeded.
+            # Normalized as it is sent. A GTID-only override is not a start position, so it
+            # reports none: the preview must print exactly what is sent.
             start_gtid=(
                 normalize_gtid_set(resume.gtid_executed) or None
                 if resume_override is None or resume.can_seed_offset()
@@ -2288,6 +2241,7 @@ SINK_PLUGIN_BUMPS: "tuple[tuple[str, Optional[str]], ...]" = (
     ("v62", None),  # writes labels, JSON, hstore, bits, floats, char(n), uuid bytes as Full Load
     ("v63", None),  # writes JSON, bit varying, arrays, money and domains in the source's text
     ("v64", ""),
+    ("v65", ""),  # creates the CDC topics itself
 )
 # v60: an inet value held as text gets its netmask. v64: a primary key can have INCLUDE columns.
 POSTGRES_WRITE_BUMPS = frozenset({"v60", "v64"})
@@ -2602,14 +2556,26 @@ def source_text_size_refusal(params: "CdcStackParams") -> "Optional[str]":
     )
 
 
+def parse_partitions_map(partitions_map_csv: Optional[str]) -> dict[str, int]:
+    """``SinkTopicPartitions`` (``"topic:count,..."``) as ``{topic: count}``; an entry without a
+    number is skipped. The inverse of what :func:`cdc_scaling_params` writes. Pure."""
+    result: dict[str, int] = {}
+    for pair in (partitions_map_csv or "").split(","):
+        topic, _, count = pair.strip().rpartition(":")
+        try:
+            result[topic.strip()] = int(count)
+        except ValueError:
+            continue
+    result.pop("", None)
+    return result
+
+
 def one_partition_refusal(
     tables: "Iterable[str]", stack_parameters: "Mapping[str, object]"
 ) -> "Optional[str]":
     """Why CDC must not start on the stack whose live parameters are ``stack_parameters``, or
     ``None``: it gives one of ``tables`` (core.key_rounding ``one_partition_tables``) a topic
     with more than one partition. Pure."""
-    from dsql_migrator.core.cdc_kafka_prep import parse_partitions_map
-
     lead = stack_parameters.get("TopicPrefix") or CDC_DEFAULT_TOPIC_PREFIX
     planned = parse_partitions_map(str(stack_parameters.get("SinkTopicPartitions") or ""))
     default = int(str(stack_parameters.get("TopicDefaultPartitions") or 1))
@@ -2958,11 +2924,9 @@ def topic_name_refusal(
     this order:
 
     - a character Kafka refuses in a topic name (it allows only ASCII letters, digits, '.',
-      '_' and '-'). Both topic pre-create paths catch only an existing topic, so such a name
-      failed Start CDC after the infrastructure was deployed: an opaque rollback on the Lambda
-      path, about 2 minutes of retries blaming the network on the External one -- and a
-      comma, or whitespace ending a table name, was trimmed into a legal name, so Start
-      succeeded and the table was never captured (read from the code, not seen live). A
+      '_' and '-'). Such a name would fail Start CDC after the infrastructure was deployed,
+      and a comma, or whitespace ending a table name, would be trimmed into a legal name: the
+      Start would succeed and the table would never be captured. A
       character that does not show is written as its code point (:func:`_shown_name`).
     - a table of a database or schema whose name holds a '.' (one of
       ``dotted_schema_tables``), on any sink plugin. No step supports such a name, and its
@@ -2987,8 +2951,8 @@ def topic_name_refusal(
       deployed plugin and Delete CDC infrastructure and deploy it again, with what that costs
       on each engine.
     - two names whose topics differ only in a '.' against a '_': Kafka refuses the second
-      topic (INVALID_TOPIC_EXCEPTION), and both seeders pre-create every SinkTopics entry, so
-      Start CDC failed after the infrastructure was deployed. Where a '.' inside a table name
+      topic (INVALID_TOPIC_EXCEPTION), which would fail Start CDC after the infrastructure
+      was deployed. Where a '.' inside a table name
       streams, such a name is one of them (``shop.orders.v2`` with ``shop.orders_v2``).
 
     No check against the stack's own topics is needed: dsql-sink-dlq and
@@ -3564,8 +3528,8 @@ CDC_WATERMARK_PARAM_KEYS: tuple[str, ...] = (
 # The cdc-stack parameter recording the MySQL source's gtid_mode when Start CDC last created
 # the source connector (G20): Debezium advances the GTID set in its offset only while
 # gtid_mode is exactly ON, so the next Start's GTID check reads it. Deliberately NOT one of
-# CDC_WATERMARK_PARAM_KEYS: a Start without a start point blanks every Watermark* key
-# (build_watermark_params), and this record must survive that Start. Start CDC sends it only
+# CDC_WATERMARK_PARAM_KEYS: on an older stack a Start without a start point blanks every
+# Watermark* key, and this record must survive that Start. Start CDC sends it only
 # when its GTID check read the mode; every other update keeps it (UsePreviousValue).
 CDC_START_GTID_MODE_PARAM = "StartGtidMode"
 
@@ -3606,15 +3570,11 @@ def source_tls_params(source_config: DebeziumSourceConfig) -> list[tuple[str, st
 def build_watermark_params(
     watermark: Optional[Watermark],
 ) -> list[tuple[str, str]]:
-    """Map a Full Load :class:`Watermark` to the cdc-stack Watermark* parameters.
+    """Map a start point to the cdc-stack Watermark* parameters.
 
-    Returns ``(ParameterKey, ParameterValue)`` pairs for WatermarkBinlogFile/
-    BinlogPos/Gtids/TsSec, driving the in-VPC offset seeder for a gapless handoff
-    (Property 11). Every value is a string (CFN parameter type). When the watermark
-    is absent or has no binlog file:position, ALL four come back empty — the
-    template's ``SeedOffset`` condition then goes false and no seeder is deployed
-    (the source connector starts from the current binlog, the legacy behavior).
-    Pure: no AWS, no I/O.
+    ``(ParameterKey, ParameterValue)`` pairs for WatermarkBinlogFile/BinlogPos/Gtids/TsSec,
+    strings all. ALL four are empty when the watermark is absent or has no binlog
+    file:position. :func:`start_position_params` says when they are sent. Pure.
     """
     if watermark is None or not watermark.binlog_file or watermark.binlog_position is None:
         return [(k, "") for k in CDC_WATERMARK_PARAM_KEYS]
@@ -3629,6 +3589,32 @@ def build_watermark_params(
     ]
 
 
+def start_position_params(
+    watermark: Optional[Watermark],
+    parameters: "Optional[Mapping[str, object]]",
+    *,
+    source_running: bool,
+) -> list[tuple[str, str]]:
+    """The Watermark* parameters Start CDC sends to the stack with these deployed
+    ``parameters``. Pure.
+
+    Nothing without a binlog file:position: the deployed one stays, because a connector that
+    was stopped before it stored an offset still starts there. Nothing while the source
+    connector runs: a changed start position would only restart it.
+
+    An older stack with a Lambda is sent all four keys at every Start, blank ones included,
+    as its Lambda expects. One without (``SeedMode=External``) is sent none: nobody applies them, and
+    :func:`older_stack_start_refusal` compares with the last one that was applied.
+    """
+    if cdc_stack_is_older(parameters):
+        return build_watermark_params(watermark) if stack_has_seeder_lambda(parameters) else []
+    if source_running:
+        return []
+    found = build_watermark_params(watermark)
+    # Only the Lambda of an older stack takes the time.
+    return [p for p in found if p[0] != "WatermarkTsSec"] if found[0][1] else []
+
+
 def cdc_seed_watermark(
     job_watermark: Optional[Watermark],
     override: Optional[CdcResumePoint],
@@ -3636,18 +3622,17 @@ def cdc_seed_watermark(
     now: datetime,
     override_fingerprints: Optional[Mapping[str, str]] = None,
 ) -> tuple[Optional[Watermark], str]:
-    """The ``(watermark, origin)`` a MySQL Start CDC offers the offset seeder. Pure.
+    """The ``(watermark, origin)`` a MySQL Start CDC starts at. Pure.
 
     - No Manual start point (``override is None``) -> the Full Load job watermark,
       origin ``"full_load"`` (unchanged; it may itself be ``None``). It carries its own
       start-point fingerprints (``table_fingerprints``).
     - A Manual point with a binlog ``file:position`` -> that position, origin
       ``"manual"``. It beats the job watermark: it is what the start-point card and
-      the connector-config preview already show. Both seeders key the offset on
-      file+pos and add the point's GTID set (normalized; ``None`` when it has none):
-      on a ``gtid_mode=ON`` source Debezium positions by that set, not by file:pos, so
+      the connector-config preview already show. The point's GTID set goes with it
+      (normalized; ``None`` when it has none): on a ``gtid_mode=ON`` source Debezium positions by that set, not by file:pos, so
       a point without one would make it read the whole retained binary log (Start CDC
-      refuses that start). ``now`` stamps the offset's ``ts_sec``;
+      refuses that start). ``now`` is its ``snapshot_timestamp``;
       ``override_fingerprints`` (recorded by Fetch current position for exactly this
       point) become its ``table_fingerprints``.
     - A Manual point without a ``file:position`` (a GTID set alone) -> ``None``,
@@ -3656,8 +3641,7 @@ def cdc_seed_watermark(
 
     The Full Load route keeps the job watermark object itself when its GTID set needs no
     normalization, else a copy with the normalized set (fingerprints, added tables and
-    the recorded ``gtid_mode`` kept), so the Lambda and the in-process seeders offer the
-    identical set. The stored job watermark is never changed: Validation compares its
+    the recorded ``gtid_mode`` kept). The stored job watermark is never changed: Validation compares its
     set with the live ``@@GLOBAL.gtid_executed`` as a string.
     """
     if override is None:
@@ -3736,10 +3720,8 @@ def build_cdc_stack_params(
     caller -- building ``SinkTopics`` as ``<topic_prefix>.<db>.<table>`` for each
     captured table -- is done by :func:`cdc_table_list_params`, spliced in here.
 
-    The CDC start position (GTID / binlog file:position) is deliberately NOT a
-    parameter: the cdc-stack seeds it via the ``connect-offsets`` topic, not a
-    connector config key, so the UI surfaces it as a separate "offset seeding"
-    note rather than a CFN parameter.
+    The CDC start position is not in the set: Start CDC adds it
+    (:func:`start_position_params`).
 
     ``sink_mcu_count`` is the sink connector's MSK Connect compute. It belongs on
     THIS (Start CDC) path, not only the infra create, because the sink connector is
@@ -3762,20 +3744,16 @@ def build_cdc_stack_params(
         ("DsqlClusterEndpoint", target_endpoint),
         ("DsqlDatabaseName", target_database),
         ("DsqlConnectUser", target_username),
-        # Snapshot mode (mysql_snapshot_mode): recovery when Start seeds a NEW start
-        # offset (the history is rebuilt from the current tables there, after the
+        # Snapshot mode (mysql_snapshot_mode): recovery when Start sets a NEW start
+        # position (the history is rebuilt from the current tables there, after the
         # start-point check); schema_only to resume a stopped stack's committed offset
-        # (its recorded history is replayed) or when nothing is seeded.
+        # (its recorded history is replayed) or when there is no start position.
         ("SnapshotMode", source_config.snapshot_mode),
         # Sink connector compute. Set on this path (not just infra create) because
         # the sink connector itself is created by Start CDC, and Capacity is an
         # in-place ("No interruption") connector update -- so re-running Start CDC
         # with a new value resizes a deployed sink instead of forcing a redeploy.
         ("SinkMcuCount", str(sink_mcu_count)),
-        # Whether to create the sink connector. The cdc-stack deploys the source
-        # first (DeploySink=false) on a fresh stack so the data topic exists before
-        # the sink subscribes; an update (the tool's deploy path) sets true since
-        # the topic already exists.
         ("DeploySink", "true" if deploy_sink else "false"),
         *source_tls_params(source_config),
     ]
@@ -3842,12 +3820,8 @@ def cdc_scaling_params(
              _topic_group_include(by_tier[2]) if 2 in by_tier else ""),
             ("TopicGroupInclude4",
              _topic_group_include(by_tier[4]) if 4 in by_tier else ""),
-            # Explicit per-topic partition map for the seeder Lambda, which
-            # PRE-CREATES the topics (Debezium topic.creation only applies to topics
-            # it creates -- and the seeder now creates them first). Format
-            # "topic:count,...". Without this the seeder would create every topic
-            # with the flat TopicDefaultPartitions (=1 here), silently defeating the
-            # size-proportional plan (topic partition counts are immutable).
+            # The connectors create the topics, so they need every topic's count: one that is
+            # missing here gets the flat TopicDefaultPartitions, for good.
             ("SinkTopicPartitions",
              ",".join(f"{t}:{p}" for t, p in sorted(plan.partitions_by_topic.items()))),
         ]
@@ -3859,8 +3833,8 @@ def cdc_scaling_params(
         ("TopicCreationGroups", ""),
         ("TopicGroupInclude2", ""),
         ("TopicGroupInclude4", ""),
-        # Uniform plan: every topic gets TopicDefaultPartitions (the seeder falls back to the
-        # flat count), so the per-topic map names only the topics that must have fewer.
+        # Uniform plan: every topic gets TopicDefaultPartitions, so the
+        # per-topic map names only the topics that must have fewer.
         ("SinkTopicPartitions",
          ",".join(f"{topic}:1" for topic in sorted(single))
          if scaling.partitions_per_topic > 1 else ""),
@@ -3886,191 +3860,6 @@ class CdcInfraParams(BaseModel):
     topic_prefix: str
 
 
-@dataclass(frozen=True)
-class MskSeedAdmission:
-    """Can THIS deployment do the in-process (SeedMode=External) MSK seed?
-
-    ``cidr`` is what to pass as the cdc-stack ``HostSubnetCidr`` ("" when unknown or
-    not applicable). ``blocker`` is one actionable paragraph naming the fix, "" when
-    clear. ``warning`` is a non-blocking caution, ``note`` the calm info line, and
-    ``header`` the notice header for a warning ("" = the generic one).
-    """
-
-    cidr: str = ""
-    blocker: str = ""
-    warning: str = ""
-    note: str = ""
-    header: str = ""
-
-
-_SG_REMEDY = (
-    "add a TCP 9098 inbound rule for this app's range to the cdc-stack's "
-    "ConnectorSecurityGroup (CloudFormation -> the cdc-stack -> Resources) before you "
-    "run Start CDC"
-)
-
-
-def msk_seed_capability_blocker(*, cdc_seed_mode: str, cdc_msk_access: bool) -> str:
-    """Why this DEPLOYMENT cannot do the in-process MSK seed at all, or "".
-
-    The seed needs outbound TCP 9098 to MSK Serverless and data-plane
-    ``kafka-cluster`` IAM. Both are properties of the deployment TEMPLATE that the app
-    cannot observe at runtime (it holds no ``iam:Simulate*``, and
-    ``ec2:DescribeSecurityGroups`` belongs to the CdcDeployRole), so each equipped
-    template DECLARES the capability: the in-VPC EC2 stack through
-    ``DSQL_MIGRATOR_CDC_SEED_MODE=external`` (that template has carried both the 9098
-    egress rule and the kafka-cluster policy since it existed), the Fargate stack
-    through ``DSQL_MIGRATOR_CDC_MSK_ACCESS=true``. Neither set means a laptop, a
-    run-from-source host, or an app stack older than the release that added them --
-    exactly the population that would otherwise pay for an MSK Serverless cluster and
-    only then discover it cannot be seeded.
-    """
-    if cdc_seed_mode == "external" or cdc_msk_access:
-        return ""
-    return (
-        "A PostgreSQL cdc-stack is always created SeedMode=External: this app — not a "
-        "Lambda in your VPC — creates the Kafka topics and the CDC start offset itself, "
-        "over the MSK Serverless IAM endpoint on port 9098. That endpoint is private to "
-        "the cdc-stack VPC, and this deployment is not equipped to reach it: it has no "
-        "outbound rule on 9098 and no data-plane kafka-cluster permissions. Update the "
-        "app stack with the full deploy/cloudformation.yaml template — it adds the "
-        "MskEgress rule and the task role's cdc-external-seed policy — or use the in-VPC "
-        "EC2 deployment (deploy/cloudformation-ec2.yaml). Running from source on a host "
-        "inside the cdc-stack VPC instead? Set DSQL_MIGRATOR_CDC_SEED_MODE=external and "
-        "DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR to that host's subnet CIDR — that also "
-        "switches MySQL CDC on this host to the in-process seed."
-    )
-
-
-def msk_seed_admission(
-    *,
-    seed_mode: str,
-    cdc_seed_mode: str,
-    cdc_msk_access: bool,
-    configured_host_cidr: str,
-    vpc_id: str,
-    lookup: Optional["HostLookup"] = None,
-) -> MskSeedAdmission:
-    """Decide the External-seed admission from facts only -- no probes, no AWS calls.
-
-    ``seed_mode`` is the RESOLVED mode for this migration (``cdc_start_seed_mode``),
-    not the host default: keying on it rather than on the source engine is what keeps
-    the in-VPC EC2 host's MySQL migrations working, because that host runs the
-    in-process seed for MySQL too.
-
-    ``lookup`` is the result of :func:`ec2_metadata.discover_host_network` (None when
-    the caller did not even try). Its ``reason`` is what lets each distinct cause name
-    its own remedy -- collapsing all four into one message is what produced advice
-    ("deploy into the VPC this app runs in") that was circular for an app already in it.
-    ``vpc_id`` is the VPC the operator is deploying the CDC infrastructure into.
-
-    Branch order is deliberate. An explicit ``configured_host_cidr`` wins FIRST and
-    engine-blind, so the EC2 host path is byte-identical and no discovery runs. The ONLY
-    blocker left is the capability blocker -- a template-declared certainty no
-    security-group rule can fix. An unresolved network WARNS, because the cdc-stack's
-    9098 ingress is a CIDR rule with an empty default: proceeding leaves the operator one
-    hand-added rule from a working stack, whereas blocking left no path at all.
-    """
-    host = lookup.host if lookup else None
-    if seed_mode != "external":
-        return MskSeedAdmission()
-    if configured_host_cidr:
-        return MskSeedAdmission(
-            cidr=configured_host_cidr,
-            note=(
-                f"The cdc-stack will admit {configured_host_cidr} on MSK port 9098, "
-                "from DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR."
-            ),
-        )
-    if blocker := msk_seed_capability_blocker(
-        cdc_seed_mode=cdc_seed_mode, cdc_msk_access=cdc_msk_access
-    ):
-        return MskSeedAdmission(blocker=blocker)
-    if host is None:
-        if cdc_seed_mode == "external":
-            # An in-VPC host said so itself; it may already be admitted out of band.
-            return MskSeedAdmission(
-                warning=(
-                    "This host runs the CDC Kafka prep in-process "
-                    "(DSQL_MIGRATOR_CDC_SEED_MODE=external), but the tool could not "
-                    "resolve the network MSK should admit on port 9098, so the "
-                    "cdc-stack is created with no ingress rule for it. Set "
-                    "DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR to this host's subnet CIDR and "
-                    "deploy again, or add the 9098 ingress to the connector security "
-                    "group yourself before Start CDC."
-                )
-            )
-        # WARNS, does not block. v0.1.503 blocked here and that was the wrong call: it
-        # made the release's headline capability 0% functional with NO workaround (the
-        # deploy was blocked with the env var unset, the Start was refused with it set),
-        # and it contradicted the sibling gate's own written policy -- refuse only on a
-        # certainty. There is no certainty here, and the cost of proceeding is bounded
-        # and RECOVERABLE: ConnectorHostDiagnosticsIngress is a CidrIp rule gated on a
-        # non-empty HostSubnetCidr, so an empty value simply omits it, leaving the
-        # operator one hand-added security-group rule from a working stack (and the
-        # Start-time backstop fails open on an empty admitted value). So the old
-        # justification -- "a cluster Start CDC could never use" -- was simply false.
-        reason = (lookup.reason if lookup else "") or "no-address"
-        ip = (lookup.ip if lookup else "") or ""
-        detail = (lookup.detail if lookup else "") or ""
-        where = (
-            f" (checked in {detail}, the target's region)"
-            if detail and reason == "not-found"
-            else ""
-        )
-        lead = (
-            "A PostgreSQL cdc-stack is seeded by this app over the MSK Serverless IAM "
-            "endpoint on port 9098, so the new cluster has to admit the network this "
-            "app runs in. "
-        )
-        tail = (
-            " Without it the cdc-stack is created with NO ingress rule for this app and "
-            "Start CDC would time out reaching MSK, so you can still deploy — just "
-            + _SG_REMEDY
-            + ". The cluster estimated above is billed either way."
-        )
-        header, middle = {
-            "no-address": (
-                "The tool could not read this app's own IP address",
-                "The tool could not determine its own address.",
-            ),
-            "lookup-failed": (
-                "Could not look up this app's network",
-                f"The lookup failed: {detail}. Grant ec2:DescribeNetworkInterfaces and "
-                "ec2:DescribeVpcs to this app's task role and reopen this dialog.",
-            ),
-            "not-found": (
-                f"This app's network was not found in {vpc_id}",
-                f"This app's address is {ip}, but no single network interface with that "
-                f"address exists in {vpc_id}{where}. If {vpc_id} is not the VPC this "
-                "app runs in, enter the app's own VPC above.",
-            ),
-            "outside-vpc-cidr": (
-                "This app's address is outside the VPC's CIDR blocks",
-                f"This app's interface is in {vpc_id} but its address {ip} is not "
-                "inside any CIDR block associated with that VPC, so there is no range "
-                "to register. That should not normally happen — please report it with "
-                "the version in the footer.",
-            ),
-        }[reason]
-        return MskSeedAdmission(warning=lead + middle + tail, header=header)
-    # ONE line, and only what the operator can act on. This note sits in the Deploy dialog
-    # beside the cost estimate and the network plan -- the two panels that genuinely inform
-    # the decision -- and it used to spend two further sentences on DESIGN RATIONALE: why
-    # the whole VPC range rather than the task's subnet (task replacement) and that the
-    # grant is still narrowed by kafka-cluster IAM. Neither changes what the operator
-    # decides, and padding a billable confirmation with justification makes the panels that
-    # do matter harder to find. The range and the VPC id stay: they are the one thing the
-    # operator can check against the VPC they entered above.
-    return MskSeedAdmission(
-        cidr=host.cidr,
-        note=(
-            f"The cdc-stack will admit this app's VPC range {host.cidr} "
-            f"({host.vpc_id}) on MSK port 9098, so the CDC seed can reach the cluster."
-        ),
-    )
-
-
 def build_cdc_infra_params(
     source_config: DebeziumSourceConfig,
     sink_config: SinkConnectorConfig,
@@ -4090,7 +3879,6 @@ def build_cdc_infra_params(
     plugin_bucket_arn: str,
     debezium_plugin_s3_key: str,
     dsql_sink_plugin_s3_key: str,
-    lambda_seeder_s3_key: str = "",
     # Source MySQL
     source_db_hostname: str,
     source_secret_arn: str,
@@ -4118,13 +3906,6 @@ def build_cdc_infra_params(
     # create path too so a fresh stack records the operator's value from the start,
     # rather than only picking it up at the first Start CDC.
     sink_mcu_count: int = CDC_DEFAULT_SINK_MCU_COUNT,
-    # CDC seed mode + the host's subnet CIDR, both set at CREATE so a Lambda-free
-    # "EC2 + MSK only" host produces a SeedMode=External stack that admits the host
-    # on 9098 from the start. seed_mode is the lowercase config value ("lambda" /
-    # "external"); it is mapped to the template's capitalized token below.
-    # host_subnet_cidr is empty for the default (Lambda) path -> no 9098 ingress.
-    seed_mode: str = "lambda",
-    host_subnet_cidr: str = "",
 ) -> CdcInfraParams:
     """Build the full cdc-stack parameter set for a first-time ``create_stack``.
 
@@ -4165,10 +3946,6 @@ def build_cdc_infra_params(
         ("PluginBucketArn", plugin_bucket_arn),
         ("DebeziumPluginS3Key", debezium_plugin_s3_key),
         ("DsqlSinkPluginS3Key", dsql_sink_plugin_s3_key),
-        # Offset-seeder Lambda zip key. Set at create so it PERSISTS (the seeder
-        # itself is only created at Start CDC, when the bootstrap string + a Full
-        # Load watermark make the SeedOffset condition true).
-        ("LambdaSeederS3Key", lambda_seeder_s3_key),
         # Source MySQL
         ("SourceDbHostname", source_db_hostname),
         ("SourceDbPort", str(source_db_port)),
@@ -4203,17 +3980,6 @@ def build_cdc_infra_params(
         # No connectors on the first deploy -- Start CDC sets these two later.
         ("MskBootstrapServers", ""),
         ("DeploySink", "false"),
-        # SeedMode set at CREATE (not just Start) so the in-VPC seeder Lambda + role
-        # are NEVER created in External mode (they are gated on SeedByLambda at
-        # create time); flipping only at Start would create-then-delete them,
-        # incurring the slow ENI reclamation. Map the lowercase config value to the
-        # template's case-sensitive AllowedValues ["Lambda","External"].
-        ("SeedMode", "External" if seed_mode == "external" else "Lambda"),
-        # Host subnet CIDR -> the 9098 ingress (ConnectorHostDiagnosticsIngress) that
-        # the External in-process seed needs. Created here so the rule exists before
-        # the first Start's pre-update seed; rides UsePreviousValue to the Start pass.
-        # Empty (default/Lambda) -> no rule, unchanged.
-        ("HostSubnetCidr", host_subnet_cidr),
     ]
     return CdcInfraParams(
         filled=filled, stack_name=stack_name, topic_prefix=topic_prefix
@@ -4272,6 +4038,12 @@ __all__ = [
     "build_cdc_stack_params",
     "CdcInfraParams",
     "build_cdc_infra_params",
+    "OLDER_STACK_START_HEADER",
+    "cdc_stack_is_older",
+    "older_stack_start_refusal",
+    "older_stack_parameter_refusal",
+    "stack_has_seeder_lambda",
+    "start_position_params",
     "cdc_stack_params_to_json",
     "CdcScalingDefaults",
     "compute_cdc_scaling_defaults",

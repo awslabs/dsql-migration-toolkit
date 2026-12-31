@@ -6,23 +6,19 @@ AWSTemplateFormatVersion: "2010-09-09"
 # NOTE: the top-level Description below is capped by CloudFormation at 1024 bytes,
 # so it is kept short. The full rationale + placement prerequisites live in
 # deploy/DEPLOYMENT.md (the single-EC2-host section). In brief:
-#   * Run this host in the SAME VPC as the CDC MSK (cdc-stack); CDC is seeded
-#     IN PROCESS here (DSQL_MIGRATOR_CDC_SEED_MODE=external, no seeder Lambda), so
-#     the host must reach MSK Serverless on 9098 -- deploy into a NAT-egress subnet
-#     co-located with the connectors and pass THIS host's subnet CIDR to the
-#     cdc-stack HostSubnetCidr parameter so MSK admits it on 9098.
+#   * Run this host where it reaches the source database and, over HTTPS, the AWS
+#     APIs. It needs no route to the CDC MSK cluster: the CDC connectors create the
+#     Kafka topics and set the start position themselves.
 #   * The stack name MUST NOT start with "dsql-cdc-" or "mysql-dsql-cdc-", or this
 #     stack's own resources fall inside the CdcDeployRole's cdc-stack scope
 #     (canonical "dsql-cdc-*" + legacy "mysql-dsql-cdc-*").
 Description: >
-  Lambda-free "EC2 + MSK only" deployment of the MySQL/PostgreSQL -> Aurora DSQL migration
-  tool (Option 3), for customers who cannot use AWS Lambda. Runs the same
-  control-plane app (UI + Full Load + in-process CDC offset seed) from source as a
-  systemd service on a single in-VPC EC2 host -- no ALB/ACM/Cognito/ECS -- reached over
-  an SSM port-forward (no inbound rule, no public IP). State lives on a retained
-  EBS volume. Must run in the same VPC as the CDC MSK and be admitted on 9098 (pass
-  this host's subnet CIDR to the cdc-stack HostSubnetCidr param). Stack name must
-  NOT start with "dsql-cdc-" or "mysql-dsql-cdc-". See deploy/DEPLOYMENT.md for details.
+  Single EC2 host for the MySQL/PostgreSQL -> Aurora DSQL migration tool. Runs the same
+  control-plane app (UI, Full Load, CDC management) as the ECS Fargate stack, from
+  source as a systemd service on one EC2 instance -- no ALB/ACM/Cognito/ECS -- reached
+  over an SSM port-forward (no inbound rule, no public IP). State lives on a retained
+  EBS volume. Stack name must NOT start with "dsql-cdc-" or "mysql-dsql-cdc-". See
+  deploy/DEPLOYMENT.md for details.
 
 # Console UX: group + label the parameters so uploading this template in the AWS
 # CloudFormation console renders an ordered, sectioned "Specify stack details"
@@ -32,11 +28,10 @@ Metadata:
   AWS::CloudFormation::Interface:
     ParameterGroups:
       - Label:
-          default: "1. Network — where the host runs (must share the VPC with the CDC MSK)"
+          default: "1. Network — where the host runs (it must reach the source database)"
         Parameters:
           - VpcId
           - HostSubnetId
-          - MskEgressCidr
           - HttpsEgressCidr
       - Label:
           default: "2. Migration endpoints — DSQL target (required) + source (MySQL/PostgreSQL, optional)"
@@ -71,11 +66,9 @@ Metadata:
           - BedrockModelId
     ParameterLabels:
       VpcId:
-        default: "VPC  [Required] — the VPC that hosts the source database and the CDC MSK"
+        default: "VPC  [Required] — the VPC that hosts the source database"
       HostSubnetId:
-        default: "Host subnet  [Required] — a NAT-egress subnet, co-located with the CDC MSK; reached via SSM port-forward (no public IP needed)"
-      MskEgressCidr:
-        default: "MSK egress CIDR  [Optional, default 0.0.0.0/0] — CIDR the host may reach MSK Serverless on 9098; narrow only to the CDC VPC's CIDR"
+        default: "Host subnet  [Required] — a NAT-egress subnet; reached via SSM port-forward (no public IP needed)"
       HttpsEgressCidr:
         default: "Outbound HTTPS CIDR  [Optional] — tighten to your NAT/PrivateLink range"
       DsqlClusterArn:
@@ -284,7 +277,7 @@ Parameters:
       update and do not need to supply BedrockModelArns. Any model you use must be
       access-enabled in your account/region.
 
-  # --- New to the EC2 ("EC2 + MSK only") mode --------------------------------
+  # --- Only in this EC2 template -------------------------------------------
   InstanceType:
     Type: String
     Default: t3.large
@@ -293,7 +286,7 @@ Parameters:
   HostSubnetId:
     Type: AWS::EC2::Subnet::Id
     Description: >
-      A NAT-egress subnet of VpcId, co-located with the cdc-stack MSK. The host is
+      A NAT-egress subnet of VpcId. The host is
       reached via SSM port-forward, so no public IP is needed -- a private subnet
       with a route to a NAT gateway (or the VPC endpoints the SSM agent + AWS APIs
       need) is the recommended placement.
@@ -306,15 +299,6 @@ Parameters:
       Size of the retained EBS volume for the saved sessions, job state and activity
       log. It does not hold table data, so the default is enough whatever the size of
       the tables.
-
-  MskEgressCidr:
-    Type: String
-    Default: 0.0.0.0/0
-    Description: >
-      CIDR the host may reach MSK Serverless on 9098 for the in-process CDC offset
-      seed (IAM/TLS SASL). Leave the default, or narrow to a range that covers
-      every subnet of the CDC infrastructure, such as the CIDR of its VPC: with a
-      narrower range, such as the host's own subnet, Start CDC can fail.
 
   KeyName:
     # AWS::EC2::KeyPair::KeyName would force an existing key pair; a plain String
@@ -439,8 +423,7 @@ Resources:
   # Host role: the app's own runtime permissions (least privilege). Identical to
   # the Fargate task role's policies (dsql-connect, read-source-secret [when a
   # source secret is reused], provision-cdc-source-secret, cdc-deploy-discovery),
-  # PLUS the extras this EC2 mode needs: cdc-external-seed (the in-process MSK
-  # offset seed the Fargate stack delegated to an in-VPC seeder Lambda),
+  # PLUS what only this template needs:
   # read-storage-secret (user-data fetches the cookie secret itself, since there is
   # no ECS execution role to inject it) and, with SourceMode=s3, read-source-tarball
   # (user-data downloads the app source). Trust is ec2.amazonaws.com (via the
@@ -585,13 +568,9 @@ Resources:
                   - ec2:DescribeSubnets
                   - ec2:DescribeRouteTables
                   - ec2:DescribeVpcs
-                  # DescribeNetworkInterfaces: during a CDC infrastructure DELETE, the
-                  # in-VPC offset-seeder Lambda's ENIs are reclaimed by AWS over
-                  # ~15-20 min before MskCluster can be removed, and CloudFormation
-                  # emits no events for that wait -- so the deploy log looks frozen.
-                  # Reading the seeder's ENIs lets the delete progress report "still
-                  # reclaiming N ENIs" / "ENIs released" and fill that gap. Read-only,
-                  # no resource-level scoping (like the other Describe* above).
+                  # Deleting a CDC stack that v0.1.617 or earlier deployed waits for the
+                  # network interfaces of its Lambda, with no CloudFormation event: the
+                  # delete progress reads them to report the wait.
                   - ec2:DescribeNetworkInterfaces
                 Resource: "*"
               - Sid: CallerIdentity
@@ -737,54 +716,7 @@ Resources:
                 Action: sts:AssumeRole
                 Resource:
                   Fn::Sub: arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AWS::StackName}-cdc-deploy
-        # NEW for the EC2 mode: the in-process CDC offset seed. The Fargate stack
-        # delegated the gapless-handoff seed to an in-VPC seeder Lambda the cdc-stack
-        # created (its OffsetSeederRole held these kafka-cluster permissions). This
-        # host has no Lambda, so it seeds MSK ITSELF in process
-        # (DSQL_MIGRATOR_CDC_SEED_MODE=external), and therefore needs the same
-        # cluster + topic data-plane grants directly on the host role. Mirrors the
-        # cdc-stack OffsetSeederRole msk policy (MskConnect + MskSeedTopic).
-        #
-        # WILDCARD SCOPE: the runtime cdc-stack's name, TopicPrefix, and DlqTopicName
-        # are all chosen at CDC-deploy time and are UNKNOWN when this app stack is
-        # deployed, so the resource ARNs cannot be pinned to a specific cluster/topic
-        # here. They are instead bounded to the tool's cdc-stack family
-        # ("dsql-cdc-*-msk" + legacy "mysql-dsql-cdc-*-msk"), which is exactly the
-        # family the CdcDeployRole may
-        # create -- so the seed can reach whatever cdc-stack this app later stands up,
-        # and nothing outside that family. No kafka-cluster group action is granted:
-        # the in-process seed uses consumer.assign() (manual partition assignment),
-        # never a consumer group, so no *Group permission is required.
-        - PolicyName: cdc-external-seed
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              - Sid: MskConnect
-                Effect: Allow
-                Action:
-                  - kafka-cluster:Connect
-                  - kafka-cluster:DescribeCluster
-                  # WriteDataIdempotently covers a future idempotent/transactional
-                  # seed path (InitProducerId under acks=all); the current seed
-                  # disables idempotence, so it is a belt-and-suspenders grant. This
-                  # action is cluster-scoped (not topic-scoped).
-                  - kafka-cluster:WriteDataIdempotently
-                Resource:
-                  - Fn::Sub: arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:cluster/dsql-cdc-*-msk/*
-                  - Fn::Sub: arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:cluster/mysql-dsql-cdc-*-msk/*
-              - Sid: MskSeedTopic
-                Effect: Allow
-                Action:
-                  - kafka-cluster:CreateTopic
-                  - kafka-cluster:DescribeTopic
-                  - kafka-cluster:ReadData
-                  - kafka-cluster:WriteData
-                  - kafka-cluster:DescribeTopicDynamicConfiguration
-                  - kafka-cluster:AlterTopicDynamicConfiguration
-                Resource:
-                  - Fn::Sub: arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:topic/dsql-cdc-*-msk/*/*
-                  - Fn::Sub: arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:topic/mysql-dsql-cdc-*-msk/*/*
-        # NEW for the EC2 mode: user-data reads the auto-generated cookie-signing
+        # User-data reads the auto-generated cookie-signing
         # secret at boot to inject it into the app's runtime env (read by the systemd
         # unit) as DSQL_MIGRATOR_STORAGE_SECRET. On Fargate this was the EXECUTION role's job
         # (Secrets injection into the task); with no ECS execution role here, the host
@@ -1109,8 +1041,8 @@ Resources:
               # EC2 Describe* has NO resource-level form (same service reference), so
               # these reads stay account-wide -- a scoped ARN would silently grant
               # nothing. All read-only: subnet auto-select reads the VPC topology, and
-              # the CDC teardown progress report reads the seeder Lambda's ENIs while
-              # AWS reclaims them. ec2:DescribeVpcAttribute is the one Describe that
+              # the CDC teardown of an older stack reads the network interfaces of its
+              # Lambda (v0.1.617 or earlier). ec2:DescribeVpcAttribute is the one that
               # DOES take an ARN, so it sits in the scoped statement above.
               - Sid: Ec2NetworkReads
                 Effect: Allow
@@ -1208,16 +1140,13 @@ Resources:
                 Resource:
                   - Fn::Sub: arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:dsql-cdc-*
                   - Fn::Sub: arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:mysql-dsql-cdc-*
-              # IAM roles the cdc-stack auto-names (connector exec role + seeder role).
-              # NOTE the deliberate absence of iam:AttachRolePolicy here -- see the next
-              # statement. Together with iam:PassRole below and lambda:CreateFunction /
-              # InvokeFunction further down, an unrestricted AttachRolePolicy on this role
-              # family was a privilege-escalation path to account administrator: create
-              # a dsql-cdc-*/mysql-dsql-cdc-* role, attach AdministratorAccess, pass the
-              # role to a Lambda this role may also create, invoke it. Nothing in the
-              # product needs that, and no scanner rule flags it now that the wildcards
-              # are scoped, so it is closed here explicitly rather than left to be
-              # re-derived.
+              # IAM roles the cdc-stack auto-names. iam:AttachRolePolicy is left out on
+              # purpose: with iam:PassRole below it would let this role give itself
+              # AdministratorAccess through a dsql-cdc-* role.
+              # RESIDUAL, knowingly accepted: iam:PutRolePolicy can still write an inline
+              # policy of any content onto a dsql-cdc-*/mysql-dsql-cdc-* role, and IAM has
+              # no condition for the content -- only iam:PermissionsBoundary. Closing that
+              # means a boundary policy in both stacks.
               - Sid: IamCdcStackRoles
                 Effect: Allow
                 Action:
@@ -1234,25 +1163,11 @@ Resources:
                 Resource:
                   - Fn::Sub: arn:${AWS::Partition}:iam::${AWS::AccountId}:role/dsql-cdc-*
                   - Fn::Sub: arn:${AWS::Partition}:iam::${AWS::AccountId}:role/mysql-dsql-cdc-*
-              # The cdc-stack attaches exactly ONE managed policy: the seeder Lambda's
-              # AWSLambdaVPCAccessExecutionRole (deploy/cdc-stack/cdc-stack.yaml, the only
-              # ManagedPolicyArns in the template). So Attach/DetachRolePolicy is granted
-              # only for that policy ARN. Verified with iam:SimulateCustomPolicy: attaching
-              # AWSLambdaVPCAccessExecutionRole -> allowed, while AdministratorAccess and
-              # PowerUserAccess -> implicitDeny. iam:PolicyARN is a documented condition key
-              # for both actions (AWS service reference).
-              # RESIDUAL, knowingly accepted for now: iam:PutRolePolicy above can still
-              # write an inline policy of any content onto a dsql-cdc-*/mysql-dsql-cdc-*
-              # role, and IAM offers no policy-content condition for it -- only
-              # iam:PermissionsBoundary.
-              # Closing that means giving the cdc-stack roles a boundary policy and
-              # conditioning CreateRole/PutRolePolicy on it, which spans both stacks; it is
-              # tracked separately rather than bolted on here.
-              - Sid: IamCdcStackManagedPolicy
+              # A CDC stack that v0.1.617 or earlier deployed has one managed policy, on the
+              # role of its Lambda. Deleting that stack detaches it.
+              - Sid: IamOlderCdcStackManagedPolicy
                 Effect: Allow
-                Action:
-                  - iam:AttachRolePolicy
-                  - iam:DetachRolePolicy
+                Action: iam:DetachRolePolicy
                 Resource:
                   - Fn::Sub: arn:${AWS::Partition}:iam::${AWS::AccountId}:role/dsql-cdc-*
                   - Fn::Sub: arn:${AWS::Partition}:iam::${AWS::AccountId}:role/mysql-dsql-cdc-*
@@ -1260,7 +1175,8 @@ Resources:
                   ArnEquals:
                     iam:PolicyARN:
                       Fn::Sub: arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
-              # PassRole each cdc-stack role only to its service (MSK Connect / Lambda).
+              # PassRole each cdc-stack role only to its service: MSK Connect, and Lambda
+              # for the update of an older CDC stack's function (next statement).
               - Sid: IamPassRoleToCdcServices
                 Effect: Allow
                 Action: iam:PassRole
@@ -1272,21 +1188,17 @@ Resources:
                     iam:PassedToService:
                       - kafkaconnect.amazonaws.com
                       - lambda.amazonaws.com
-              # Offset-seeder Lambda (SeedOffset only): in-VPC <stack>-offset-seeder,
-              # invoked by a custom resource to seed the Debezium offset.
-              - Sid: LambdaOffsetSeeder
+              # A MySQL CDC stack that v0.1.617 or earlier deployed has a Lambda that sets the
+              # start position. Start and Stop CDC on such a stack update its settings and
+              # invoke it, and Delete deletes it. Nothing creates one.
+              - Sid: LambdaOfOlderCdcStacks
                 Effect: Allow
                 Action:
-                  - lambda:CreateFunction
-                  - lambda:DeleteFunction
                   - lambda:GetFunction
                   - lambda:GetFunctionConfiguration
                   - lambda:UpdateFunctionConfiguration
-                  - lambda:UpdateFunctionCode
                   - lambda:InvokeFunction
-                  - lambda:TagResource
-                  - lambda:UntagResource
-                  - lambda:ListTags
+                  - lambda:DeleteFunction
                 Resource:
                   - Fn::Sub: arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:dsql-cdc-*
                   - Fn::Sub: arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:mysql-dsql-cdc-*
@@ -1329,12 +1241,6 @@ Resources:
           CidrIp:
             Ref: HttpsEgressCidr
           Description: Egress to Aurora DSQL (PostgreSQL wire protocol, port 5432).
-        - IpProtocol: tcp
-          FromPort: 9098
-          ToPort: 9098
-          CidrIp:
-            Ref: MskEgressCidr
-          Description: Egress to MSK Serverless (IAM/TLS SASL, port 9098) for the in-process CDC offset seed.
 
   SourceDbEgressBySg:
     Type: AWS::EC2::SecurityGroupEgress
@@ -1369,7 +1275,7 @@ Resources:
   # The single control-plane host. Runs the app FROM SOURCE (no Docker/ECR) as a
   # systemd service; reached only via SSM port-forward. Bootstrap in UserData:
   # install git+uv, mount the retained state volume, obtain the source (S3 tarball
-  # OR git clone), uv sync --extra cdc-external, write the runtime env, run systemd.
+  # OR git clone), uv sync, write the runtime env, run systemd.
   AppHost:
     Type: AWS::EC2::Instance
     Properties:
@@ -1487,12 +1393,11 @@ Resources:
                 git clone --depth 1 --branch ${SourceRepoRef} ${SourceRepoUrl} /opt/dsql-migrator
             fi
 
-            # --- Sync the venv from the frozen lock WITH the CDC seed client -----
-            # --extra cdc-external is REQUIRED (SeedMode=External). Editable root install
-            # so __file__ resolves into the checkout (connectors/plugins/*.zip +
-            # deploy/cdc-stack/cdc-stack.yaml).
+            # --- Sync the venv from the frozen lock -------------------------------
+            # Editable root install, so __file__ resolves into the checkout
+            # (connectors/plugins/*.zip + deploy/cdc-stack/cdc-stack.yaml).
             sudo -u dsqlapp -H /usr/local/bin/uv sync --frozen --no-dev \
-              --extra cdc-external --project /opt/dsql-migrator
+              --project /opt/dsql-migrator
 
             # --- Fetch the cookie-signing secret + derive the CDC deploy-role ARN ---
             # Untraced: set -x would write the secret's value to the log.
@@ -1500,13 +1405,6 @@ Resources:
             STORAGE_SECRET=$(aws secretsmanager get-secret-value --secret-id ${StorageSecret} --query SecretString --output text --region ${AWS::Region})
             set -x
             CDC_DEPLOY_ROLE_ARN="arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AWS::StackName}-cdc-deploy"
-
-            # Resolve THIS host's own subnet CIDR so the app can pass it to the
-            # cdc-stack HostSubnetCidr param (SeedMode=External needs MSK to admit
-            # this host on 9098). CloudFormation cannot turn a Subnet::Id into a
-            # CIDR, so resolve it at boot (HostRole already grants ec2:DescribeSubnets).
-            HOST_SUBNET_CIDR="$(aws ec2 describe-subnets --region ${AWS::Region} --subnet-ids ${HostSubnetId} --query 'Subnets[0].CidrBlock' --output text 2>/dev/null || true)"
-            [ "${!HOST_SUBNET_CIDR}" = "None" ] && HOST_SUBNET_CIDR=""
 
             # --- Runtime env (0600; read by the systemd unit) -------------------
             # APP_HOST=127.0.0.1: bind loopback only; the UI is reached via the SSM
@@ -1523,8 +1421,6 @@ Resources:
             DSQL_MIGRATOR_SESSION_STATE_PATH=/var/lib/dsql-migrator/session_state.sqlite
             DSQL_MIGRATOR_ACTIVITY_LOG_PATH=/var/lib/dsql-migrator/migration_activity.log
             DSQL_MIGRATOR_ACTIVITY_LOG_STDOUT=${EnableActivityLogCloudWatch}
-            DSQL_MIGRATOR_CDC_SEED_MODE=external
-            DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR=${!HOST_SUBNET_CIDR}
             AWS_STS_REGIONAL_ENDPOINTS=regional
             DSQL_MIGRATOR_AWS_REGION=${AWS::Region}
             DSQL_MIGRATOR_CDC_DEPLOY_ROLE_ARN=${!CDC_DEPLOY_ROLE_ARN}
@@ -1624,11 +1520,3 @@ Outputs:
     Description: Security group attached to the host (no inbound; scoped egress).
     Value:
       Fn::GetAtt: [HostSecurityGroup, GroupId]
-
-  HostSubnetCidrHint:
-    Description: >-
-      IMPORTANT: pass THIS host subnet's CIDR to the cdc-stack HostSubnetCidr
-      parameter so MSK Serverless admits this host on 9098 (the in-process CDC
-      offset seed connects from here). Look up the CIDR of the subnet id below.
-    Value:
-      Ref: HostSubnetId

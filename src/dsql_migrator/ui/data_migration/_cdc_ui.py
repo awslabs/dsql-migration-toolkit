@@ -61,16 +61,20 @@ from dsql_migrator.core.cdc import (
     CDC_SOURCE_TEXT_COLUMNS_PARAM,
     CDC_SOURCE_VALUE_CONVERTER_PARAM,
     CDC_STACK_NAME_PREFIX,
+    OLDER_STACK_START_HEADER,
     SOURCE_VALUE_CONVERTER_POSTGRES,
     CdcPipelineOrchestrator,
     CdcResumePoint,
-    MskSeedAdmission,
     build_cdc_stack_name,
     cdc_expected_connector_names,
+    cdc_stack_is_older,
     cdc_seed_watermark,
+    choose_rekey_routing,
     choose_source_text,
     mysql_snapshot_mode,
     mysql_value_converter,
+    older_stack_parameter_refusal,
+    older_stack_start_refusal,
     one_partition_refusal,
     plugin_writes_source_text,
     source_text_size_refusal,
@@ -88,10 +92,10 @@ from dsql_migrator.core.cdc_coords import (
     gtid_mode_is_on,
     gtid_set_summary,
     normalize_gtid_set,
+    offset_already_at_or_past,
     parse_binlog_coordinate,
     validate_gtid,
 )
-from dsql_migrator.core.cdc_kafka_prep import offset_already_at_or_past
 from dsql_migrator.core.job_manager import (
     JobNotFoundError,
     is_interrupted_by_restart,
@@ -99,11 +103,7 @@ from dsql_migrator.core.job_manager import (
 from dsql_migrator.core.cdc import (
     cdc_teardown_estimate,
     cdc_teardown_reason,
-    stack_has_seeder_lambda,
 )
-# The engine-aware CDC-Start SeedMode rule lives in core (cdccore-3); the UI name stays
-# importable, bound to it, for the callers and the harness that import it from here.
-from dsql_migrator.core.cdc import cdc_start_seed_mode as _cdc_start_seed_mode
 from dsql_migrator.core.cdc_postgres import (
     dispatch_cdc_infra_params,
     dispatch_cdc_stack_params,
@@ -126,6 +126,7 @@ from dsql_migrator.core.table_selection import (
     TableSelector,
 )
 from dsql_migrator.ui.data_migration._models import (
+    cdc_stack_has_lambda,
     MigrationType,
     session_source_type,
     capture_load_complete,
@@ -201,6 +202,7 @@ from dsql_migrator.ui.data_migration._cdc_status import (
     FAILED_STACK_DELETE_ADVICE,
     OTHER_STACK_DELETE_ADVICE,
     _CDC_ACTION_TITLE,
+    CDC_MANY_TOPICS_HINT,
     _CDC_DEPLOY_STAGE_STYLE,
     _CDC_STAGE_ETA_SECONDS,
     _CDC_STAGE_LABELS,
@@ -392,21 +394,6 @@ def _session_source_identity(session) -> Optional[tuple]:
     )
 
 
-def _cdc_stack_has_seeder_lambda(migration_state) -> Optional[bool]:
-    """Does THIS session's cdc-stack contain the in-VPC offset-seeder Lambda?
-
-    It is the only slow resource in a teardown (measured 18m30s of ENI reclamation, against
-    MSK Serverless's 93s), so it is what decides the estimate the operator is shown. Read off
-    the bound session's source engine rather than plumbed through every render layer:
-    ``DataMigrationState`` already holds the session (``bind_session``), and a PostgreSQL
-    stack is always created without the Lambda. Returns ``None`` when the engine cannot be
-    determined, so the caller shows a range covering both cases instead of guessing.
-    """
-    from dsql_migrator.ui.data_migration._models import session_has_seeder_lambda
-
-    return session_has_seeder_lambda(getattr(migration_state, "_session", None))
-
-
 def _cdc_resume_signal(migration_state, session):
     """Resolve the engine-appropriate CDC start signal for the config builders.
 
@@ -414,11 +401,10 @@ def _cdc_resume_signal(migration_state, session):
     call site stays consistent:
 
     - **MySQL** -- a Manual binlog ``file:position`` (with the GTID set executed there,
-      which Debezium positions by on a ``gtid_mode=ON`` source) is what Start seeds into
-      ``connect-offsets`` (:func:`cdc_seed_watermark`); pass it as ``resume_override``
-      only when it can seed that offset (``can_seed_offset``). A GTID set alone cannot --
-      both seeders key the offset on file+pos -- so it is not an override (and the card
-      refuses it as a start point). ``force_initial_snapshot`` is always ``False`` (not a
+      which Debezium positions by on a ``gtid_mode=ON`` source) is the start position Start
+      gives the source connector (:func:`cdc_seed_watermark`); pass it as ``resume_override``
+      only when it is one (``can_seed_offset``). A GTID set alone is not -- the connector
+      needs file+pos -- so it is not an override (and the card refuses it as a start point). ``force_initial_snapshot`` is always ``False`` (not a
       MySQL concept).
     - **PostgreSQL** -- Debezium resumes only from the replication slot and cannot start
       from an arbitrary WAL LSN, so Manual means "re-snapshot from scratch" (``initial``):
@@ -434,10 +420,10 @@ def _cdc_resume_signal(migration_state, session):
 
 
 def _cdc_start_seed(migration_state, watermark, source_type):
-    """The ``(seed, origin)`` a Start CDC offers the offset seeder. Pure (state reads only).
+    """The ``(seed, origin)``: the start position a Start CDC offers. Pure (state reads only).
 
     MySQL: :func:`cdc_seed_watermark` over the Full Load job ``watermark`` and the Manual
-    start point, so a Manual binlog file:position is really seeded. PostgreSQL keeps the job
+    start point, so a Manual binlog file:position is really used. PostgreSQL keeps the job
     watermark exactly (it resumes from its slot; Manual is a re-snapshot there). Every
     surface that says where a Start begins -- the card, the Start button, the Start job, its
     activity line, the purge pre-flight -- reads this, so they cannot disagree.
@@ -797,12 +783,11 @@ def _render_cdc_source_config_card(
             wm_resume if (mode == "auto" and wm_usable) else None
         )
     else:
-        # Gate on what the SEEDER actually needs (binlog file:pos), not on the broad
+        # Gate on what the source connector actually needs (binlog file:pos), not on the broad
         # "has any coordinate" test. A GTID-only watermark passed has_coordinates(), so the
         # card claimed "Automatic -- gapless from Full Load (recommended)" and showed Ready --
-        # while build_watermark_params returned all-empty values, the template skipped the
-        # seeder, and the connector started from the CURRENT binlog, losing every change made
-        # during the load. The failure was silent until Validation, or after cut over.
+        # while build_watermark_params returned all-empty values and the connector started from
+        # the CURRENT binlog, losing every change made during the load. The failure was silent until Validation, or after cut over.
         #
         # Reachable, not theoretical: the coordinates come from SEPARATE queries that degrade
         # independently -- SHOW MASTER STATUS needs REPLICATION CLIENT (commonly restricted on
@@ -832,10 +817,10 @@ def _render_cdc_source_config_card(
     # not buried inside the raw connector config (which is now a collapsed
     # "advanced" expansion below).
     # Once CDC is streaming (or a lifecycle job is in flight) the start point is
-    # already seeded into connect-offsets and cannot change the live pipeline, so
+    # already recorded by the source connector and cannot change the live pipeline, so
     # the radio + manual inputs are locked (read-only) to avoid misleading edits.
     started = cdc_streaming_started(migration_state, job_manager)
-    # What Start will offer the seeder (a Manual binlog point beats the job watermark).
+    # What Start will offer (a Manual binlog point beats the job watermark).
     seed, _seed_origin = _cdc_start_seed(migration_state, watermark, source_type)
     # A stopped-but-previously-streamed pipeline resumes from its own committed offset, so
     # no start point needs choosing. Without this the card contradicted the
@@ -1036,9 +1021,8 @@ def _render_cdc_params_file(ui, params) -> None:
 
     Tool-known values are filled; customer-environment values carry
     ``<FILL_ME:`` placeholders that MUST be replaced before deploying. A bold
-    warning makes that unmistakable. The CDC start position is intentionally not
-    a parameter (it is seeded via the connect-offsets topic), so a note explains
-    that separately.
+    warning makes that unmistakable. The CDC start position is not in the file
+    (Start CDC adds it when it applies), so a note explains that separately.
     """
     params_json = cdc_stack_params_to_json(params)
     n_placeholder = len(params.placeholders)
@@ -1070,9 +1054,9 @@ def _render_cdc_params_file(ui, params) -> None:
         )
         ui.label(  # type: ignore[attr-defined]
             "Note: the CDC start position (the source's replication coordinate — "
-            "MySQL binlog/GTID or PostgreSQL WAL LSN) is NOT a parameter here — it is "
-            "seeded via the connect-offsets topic after deploy. See the start point "
-            "shown above."
+            "MySQL binlog/GTID or PostgreSQL WAL LSN) is not in this file. For MySQL, Start "
+            "CDC gives it to the source connector; for PostgreSQL, it is the replication "
+            "slot. See the start point shown above."
         ).classes("text-xs text-gray-500")
 
 def _sentinel_watermark() -> "Watermark":
@@ -1270,7 +1254,7 @@ def _cdc_start_connector_params(
     drop it for plugins that do not have it (``choose_source_text``), and Start's worker reads
     the target's column types for it (:func:`_live_decided_types`).
     Everything that decides the parameters is resolved here --
-    the engine, the start coordinate (MySQL: the ``seed`` Start offers the seeder;
+    the engine, the start coordinate (MySQL: the ``seed`` Start offers;
     PostgreSQL: the job ``watermark``), the resume signal, the captured tables' key map, the
     sink and the sink MCU count -- except what the callers pass:
 
@@ -1515,8 +1499,7 @@ def _estimate_cdc_table_rows(session, table_names):
 
 def _mysql_rolled_back_continues(fallback: str) -> str:
     """How a MySQL Start continues after a Start CloudFormation rolled back (G25), as a clause:
-    the offset seeder keeps a position that Start's source connector recorded at or past the
-    start point, and what it streamed is only in the CDC topics -- the PostgreSQL wording
+    a position that Start's source connector recorded at or past the start point stays, and what it streamed is only in the CDC topics -- the PostgreSQL wording
     (:func:`_pg_resume_continues`). ``fallback``: where it starts when nothing was recorded."""
     return (
         "continues from the position the rolled-back Start recorded, if it recorded one, else "
@@ -1765,7 +1748,7 @@ def _render_cdc_start_point_card(
     Connect is the final authority at connector start.
 
     ``locked`` (CDC already started) makes the radio + manual inputs read-only:
-    the start position is already committed to connect-offsets, so changing it
+    the source connector has already recorded its position, so changing it
     here cannot affect the live pipeline.
 
     For a **PostgreSQL** source the choice is Automatic (gapless from the replication
@@ -1810,7 +1793,7 @@ def _render_cdc_start_point_card(
         or (is_pg and (mode == "manual" or not wm_usable))
     )
     # MySQL: the stack's last Start CloudFormation rolled back (G25) -- its source connector
-    # may have recorded a position the seeder keeps, and streamed into the CDC topics.
+    # may have recorded a position, which stays, and streamed into the CDC topics.
     mysql_rolled_back = (
         not is_pg and not resumes_from_offset and cdc_start_rolled_back(migration_state)
     )
@@ -1966,7 +1949,7 @@ def _render_cdc_start_point_card(
                         f"{_MYSQL_TOPICS_CONDITION}"
                     ),
                 )
-            # A Manual point is still OFFERED to the seeder, which never rewinds the
+            # A Manual point is still OFFERED to the source connector, which never rewinds its
             # committed offset -- so one at/before where this stack streamed from is
             # silently not applied. Say so rather than let the entry look honoured.
             if manual_seedable:
@@ -2761,7 +2744,7 @@ def _cdc_start_detail(
     whether the schema history is rebuilt from the current tables (``recovery``) or the
     recorded one is replayed (``schema_only``).
 
-    ``watermark`` is what the Start offers the seeder and ``seed_origin`` where it came
+    ``watermark`` is what the Start offers and ``seed_origin`` where it came
     from (:func:`_cdc_start_seed`): a ``"manual"`` one is named as the operator's Manual
     start point, not as a Full Load handoff -- by its binlog file:position plus the GTID set
     seeded with it (capped like every other line naming a set), since a Manual point records
@@ -2786,8 +2769,7 @@ def _cdc_start_detail(
     (or the earlier run) had not completed its initial snapshot, or nothing was recorded
     (Debezium 2.7.4); that Start's changes come from the CDC topics -- gapless only while the
     topics retain them. On MySQL (G25) a Full Load watermark's start after such a Start is
-    worded the same way: the offset seeder keeps a position that Start recorded at or past the
-    watermark, and what it streamed is only in the CDC topics -- so no unconditional "gapless".
+    worded the same way: a position that Start recorded at or past the watermark stays, and what it streamed is only in the CDC topics -- so no unconditional "gapless".
 
     ``recopied`` (G27, :func:`~dsql_migrator.ui.data_migration._cdc_status.
     drop_reload_condition_due`): the Full Load is not this migration's first copy, so a start
@@ -2969,7 +2951,7 @@ def _cdc_start_detail(
 def cdc_unstable_message(
     status: Optional[str],
     *,
-    has_seeder_lambda: Optional[bool] = None,
+    has_seeder_lambda: bool = False,
     stack_name: str = CDC_DEFAULT_STACK_NAME,
     region: Optional[str] = None,
 ) -> tuple[str, str, str, str]:
@@ -2978,7 +2960,7 @@ def cdc_unstable_message(
     Returns ``(badge_text, tone, header, body)``. Four cases:
 
     - **DELETE_IN_PROGRESS** — a live teardown: the infra is being removed, so this
-      is REASSURING (info), names the ~15-25 min native ENI-detach wait, and says
+      is REASSURING (info), names how long it takes, and says
       billing stops on completion. Badge ``"Deleting…"``.
     - **any other ``*_IN_PROGRESS``** — some other live operation: wait for it
       (warning). Badge ``"Busy"``.
@@ -3316,6 +3298,7 @@ def _render_cdc_start_action(
             _unstable_badge, _unstable_tone, _unstable_header, _unstable_body = (
                 cdc_unstable_message(
                     getattr(migration_state, "cdc_stack_phase_status", None),
+                    has_seeder_lambda=cdc_stack_has_lambda(migration_state, stack_name),
                     stack_name=stack_name,
                     region=_session_region(session),
                 )
@@ -4101,6 +4084,42 @@ def _cdc_start_point_chain(migration_state, job_manager, job, watermark, source_
     )
 
 
+def _older_stack_params_refusal(stack_name, parameters, seed, params) -> Optional[str]:
+    """Why Start CDC cannot start the stack with these deployed ``parameters`` from ``seed``
+    with ``params``, when an earlier version deployed it; else ``None``. ``params`` are routed
+    for the stack's plugins first, as ``run_cdc_start`` does. Pure."""
+    refusal = older_stack_start_refusal(stack_name, parameters, seed)
+    if refusal or not cdc_stack_is_older(parameters):
+        return refusal
+    plugin = parameters.get("PluginVersion")
+    params = choose_source_text(choose_rekey_routing(params, plugin), plugin)
+    return older_stack_parameter_refusal(stack_name, params.filled, parameters)
+
+
+def _older_stack_refusal(migration_state, session, inventory, watermark, seed) -> Optional[str]:
+    """:func:`_older_stack_params_refusal` for the Start this session would make now, on the
+    parameters the last stack probe read; ``None`` when it read none. Pure."""
+    parameters = getattr(migration_state, "cdc_deployed_parameters", None)
+    if not cdc_stack_is_older(parameters):
+        return None
+    stack_name = migration_state.cdc_stack_name
+    tables = _cdc_tables_for_config(migration_state, inventory, watermark)
+    capture = cdc_capture_exclusions(migration_state, inventory, tables)
+    if not tables or capture.error:  # Start is held for that, and builds no parameters
+        return older_stack_start_refusal(stack_name, parameters, seed)
+    _source, _sink, params = _cdc_start_connector_params(
+        migration_state,
+        session,
+        tables,
+        watermark=watermark,
+        seed=seed,
+        start_facts=mysql_start_facts(migration_state, seed, _cdc_source_type(session)),
+        exclude_list=split_column_exclude_value(capture.value) or None,
+        uncaptured=cdc_uncaptured_columns(capture),
+    )
+    return _older_stack_params_refusal(stack_name, parameters, seed, params)
+
+
 def _render_cdc_start_button(
     ui, migration_state, job_manager, refresh, *, inventory=None, session=None
 ) -> None:
@@ -4114,7 +4133,7 @@ def _render_cdc_start_button(
     # A RESTART needs no start point. When this stack has streamed before, its resume
     # offset is already committed to the source connector's offsets topic -- which is
     # pinned to a fixed name and survives a Stop (a Stop only deletes the connectors) --
-    # and the seeder skips re-seeding an offset that is at/past the watermark. So
+    # and the source connector keeps an offset that is at/past the watermark. So
     # streaming resumes exactly where it stopped -- unless a newer point (a later Manual
     # one) moves it forward; cdc_start_resumes tells the two apart. (A Full Load that takes
     # a new start point waits for new topics on such a stack: cdc_stack_has_streamed, G25.)
@@ -4210,6 +4229,7 @@ def _render_cdc_start_button(
     _load_running = full_load_running(job)
     # The stack reads another source than this session's, or may: the card says so above.
     _source_block = own_cdc_source_block(migration_state, session)
+    _older = _older_stack_refusal(migration_state, session, inventory, watermark, _chain.seed)
     # A restart is a materially different operation from a first start -- it resumes an
     # existing position rather than establishing one -- so it must not be described with
     # the first-start copy. Saying only "begins streaming" left the operator to guess
@@ -4241,6 +4261,8 @@ def _render_cdc_start_button(
         render_notice(
             ui, tone=_newer[0][0], icon=_newer[0][1], header=_newer[0][2], body=_newer[0][3]
         )
+    elif _older:
+        render_notice(ui, tone="error", header=OLDER_STACK_START_HEADER, body=_older)
     elif _split_refusal:
         # G137: the same for a start that would leave a table read in parts torn.
         render_notice(ui, tone="error", header=SPLIT_READ_HEADER, body=_split_refusal)
@@ -4331,18 +4353,19 @@ def _render_cdc_start_button(
             icon="rocket_launch",
             header="Ready to start CDC",
             body=(
-                "Infrastructure is deployed. Start CDC creates the connectors for your "
-                "selected tables (source first, then sink) and begins streaming. It "
-                "takes a few minutes; progress appears below."
+                "Infrastructure is deployed. Start CDC creates the source and sink "
+                "connectors. They create the CDC topics for your selected tables and start "
+                "at the start point above. It takes a few minutes, longer with many tables; "
+                "progress appears below."
                 if not _resnapshots
                 # "begins streaming ... a few minutes" is the sentence that seals the
                 # assumption: it omits the snapshot phase entirely, so an operator on the
                 # re-snapshot route expects incremental changes within minutes and instead
                 # gets a full re-copy of the dataset. The connectors really do appear in
                 # minutes -- what follows them does not.
-                else "Infrastructure is deployed. Start CDC creates the connectors for "
-                "your selected tables (source first, then sink) in a few minutes — but "
-                "this start has nothing to resume from, so the source connector then "
+                else "Infrastructure is deployed. Start CDC creates the source and sink "
+                "connectors and the CDC topics for your selected tables in a few minutes, "
+                "longer with many tables — but this start has nothing to resume from, so the source connector then "
                 "takes a FRESH SNAPSHOT of every selected table before any change "
                 "streams. Progress appears below."
             ),
@@ -4726,6 +4749,9 @@ def _render_cdc_start_button(
         # G25 (A2): the notice above says why, and the route.
         start_btn.props("disable")
         start_btn.tooltip(_newer[1])
+    elif _older:
+        start_btn.props("disable")
+        start_btn.tooltip(OLDER_STACK_START_HEADER)
     elif _split_refusal:
         # G137: the notice above says why, and the route.
         start_btn.props("disable")
@@ -5040,15 +5066,17 @@ def _render_cdc_adopt_or_deploy_choice(
         )
         if _in_flight:
             _busy = ", ".join(f"{name} ({status})" for name, status in _in_flight)
-            _has_seeder = _cdc_stack_has_seeder_lambda(migration_state)
+            _has_lambda = any(
+                cdc_stack_has_lambda(migration_state, name) for name, _status in _in_flight
+            )
             render_notice(
                 ui,
                 tone="warning",
                 header="CDC infrastructure is still being removed",
                 body=(
                     f"{_busy}. This is in progress, not stuck: a cdc-stack delete takes "
-                    f"{cdc_teardown_estimate(has_seeder_lambda=_has_seeder)} because "
-                    f"{cdc_teardown_reason(has_seeder_lambda=_has_seeder)}. It cannot be "
+                    f"{cdc_teardown_estimate(has_seeder_lambda=_has_lambda)} because "
+                    f"{cdc_teardown_reason(has_seeder_lambda=_has_lambda)}. It cannot be "
                     "attached to while it runs, and MSK / NAT billing stops when it "
                     "completes. No action is needed — you can keep working on the earlier "
                     "steps meanwhile."
@@ -6548,16 +6576,6 @@ async def _open_cdc_infra_dialog(
     source_vpc_warning, source_inbound_hint = await run.io_bound(
         _source_vpc_warning_for_dialog, migration_state, session
     ) or ("", "")
-    # Checked here, not after Deploy: a PostgreSQL cdc-stack is always created
-    # SeedMode=External and is seeded BY THIS APP over MSK 9098, so a deployment that
-    # cannot reach MSK -- or that the new cluster would not admit -- fails only at
-    # Start CDC, after a billable MSK Serverless cluster already exists.
-    # `or MskSeedAdmission()`: nicegui's run.io_bound returns None once the app is
-    # stopping, and an attribute access on that would raise out of the dialog.
-    seed_admission = (
-        await run.io_bound(_msk_seed_admission, migration_state, session)
-        or MskSeedAdmission()
-    )
     # The COST gate: refuse BEFORE the ~5-minute billable MSK Serverless create when the
     # source's replication objects make Start CDC unusable. NOT "absent publication/slot" --
     # since v0.1.507 an absent publication under ``snapshot.mode=initial`` derives
@@ -6626,7 +6644,7 @@ async def _open_cdc_infra_dialog(
             "an IAM role. It takes about 5 minutes and creates billable AWS "
             "resources. No connectors are created yet — run Start CDC afterwards."
         ).classes("text-sm text-gray-700")
-        # BLOCKERS FIRST, and as ONE box. These four are the only conditions that grey out
+        # BLOCKERS FIRST, and as ONE box. These three are the only conditions that grey out
         # Deploy, and they used to render in source order -- so the two that fire last sat
         # BELOW an info-toned cost estimate, i.e. the explanation for a disabled button was
         # the last thing on a scrolling dialog. Each keeps its own consequence sentence
@@ -6637,13 +6655,6 @@ async def _open_cdc_infra_dialog(
             _blockers.append(("Not connected", conn_blocker))
         if net_kind == "blocked" and net_message:
             _blockers.append(("Network", net_message))
-        if seed_admission.blocker:
-            _blockers.append((
-                "MSK access",
-                seed_admission.blocker
-                + " Deploying now would create a billable MSK Serverless cluster that "
-                "Start CDC could never use.",
-            ))
         if pg_infra_block is not None:
             _blockers.append((
                 "Source replication objects",
@@ -6751,19 +6762,8 @@ async def _open_cdc_infra_dialog(
             # Not a blocker -- peering / TGW / PrivateLink are legitimate -- but it is the
             # shape of a typo, so it keeps its own row and the box takes the warning tone.
             _creates.append(("This is not the source's VPC", source_vpc_warning))
-        if seed_admission.warning:
-            _creates.append((
-                seed_admission.header or "MSK ingress was not registered",
-                seed_admission.warning,
-            ))
-        elif seed_admission.note:
-            _creates.append(("MSK access for the CDC seed", seed_admission.note))
         if _creates:
-            _creates_tone = (
-                "warning"
-                if (routed_warning or source_vpc_warning or seed_admission.warning)
-                else "info"
-            )
+            _creates_tone = "warning" if (routed_warning or source_vpc_warning) else "info"
             if len(_creates) == 1:
                 _render_notice(
                     ui, tone=_creates_tone, icon="lan",
@@ -6804,10 +6804,6 @@ async def _open_cdc_infra_dialog(
             elif net_kind == "blocked":
                 # Cannot auto-resolve egress; block the deploy until fixed/overridden.
                 deploy_btn.props("disable")
-            elif seed_admission.blocker:
-                # Would create a billable MSK cluster this app could never seed.
-                deploy_btn.props("disable")
-                deploy_btn.tooltip(seed_admission.blocker)
             elif pg_infra_block is not None:
                 # CDC-only, and the source has nothing to stream from.
                 deploy_btn.props("disable")
@@ -6935,77 +6931,6 @@ def _source_vpc_warning_for_dialog(migration_state, session) -> tuple[str, str]:
         )
     except Exception:  # noqa: BLE001 - best effort; the dialog works without it
         return "", ""
-
-
-def _msk_seed_admission(migration_state, session, *, vpc_id=None):
-    """External-seed admission for the deploy dialog AND the create call (blocking).
-
-    ONE decision used in two places, so the dialog cannot say "clear" while the
-    submitted ``HostSubnetCidr`` is empty (or vice versa). Keyed on the existing
-    :func:`_cdc_start_seed_mode` so a Lambda-seeded deploy (MySQL on Fargate/local)
-    returns an all-empty verdict and behaves exactly as before -- no notice, no
-    discovery, no AWS call, an empty ``HostSubnetCidr`` and therefore no ingress rule.
-    An explicitly configured ``DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR`` short-circuits
-    inside :func:`msk_seed_admission` before any discovery, which is what keeps the
-    in-VPC EC2 host byte-identical.
-
-    ``vpc_id`` overrides the state's own value: the submit path has already resolved
-    ``fields`` (which may carry a derived VpcId the state has not been written back
-    from), and the network the cdc-stack admits must be resolved against the VPC the
-    create call is ACTUALLY about, not a possibly-staler copy.
-
-    Blocking: the callers run it via ``run.io_bound``, like the network diagnosis
-    beside it.
-    """
-    from dsql_migrator.config import load_config as _load_config
-    from dsql_migrator.core.cdc import msk_seed_admission
-
-    cfg = _load_config()
-    seed_mode = _cdc_start_seed_mode(_cdc_source_type(session), cfg.cdc_seed_mode)
-    if seed_mode != "external":
-        return MskSeedAdmission()
-    if vpc_id is None:
-        vpc_id = migration_state.cdc_infra_inputs().get("vpc_id") or ""
-    vpc_id = vpc_id.strip()
-    lookup = None
-    if not cfg.cdc_host_subnet_cidr and vpc_id:
-        from dsql_migrator.core.ec2_metadata import (
-            HostLookup,
-            build_ec2_client,
-            discover_host_network,
-        )
-
-        try:
-            target = getattr(session, "target_config", None)
-            lookup = discover_host_network(
-                build_ec2_client(
-                    getattr(session, "aws_profile", None),
-                    getattr(target, "region", None) if target else None,
-                ),
-                vpc_id,
-            )
-        except Exception as exc:  # noqa: BLE001 - never break the deploy path
-            # Distinguished, not collapsed: a failed build_ec2_client or a denied
-            # describe used to render the SAME message as "no interface found", and
-            # left no log line either -- three causes, one indistinguishable verdict.
-            first = (str(exc).splitlines() or [""])[0][:160]
-            _LOGGER.warning(
-                "MSK seed host discovery failed for %s (%s: %s)",
-                vpc_id,
-                type(exc).__name__,
-                first,
-            )
-            lookup = HostLookup(
-                reason="lookup-failed", detail=f"{type(exc).__name__}: {first}"
-            )
-    return msk_seed_admission(
-        seed_mode=seed_mode,
-        cdc_seed_mode=cfg.cdc_seed_mode,
-        cdc_msk_access=getattr(cfg, "cdc_msk_access", False),
-        configured_host_cidr=cfg.cdc_host_subnet_cidr,
-        vpc_id=vpc_id,
-        lookup=lookup,
-    )
 
 
 def _diagnose_for_dialog(migration_state, session):
@@ -7153,7 +7078,7 @@ def _probe_binlog_resume_gap(migration_state, job_manager, session) -> Optional[
     watermark_file = getattr(seed, "binlog_file", None)
     if not watermark_file:
         return None
-    # A real RESUME starts at the committed offset (the seeder does not rewind to the seed),
+    # A real RESUME starts at the committed offset (nothing rewinds it to the seed),
     # so the seed's log being purged says nothing about this Start.
     if cdc_start_resumes(migration_state, seed, _cdc_source_type(session)):
         return None
@@ -7301,8 +7226,9 @@ def seed_refused_by_an_earlier_offer(
     migration_state, seed, source_type, *, streamed: Optional[bool] = None
 ) -> Optional[str]:
     """Why a MySQL Start must refuse ``seed``: it is EARLIER than a seed an earlier Start
-    already offered on this stack, which never streamed (a Start that failed after seeding).
-    The seeder never rewinds, so that seed stays and this one would silently not apply.
+    already offered on this stack, which never streamed (a Start that failed). Its source
+    connector may have recorded a position there or later, and no Start takes that back, so
+    this seed could silently not apply.
     ``None`` otherwise (and always once the stack streamed: cdc_start_resumes decides).
 
     The way on it names is one Start CDC takes (G25): "or later" only on a stack that has not
@@ -7333,9 +7259,10 @@ def seed_refused_by_an_earlier_offer(
     )
     return (
         f"An earlier Start already offered the start offset {offered[0]}:{offered[1]} to "
-        "this stack's seeder and did not complete; that offset stays seeded and the seeder "
-        f"never rewinds, so starting from {f}:{int(pos)} would silently not apply -- the "
-        f"changes in between would be skipped. {way_on} No connectors were changed."
+        "this stack and did not complete. Its source connector may have recorded a position at "
+        f"or past it, which no Start takes back, so starting from {f}:{int(pos)} could silently "
+        f"not apply -- the changes in between would be skipped. {way_on} No connectors were "
+        "changed."
     )
 
 
@@ -7441,8 +7368,8 @@ def _offer_unknown_refusal(
     Start it makes (in memory: none after an app restart, nor for a Start made outside this
     session) and an offer read back from the stack's events (G26), which the stack-phase
     probe reads for a rollback status and the Start CDC worker for its own describe -- so
-    this is shown only after such a read did not give it: the events cannot be read, the
-    Start seeded in the app (SeedMode=External), or the seeder's properties are malformed.
+    this is shown only after such a read did not give it: the events cannot be read, or name
+    no start position.
     The body names the possible reasons this session holds no record, and asserts none (G26
     repair). Every start point is refused then, that same one included (so the header does
     not call it newer): none can be shown to be at or before that offer, while that Start's
@@ -7484,13 +7411,13 @@ def _offer_unknown_refusal(
 def cdc_start_resumes(migration_state, watermark, source_type) -> bool:
     """Will Start CDC RESUME the stack's committed offset, rather than seed ``watermark``? Pure.
 
-    ``watermark`` is the seed Start offers the offset seeder (:func:`_cdc_start_seed`: the
-    job watermark, or a Manual binlog point). The seeder moves the committed offset FORWARD
-    to it unless the offset is already at/past it (no-clobber). A stopped stack's offset is
-    at/past the watermark it was last seeded from (``cdc_deployed_watermark``), so the seed
-    is skipped -- a resume -- when it is at or before that one, judged by the seeders' own
-    comparison (:func:`~dsql_migrator.core.cdc_kafka_prep.offset_already_at_or_past`:
-    numeric binlog sequence, then position). A newer seed, or one judged against an unknown
+    ``watermark`` is the start position Start offers (:func:`_cdc_start_seed`: the job
+    watermark, or a Manual binlog point). The source connector starts there unless its stored
+    offset is already at/past it. A stopped stack's offset is at/past the position it was last
+    started from (``cdc_deployed_watermark``), so the Start is a resume when ``watermark`` is
+    at or before that one, judged by the connector's own comparison
+    (:func:`~dsql_migrator.core.cdc_coords.offset_already_at_or_past`: numeric binlog
+    sequence, then position). A newer seed, or one judged against an unknown
     deployed watermark, is a seeded start. PostgreSQL is unchanged. The truth table is
     :func:`~dsql_migrator.ui.data_migration._cdc_status.start_resumes_committed_offset`,
     shared with the worker thread's re-check against a fresh describe.
@@ -8800,8 +8727,8 @@ async def _open_cdc_start_dialog(
         ui.label("Start CDC — create connectors").classes("text-lg font-semibold")  # type: ignore[attr-defined]
         ui.label(  # type: ignore[attr-defined]
             f"This updates the cdc-stack '{stack_name}' to create the source and "
-            "sink connectors for your selected tables and begin streaming. The MSK "
-            "cluster, plugins and IAM role are reused (not changed). Each connector "
+            "sink connectors. They create the CDC topics for your selected tables and "
+            "begin streaming. The MSK cluster, plugins and IAM role are reused (not changed). Each connector "
             "uses MSK Serverless partition quota, so avoid unnecessary retries."
         ).classes("text-sm text-gray-700")
         if conn_blocker:
@@ -10289,7 +10216,7 @@ def _start_cdc_deploy(
         )
         return
     # The JOB watermark: it decides the table set, the FK probe, the PostgreSQL gates and
-    # the ops window. What the seeder is OFFERED is the seed below (MySQL: a Manual binlog
+    # the ops window. What the source connector is OFFERED is the seed below (MySQL: a Manual binlog
     # point beats it -- the card and the preview already show that point as the start).
     watermark = _cdc_watermark(job, migration_state)
     # The same chain the Start button resolved (:func:`_cdc_start_point_chain`), re-applied
@@ -10313,6 +10240,10 @@ def _start_cdc_deploy(
         render_notice(
             ui, tone="error", icon=_newer[0][1], header=_newer[0][2], body=_newer[0][3]
         )
+        return
+    _older = _older_stack_refusal(migration_state, session, inventory, watermark, seed)
+    if _older:
+        render_notice(ui, tone="error", header=OLDER_STACK_START_HEADER, body=_older)
         return
     # G137 backstop (the card and the Start button say it first; Retry CDC comes here
     # directly): a Manual point later than the Full Load's while a table read in parts is
@@ -10562,44 +10493,6 @@ def _start_cdc_deploy(
                     "runs the tool re-checks it and holds Cut over if it drops."
                 ),
             )
-    # FIX 4: SeedMode is engine-aware -- the SINGLE source of truth shared with the infra
-    # build. A PostgreSQL stack is always created SeedMode=External, so Start must run the
-    # in-process External Kafka prep regardless of the host's cdc_seed_mode; MySQL keeps
-    # deriving from the host config (unchanged).
-    from dsql_migrator.config import load_config as _load_config
-
-    _host_cfg = _load_config()
-    seed_mode = _cdc_start_seed_mode(_cdc_source_type(session), _host_cfg.cdc_seed_mode)
-    # The External prep runs IN-PROCESS over the MSK IAM bootstrap, so a deployment
-    # without 9098 egress + data-plane kafka-cluster IAM cannot do it at all. This used
-    # to WARN ("this host does not appear to be in-VPC") and proceed, which was both
-    # wrong on Fargate -- the task IS in the cdc-stack VPC; it is simply not admitted
-    # and holds no data-plane IAM -- and useless, because the seed then died a minute
-    # later with a raw KafkaTimeoutError. Block instead: nothing has been submitted yet.
-    # Keyed on the DEPLOYMENT's declared capability, NOT on cdc_seed_mode: Fargate must
-    # keep cdc_seed_mode="lambda" so MySQL keeps using the cdc-stack's in-VPC seeder
-    # Lambda, so the old condition fired even on a correctly equipped app stack. Whether
-    # the DEPLOYED cdc-stack admits this host is a separate, fact-based check in
-    # cdc_deployer._run_external_seed.
-    if seed_mode == "external":
-        from dsql_migrator.core.cdc import msk_seed_capability_blocker
-
-        _seed_blocker = msk_seed_capability_blocker(
-            cdc_seed_mode=_host_cfg.cdc_seed_mode,
-            cdc_msk_access=getattr(_host_cfg, "cdc_msk_access", False),
-        )
-        if _seed_blocker:
-            render_notice(
-                ui,
-                tone="error",
-                icon="vpn_lock",
-                header="This deployment cannot start PostgreSQL CDC",
-                body=(
-                    _seed_blocker
-                    + " No connectors were created and the cdc-stack is unchanged."
-                ),
-            )
-            return
     # MySQL: the connector config is built from the SEED and the cached stack facts, so
     # snapshot.mode (mysql_snapshot_mode: recovery for a NEW start offset, schema_only for
     # a resume) and the start coordinate agree with what is seeded by construction -- and
@@ -10744,8 +10637,8 @@ def _start_cdc_deploy(
             else _pg_start_rolled_back(migration_state)
         )
         # ...and the click's earlier-offer check, again on the offer as known NOW (just read
-        # above, or recorded since the click): A2 does not refuse an earlier seed, and the
-        # seeder never rewinds, so it would silently not apply (G26 repair). Its way on is
+        # above, or recorded since the click): A2 does not refuse an earlier seed, and a
+        # recorded position is never taken back, so it could silently not apply (G26 repair). Its way on is
         # judged on THIS describe too: after a rolled-back Start a later point is refused.
         _earlier = seed_refused_by_an_earlier_offer(
             migration_state, seed, SourceType.MYSQL,
@@ -11006,61 +10899,6 @@ def _start_cdc_deploy(
         deployer = build_cdc_stack_deployer(
             region, aws_profile=aws_profile, assume_role_arn=assume_role_arn
         )
-        # The cdc-stack template exceeds CFn's 51,200-byte inline limit, so the deployer
-        # stages it in S3 via TemplateURL, in the tool's managed bucket for this account and
-        # region. The bucket is chosen (managed_bucket_name: the -an bucket, or the earlier
-        # name while it exists and is this account's) and created when missing with the APP's
-        # identity, as Deploy CDC infrastructure does -- the deploy role may not list or create
-        # it -- so a Start no longer meets a missing bucket. The deployer's upload then asserts
-        # its own account as the bucket's owner, so a bucket another account holds under that
-        # name is refused. All of it stops the Start HERE, before anything changes: a Start
-        # that cannot read the account or use the bucket, and a template that cannot be staged
-        # -- staged once now (preflight_template), ahead of the overlay below (it ALTERs the
-        # target and writes the ledger) and of run_cdc_start's Kafka prep; the update stages
-        # it again, owner-checked, right before its call. Through _start_refusal like the
-        # other worker refusals: the job keeps 300 characters, and the fix comes last.
-        from dsql_migrator.core import s3_provision as _s3p
-        from dsql_migrator.core.cdc_deployer import CdcDeployError
-
-        try:
-            _account = _s3p.get_account_id(_s3p.build_sts_client(aws_profile, region))
-        except _s3p.S3ProvisionError as exc:
-            raise _start_refusal(
-                migration_state,
-                ("error", "", "The AWS account of this identity could not be read", str(exc)),
-                getattr(handle, "job_id", None),
-            ) from exc
-        try:
-            deployer.template_s3_bucket = _s3p.ensure_plugin_bucket(
-                _s3p.build_s3_client(aws_profile, region), _account, region
-            )
-        except _s3p.S3ProvisionError as exc:
-            raise _start_refusal(
-                migration_state,
-                ("error", "", "The tool's S3 bucket could not be used", str(exc)),
-                getattr(handle, "job_id", None),
-            ) from exc
-        template_body = _read_cdc_template_body()
-        _preflight = getattr(deployer, "preflight_template", None)
-        if callable(_preflight):
-            try:
-                _preflight(template_body)
-            except CdcDeployError as exc:
-                raise _start_refusal(
-                    migration_state,
-                    ("error", "", "The CDC template could not be staged in S3", str(exc)),
-                    getattr(handle, "job_id", None),
-                ) from exc
-        # The exclusion-set staleness checks BEFORE anything changes (the overlay below
-        # ALTERs the target and writes the ledger): judged against a fresh describe here,
-        # and again by run_cdc_start against its own.
-        from dsql_migrator.core.cdc import (
-            UNSEEDED_START_HEADER,
-            apply_column_exclude_chooser,
-            column_exclude_seen_refusal,
-            unseeded_start_refusal,
-        )
-
         _describe = getattr(deployer, "describe_stack_or_none", None)
 
         def _stack_of_this_source():
@@ -11086,13 +10924,69 @@ def _start_cdc_deploy(
 
         _pre, _ = _stack_of_this_source()
         _pre_params = getattr(_pre, "current_parameters", None)
-        _unseeded = unseeded_start_refusal(seed_mode, stack_name, _pre_params)
-        if _unseeded:
+        _older = _older_stack_params_refusal(stack_name, _pre_params, seed, params)
+        if _older:
+            # The card then says it from what the stack says now.
+            migration_state.set_cdc_deployed_parameters(_pre_params)
             raise _start_refusal(
                 migration_state,
-                ("error", "", UNSEEDED_START_HEADER, _unseeded),
+                ("error", "", OLDER_STACK_START_HEADER, _older),
                 getattr(handle, "job_id", None),
             )
+        from dsql_migrator.core import s3_provision as _s3p
+        from dsql_migrator.core.cdc_deployer import CdcDeployError
+
+        # The cdc-stack template exceeds CFn's 51,200-byte inline limit, so the deployer stages
+        # it in S3 via TemplateURL, in the tool's managed bucket for this account and region.
+        # The bucket is chosen (managed_bucket_name: the -an bucket, or the earlier name while
+        # it exists and is this account's) and created when missing with the APP's identity, as
+        # Deploy CDC infrastructure does -- the deploy role may not list or create it. The
+        # deployer's upload then asserts its own account as the bucket's owner, so a bucket
+        # another account holds under that name is refused. All of it stops the Start HERE,
+        # before anything changes: staged once now (preflight_template), ahead of the overlay
+        # below (it ALTERs the target and writes the ledger); the update stages it again,
+        # owner-checked, right before its call. Through _start_refusal like the other worker
+        # refusals: the job keeps 300 characters, and the fix comes last.
+        # An older stack keeps its own template, so nothing is staged for it.
+        template_body = None
+        if not cdc_stack_is_older(_pre_params):
+            try:
+                _account = _s3p.get_account_id(_s3p.build_sts_client(aws_profile, region))
+            except _s3p.S3ProvisionError as exc:
+                raise _start_refusal(
+                    migration_state,
+                    ("error", "", "The AWS account of this identity could not be read", str(exc)),
+                    getattr(handle, "job_id", None),
+                ) from exc
+            try:
+                deployer.template_s3_bucket = _s3p.ensure_plugin_bucket(
+                    _s3p.build_s3_client(aws_profile, region), _account, region
+                )
+            except _s3p.S3ProvisionError as exc:
+                raise _start_refusal(
+                    migration_state,
+                    ("error", "", "The tool's S3 bucket could not be used", str(exc)),
+                    getattr(handle, "job_id", None),
+                ) from exc
+            template_body = _read_cdc_template_body()
+            _preflight = getattr(deployer, "preflight_template", None)
+            if callable(_preflight):
+                try:
+                    _preflight(template_body)
+                except CdcDeployError as exc:
+                    raise _start_refusal(
+                        migration_state,
+                        ("error", "", "The CDC template could not be staged in S3", str(exc)),
+                        getattr(handle, "job_id", None),
+                    ) from exc
+        # The exclusion-set staleness checks BEFORE anything changes (the overlay below
+        # ALTERs the target and writes the ledger): judged against a fresh describe here,
+        # and again by run_cdc_start against its own.
+        from dsql_migrator.core.cdc import (
+            apply_column_exclude_chooser,
+            column_exclude_seen_refusal,
+        )
+
         _seen_refusal = column_exclude_seen_refusal(params, _pre_params)
         if _seen_refusal:
             _log_cdc_event(
@@ -11178,12 +11072,8 @@ def _start_cdc_deploy(
             _log_cdc_event(
                 "CDC source secret", status=_secret_status, detail=_secret_text
             )
-        # SeedMode is derived ENGINE-AWARE above (FIX 4): a PostgreSQL source forces
-        # "external" (its stack is always SeedMode=External) so the in-process Kafka prep
-        # runs; MySQL keeps the host config ("Host is the mode": the in-VPC EC2 host sets
-        # DSQL_MIGRATOR_CDC_SEED_MODE=external, Fargate/local leave it -> "lambda").
-        # Recorded BEFORE the Start: if it fails after the seeder wrote this offset, a later
-        # Start must not offer an earlier one (seed_refused_by_an_earlier_offer).
+        # Recorded BEFORE the Start: if it fails after the source connector recorded a
+        # position, a later Start must not offer an earlier one (seed_refused_by_an_earlier_offer).
         migration_state.note_cdc_offered_seed(seed)
         from dsql_migrator.core.cdc_deployer import history_missing_after_failure
 
@@ -11198,14 +11088,12 @@ def _start_cdc_deploy(
                 params=_start_params,
                 deployer=deployer,
                 on_log=migration_state.append_cdc_deploy_log,
-                # The start offset offered to the seeder (_cdc_start_seed): the Full Load
-                # watermark (gapless, Property 11) or the Manual binlog point. With no
-                # seedable point there is no seed and the source connector starts from the
-                # current binlog (or its committed offset on a restart).
+                # The start position (_cdc_start_seed): the Full Load watermark (gapless,
+                # Property 11) or the Manual binlog point. With no binlog position the source
+                # connector starts from its committed offset, or from the current binlog.
                 watermark=seed,
                 seed_origin=seed_origin,
                 template_body=template_body,
-                seed_mode=seed_mode,
                 # PostgreSQL only: lets the Start repair a publication DEBEZIUM created,
                 # which lands at publish_via_partition_root=false and therefore makes the
                 # connector silently DISCARD every change to a partitioned table. Optional
@@ -11233,7 +11121,7 @@ def _start_cdc_deploy(
             # incomplete would fail the same way on every Start: flag it so the next one
             # rebuilds the history (recovery, after the start-point check). So would a
             # recovery Start whose schema snapshot stopped on a table definition Debezium
-            # cannot parse: the offset is seeded, the history is not.
+            # cannot parse: the start position is there, the history is not.
             if not _is_pg_start and history_missing_after_failure(
                 _sent_snapshot_mode, str(exc)
             ):
@@ -11612,26 +11500,6 @@ async def _start_cdc_infra_deploy(
         )
         return
 
-    # HostSubnetCidr: the network the cdc-stack admits on MSK 9098 so a
-    # SeedMode=External (PostgreSQL, or the in-VPC EC2 host) Start can seed in-process.
-    # Re-resolved here rather than trusting the dialog's verdict -- the dialog may have
-    # been open for minutes and its EC2 describe can since have been throttled or
-    # denied, and deploying with an empty value would create a cluster nothing admits.
-    # Checked FIRST, before the network diagnosis. Explicit DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR wins
-    # inside msk_seed_admission (so the EC2 host is byte-identical); a Lambda-seeded
-    # deploy resolves to "" -> no ingress rule, unchanged.
-    _admission = (
-        await run.io_bound(
-            _msk_seed_admission, migration_state, session, vpc_id=fields["vpc_id"]
-        )
-        or MskSeedAdmission()
-    )
-    if _admission.blocker:
-        # "negative", matching the dialog's error tone for the same string: this is a
-        # refusal, and the deploy does not happen.
-        ui.notify(_admission.blocker, type="negative", position="top")  # type: ignore[attr-defined]
-        return
-
     # --- Click-time network resolution (read-only, off the event loop) ----------
     # (a) An explicit subnet override (Advanced) is used as-is. Otherwise diagnose
     #     the VPC: reuse existing NAT-egress subnets (discovered), let the stack
@@ -11825,13 +11693,6 @@ async def _start_cdc_infra_deploy(
 
     # Plugin bucket + keys are left EMPTY here; the deploy job ensures the managed
     # bucket, uploads the bundled artifacts, and patches these in before create.
-    # "Host is the mode": the in-VPC EC2 host sets DSQL_MIGRATOR_CDC_SEED_MODE=external
-    # (and DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR to its own subnet) so the cdc-stack is
-    # CREATED as SeedMode=External (no in-VPC seeder Lambda) admitting the host on
-    # 9098. Fargate/local leave both unset -> Lambda mode, no ingress (unchanged).
-    from dsql_migrator.config import load_config as _load_config
-
-    _cfg = _load_config()
     # Nothing below waits, so what was read from the session above is of one source.
     if getattr(session, "source_config", None) is not _source:
         ui.notify(  # type: ignore[attr-defined]
@@ -11866,8 +11727,6 @@ async def _start_cdc_infra_deploy(
         row_counts_by_table=row_counts_by_table,
         one_partition=_one_partition,
         sink_mcu_count=_sink_mcu_count(),
-        seed_mode=_cfg.cdc_seed_mode,
-        host_subnet_cidr=_admission.cidr,
     )
     deployer = build_cdc_stack_deployer(
         region,
@@ -12280,7 +12139,7 @@ def _render_cdc_deploy_live(
         # advances the card, identical to the automatic tick.
         _render_deploy_stages(
             ui, job, kind, on_refresh=_poll_deploy,
-            has_seeder_lambda=_cdc_stack_has_seeder_lambda(migration_state),
+            has_seeder_lambda=cdc_stack_has_lambda(migration_state),
         )
         log_lines = migration_state.get_cdc_deploy_log()
         _open_deploy_log_on_trouble(log_state, job.status, log_lines)
@@ -12386,7 +12245,7 @@ def _render_cdc_deploy_live(
     _deploy_live()
 
 def _render_deploy_stages(
-    ui, job, kind: str = "start", on_refresh=None, *, has_seeder_lambda=None
+    ui, job, kind: str = "start", on_refresh=None, *, has_seeder_lambda: bool = False
 ) -> None:
     """Render each stage (job chunk) of the running operation as an icon row.
 
@@ -12401,9 +12260,8 @@ def _render_deploy_stages(
     force an immediate poll; the caption reassures them it updates on its own.
     """
     labels = _CDC_STAGE_LABELS.get(kind, _CDC_STAGE_LABELS["start"])
-    # Delete shows no per-stage ETA: its dominant stage (stack_delete) waits on
-    # unpredictable ENI reclamation, so a "~5 min" hint on it is misleading. The
-    # upper-bound line under the title carries the expectation instead. An empty map
+    # Delete shows no per-stage ETA: how long its dominant stage (stack_delete) takes depends
+    # on the stack. The line under the title carries the expectation instead. An empty map
     # makes every _format_eta_hint(...) below return "" for delete.
     etas = {} if kind == "delete" else _CDC_STAGE_ETA_SECONDS.get(kind, {})
     now = datetime.now(timezone.utc)
@@ -12412,12 +12270,9 @@ def _render_deploy_stages(
         ui.label(_CDC_ACTION_TITLE.get(kind, "Progress")).classes(  # type: ignore[attr-defined]
             "text-sm font-semibold"
         )
-        # Whole-operation hint. Delete is special: its wall-clock is dominated by
-        # AWS reclaiming the in-VPC seeder Lambda's ENIs before the MSK cluster can go,
-        # which is unpredictable and has been measured at ~20+ min against the old
-        # ~5 min estimate. A precise-looking "est. ~5 min remaining" that overshoots by
-        # 4x reads as a stuck UI, so for a delete show an honest UPPER BOUND ("up to
-        # ~20 min") instead of a countdown. Other operations keep the summed ETA.
+        # Whole-operation hint. A delete shows a range instead of a countdown: a
+        # precise-looking "est. ~5 min remaining" that overshoots reads as a stuck UI.
+        # Other operations keep the summed ETA.
         if running:
             if kind == "delete":
                 ui.label(  # type: ignore[attr-defined]
@@ -12477,6 +12332,8 @@ def _render_deploy_stages(
                 hint = _format_eta_hint(etas.get(chunk.chunk_id, 0))
                 if hint:
                     ui.label(hint).classes("text-xs text-gray-400")  # type: ignore[attr-defined]
+        if in_progress and chunk.chunk_id == "stack_connectors":
+            inline_hint(ui, CDC_MANY_TOPICS_HINT, tone="neutral")
 
 def _open_deploy_log_on_trouble(log_state: dict, status: str, log_lines) -> None:
     """Open the deploy log after a failure or a warning, until the user opens or closes it:

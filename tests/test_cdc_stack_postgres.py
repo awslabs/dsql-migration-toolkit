@@ -99,7 +99,7 @@ def test_postgres_source_connector_uses_logical_replication() -> None:
     assert pg["Condition"] == "DeployPostgresSource"
     assert pg["Type"] == "AWS::KafkaConnect::Connector"
     cfg = pg["Properties"]["ConnectorConfiguration"]
-    assert cfg["connector.class"] == "io.debezium.connector.postgresql.PostgresConnector"
+    assert cfg["connector.class"] == "dev.dsqlmigrator.source.PostgresSourceConnector"
     assert cfg["plugin.name"] == "pgoutput"
     # Logical-replication identity: slot + publication (pre-created), not server.id.
     assert cfg["slot.name"] == {"Ref": "PgSlotName"}
@@ -182,32 +182,6 @@ def test_both_source_connectors_share_one_connector_name() -> None:
     mysql_name = res["DebeziumSourceConnector"]["Properties"]["ConnectorName"]
     pg_name = res["PostgresSourceConnector"]["Properties"]["ConnectorName"]
     assert mysql_name == pg_name
-
-
-def test_seed_conditions_are_engine_aware() -> None:
-    # SeedByLambda/SeedByExternal are the single source of truth for the seed path and
-    # MUST be engine-aware: a PostgreSQL stack resumes from a replication slot (not a
-    # Kafka connect-offset), so it is ALWAYS the external (no-Lambda) path regardless
-    # of SeedMode. Otherwise a PG stack in SeedMode=Lambda would create the Lambda
-    # seeder / CdcStartPrepResource / Lambda sink variant, all referencing the
-    # IsMySqlSource-gated seeder -> a CloudFormation rollback.
-    conds = _load_template()["Conditions"]
-    lam = json.dumps(conds["SeedByLambda"])
-    ext = json.dumps(conds["SeedByExternal"])
-    assert "IsMySqlSource" in lam, lam  # Lambda path only for MySQL
-    assert "IsPostgresSource" in ext, ext  # PG is always external-seeded
-    # Every SeedMode-gated resource ANDs one of these, so this makes CdcStartPrepResource
-    # and the Lambda sink variant off for PostgreSQL in one place.
-
-
-def test_start_prep_resource_is_gated_off_for_postgres() -> None:
-    # Belt-and-braces: DeployStartPrepResource still names IsMySqlSource directly so
-    # CdcStartPrepResource is obviously MySQL-only at its own definition.
-    conds = _load_template()["Conditions"]
-    gate = json.dumps(conds["DeployStartPrepResource"])
-    assert "IsMySqlSource" in gate, gate
-    assert "SeedByLambda" in gate
-    assert "HasBootstrapServers" in gate
 
 
 def test_source_connector_arn_output_refs_the_active_engine() -> None:

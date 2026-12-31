@@ -1,9 +1,9 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Pure validators/parsers for user-entered CDC start coordinates.
+"""Pure validators, parsers and comparison for CDC start coordinates.
 
-When the operator seeds a CDC run manually (no Full Load watermark in the
+When the operator enters the CDC start point (no Full Load watermark in the
 session, or a custom offset), they type either a MySQL GTID set or a binlog
 ``file:position`` into the UI. This module turns those raw strings into a
 validated, structured form for :class:`~dsql_migrator.core.cdc.CdcResumePoint`.
@@ -25,7 +25,7 @@ trivially unit-testable without any database or AWS access.
 from __future__ import annotations
 
 import re
-from typing import Optional, Tuple
+from typing import Any, Mapping, Optional, Tuple
 
 # A single MySQL server UUID, e.g. 3E11FA47-71CA-11E1-9E33-C80AA9429562.
 # Case-insensitive: MySQL prints upper-case but accepts either.
@@ -154,6 +154,33 @@ def parse_binlog_coordinate(value: str) -> Optional[Tuple[str, int]]:
     return file_part, int(pos_part)
 
 
+def _binlog_seq(file_name: str) -> Optional[int]:
+    """The number of a binlog file (``mysql-bin.000123`` -> 123), or ``None``."""
+    _, dot, suffix = file_name.rpartition(".")
+    return int(suffix) if dot and suffix.isdigit() else None
+
+
+def offset_already_at_or_past(
+    existing: Optional[Mapping[str, Any]], wm: Mapping[str, Any]
+) -> bool:
+    """Is the binlog position ``existing`` at or past ``wm`` (each ``{"file", "pos"}``)?
+    ``False`` without an existing one. Pure.
+
+    Files compare by number, because the name gets longer after ``.999999``.
+    """
+    if not existing:
+        return False
+    cur_file, cur_pos = existing.get("file"), existing.get("pos")
+    if not cur_file or cur_pos is None:
+        return False
+    if cur_file == wm["file"]:
+        return int(cur_pos) >= int(wm["pos"])
+    cur_seq, wm_seq = _binlog_seq(cur_file), _binlog_seq(wm["file"])
+    if cur_seq is None or wm_seq is None:
+        return cur_file > wm["file"]
+    return cur_seq > wm_seq
+
+
 def validate_wal_lsn(value: str) -> Optional[str]:
     """Return an advisory message if ``value`` is not a PostgreSQL WAL LSN.
 
@@ -178,5 +205,6 @@ __all__ = [
     "validate_gtid",
     "validate_binlog_file",
     "parse_binlog_coordinate",
+    "offset_already_at_or_past",
     "validate_wal_lsn",
 ]

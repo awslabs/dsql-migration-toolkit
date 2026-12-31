@@ -57,8 +57,8 @@ setup that wires this up.
 - **No compute cluster / no EKS / no Kubernetes** — the connectors run on the
   managed MSK Connect runtime. Scale is via MSK partitions + MSK Connect MCU +
   connector `tasks.max`.
-- **DLQ topic** — Kafka topics are not CloudFormation resources; Start CDC creates the
-  DLQ (`errors.deadletterqueue.topic.name`) before it starts the connectors.
+- **Kafka topics** — they are not CloudFormation resources: the connectors create one per
+  table, and the DLQ (`errors.deadletterqueue.topic.name`), before their first task starts.
 - **The source-credentials secret** — created/updated and cleaned up by the app
   (out of band) when the source uses username/password auth; reused as-is when the
   source was connected via Secrets Manager.
@@ -77,7 +77,7 @@ the canonical prefix. Set a per-DB name (suffix only) in the deploy form's Advan
 
 The template exceeds CloudFormation's 51,200-byte inline limit, so the CLI stages it in an S3
 bucket: the tool's plugin bucket, which `PluginBucketArn` names and the stack's connector
-plugins and offset seeder are read from. That bucket is
+plugins are read from. That bucket is
 `mysql-dsql-migrator-plugins-<account>-<region>-an` or, for a deployment that has a bucket by
 the name earlier versions created (and always in me-south-1 and me-central-1),
 `mysql-dsql-migrator-plugins-<account>-<region>`. The block below uses the `-an` bucket when
@@ -103,12 +103,12 @@ aws s3api head-bucket --bucket "$PLUGIN_BUCKET" --expected-bucket-owner "$ACCOUN
     ...
 ```
 
-The app sets the first three of these parameters for you. In a manual deploy, you set them:
+Use the plugin ZIPs of the same version as the template, because the template names connector
+classes that are in them. The app sets the first three of these parameters for you. In a manual
+deploy, you set them:
 
 - **`SourceValueConverter`** — `mysql57` (MySQL 5.7), `mysql80` (MySQL 8.0 and later) or
-  `postgres`. Without it, CDC writes some values in another form than Full Load. Set it only with
-  plugin ZIPs and a `PluginVersion` of v63 or later: earlier ZIPs do not hold the converter, and
-  the source connector fails.
+  `postgres`. Without it, CDC writes some values in another form than Full Load.
 - **`SourceTextColumns`** (PostgreSQL) — a regular expression that matches, as
   `schema.table.column`, the columns of the following types that are `text`, `varchar` or `char` on
   Aurora DSQL: `bit varying`, arrays, `money`, `numeric` without a precision, and domains over

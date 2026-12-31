@@ -216,17 +216,17 @@ def test_start_and_retry_leave_a_ddl_judged_table_to_the_live_read(monkeypatch, 
     from tests.test_g12_table_set_after_load import _Jobs
     from tests.test_g131_table_list_warning import _loaded
 
-    from dsql_migrator.core import cdc as core_cdc
+    from dsql_migrator.ui.data_migration import _cdc_ui
 
     monkeypatch.setattr(topic_tests, "_SESSION", _PG_SESSION)
     jobs = _Jobs({"job-1": _loaded(_NAMES, _counts(_NAMES))})
     state = _with_applied(_loaded_state(_NAMES))
     state.set_cdc_deployed_plugin_version("v57")
-    # Past the gate, a PostgreSQL Start checks this deployment can seed the start offset
-    # (spied on here), well before the submit.
+    # Past the gate, a Start builds the source's CDC configuration (spied on here), before
+    # the submit.
     monkeypatch.setattr(
-        core_cdc, "msk_seed_capability_blocker",
-        lambda **_k: (_ for _ in ()).throw(_Reached()))
+        _cdc_ui, "dispatch_source_config",
+        lambda *_a, **_k: (_ for _ in ()).throw(_Reached()))
     with pytest.raises(_Reached):
         _start_click(monkeypatch, state, jobs, _NAMES, retry=retry, header=_HEADER)
 

@@ -202,15 +202,6 @@ def test_pg_infra_params_are_postgres_shaped() -> None:
     assert "DebeziumPostgresPluginS3Key" in d
 
 
-def test_pg_infra_params_force_seed_mode_external() -> None:
-    # PostgreSQL resumes from a logical replication slot, not the Lambda binlog
-    # offset seeder. The PG builder MUST force SeedMode=External so the template does
-    # not create CdcStartPrepResource (which GetAtt/DependsOn the IsMySqlSource-gated
-    # OffsetSeederFunction/Role -> a CloudFormation rollback on a PG stack).
-    d = dict(_pg_infra().filled)
-    assert d["SeedMode"] == "External", d.get("SeedMode")
-
-
 def test_pg_infra_params_drop_mysql_only_source_params() -> None:
     d = dict(_pg_infra().filled)
     for bad in ("DebeziumPluginS3Key", "SourceDbServerId", "SnapshotMode"):
@@ -222,12 +213,12 @@ def test_pg_infra_params_inherit_the_neutral_base() -> None:
     # MySQL builder unchanged.
     d = dict(_pg_infra().filled)
     for k in (
-        "VpcId", "PluginBucketArn", "DsqlSinkPluginS3Key", "LambdaSeederS3Key",
+        "VpcId", "PluginBucketArn", "DsqlSinkPluginS3Key",
         "SourceDbHostname", "SourceSecretArn", "SourceSecretName",
         "DsqlClusterArn", "DsqlClusterEndpoint",
         "TableIncludeList", "TopicPrefix", "SinkTopics", "DlqTopicName",
         "PluginVersion", "ConnectorMcuCount", "SinkMcuCount",
-        "MskBootstrapServers", "DeploySink", "SeedMode",
+        "MskBootstrapServers", "DeploySink",
     ):
         assert k in d, k
     assert d["TableIncludeList"] == "app.orders,app.customers"
@@ -324,7 +315,6 @@ def _upload():
         debezium_key="cdc-plugins/debezium-mysql-plugin.zip",
         debezium_pg_key="cdc-plugins/debezium-postgres-plugin.zip",
         dsql_sink_key="cdc-plugins/dsql-sink-connector.zip",
-        lambda_seeder_key="cdc-plugins/offset-seeder-lambda.zip",
         plugin_version="v35",
     )
 
@@ -552,7 +542,7 @@ def test_pg_stack_params_filled_carries_no_plugin_location_or_immutable_param() 
     filled_keys = {k for k, _ in build_pg_cdc_stack_params(src, _sink(), target_endpoint="ep").filled}
     assert filled_keys.isdisjoint({
         "DebeziumPostgresPluginS3Key", "DebeziumPluginS3Key", "PluginBucketArn",
-        "DsqlSinkPluginS3Key", "LambdaSeederS3Key", "PluginVersion",
+        "DsqlSinkPluginS3Key", "PluginVersion",
     }), filled_keys
 
 

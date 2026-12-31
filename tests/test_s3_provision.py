@@ -401,18 +401,16 @@ def test_ensure_and_upload_returns_result(tmp_path: Path, monkeypatch) -> None:
     deb_pg.write_bytes(b"debezium-pg-zip")
     sink = tmp_path / "sink.jar"
     sink.write_bytes(b"sink-jar")
-    seeder = tmp_path / "seeder.zip"
-    seeder.write_bytes(b"seeder-zip")
     monkeypatch.setattr(
         "dsql_migrator.core.s3_provision._artifact_paths",
-        lambda: (deb, deb_pg, sink, seeder),
+        lambda: (deb, deb_pg, sink),
     )
     s3 = _FakeS3(head_object=None)  # always upload
     result = ensure_and_upload_plugins(s3, _FakeSts(), "us-east-1")
     assert result.bucket_name == "mysql-dsql-migrator-plugins-123456789012-us-east-1-an"
     assert result.bucket_arn.endswith(result.bucket_name)
     assert result.debezium_key.endswith("debezium-mysql-plugin.zip")
-    # No source_engine was passed, so the engine is unknown here and ALL FOUR artifacts
+    # No source_engine was passed, so the engine is unknown here and ALL THREE artifacts
     # are uploaded -- the FAIL-OPEN contract. A miswiring that loses the engine must
     # degrade to this harmless redundancy, never to a CustomPlugin FileKey with no object
     # behind it. This test is that contract's regression guard.
@@ -420,11 +418,9 @@ def test_ensure_and_upload_returns_result(tmp_path: Path, monkeypatch) -> None:
     # Sink ships as a ZIP bundle holding the single sink jar (the JSON converter is
     # provided by the MSK Connect runtime -- no Glue converter jar bundled).
     assert result.dsql_sink_key.endswith("dsql-sink-connector.zip")
-    # The offset-seeder Lambda zip is uploaded under the same managed bucket.
-    assert result.lambda_seeder_key.endswith("offset-seeder-lambda.zip")
     assert result.plugin_version
-    # All four artifacts uploaded (MySQL + PostgreSQL source plugins, sink, seeder).
-    assert sum(1 for c in s3.calls if c[0] == "put_object") == 4
+    # All three artifacts uploaded (MySQL + PostgreSQL source plugins, sink).
+    assert sum(1 for c in s3.calls if c[0] == "put_object") == 3
 
 
 def test_plugin_artifacts_are_zip_bundles_and_version_is_current() -> None:
@@ -507,13 +503,12 @@ def test_extract_secret_name_lives_with_the_secret_handling() -> None:
 
 # --- Engine-aware artifact selection ------------------------------------------
 # The cdc-stack can only reference one set (the two source plugins are mutually
-# exclusive; the offset-seeder Lambda seeds a MySQL binlog offset), so uploading the
-# other engine's artifacts is work nothing can read -- and it put a MySQL plugin line at
+# exclusive), so uploading the other engine's plugin is work nothing can read -- and it put a MySQL plugin line at
 # the top of every PostgreSQL deploy log.
 
 
 def _paths(tmp_path: Path, monkeypatch):
-    names = ("deb.zip", "deb-pg.zip", "sink.zip", "seeder.zip")
+    names = ("deb.zip", "deb-pg.zip", "sink.zip")
     paths = []
     for n in names:
         f = tmp_path / n
@@ -534,14 +529,13 @@ def _paths(tmp_path: Path, monkeypatch):
                 "cdc-plugins/debezium-postgres-plugin.zip",
                 "cdc-plugins/dsql-sink-connector.zip",
             },
-            ("debezium_key", "lambda_seeder_key"),
+            ("debezium_key",),
         ),
         (
             "MYSQL",
             {
                 "cdc-plugins/debezium-mysql-plugin.zip",
                 "cdc-plugins/dsql-sink-connector.zip",
-                "cdc-plugins/offset-seeder-lambda.zip",
             },
             ("debezium_pg_key",),
         ),
@@ -559,7 +553,6 @@ def test_only_the_engines_own_artifacts_are_uploaded_and_named(
             s3_provision.DEBEZIUM_PLUGIN_KEY,
             s3_provision.DEBEZIUM_PG_PLUGIN_KEY,
             s3_provision.DSQL_SINK_PLUGIN_KEY,
-            s3_provision.LAMBDA_SEEDER_KEY,
         ),
         paths,
     ))
@@ -575,8 +568,7 @@ def test_only_the_engines_own_artifacts_are_uploaded_and_named(
     # subset is a cdc-stack FileKey with no object behind it.
     assert {c[1]["Key"] for c in s3.calls if c[0] == "put_object"} == expected_keys
     # A key is returned ONLY for an artifact that was uploaded. This is what makes
-    # _patch_plugin_params stamp LambdaSeederS3Key="" for PostgreSQL with no
-    # engine-awareness of its own, keeping Fn::Equals [LambdaSeederS3Key, ""] truthful.
+    # _patch_plugin_params stamp only the engine's own plugin key.
     for field in expected_empty:
         assert getattr(result, field) == "", field
     assert result.dsql_sink_key  # the sink is shared: always uploaded, always named
@@ -586,7 +578,6 @@ def test_only_the_engines_own_artifacts_are_uploaded_and_named(
             result.debezium_key,
             result.debezium_pg_key,
             result.dsql_sink_key,
-            result.lambda_seeder_key,
         )
         if v
     }
@@ -598,15 +589,15 @@ def test_only_the_engines_own_artifacts_are_uploaded_and_named(
     [
         (
             "POSTGRES",
-            "a PostgreSQL source does not use them.",
-            ("debezium-mysql-plugin.zip", "offset-seeder-lambda.zip"),
+            "a PostgreSQL source does not use it.",
+            ("debezium-mysql-plugin.zip",),
             ("debezium-postgres-plugin.zip",),
         ),
         (
             "MYSQL",
             "a MySQL source does not use it.",
             ("debezium-postgres-plugin.zip",),
-            ("debezium-mysql-plugin.zip", "offset-seeder-lambda.zip"),
+            ("debezium-mysql-plugin.zip",),
         ),
     ],
 )
@@ -645,8 +636,7 @@ def test_an_unknown_engine_still_uploads_everything(tmp_path: Path, monkeypatch)
     _paths(tmp_path, monkeypatch)
     s3 = _FakeS3(head_object=None)
     result = ensure_and_upload_plugins(s3, _FakeSts(), "us-east-1", source_engine=None)
-    assert len({c[1]["Key"] for c in s3.calls if c[0] == "put_object"}) == 4
+    assert len({c[1]["Key"] for c in s3.calls if c[0] == "put_object"}) == 3
     assert all(
-        (result.debezium_key, result.debezium_pg_key, result.dsql_sink_key,
-         result.lambda_seeder_key)
+        (result.debezium_key, result.debezium_pg_key, result.dsql_sink_key)
     )

@@ -15,7 +15,7 @@ earlier-offer refusal's way on.
   longer knows, so every seed is refused there, on the cards, the click, the dialog and the
   worker, with the route (new CDC topics first).
   DELIBERATE G26 UPDATE: since G26 the stack-phase probe reads that offer back from the stack's
-  events (the offset seeder's resource properties), so after a restart a retry from it is taken
+  events (the source connector's resource properties), so after a restart a retry from it is taken
   again and a later or earlier point refused, as before the restart (tests/test_g26_cdc.py).
   The refusals pinned here hold while the offer stays unknown: ``_restarted``'s deployer reads
   no events unless given ``offer``, as when they cannot be read. Their header no longer calls

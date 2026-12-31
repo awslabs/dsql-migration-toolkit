@@ -315,7 +315,6 @@ def _deploy_click(monkeypatch, state, inventory):
 
     import dsql_migrator.core.cdc_deployer as deployer_mod
     import dsql_migrator.core.ec2_metadata as ec2_mod
-    from dsql_migrator.core.cdc import MskSeedAdmission
     from dsql_migrator.core.models import SourceType
     from dsql_migrator.ui.data_migration import _cdc_ui
 
@@ -336,7 +335,6 @@ def _deploy_click(monkeypatch, state, inventory):
     monkeypatch.setattr(_cdc_ui, "_cdc_infra_prefill", _step("cluster ARN", {
         "vpc_id": "vpc-0123456789abcdef0", "dsql_cluster_arn": "arn:aws:dsql:us-east-1:1:cluster/c",
         "connector_subnet_ids": "subnet-a,subnet-b"}))
-    monkeypatch.setattr(_cdc_ui, "_msk_seed_admission", _step("seed admission", MskSeedAdmission()))
     monkeypatch.setattr(ec2_mod, "build_ec2_client", _step("EC2", object()))
     monkeypatch.setattr(ec2_mod, "verify_subnet_egress", _step("subnet egress", (True, "")))
     monkeypatch.setattr(_cdc_ui, "_resolve_cdc_source_secret", _step(

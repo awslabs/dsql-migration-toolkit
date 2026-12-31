@@ -43,6 +43,7 @@ from dsql_migrator.core.cdc import (
     compute_cdc_partition_plan,
     compute_cdc_scaling_defaults,
     estimate_cdc_hourly_cost,
+    parse_partitions_map,
 )
 from dsql_migrator.core.models import Watermark
 
@@ -187,7 +188,8 @@ def test_every_emitted_param_is_declared_in_the_template() -> None:
         {k for k, _ in stack.filled}
         | {k for k, _ in stack.placeholders}
         | {k for k, _ in infra.filled}
-        | set(CDC_WATERMARK_PARAM_KEYS)
+        # The time goes only to the Lambda of an older stack.
+        | (set(CDC_WATERMARK_PARAM_KEYS) - {"WatermarkTsSec"})
         # G20: Start CDC's gtid_mode record (cdc_deployer.run_cdc_start).
         | {CDC_START_GTID_MODE_PARAM}
         # Start CDC's first-Start switch (cdc_deployer.run_cdc_start).
@@ -238,7 +240,7 @@ def test_known_infra_params_are_placeholders_not_filled() -> None:
 
 
 def test_no_gtid_or_binlog_param() -> None:
-    # Start offset is seeded via connect-offsets, not a CFN parameter.
+    # The start position is run_cdc_start's (start_position_params), not a connector override.
     p = _params()
     all_keys = {k for k, _ in (*p.filled, *p.placeholders)}
     assert not any("gtid" in k.lower() or "binlog" in k.lower() for k in all_keys)
@@ -308,24 +310,6 @@ def test_infra_params_all_filled_no_placeholders() -> None:
         assert not str(value).startswith(CDC_PLACEHOLDER_PREFIX), key
 
 
-def test_infra_params_default_seedmode_lambda_no_host_cidr() -> None:
-    # Default (Fargate/local) create: SeedMode=Lambda, HostSubnetCidr empty -> the
-    # in-VPC seeder is created and no 9098 host-ingress rule is added (unchanged).
-    filled = dict(_infra().filled)
-    assert filled["SeedMode"] == "Lambda"
-    assert filled["HostSubnetCidr"] == ""
-
-
-def test_infra_params_external_seedmode_capitalized_and_host_cidr() -> None:
-    # The EC2 host (cdc_seed_mode="external") creates the stack as SeedMode=External
-    # -- the value MUST be the capitalized token the template's AllowedValues
-    # ["Lambda","External"] require (real CloudFormation validates case-sensitively)
-    # -- and carries its own subnet CIDR to open MSK 9098.
-    filled = dict(_infra(seed_mode="external", host_subnet_cidr="172.31.64.0/20").filled)
-    assert filled["SeedMode"] == "External"
-    assert filled["HostSubnetCidr"] == "172.31.64.0/20"
-
-
 def test_infra_params_pins_no_connectors() -> None:
     by_key = dict(_infra().filled)
     assert by_key["MskBootstrapServers"] == ""
@@ -389,21 +373,8 @@ def test_infra_params_unique_keys() -> None:
     assert len(keys) == len(set(keys))
 
 
-def test_infra_params_lambda_seeder_key_default_empty() -> None:
-    # Left empty by default; the deploy job patches it from the upload result, so
-    # the build-time value is empty (the seeder still works -- it is filled before
-    # create_stack runs).
-    by_key = dict(_infra().filled)
-    assert by_key["LambdaSeederS3Key"] == ""
-
-
-def test_infra_params_lambda_seeder_key_passes_through() -> None:
-    by_key = dict(_infra(lambda_seeder_s3_key="cdc-plugins/offset-seeder-lambda.zip").filled)
-    assert by_key["LambdaSeederS3Key"] == "cdc-plugins/offset-seeder-lambda.zip"
-
-
 # ---------------------------------------------------------------------------
-# build_watermark_params — the offset-seeder Watermark* parameters
+# build_watermark_params — the start position parameters
 # ---------------------------------------------------------------------------
 
 
@@ -435,8 +406,7 @@ def test_watermark_params_filled_from_coordinates() -> None:
 
 def test_watermark_params_normalize_the_gtid_set() -> None:
     # G19: MySQL prints ",\n" between server UUIDs, and the binlog client splits the set on
-    # "," without trimming, so a space or newline would fail the connector at start. The
-    # seeder gets the set exactly as Debezium will parse it.
+    # "," without trimming, so a space or newline would fail the connector at start.
     by_key = dict(build_watermark_params(_wm(gtid_executed="u:1-5,\nv:1-3")))
     assert by_key["WatermarkGtids"] == "u:1-5,v:1-3"
     by_key = dict(build_watermark_params(_wm(gtid_executed=" u:1-5 ,\r\n v:1-3 /*x*/")))
@@ -446,7 +416,7 @@ def test_watermark_params_normalize_the_gtid_set() -> None:
 def test_watermark_params_gtidless_source_empty_gtids() -> None:
     by_key = dict(build_watermark_params(_wm(gtid_executed=None)))
     assert by_key["WatermarkGtids"] == ""
-    # file/pos still present so SeedOffset (file-based) is still satisfiable.
+    # file/pos still present: the connector starts there.
     assert by_key["WatermarkBinlogFile"] == "mysql-bin.000042"
 
 
@@ -457,8 +427,8 @@ def test_watermark_params_none_watermark_all_empty() -> None:
 
 
 def test_g20_the_gtid_mode_record_is_not_a_watermark_parameter() -> None:
-    # A Start with no start point blanks every Watermark* key; the StartGtidMode record
-    # must survive that Start, so it is never built or blanked with them.
+    # The StartGtidMode record is sent on its own terms, so it is never built or blanked
+    # with the start position.
     assert CDC_START_GTID_MODE_PARAM == "StartGtidMode"
     assert CDC_START_GTID_MODE_PARAM not in CDC_WATERMARK_PARAM_KEYS
     assert CDC_START_GTID_MODE_PARAM not in dict(build_watermark_params(None))
@@ -467,9 +437,43 @@ def test_g20_the_gtid_mode_record_is_not_a_watermark_parameter() -> None:
 
 def test_watermark_params_no_binlog_coords_all_empty() -> None:
     # A watermark with no binlog file:position (binlog/GTID disabled on the source)
-    # blanks every param so the template's SeedOffset condition stays false.
+    # gives no start position.
     by_key = dict(build_watermark_params(_wm(binlog_file=None, binlog_position=None)))
     assert all(v == "" for v in by_key.values())
+
+
+# ---------------------------------------------------------------------------
+# parse_partitions_map — reads SinkTopicPartitions back
+# ---------------------------------------------------------------------------
+
+
+def test_parse_partitions_map_well_formed() -> None:
+    assert parse_partitions_map("a:2,b:3") == {"a": 2, "b": 3}
+
+
+def test_parse_partitions_map_empty_and_none() -> None:
+    assert parse_partitions_map("") == {}
+    assert parse_partitions_map(None) == {}
+
+
+def test_parse_partitions_map_skips_malformed() -> None:
+    # 'bad' (no colon) skipped; 'a:' -> int('') ValueError skipped; ':2' -> topic ''
+    # kept as '' with 2 (rpartition yields ('', ':', '2')); 'c:x' -> ValueError skipped.
+    assert parse_partitions_map("bad,a:,c:x,d:4") == {"d": 4}
+
+
+def test_parse_partitions_map_whitespace_trimmed() -> None:
+    assert parse_partitions_map(" a : 2 , b : 3 ") == {"a": 2, "b": 3}
+
+
+def test_parse_partitions_map_rpartition_keeps_colon_in_name() -> None:
+    # A fully-qualified topic name never contains a colon here, but rpartition on
+    # the LAST colon means a colon-bearing name is preserved rather than truncated.
+    assert parse_partitions_map("pre.fix:host:5") == {"pre.fix:host": 5}
+
+
+def test_parse_partitions_map_duplicate_key_last_wins() -> None:
+    assert parse_partitions_map("a:1,a:9") == {"a": 9}
 
 
 # ---------------------------------------------------------------------------
@@ -882,7 +886,7 @@ def test_scaling_params_uniform_when_no_row_counts() -> None:
     assert params["TopicCreationGroups"] == ""
     assert params["TopicGroupInclude2"] == ""
     assert params["TopicGroupInclude4"] == ""
-    # Uniform plan -> no per-topic map; the seeder uses the flat TopicDefaultPartitions.
+    # Uniform plan -> no per-topic map; the connectors use the flat TopicDefaultPartitions.
     assert params["SinkTopicPartitions"] == ""
 
 
@@ -899,8 +903,8 @@ def test_scaling_params_size_proportional_groups_hot_tables() -> None:
     # Regex-escaped, prefixed topic names, comma-joined.
     inc2 = params["TopicGroupInclude2"]
     assert set(inc2.split(",")) == {rf"pfx\.hot{i}" for i in range(4)}
-    # The seeder pre-creates the topics, so it needs the EXPLICIT per-topic partition
-    # map (Debezium topic.creation groups only apply to topics Debezium creates).
+    # The connectors create the topics up front (prepare.topics), from the EXPLICIT per-topic partition
+    # map (Debezium topic.creation groups apply only to a topic that is still missing).
     # Hot topics = 2 partitions (the p2 tier), cold = 1 (the default).
     part_map = dict(
         pair.rsplit(":", 1) for pair in params["SinkTopicPartitions"].split(",")
@@ -1055,13 +1059,9 @@ def test_no_iam_role_makes_the_msk_cluster_wait_on_teardown() -> None:
     """No IAM role may reach the cluster ARN with ``Fn::GetAtt: [MskCluster, Arn]``.
 
     CloudFormation treats that as a dependency and deletes in reverse, so MskCluster
-    waits for every role that names it. The in-VPC OffsetSeederFunction heads one such
-    chain (OffsetSeederFunction -> OffsetSeederRole -> MskCluster) and its
-    Lambda-managed ENIs take ~15-20 min to reclaim: a measured teardown sat 18m30s on
-    the seeder before the cluster's own delete (93s) even started, and the UI showed
-    "Deleting infrastructure" the whole time. Roles must build the ARN by NAME
-    (Fn::Sub + a wildcard for the UUID suffix) instead -- same authorization, but the
-    cluster and the seeder tear down in parallel.
+    waits for every role that names it before its own delete (~90 s) starts. Roles must
+    build the ARN by NAME (Fn::Sub + a wildcard for the UUID suffix) instead -- same
+    authorization, but both tear down in parallel.
 
     Outputs are exempt: they are not evaluated at delete time.
     """
@@ -1084,21 +1084,19 @@ def test_no_iam_role_makes_the_msk_cluster_wait_on_teardown() -> None:
 def test_roles_still_authorize_cluster_level_msk_actions() -> None:
     """Dropping the Fn::GetAtt must not drop the grant it carried.
 
-    The control for the test above: cluster-level actions (Connect/DescribeCluster,
-    and the seeder's WriteDataIdempotently) still need a cluster-scoped Resource, so
-    each role must name the cluster ARN by pattern. A "fix" that simply deleted the
-    statement would break every connector start.
+    The control for the test above: cluster-level actions (Connect/DescribeCluster)
+    still need a cluster-scoped Resource, so the role must name the cluster ARN by
+    pattern. A "fix" that simply deleted the statement would break every connector start.
     """
     import json
 
     doc = _load_cdc_template()
-    for role in ("ConnectorExecutionRole", "OffsetSeederRole"):
-        blob = json.dumps(doc["Resources"][role])
-        assert "kafka-cluster:Connect" in blob, f"{role} lost its MSK Connect grant"
-        assert ":cluster/${AWS::StackName}-msk/*" in blob, (
-            f"{role} must scope cluster-level actions to this stack's cluster ARN "
-            "(built by name, with a wildcard for the UUID suffix)"
-        )
+    blob = json.dumps(doc["Resources"]["ConnectorExecutionRole"])
+    assert "kafka-cluster:Connect" in blob, "the role lost its MSK Connect grant"
+    assert ":cluster/${AWS::StackName}-msk/*" in blob, (
+        "cluster-level actions must be scoped to this stack's cluster ARN "
+        "(built by name, with a wildcard for the UUID suffix)"
+    )
 
 
 def test_connectors_still_wait_for_the_cluster_at_create_time() -> None:
@@ -1115,208 +1113,6 @@ def test_connectors_still_wait_for_the_cluster_at_create_time() -> None:
         assert "MskCluster" in depends, (
             f"{connector} must DependsOn MskCluster so it is created after the cluster"
         )
-
-
-# --- MSK external-seed admission (pure decision, no AWS) ----------------------
-# A PostgreSQL cdc-stack is ALWAYS SeedMode=External, so the APP creates the Kafka
-# topics and the CDC start offset itself over MSK 9098. That needs two things the app
-# cannot observe at runtime (9098 egress + data-plane kafka-cluster IAM), so the
-# equipped templates ATTEST them, and one pure function decides the outcome for the
-# deploy dialog, the create call and the Start gate alike.
-
-
-def test_msk_seed_capability_blocker_accepts_either_attestation() -> None:
-    from dsql_migrator.core.cdc import msk_seed_capability_blocker
-
-    # Fargate, equipped (deploy/cloudformation.yaml sets DSQL_MIGRATOR_CDC_MSK_ACCESS).
-    assert (
-        msk_seed_capability_blocker(cdc_seed_mode="lambda", cdc_msk_access=True) == ""
-    )
-    # The in-VPC EC2 host attests the same capability its own way.
-    assert (
-        msk_seed_capability_blocker(cdc_seed_mode="external", cdc_msk_access=False) == ""
-    )
-    # Neither: a laptop, a run-from-source host, or an app stack older than the release
-    # that added the grants. It must name every remedy, not just the symptom.
-    blocker = msk_seed_capability_blocker(cdc_seed_mode="lambda", cdc_msk_access=False)
-    assert "deploy/cloudformation.yaml" in blocker  # update the app stack
-    assert "deploy/cloudformation-ec2.yaml" in blocker  # or use the in-VPC deployment
-    assert "DSQL_MIGRATOR_CDC_SEED_MODE=external" in blocker  # or attest from source
-    assert "9098" in blocker
-
-
-def test_msk_seed_admission_decision_table() -> None:
-    from dsql_migrator.core.cdc import msk_seed_admission
-    from dsql_migrator.core.ec2_metadata import HostLookup, HostNetwork
-
-    host = HostLookup(
-        host=HostNetwork(
-            ip="10.0.11.31", vpc_id="vpc-app", subnet_id="subnet-a", cidr="10.0.0.0/16"
-        ),
-        ip="10.0.11.31",
-    )
-
-    def decide(**kw):
-        base = dict(
-            seed_mode="external",
-            cdc_seed_mode="lambda",
-            cdc_msk_access=True,
-            configured_host_cidr="",
-            vpc_id="vpc-app",
-            lookup=None,
-        )
-        base.update(kw)
-        return msk_seed_admission(**base)
-
-    # 1. A Lambda-seeded deploy (MySQL on Fargate/local) is untouched: no CIDR, no
-    #    notice of any kind -- so no ingress rule is created, exactly as before.
-    lam = decide(seed_mode="lambda", cdc_msk_access=False, lookup=host)
-    assert (lam.cidr, lam.blocker, lam.warning, lam.note) == ("", "", "", "")
-
-    # 2. An explicit DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR wins FIRST and engine-blind, so
-    #    the in-VPC EC2 host is byte-identical to today and never triggers discovery --
-    #    including for MySQL, which also seeds in-process on that host.
-    ec2 = decide(
-        cdc_seed_mode="external", cdc_msk_access=False, configured_host_cidr="172.31.64.0/20"
-    )
-    assert ec2.cidr == "172.31.64.0/20"
-    assert not ec2.blocker
-
-    # 3. Fargate on an app stack that predates the grants: BLOCKED before any spend.
-    old = decide(cdc_msk_access=False, lookup=host)
-    assert old.cidr == ""  # nothing is registered
-    assert "9098" in old.blocker
-
-    # 4. Fargate, equipped, network resolved -> the VPC block is registered.
-    ok = decide(lookup=host)
-    assert ok.cidr == "10.0.0.0/16"
-    assert not ok.blocker and not ok.warning
-    assert "10.0.0.0/16" in ok.note
-
-    # 5. Fargate, equipped, but it cannot find itself in the entered VPC: WARN, never
-    #    block. v0.1.503 blocked here and that left NO working path at all, while the
-    #    cdc-stack's 9098 ingress is a CIDR rule with an empty default -- so proceeding
-    #    leaves the operator one hand-added security-group rule from a working stack.
-    from dsql_migrator.core.ec2_metadata import HostLookup as _HL
-
-    lost = decide(lookup=_HL(reason="not-found", ip="10.0.11.31", detail="us-east-1"))
-    assert lost.cidr == ""
-    assert lost.blocker == ""  # NOT a block
-    assert "vpc-app" in lost.warning and "10.0.11.31" in lost.warning
-    assert "vpc-app" in lost.header
-
-    # 6. An in-VPC host that set no CIDR and could not resolve its network: a
-    #    NON-blocking warning. It may already be admitted by a hand-added rule (a
-    #    documented maintainer flow), so a refusal here would break a working setup.
-    maint = decide(cdc_seed_mode="external", cdc_msk_access=False, lookup=None)
-    assert maint.cidr == ""
-    assert not maint.blocker
-    assert "DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR" in maint.warning
-
-
-def test_msk_seed_admission_warns_per_reason_instead_of_blocking() -> None:
-    # v0.1.503 BLOCKED whenever the network could not be resolved, and all four causes
-    # rendered ONE 448-character message whose advice ("deploy into the VPC this app
-    # runs in") was circular for an app already in that VPC. Now each cause warns with
-    # its own header and its own interpolated fact, and Deploy stays enabled -- the
-    # cdc-stack's 9098 ingress is a CIDR rule with an empty default, so proceeding
-    # leaves the operator one hand-added security-group rule from a working stack.
-    from dsql_migrator.core.cdc import msk_seed_admission
-    from dsql_migrator.core.ec2_metadata import HostLookup
-
-    def decide(lookup):
-        return msk_seed_admission(
-            seed_mode="external",
-            cdc_seed_mode="lambda",
-            cdc_msk_access=True,
-            configured_host_cidr="",
-            vpc_id="vpc-app",
-            lookup=lookup,
-        )
-
-    cases = {
-        "no-address": HostLookup(reason="no-address"),
-        "lookup-failed": HostLookup(
-            reason="lookup-failed", ip="10.0.11.73", detail="AccessDeniedException"
-        ),
-        "not-found": HostLookup(
-            reason="not-found", ip="10.0.11.73", detail="us-east-1"
-        ),
-        "outside-vpc-cidr": HostLookup(reason="outside-vpc-cidr", ip="10.0.11.73"),
-    }
-    seen = {}
-    for reason, lookup in cases.items():
-        a = decide(lookup)
-        assert not a.blocker, reason  # NOT a block, for any reason
-        assert a.cidr == "", reason  # nothing is registered
-        # Every message names the action that actually works on Fargate.
-        assert "9098" in a.warning, reason
-        assert "ConnectorSecurityGroup" in a.warning, reason
-        assert a.header, reason
-        seen[reason] = (a.header, a.warning)
-
-    # DISTINCT, not merely non-empty: identical copy for four causes is the defect.
-    assert len({w for _h, w in seen.values()}) == 4
-    assert len({h for h, _w in seen.values()}) == 4
-    # ...and each carries the specific FACT that makes it diagnosable.
-    assert "10.0.11.73" in seen["not-found"][1] and "vpc-app" in seen["not-found"][1]
-    assert "us-east-1" in seen["not-found"][1]
-    assert "AccessDeniedException" in seen["lookup-failed"][1]
-    assert "vpc-app" in seen["not-found"][0]
-
-    # The Fargate copy must NOT advertise DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR: the
-    # Fargate template exposes no way to set it, so it would be advice the user cannot
-    # follow. The in-VPC host branch, where the env var IS settable, still names it.
-    for _h, w in seen.values():
-        assert "DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR" not in w
-    ec2 = msk_seed_admission(
-        seed_mode="external",
-        cdc_seed_mode="external",
-        cdc_msk_access=False,
-        configured_host_cidr="",
-        vpc_id="vpc-app",
-        lookup=None,
-    )
-    assert "DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR" in ec2.warning
-    assert not ec2.blocker
-
-
-def test_the_seed_admission_note_is_one_actionable_line() -> None:
-    """A billable confirmation dialog is not the place for design rationale.
-
-    The note sits beside the cost estimate and the network plan -- the two panels that
-    actually inform the Deploy decision. It used to add why the whole VPC range is admitted
-    rather than the task's subnet (task replacement) and that the grant is still narrowed by
-    kafka-cluster IAM: both true, neither a decision input, and together they made the
-    panels that matter harder to find.
-    """
-    from dsql_migrator.core.cdc import msk_seed_admission
-    from dsql_migrator.core.ec2_metadata import HostLookup, HostNetwork
-
-    ok = msk_seed_admission(
-        seed_mode="external",
-        cdc_seed_mode="external",
-        cdc_msk_access=True,
-        configured_host_cidr="",
-        vpc_id="vpc-app",
-        lookup=HostLookup(
-            host=HostNetwork(
-                ip="10.0.11.31", vpc_id="vpc-app", subnet_id="subnet-a",
-                cidr="10.0.0.0/16",
-            ),
-            ip="10.0.11.31",
-        ),
-    )
-    assert ok.blocker == "" and ok.warning == ""
-    # What the operator can check against the VPC they entered: the range, the VPC, the port.
-    assert "10.0.0.0/16" in ok.note and "vpc-app" in ok.note and "9098" in ok.note
-    # ...and nothing else. ONE sentence (no ". " inside; the dots in a CIDR are not
-    # sentence breaks) and short enough that it cannot creep back as one run-on line.
-    assert ". " not in ok.note, ok.note
-    assert ok.note.rstrip().endswith(".")
-    assert len(ok.note) < 160, len(ok.note)
-    for rationale in ("kafka-cluster IAM", "task is replaced", "still gated"):
-        assert rationale not in ok.note, rationale
 
 
 # ---------------------------------------------------------------------------

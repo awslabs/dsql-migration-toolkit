@@ -39,50 +39,6 @@ def test_a_unique_violation_is_classified_but_not_called_a_source_schema_change(
     assert classify_schema_drift("22P02") is None
 
 
-def test_the_teardown_estimate_is_engine_aware_and_single_sourced() -> None:
-    """Eight UI/doc sites wrote this estimate out, all engine-blind and mutually inconsistent.
-
-    The wall clock is dominated by ONE resource: the in-VPC offset-seeder Lambda, whose
-    hyperplane ENIs AWS reclaims asynchronously (measured 18m30s, against MSK Serverless's
-    93s -- both recorded in the cdc-stack template). That Lambda's CloudFormation condition
-    requires IsMySqlSource AND SeedMode=Lambda, and PostgreSQL is forced to the external-seed
-    path, so a PostgreSQL stack never has it. A real PostgreSQL teardown was measured at
-    2m07s while every surface promised "~15-25 min" / "up to ~20 min" / "~15-45 min" /
-    "~45 min" for the same operation.
-    """
-    from dsql_migrator.core.cdc import (
-        CDC_TEARDOWN_ESTIMATE_NO_SEEDER,
-        CDC_TEARDOWN_ESTIMATE_WITH_SEEDER,
-        cdc_teardown_estimate,
-        cdc_teardown_reason,
-        stack_has_seeder_lambda,
-    )
-    from dsql_migrator.core.models import SourceType
-
-    # The predicate mirrors the template's condition chain, not "is it PostgreSQL".
-    assert stack_has_seeder_lambda(SourceType.POSTGRES, "lambda") is False
-    assert stack_has_seeder_lambda(SourceType.POSTGRES, None) is False
-    assert stack_has_seeder_lambda(SourceType.MYSQL, "external") is False
-    assert stack_has_seeder_lambda(SourceType.MYSQL, "lambda") is True
-    # Unknown seed mode on MySQL stays conservative: the template default IS lambda.
-    assert stack_has_seeder_lambda(SourceType.MYSQL, None) is True
-
-    assert cdc_teardown_estimate(has_seeder_lambda=True) == CDC_TEARDOWN_ESTIMATE_WITH_SEEDER
-    assert cdc_teardown_estimate(has_seeder_lambda=False) == CDC_TEARDOWN_ESTIMATE_NO_SEEDER
-    # The no-seeder estimate must actually be the short one, or the fix is cosmetic.
-    assert CDC_TEARDOWN_ESTIMATE_NO_SEEDER != CDC_TEARDOWN_ESTIMATE_WITH_SEEDER
-    assert "2" in CDC_TEARDOWN_ESTIMATE_NO_SEEDER
-
-    # Unknown engine gets a range covering both -- still better than four fixed numbers that
-    # disagree with each other.
-    both = cdc_teardown_estimate(has_seeder_lambda=None)
-    assert "2" in both and "25" in both
-
-    # The reason must only blame the ENIs when the Lambda is actually there.
-    assert "network interfaces" in cdc_teardown_reason(has_seeder_lambda=True)
-    assert "no in-VPC seeder Lambda" in cdc_teardown_reason(has_seeder_lambda=False)
-
-
 def test_no_ui_surface_hardcodes_a_teardown_estimate() -> None:
     """Single source of truth, ENFORCED: the numbers drifted precisely because they were
     typed out per site (~15-25 / up to ~20 / ~15-45 / ~45 for one operation, all

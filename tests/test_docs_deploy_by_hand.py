@@ -43,18 +43,15 @@ def _row(lang: str, parameter: str) -> str:
     return re.findall(rf"^\| `{parameter}` \|.*$", _reference(lang), re.M)[-1]
 
 
-# -- the EC2 host's egress to MSK ------------------------------------------------------------
+# -- the EC2 deploy by hand ------------------------------------------------------------
 
 
 @needs_shells
 @pytest.mark.parametrize("shell", ["bash", "zsh"])
 @pytest.mark.parametrize("lang", _LANGS)
-def test_the_ec2_deploy_by_hand_leaves_the_hosts_egress_to_msk_at_its_default(
+def test_the_ec2_deploy_by_hand_sets_only_the_required_parameters(
     lang: str, shell: str, tmp_path: Path
 ) -> None:
-    # The block passed MskEgressCidr = the host's own subnet, but the MSK endpoints are in the
-    # connector subnets (two or more, in different AZs), so Start CDC could not reach them.
-    # The template's default lets the host reach any of them, as `deploy` does.
     (block,) = [
         b for b in re.findall(r"^```bash\n(.*?)^```$", _reference(lang), re.M | re.S)
         if "aws cloudformation deploy" in b and "cloudformation-ec2.yaml" in b
@@ -64,28 +61,11 @@ def test_the_ec2_deploy_by_hand_leaves_the_hosts_egress_to_msk_at_its_default(
         if c[1:3] == ["cloudformation", "deploy"]
     ]
     overrides = deploy[deploy.index("--parameter-overrides") + 1:]
-    template = _template("cloudformation-ec2.yaml")
+    parameters = _template("cloudformation-ec2.yaml")["Parameters"]
     assert [o.partition("=")[0] for o in overrides] == [
         "VpcId", "HostSubnetId", "DsqlClusterArn", "SourceDbSecurityGroupId"
     ]
-    assert template["Parameters"]["MskEgressCidr"]["Default"] == "0.0.0.0/0"
-    assert "HOST_SUBNET_CIDR" not in _reference(lang)
-
-
-@pytest.mark.parametrize("lang", _LANGS)
-def test_the_ec2_guide_narrows_msk_egress_to_the_vpc_not_to_one_subnet(lang: str) -> None:
-    vpc = _template("cdc-stack/cdc-stack.yaml")["Resources"]["MskCluster"]["Properties"][
-        "VpcConfigs"
-    ]
-    assert "ConnectorSubnetIds" in str(vpc)  # a list: MSK is in every connector subnet
-    row = _row(lang, "MskEgressCidr")
-    assert "VPC" in row and "Start CDC" in row, lang
-    ec2 = _template("cloudformation-ec2.yaml")
-    label = ec2["Metadata"]["AWS::CloudFormation::Interface"]["ParameterLabels"]["MskEgressCidr"]
-    description = " ".join(ec2["Parameters"]["MskEgressCidr"]["Description"].split())
-    assert "connector subnet CIDR" not in label["default"] + description
-    assert "VPC's CIDR" in label["default"]
-    assert "every subnet of the CDC infrastructure" in description
+    assert {o.partition("=")[0] for o in overrides} <= set(parameters)
 
 
 # -- removing the CDC infrastructure without the app -----------------------------------------
@@ -217,7 +197,6 @@ def test_the_security_notes_name_what_the_task_role_and_its_egress_allow(lang: s
     said = {
         "provision-cdc-source-secret": ["`mysql-dsql-migrator/cdc/`"],
         "cdc-deploy-discovery": ["Amazon RDS", "MSK Connect", "CloudWatch", "S3", "-cdc-deploy`"],
-        "cdc-external-seed": ["Amazon MSK"],
         "dsql-connect": ["`dsql:DbConnect`", "`dsql:DbConnectAdmin`", "`dsql:GetCluster`"],
     }
     always = {p["PolicyName"] for p in resources["TaskRole"]["Properties"]["Policies"]
@@ -231,7 +210,9 @@ def test_the_security_notes_name_what_the_task_role_and_its_egress_allow(lang: s
     trust = resources["CdcDeployRole"]["Properties"]["AssumeRolePolicyDocument"]["Statement"]
     assert [s["Principal"] for s in trust] == [{"AWS": {"Fn::GetAtt": ["TaskRole", "Arn"]}}]
     (network,) = [b for b in re.split(r"^- ", notes, flags=re.M) if "`AllowedIngressCidr`" in b]
-    assert "9098" in network and "`MskEgressCidr`" in network, lang
+    # The app has no route to Kafka: the CDC connectors create the topics.
+    template = (_DEPLOY / "cloudformation.yaml").read_text(encoding="utf-8")
+    assert "9098" not in template and "9098" not in notes, lang
 
 
 @pytest.mark.parametrize("lang", _LANGS)

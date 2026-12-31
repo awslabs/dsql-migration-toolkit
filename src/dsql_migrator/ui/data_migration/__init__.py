@@ -4749,6 +4749,7 @@ def prereq_exclusion_change_hint(state, prereq_mode) -> Optional[str]:
 from dsql_migrator.ui.data_migration._models import (  # noqa: E402
     MIGRATION_TYPE_ANCHOR,
     SCROLL_TO_MIGRATION_TYPE_JS,
+    cdc_stack_has_lambda,
 )
 
 # G26: the Full load only "want CDC next?" notice while this migration's CDC state is UNREAD
@@ -5247,15 +5248,17 @@ def _render_cdc_existing_infra_banner(
         )
         if _in_flight:
             _busy = ", ".join(f"{name} ({status})" for name, status in _in_flight)
-            _has_seeder = _cdc_stack_has_seeder_lambda(migration_state)
+            _has_lambda = any(
+                cdc_stack_has_lambda(migration_state, name) for name, _status in _in_flight
+            )
             _render_notice(
                 ui,
                 tone="warning",
                 header="CDC infrastructure is still being removed",
                 body=(
                     f"{_busy}. This is in progress, not stuck: a cdc-stack delete takes "
-                    f"{cdc_teardown_estimate(has_seeder_lambda=_has_seeder)} because "
-                    f"{cdc_teardown_reason(has_seeder_lambda=_has_seeder)}. It cannot be "
+                    f"{cdc_teardown_estimate(has_seeder_lambda=_has_lambda)} because "
+                    f"{cdc_teardown_reason(has_seeder_lambda=_has_lambda)}. It cannot be "
                     "attached to or replaced while it runs, and MSK / NAT billing stops "
                     "when it completes. No action is needed."
                 ),
@@ -5380,8 +5383,8 @@ def _pg_cdc_handoff_stack(migration_state, source_config, job_manager):
 
     Returns the stack name ONLY for a PostgreSQL source on the combined ``Full load + CDC``
     type while CDC is not yet streaming (PostgreSQL is Full-Load-first: the slot bridges to
-    a CDC that starts afterward). Returns None for MySQL (which hands off via the binlog
-    offset-seeder, not a slot), a Full-Load-only run, or once CDC is already streaming --
+    a CDC that starts afterward). Returns None for MySQL (which hands off via the recorded
+    binlog position, not a slot), a Full-Load-only run, or once CDC is already streaming --
     a slot with no consumer would pin the source WAL. Pure.
     """
     if getattr(source_config, "source_type", None) is not SourceType.POSTGRES:
@@ -5846,7 +5849,6 @@ from dsql_migrator.ui.data_migration._cdc_ui import (  # noqa: E402
     CDC_DEFAULT_STACK_NAME,
     _cdc_infra_prefill,
     derive_cdc_vpc_from_source,
-    _cdc_stack_has_seeder_lambda,
     _cdc_tables_for_config,
     _cdc_watermark,
     _diagnose_for_dialog,

@@ -275,41 +275,6 @@ def test_both_connectors_running_with_the_requested_configuration_sends_nothing(
     assert not any(CDC_EXACT_TABLE_INCLUDE_PARAM in m for m in logs)
 
 
-@pytest.mark.parametrize(
-    "discovery, template_body",
-    [
-        # The UI's PostgreSQL Start: always the bundled template.
-        ({}, "BUNDLED-TEMPLATE"),
-        # scripts/run_pg_cdc_e2e.py: no template, a stack the repo template deployed.
-        (
-            {"DeploySink": "false", "MskBootstrapServers": "", "ExactTableIncludeList": "false"},
-            None,
-        ),
-    ],
-)
-def test_the_external_seed_path_sends_it_too(discovery, template_body) -> None:
-    # Every PostgreSQL Start seeds in-process (SeedMode=External): the same pass carries it.
-    deployer = _FakeDeployer(
-        connector_states={SRC: ["CREATING", "RUNNING"], SINK: ["CREATING", "RUNNING"]},
-        discovery_params=discovery,
-    )
-    seeded: list[dict] = []
-
-    def _seed_fn(**kwargs):
-        seeded.append(kwargs)
-        return "true"
-
-    run_cdc_start(
-        _FakeHandle(), stack_name=STACK, params=_start_params(), deployer=deployer,
-        on_log=lambda ts, msg: None, sleep=lambda _s: None, template_body=template_body,
-        connector_timeout_seconds=5.0, poll_interval_seconds=0.0,
-        seed_mode="external", seed_fn=_seed_fn,
-    )
-    assert len(seeded) == 1 and len(deployer.updates) == 1
-    sent = dict(deployer.updates[0])
-    assert sent[CDC_EXACT_TABLE_INCLUDE_PARAM] == "true" and sent["SeedMode"] == "External"
-
-
 def test_without_the_bundled_template_only_a_stack_that_declares_it_gets_it() -> None:
     # UsePreviousTemplate: an earlier version's template has no ExactTableIncludeList, so
     # sending it would fail the update -- skipped. A stack that declares it gets it.

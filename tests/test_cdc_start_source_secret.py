@@ -8,8 +8,7 @@ it again, so after a password change the connection test and every check passed 
 login, the connector failed on the old one, and "verify the credentials, then Start CDC" led
 back to the same failure. Start CDC now saves the session's login in the tool's own secret.
 
-A stack created by the EC2 host leaves the CDC topics and the start position to the app that
-starts it; a Fargate or local app leaves them to a Lambda that stack does not have.
+An older stack that nobody would prepare is refused before the login is saved.
 Doubles only: no AWS, no source, no Aurora DSQL.
 """
 
@@ -23,7 +22,7 @@ import pytest
 from dsql_migrator.config import SecretValue
 from dsql_migrator.core import cdc_deployer, secrets
 from dsql_migrator.core.activity_log import ActivityStatus
-from dsql_migrator.core.cdc import unseeded_start_refusal
+from dsql_migrator.core.cdc import older_stack_start_refusal
 from dsql_migrator.core.cdc_deployer import CdcDeployError, run_cdc_start
 from dsql_migrator.ui.data_migration import DataMigrationState, _cdc_status, _cdc_ui
 from dsql_migrator.ui.data_migration._cdc_source_check import cdc_stack_source
@@ -256,33 +255,17 @@ def test_a_postgres_start_line_about_its_slot_is_not_taken_for_a_slot_failure():
     assert "replication slot" in cdc_deployer._diagnose_connector_log("src", failed)
 
 
-def test_the_sink_of_a_stack_without_a_seeder_is_a_connector_in_the_stack_events():
-    # The logical ID every PostgreSQL stack has: its failure read "No connector reported a
+def test_the_sink_of_an_older_stack_is_a_connector_in_the_stack_events():
+    # The logical ID it has in an older PostgreSQL stack: its failure read "No connector reported a
     # failure", and its log was not shown.
     event = "DsqlSinkConnectorExternal CREATE_FAILED — error"
     assert cdc_deployer._failed_connector_in_event(event, ["src", "sink"]) == "sink"
 
 
-# --- a stack only its own host can prepare ----------------------------------------------------
+# --- an older stack that this version cannot start --------------------------------------------
 
-EXTERNAL = {"SeedMode": "External", "EngineType": "mysql", "DeploySink": "false",
+EXTERNAL = {"LambdaSeederS3Key": "", "SeedMode": "External", "EngineType": "mysql", "DeploySink": "false",
             "MskBootstrapServers": ""}
-
-
-@pytest.mark.parametrize(("seed_mode", "change", "refused"), [
-    ("lambda", {}, True),
-    ("external", {}, False),                       # the EC2 host itself
-    ("lambda", {"SeedMode": "Lambda"}, False),
-    ("lambda", {"SeedMode": None}, False),         # deployed before the parameter existed
-    ("lambda", {"EngineType": "postgres"}, False),
-    ("lambda", {"DeploySink": "true"}, False),     # started, then stopped: it has a position
-    ("lambda", {"MskBootstrapServers": "b"}, False),  # its connectors exist
-])
-def test_only_a_first_start_that_nobody_would_prepare_is_refused(seed_mode, change, refused):
-    text = unseeded_start_refusal(seed_mode, STACK, {**EXTERNAL, **change})
-    assert bool(text) is refused
-    assert text is None or ("Start CDC from the EC2 host" in text
-                            and "Delete CDC infrastructure" in text)
 
 
 def test_the_start_job_refuses_it_before_it_changes_anything(monkeypatch):
@@ -291,15 +274,13 @@ def test_the_start_job_refuses_it_before_it_changes_anything(monkeypatch):
     monkeypatch.setattr(_cdc_ui, "_apply_start_cdc_overlay", lambda *_a, **_k: overlay.append(1))
     run = _start(monkeypatch, client, params=EXTERNAL)
     assert run["kwargs"] == {} and overlay == [] and client.puts == []
-    assert str(run["error"]).startswith(
-        "Start CDC blocked: This deployment of the tool cannot start this CDC stack.")
-    assert "Start CDC from the EC2 host" in str(run["error"])
+    assert older_stack_start_refusal(STACK, EXTERNAL, None) in str(run["error"])
 
 
 def test_the_deployer_refuses_it_for_a_caller_without_the_page():
     deployer = stages._FakeDeployer(discovery_params=dict(EXTERNAL))
     _lines, on_log = stages._logs()
-    with pytest.raises(CdcDeployError, match="EC2 host"):
+    with pytest.raises(CdcDeployError, match="did not start it"):
         run_cdc_start(
             stages._FakeHandle(), stack_name=STACK, params=stages._start_params(),
             deployer=deployer, on_log=on_log, sleep=lambda _s: None)

@@ -12,8 +12,8 @@ and lock icons (``build_migration_table_tree``, ``_header_table_slot_with_locks`
 renderer (``_render_table_selection``). The migration-type selector and the existing CDC
 infrastructure banner stay in the package ``__init__``: the selector falls back to
 ``migration_type_lock_reason``, which the package defines, and the banner renders
-``_cdc_ui``'s attach row (and reads its ``_cdc_stack_has_seeder_lambda``), so either would
-make this module import the package or ``_cdc_ui``, which it never does (below).
+``_cdc_ui``'s attach row, so either would make this module import the package or
+``_cdc_ui``, which it never does (below).
 
 The package ``__init__`` re-exports every name defined here, private ones included, at its
 bottom: for its own code -- the screen builder, ``resolve_migration_selection`` and the

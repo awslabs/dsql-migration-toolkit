@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The v0.1.606 changelog entries (en, ko, ja). What they say is tested in
-test_cdc_kafka_seed and test_app_deploy."""
+test_app_deploy."""
 
 from __future__ import annotations
 

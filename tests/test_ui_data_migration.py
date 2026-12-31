@@ -3835,7 +3835,7 @@ def test_cdc_step_delete_and_stop_handlers_set_teardown_marker(monkeypatch) -> N
     monkeypatch.setattr(_dep, "build_cdc_stack_deployer", lambda *a, **k: object())
     monkeypatch.setattr(_cdcui, "_log_cdc_event", lambda *a, **k: None)
     # The FK precondition is fail-closed and this fake session has no readable target
-    # catalog, so stub it "clean" -- these tests are about seed mode / job deferral, and
+    # catalog, so stub it "clean" -- these tests are about what the job sends, and
     # the gate itself is covered by test_cdc_start_*_foreign_key* below.
     monkeypatch.setattr(
         _cdcui, "_probe_cdc_blocking_foreign_keys", lambda *a, **k: None
@@ -3906,7 +3906,7 @@ def test_start_cdc_deploy_defers_blocking_setup_to_the_job_body(monkeypatch) -> 
     monkeypatch.setattr(_cdcui, "_read_cdc_template_body", _tmpl)
     monkeypatch.setattr(_cdcui, "_log_cdc_event", lambda *a, **k: None)
     # The FK precondition is fail-closed and this fake session has no readable target
-    # catalog, so stub it "clean" -- these tests are about seed mode / job deferral, and
+    # catalog, so stub it "clean" -- these tests are about what the job sends, and
     # the gate itself is covered by test_cdc_start_*_foreign_key* below.
     monkeypatch.setattr(
         _cdcui, "_probe_cdc_blocking_foreign_keys", lambda *a, **k: None
@@ -3961,53 +3961,10 @@ def test_start_cdc_deploy_defers_blocking_setup_to_the_job_body(monkeypatch) -> 
     assert state2.cdc_teardown_ctx["cleanup_secret"] is False  # stop never cleans the secret
 
 
-def test_cdc_start_seed_mode_is_engine_aware() -> None:
-    # FIX 4: a PostgreSQL source ALWAYS uses SeedMode=External (its stack is created that
-    # way and the in-process External Kafka prep must run), regardless of the host config;
-    # MySQL keeps deriving SeedMode from the host config.
-    from dsql_migrator.core.models import SourceType
-    from dsql_migrator.ui.data_migration._cdc_ui import _cdc_start_seed_mode
-
-    assert _cdc_start_seed_mode(SourceType.POSTGRES, "lambda") == "external"
-    assert _cdc_start_seed_mode(SourceType.POSTGRES, "external") == "external"
-    assert _cdc_start_seed_mode(SourceType.MYSQL, "lambda") == "lambda"
-    assert _cdc_start_seed_mode(SourceType.MYSQL, "external") == "external"
-
-
-def test_cdc_start_seed_mode_ui_name_is_the_core_rule() -> None:
-    # cdccore-3: the rule lives in core (core.cdc.cdc_start_seed_mode); the UI name the
-    # callers and the live harness import is that function, not a copy.
-    from dsql_migrator.core.cdc import cdc_start_seed_mode
-    from dsql_migrator.ui.data_migration import _cdc_ui
-
-    assert _cdc_ui._cdc_start_seed_mode is cdc_start_seed_mode
-
-
-def _run_start_cdc_capture_seed_mode(
-    monkeypatch, *, source_type, host_seed_mode, msk_access=True
-):
-    """Drive _start_cdc_deploy for a source engine + host seed_mode; return the seed_mode
-    kwarg run_cdc_start was invoked with (running the submitted job body).
-
-    ``msk_access`` is the deployment's DSQL_MIGRATOR_CDC_MSK_ACCESS attestation. It
-    defaults to True (an equipped app stack) so these tests keep exercising the seed-mode
-    derivation; the un-equipped case is a blocking refusal covered separately.
-    """
-    run = _run_start_cdc_capture(
-        monkeypatch,
-        source_type=source_type,
-        host_seed_mode=host_seed_mode,
-        msk_access=msk_access,
-    )
-    return run["kwargs"].get("seed_mode"), run["notices"], run["submitted"]
-
-
 def _run_start_cdc_capture(
     monkeypatch,
     *,
     source_type,
-    host_seed_mode="lambda",
-    msk_access=True,
     start_mode=None,
     manual_binlog=None,
     manual_gtid=None,
@@ -4110,7 +4067,7 @@ def _run_start_cdc_capture(
 
         monkeypatch.setattr(_status, "read_source_gtid_state_once", _gtid_read)
     # The FK precondition is fail-closed and this fake session has no readable target
-    # catalog, so stub it "clean" -- these tests are about seed mode / job deferral, and
+    # catalog, so stub it "clean" -- these tests are about what the job sends, and
     # the gate itself is covered by test_cdc_start_*_foreign_key* below.
     monkeypatch.setattr(
         _cdcui, "_probe_cdc_blocking_foreign_keys", lambda *a, **k: None
@@ -4121,16 +4078,9 @@ def _run_start_cdc_capture(
     monkeypatch.setattr(
         _cdcui, "_read_target_triggers", triggers_read or (lambda *a, **k: {})
     )
-    # A host config with the given seed mode (patched so the test is env-independent).
+    # Patched so the test does not depend on the environment.
     monkeypatch.setattr(
-        _config,
-        "load_config",
-        lambda *a, **k: SimpleNamespace(
-            cdc_seed_mode=host_seed_mode,
-            cdc_host_subnet_cidr="",
-            cdc_msk_access=msk_access,
-            cdc_sink_mcu_count=1,
-        ),
+        _config, "load_config", lambda *a, **k: SimpleNamespace(cdc_sink_mcu_count=1)
     )
     # Record notices instead of rendering into a real NiceGUI tree.
     notices = []
@@ -4225,92 +4175,16 @@ def _run_start_cdc_capture(
     }
 
 
-def _seed_blocker_notices(notices):
-    """Only the MSK-seed capability notices, ignoring the PG publication/slot reminder."""
-    return [
-        n
-        for n in notices
-        if n.get("header") == "This deployment cannot start PostgreSQL CDC"
-    ]
-
-
-def test_start_cdc_deploy_forces_external_seed_mode_for_postgres(monkeypatch) -> None:
-    # FIX 4: even on a host whose cdc_seed_mode is the (non-external) default, a PostgreSQL
-    # Start must invoke run_cdc_start with seed_mode="external" -- otherwise the in-process
-    # External Kafka prep is skipped and PG CDC never streams. On an EQUIPPED deployment
-    # (DSQL_MIGRATOR_CDC_MSK_ACCESS=true) that is all that happens: no notice at all. The
-    # old "Start PostgreSQL CDC from inside the VPC" warning was wrong here -- the Fargate
-    # task IS in the cdc-stack VPC -- and is now a blocking refusal keyed on capability.
+@pytest.mark.parametrize("engine", ["mysql", "postgres"])
+def test_start_cdc_needs_no_network_path_to_kafka(monkeypatch, engine) -> None:
+    # The connectors create the topics and take the start position themselves, so a Start from
+    # any host is submitted without a notice, and nothing about the host reaches the job.
     from dsql_migrator.core.models import SourceType
 
-    seed_mode, notices, submitted = _run_start_cdc_capture_seed_mode(
-        monkeypatch, source_type=SourceType.POSTGRES, host_seed_mode="lambda"
-    )
-    assert seed_mode == "external"
-    assert submitted
-    assert not _seed_blocker_notices(notices)
-
-
-def test_start_cdc_deploy_refuses_when_this_deployment_cannot_seed_msk(
-    monkeypatch,
-) -> None:
-    # A PostgreSQL cdc-stack is always SeedMode=External, so the APP must reach MSK on
-    # 9098 with data-plane kafka-cluster IAM. An app stack that predates those grants
-    # (DSQL_MIGRATOR_CDC_MSK_ACCESS unset, cdc_seed_mode="lambda") cannot, and used to
-    # proceed into a ~60s KafkaTimeoutError. It must now REFUSE: no job submitted, and an
-    # error notice that names the remedy.
-    from dsql_migrator.core.models import SourceType
-
-    seed_mode, notices, submitted = _run_start_cdc_capture_seed_mode(
-        monkeypatch,
-        source_type=SourceType.POSTGRES,
-        host_seed_mode="lambda",
-        msk_access=False,
-    )
-    assert not submitted  # nothing was started
-    assert seed_mode is None  # run_cdc_start was never reached
-    blockers = _seed_blocker_notices(notices)
-    assert [n["tone"] for n in blockers] == ["error"]
-    body = blockers[0]["body"]
-    # The remedy, not just the symptom: the full-template update, the EC2 alternative,
-    # and the run-from-source escape hatch.
-    assert "deploy/cloudformation.yaml" in body
-    assert "deploy/cloudformation-ec2.yaml" in body
-    assert "DSQL_MIGRATOR_CDC_SEED_MODE=external" in body
-
-
-def test_start_cdc_deploy_allows_postgres_on_an_in_vpc_host(monkeypatch) -> None:
-    # The in-VPC EC2 host attests the same capability through cdc_seed_mode="external"
-    # (its template has always carried the 9098 egress rule and the kafka-cluster
-    # policy), so it is NOT blocked even with DSQL_MIGRATOR_CDC_MSK_ACCESS unset.
-    from dsql_migrator.core.models import SourceType
-
-    seed_mode, notices, submitted = _run_start_cdc_capture_seed_mode(
-        monkeypatch,
-        source_type=SourceType.POSTGRES,
-        host_seed_mode="external",
-        msk_access=False,
-    )
-    assert seed_mode == "external"
-    assert submitted
-    assert not _seed_blocker_notices(notices)
-
-
-def test_start_cdc_deploy_keeps_host_seed_mode_for_mysql(monkeypatch) -> None:
-    # MySQL is unchanged: SeedMode still derives from the host config (here "lambda"), so
-    # the capability gate is never reached -- it must NOT fire on an un-equipped
-    # deployment, because MySQL seeds through the cdc-stack's in-VPC Lambda.
-    from dsql_migrator.core.models import SourceType
-
-    seed_mode, notices, submitted = _run_start_cdc_capture_seed_mode(
-        monkeypatch,
-        source_type=SourceType.MYSQL,
-        host_seed_mode="lambda",
-        msk_access=False,
-    )
-    assert seed_mode == "lambda"
-    assert submitted
-    assert not _seed_blocker_notices(notices)
+    run = _run_start_cdc_capture(monkeypatch, source_type=SourceType(engine))
+    assert run["submitted"] and run["kwargs"]
+    assert run["notices"] == []
+    assert not {"seed_mode", "seed_fn", "host_subnet_cidr"} & set(run["kwargs"])
 
 
 # ---------------------------------------------------------------------------
@@ -4329,16 +4203,15 @@ def _job_wm(file="mysql-bin.000050", pos=999):
     )
 
 
-@pytest.mark.parametrize("host_seed_mode", ["lambda", "external"])
-def test_start_cdc_seeds_a_manual_binlog_start_point(monkeypatch, host_seed_mode) -> None:
+def test_start_cdc_seeds_a_manual_binlog_start_point(monkeypatch) -> None:
     # The defect: the card said "Start point set", the preview "binlog (start) = F:P", but
-    # Start passed only the (absent) Full Load watermark, so the seeder never saw F:P and
+    # Start passed only the (absent) Full Load watermark, so nothing carried F:P and
     # Debezium began at the CURRENT binlog -- every change since F:P silently lost.
     from dsql_migrator.core.cdc import build_watermark_params
     from dsql_migrator.core.models import SourceType
 
     run = _run_start_cdc_capture(
-        monkeypatch, source_type=SourceType.MYSQL, host_seed_mode=host_seed_mode,
+        monkeypatch, source_type=SourceType.MYSQL,
         start_mode="manual", manual_binlog=_MANUAL,
     )
     assert run["submitted"]
@@ -4382,7 +4255,7 @@ def test_start_cdc_manual_point_beats_the_full_load_watermark(monkeypatch) -> No
 def test_start_cdc_gtid_only_manual_never_falls_back_to_the_job_watermark(
     monkeypatch,
 ) -> None:
-    # A GTID set alone cannot seed (both seeders key on file:pos). Start (reachable via
+    # A GTID set alone cannot seed (a start position is a file:pos). Start (reachable via
     # Retry CDC, which has no readiness gate) must NOT quietly seed the job watermark
     # instead of what the operator chose -- and the config must agree: no seed, so no
     # recovery (recovery with no seeded offset fails the task or resumes from now).
@@ -4519,7 +4392,7 @@ def test_start_cdc_resume_of_a_stopped_stack_sends_schema_only_and_skips_the_che
     monkeypatch,
 ) -> None:
     # Stopped after streaming from 000100:4; the same watermark is offered again, so the
-    # seeder keeps the committed offset: a RESUME. recovery would rebuild the history from
+    # source connector keeps its committed offset: a RESUME. recovery would rebuild the history from
     # the tables as they are now and read older rows with it (12a-12c); schema_only replays
     # the recorded history. A resume is never gated on the original watermark (that would
     # dead-end the Stop -> Drop & reload -> Start drift runbooks).
@@ -4603,7 +4476,7 @@ def test_start_cdc_without_a_fingerprint_proceeds_and_logs_that_it_was_not_check
 
 def test_start_cdc_newer_seed_after_stop_is_refused(monkeypatch) -> None:
     # A Full Load re-run after the Stop (a detour around the Full Load step's gate): its
-    # watermark (000100:4) is past the one the stack was seeded from (000090:4). The seeder
+    # watermark (000100:4) is past the one the stack was seeded from (000090:4). It
     # would MOVE the offset forward while the sink resumes from its last commit and applies
     # its unapplied tail over the reload -- so Start CDC refuses it (G25, A2), before any read.
     from dsql_migrator.ui.cdc_start_point_gate import NEWER_POINT_HEADER
@@ -8185,7 +8058,7 @@ def test_pg_cdc_handoff_stack_gates_slot_creation(monkeypatch) -> None:
     This is the C4b wiring: for a PostgreSQL Full Load + CDC run (CDC not yet streaming)
     the watermark capture must create the replication slot, so the launch names the stack.
     A MySQL source, a Full-Load-only run, or an already-streaming CDC leaves it None (no
-    slot -- MySQL uses the binlog seeder, and a slot with no consumer pins WAL).
+    slot -- MySQL starts at a binlog position, and a slot with no consumer pins WAL).
     """
     import dsql_migrator.ui.data_migration as dm
     from dsql_migrator.ui.data_migration import (
@@ -8214,7 +8087,7 @@ def test_pg_cdc_handoff_stack_gates_slot_creation(monkeypatch) -> None:
     )
     # PostgreSQL Full-Load-only -> None (no CDC to hand off to).
     assert _pg_cdc_handoff_stack(_state(MigrationType.FULL_LOAD_ONLY), pg, None) is None
-    # MySQL combined -> None (binlog offset-seeder handoff, not a slot).
+    # MySQL combined -> None (a binlog position, not a slot).
     assert (
         _pg_cdc_handoff_stack(_state(MigrationType.FULL_LOAD_AND_CDC), mysql, None) is None
     )
@@ -10246,14 +10119,20 @@ def test_inflight_status_false_for_terminal_stuck_states() -> None:
 
 def test_cdc_unstable_message_delete_in_progress_is_reassuring() -> None:
     # While the cdc-stack is being torn down the card must say it's BEING DELETED
-    # (with the ~15-25 min expectation), not a vague "Busy" / "needs cleanup".
+    # (with how long that takes), not a vague "Busy" / "needs cleanup".
     from dsql_migrator.ui.data_migration import cdc_unstable_message
 
     badge, tone, header, body = cdc_unstable_message("DELETE_IN_PROGRESS")
     assert badge == "Deleting…"
     assert tone == "info"  # reassuring, not a warning — deletion is expected
     assert "being deleted" in header.lower()
-    assert "15" in body and "billing stops" in body.lower()
+    assert "~2-5 min" in body and "billing stops" in body.lower()
+    assert "Lambda" not in body and "network interface" not in body
+
+    # Only a stack that has the Lambda function waits for its network interfaces.
+    older = cdc_unstable_message("DELETE_IN_PROGRESS", has_seeder_lambda=True)
+    assert older[:3] == (badge, tone, header)
+    assert "~15-25 min" in older[3] and "Lambda" in older[3]
 
 
 def test_cdc_unstable_message_other_in_progress_says_wait() -> None:
@@ -16854,11 +16733,10 @@ def _wm(*, binlog=True, gtid=True):
 def test_can_seed_offset_requires_the_binlog_position() -> None:
     """A GTID set alone cannot give a gapless start.
 
-    The handoff works by writing the Full Load's position into MSK's connect-offsets
-    topic, and that record is keyed on binlog file + pos: the in-VPC seeder REJECTS a
-    watermark without them, and ``build_watermark_params`` returns all-empty values so the
-    template skips the seeder and the connector starts from the CURRENT binlog. GTID is
-    optional reinforcement the seeder adds when present, not a substitute.
+    The source connector starts at a binlog file + pos: without them
+    ``build_watermark_params`` returns all-empty values, so the template gives the connector no
+    start position and it starts from the CURRENT binlog. A GTID set is added when present, not
+    a substitute.
     """
     from dsql_migrator.core.cdc import CdcResumePoint
 
@@ -16877,11 +16755,11 @@ def test_can_seed_offset_requires_the_binlog_position() -> None:
     assert nothing.can_seed_offset() is False
 
 
-def test_gapless_claim_matches_what_the_seeder_would_actually_do() -> None:
-    """The UI's Automatic-availability must equal whether the seeder gets deployed.
+def test_gapless_claim_matches_the_start_position_that_is_sent() -> None:
+    """The UI's Automatic-availability must equal whether a start position is sent.
 
     This is the invariant the bug broke: a GTID-only watermark showed "Automatic — gapless
-    from Full Load (recommended)" and Ready, while the seeder was skipped entirely and
+    from Full Load (recommended)" and Ready, while no start position was sent and
     every change made during the Full Load was lost.
     """
     from dsql_migrator.core.cdc import CdcResumePoint, build_watermark_params
@@ -16893,10 +16771,10 @@ def test_gapless_claim_matches_what_the_seeder_would_actually_do() -> None:
                 watermark
             ).can_seed_offset()
             params = dict(build_watermark_params(watermark))
-            seeder_deployed = bool(params["WatermarkBinlogFile"])
-            assert ui_says_gapless == seeder_deployed, (
+            position_sent = bool(params["WatermarkBinlogFile"])
+            assert ui_says_gapless == position_sent, (
                 f"binlog={binlog} gtid={gtid}: UI says gapless={ui_says_gapless} "
-                f"but seeder deployed={seeder_deployed}"
+                f"but position sent={position_sent}"
             )
 
 
@@ -17075,7 +16953,7 @@ def test_cdc_step_gates_automatic_on_can_seed_offset_not_has_coordinates() -> No
     other test here, because they call the card directly with a pre-computed flag -- the
     WIRING was untested. That is the same class of gap as the earlier restored-session and
     detail=None bugs, and here it silently restores the exact defect: a GTID-only watermark
-    would again claim "gapless from Full Load" while the seeder was skipped.
+    would again claim "gapless from Full Load" while no start position was sent.
     """
     import ast
     import inspect
@@ -17163,7 +17041,7 @@ def test_cdc_start_button_ready_accepts_postgres_lsn_resume() -> None:
     )
     # FIX LOW: the AUTOMATIC watermark clause must gate on can_seed_offset() (a seedable
     # binlog file:position), NOT the broad wm_resume.has_coordinates() (which a GTID-only
-    # watermark satisfies but the seeder cannot use). The manual `override.has_coordinates()`
+    # watermark satisfies but no start position can be built from). The manual `override.has_coordinates()`
     # clause is unrelated and may remain.
     assert "wm_resume.can_seed_offset()" in joined
     assert "wm_resume.has_coordinates()" not in joined, (
@@ -19602,7 +19480,7 @@ def test_per_table_notice_reflects_whether_counts_were_fetched() -> None:
         )
 
 
-def _render_deploy_stages_for(kind, *, running_stage="stack_delete", has_seeder_lambda=None):
+def _render_deploy_stages_for(kind, *, running_stage="stack_delete", has_seeder_lambda=False):
     """Render the CDC stage-progress card for ``kind`` mid-run and return the double."""
     from dsql_migrator.core.models import ChunkState, MigrationJob
     from dsql_migrator.ui.data_migration import _cdc_ui
@@ -19631,31 +19509,25 @@ def test_delete_progress_shows_an_upper_bound_not_a_countdown() -> None:
     Reported: "est. ~5 min remaining" while it actually took far longer. Show an honest
     upper bound instead of a countdown that reads as a stuck UI.
 
-    The bound is now ENGINE-AWARE. It was a fixed "up to ~20 min" whose entire cause -- the
-    in-VPC offset-seeder Lambda's ENI reclamation -- cannot exist in a PostgreSQL stack (the
-    template's DeploySeederFunctionLambda condition requires IsMySqlSource, and PostgreSQL is
-    forced to the external-seed path). A real PostgreSQL teardown was measured end to end at
-    2m07s, so the old text overstated it by ~10x.
+    The bound depends on the stack: only one with the Lambda function waits for that
+    function's network interfaces. A stack without it was measured end to end at 2m07s.
     """
-    from dsql_migrator.core.cdc import (
-        CDC_TEARDOWN_ESTIMATE_NO_SEEDER,
-        CDC_TEARDOWN_ESTIMATE_WITH_SEEDER,
-    )
+    from dsql_migrator.core.cdc import cdc_teardown_estimate
 
-    # A stack WITH the seeder Lambda: the long bound is still the honest one.
-    joined = " ".join(_render_deploy_stages_for("delete", has_seeder_lambda=True).texts)
-    assert CDC_TEARDOWN_ESTIMATE_WITH_SEEDER in joined
-    assert "remaining" not in joined, (
+    long_wait = cdc_teardown_estimate(has_seeder_lambda=True)
+    short_wait = cdc_teardown_estimate(has_seeder_lambda=False)
+    assert long_wait != short_wait
+
+    older = " ".join(_render_deploy_stages_for("delete", has_seeder_lambda=True).texts)
+    assert long_wait in older and short_wait not in older
+    assert "remaining" not in older, (
         "delete must not show a precise 'est. N remaining' countdown"
     )
 
-    # A stack WITHOUT it (every PostgreSQL stack, and an externally-seeded MySQL one).
-    pg = " ".join(_render_deploy_stages_for("delete", has_seeder_lambda=False).texts)
-    assert CDC_TEARDOWN_ESTIMATE_NO_SEEDER in pg
-    assert CDC_TEARDOWN_ESTIMATE_WITH_SEEDER not in pg, (
-        "a stack with no seeder Lambda must not be told to expect the ENI wait"
-    )
-    assert "remaining" not in pg
+    new = " ".join(_render_deploy_stages_for("delete").texts)
+    assert short_wait in new and long_wait not in new
+    assert "Lambda" not in new
+    assert "remaining" not in new
 
 
 def test_delete_stages_show_no_per_stage_eta_hint() -> None:
@@ -26712,7 +26584,7 @@ def test_the_cdc_vpc_is_prefilled_from_the_source_and_only_when_empty() -> None:
 
 
 def _drive_cdc_infra_dialog(
-    monkeypatch, *, source_vpc_warning="", source_inbound_hint="", admission=None,
+    monkeypatch, *, source_vpc_warning="", source_inbound_hint="", conn_blocker=None,
     net=None, pg_objects_required=False,
 ):
     """Open the REAL Deploy-CDC-infrastructure dialog; return (notices, buttons).
@@ -26727,7 +26599,6 @@ def _drive_cdc_infra_dialog(
     import nicegui.run as nrun
 
     import dsql_migrator.ui.data_migration._cdc_ui as cdc_ui
-    from dsql_migrator.core.cdc import MskSeedAdmission
 
     ui = _DialogUi()
     notices: list[dict] = []
@@ -26736,7 +26607,9 @@ def _drive_cdc_infra_dialog(
         return fn(*a, **k)
 
     monkeypatch.setattr(nrun, "io_bound", _io_bound)
-    monkeypatch.setattr(cdc_ui, "cdc_deploy_connection_blocker", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        cdc_ui, "cdc_deploy_connection_blocker", lambda *_a, **_k: conn_blocker
+    )
     monkeypatch.setattr(
         cdc_ui,
         "_diagnose_for_dialog",
@@ -26748,9 +26621,6 @@ def _drive_cdc_infra_dialog(
         # Returns BOTH readings of the one DescribeDBInstances response the dialog already
         # makes: the VPC mismatch, and the inbound rule the operator must open themselves.
         lambda *_a, **_k: (source_vpc_warning, source_inbound_hint),
-    )
-    monkeypatch.setattr(
-        cdc_ui, "_msk_seed_admission", lambda *_a, **_k: admission or MskSeedAdmission()
     )
     monkeypatch.setattr(
         cdc_ui,
@@ -26830,7 +26700,6 @@ def _drive_cdc_infra_dialog_with_state(monkeypatch, state, *, pg_objects_require
     import nicegui.run as nrun
 
     import dsql_migrator.ui.data_migration._cdc_ui as cdc_ui
-    from dsql_migrator.core.cdc import MskSeedAdmission
 
     ui = _DialogUi()
     notices: list[dict] = []
@@ -26847,7 +26716,6 @@ def _drive_cdc_infra_dialog_with_state(monkeypatch, state, *, pg_objects_require
     monkeypatch.setattr(
         cdc_ui, "_source_vpc_warning_for_dialog", lambda *_a, **_k: ("", "")
     )
-    monkeypatch.setattr(cdc_ui, "_msk_seed_admission", lambda *_a, **_k: MskSeedAdmission())
     monkeypatch.setattr(
         cdc_ui, "_render_notice",
         lambda _ui, *, tone="info", icon=None, header="", body="": notices.append(
@@ -26912,50 +26780,6 @@ def test_the_deploy_dialog_states_the_source_inbound_rule_before_the_spend(
     assert not [n for n in quiet if "inbound rule" in (n["header"] + n["term"]).lower()]
 
 
-def test_deploy_dialog_blocks_a_postgres_deploy_this_app_cannot_seed(
-    monkeypatch,
-) -> None:
-    # A PostgreSQL cdc-stack is always SeedMode=External, so this app seeds MSK itself.
-    # A deployment that cannot (no 9098 egress, no data-plane kafka-cluster IAM) must be
-    # stopped HERE -- one click later an MSK Serverless cluster exists and bills, and
-    # Start CDC could never use it.
-    from dsql_migrator.core.cdc import MskSeedAdmission
-
-    notices, ui = _drive_cdc_infra_dialog(
-        monkeypatch,
-        admission=MskSeedAdmission(blocker="Update the app stack: no 9098 egress."),
-    )
-    blocked = [n for n in notices if n["tone"] == "error"]
-    assert blocked, "a disabled Deploy must be explained"
-    assert "Deploy is blocked" in blocked[0]["header"]
-    # The consequence sentence the raw blocker string does NOT carry must survive the merge.
-    assert any("billable MSK Serverless cluster" in n["body"] for n in blocked)
-    assert any("9098" in n["body"] for n in blocked)
-    assert ui.buttons["Deploy"].enabled is False
-    assert "9098" in (ui.buttons["Deploy"].tooltip_text or "")
-    # The blocker is FIRST: it explains a greyed-out button, so it must not sit below an
-    # info-toned cost box the way source order used to put it.
-    assert notices[0]["tone"] == "error", [n["header"] for n in notices]
-
-
-def test_deploy_dialog_discloses_the_msk_ingress_it_will_create(monkeypatch) -> None:
-    # The resolved state is NORMAL -> a calm info line, never a warning (the repo's
-    # severity calibration). It also discloses the ingress rule about to be created,
-    # which is security-relevant, and leaves Deploy enabled.
-    from dsql_migrator.core.cdc import MskSeedAdmission
-
-    notices, ui = _drive_cdc_infra_dialog(
-        monkeypatch,
-        admission=MskSeedAdmission(
-            cidr="10.0.0.0/16", note="The cdc-stack will admit 10.0.0.0/16 on MSK 9098."
-        ),
-    )
-    hit = [n for n in notices if "MSK access" in (n["header"] + n["term"])]
-    assert [n["tone"] for n in hit] == ["info"]
-    assert "10.0.0.0/16" in hit[0]["body"]
-    assert ui.buttons["Deploy"].enabled is True
-
-
 def test_the_deploy_dialog_stays_under_four_boxes_in_its_worst_case(monkeypatch) -> None:
     """A cap on BOXES, so the next contributor merges instead of appending.
 
@@ -26970,7 +26794,6 @@ def test_the_deploy_dialog_stays_under_four_boxes_in_its_worst_case(monkeypatch)
     import types
 
     import dsql_migrator.ui.data_migration._cdc_ui as cdc_ui
-    from dsql_migrator.core.cdc import MskSeedAdmission
 
     monkeypatch.setattr(
         cdc_ui,
@@ -26990,7 +26813,6 @@ def test_the_deploy_dialog_stays_under_four_boxes_in_its_worst_case(monkeypatch)
         source_vpc_warning="vpc-x is not the source's VPC.",
         source_inbound_hint="Confirm sg-abc allows inbound 5432.",
         net=("A NAT gateway will be created.", "create", "Check subnet overlap: 10/8."),
-        admission=MskSeedAdmission(cidr="10.0.0.0/16", note="Admits 10.0.0.0/16 on 9098."),
     )
     top = [n for n in notices if not n["term"]]
     assert len(top) <= 3, [n["header"] for n in top]
@@ -27000,7 +26822,6 @@ def test_the_deploy_dialog_stays_under_four_boxes_in_its_worst_case(monkeypatch)
     assert "sg-abc" in joined              # the inbound rule to open
     assert "a_fkey" in joined              # the FKs to drop
     assert "subnet overlap" in joined.lower()
-    assert "9098" in joined
     assert "not the source's VPC" in " ".join(n["header"] + n["term"] for n in notices)
 
     # ...and the two paragraphs this dialog deliberately does NOT repeat, because both are
@@ -27018,24 +26839,42 @@ def test_the_deploy_dialog_stays_under_four_boxes_in_its_worst_case(monkeypatch)
         monkeypatch,
         source_inbound_hint="Confirm sg-abc allows inbound 5432.",
         net=("A NAT gateway will be created.", "create", "Check subnet overlap: 10/8."),
-        admission=MskSeedAdmission(blocker="Update the app stack: no 9098 egress."),
+        conn_blocker="Connect to the source and the target first.",
     )
     blocked_top = [n for n in blocked_notices if not n["term"]]
     assert len(blocked_top) <= 4, [n["header"] for n in blocked_top]
+    # First, since it explains a greyed-out button.
     assert blocked_notices[0]["tone"] == "error"
+    assert "Deploy is blocked" in blocked_notices[0]["header"]
+    assert "Connect to the source" in blocked_notices[0]["body"]
     assert blocked_ui.buttons["Deploy"].enabled is False
+    assert "Connect to the source" in (blocked_ui.buttons["Deploy"].tooltip_text or "")
 
 
-def test_deploy_dialog_is_silent_for_a_lambda_seeded_deploy(monkeypatch) -> None:
-    # MySQL on Fargate/local: an all-empty admission -> no MSK notice of any kind, so the
-    # dialog looks exactly as it did before this feature existed.
-    notices, ui = _drive_cdc_infra_dialog(monkeypatch)
-    assert not [n for n in notices if "MSK" in (n["header"] + n["term"])]
-    assert ui.buttons["Deploy"].enabled is True
+def test_deploy_dialog_says_nothing_about_reaching_kafka(monkeypatch) -> None:
+    # Nothing outside the stack connects to its Kafka cluster, so where the app runs is no
+    # condition of a deploy, for either engine.
+    from types import SimpleNamespace
+
+    from dsql_migrator.core.models import SourceType
+
+    for engine in (SourceType.MYSQL, SourceType.POSTGRES):
+        monkeypatch.setattr(
+            _SimpleSourceSession, "source_config",
+            SimpleNamespace(source_type=engine, database="app"),
+        )
+        notices, ui = _drive_cdc_infra_dialog(monkeypatch)
+        assert not [
+            n for n in notices
+            if any(word in n["header"] + n["term"] + n["body"] for word in ("9098", "MSK access"))
+        ]
+        assert not [n for n in notices if n["tone"] in ("error", "warning")]
+        assert ui.buttons["Deploy"].enabled is True
 
 
-def _drive_infra_deploy_submit(monkeypatch, *, admission, source_type=None):
-    """Click Deploy for real; return (captured host_subnet_cidr or None, notifications).
+def _drive_infra_deploy_submit(monkeypatch, *, source_type=None):
+    """Click Deploy for real; return (the arguments of the parameter build or None,
+    notifications).
 
     Patched at the module boundary only: the click path makes a DSQL GetCluster, EC2
     describes and a Secrets Manager upsert, none of which a unit test may do.
@@ -27082,12 +26921,8 @@ def _drive_infra_deploy_submit(monkeypatch, *, admission, source_type=None):
             ok=True, arn="arn:secret", name="sec", error=None, error_type=None
         ),
     )
-    monkeypatch.setattr(
-        cdc_ui, "_msk_seed_admission", lambda *_a, **_k: admission
-    )
-
     def _dispatch(*_a, **kw):
-        captured["host_subnet_cidr"] = kw.get("host_subnet_cidr")
+        captured["kwargs"] = kw
         raise _StopAfterDispatch()
 
     monkeypatch.setattr(cdc_ui, "dispatch_cdc_infra_params", _dispatch)
@@ -27113,7 +26948,7 @@ def _drive_infra_deploy_submit(monkeypatch, *, admission, source_type=None):
         )
     except _StopAfterDispatch:
         pass
-    return captured.get("host_subnet_cidr"), notes
+    return captured.get("kwargs"), notes
 
 
 class _StopAfterDispatch(Exception):
@@ -27125,98 +26960,15 @@ class _NoopJobManager:
         return "job-1"
 
 
-def test_infra_deploy_submits_the_resolved_admission_cidr_and_aborts_when_blocked(
-    monkeypatch,
-) -> None:
-    from dsql_migrator.core.cdc import MskSeedAdmission
-
-    # Resolved: the admission's CIDR -- NOT the raw config value -- becomes the
-    # cdc-stack's HostSubnetCidr, which is what arms ConnectorHostDiagnosticsIngress.
-    cidr, notes = _drive_infra_deploy_submit(
-        monkeypatch, admission=MskSeedAdmission(cidr="10.0.0.0/16")
-    )
-    assert cidr == "10.0.0.0/16"
-    assert notes == []
-
-    # Blocked: the deploy is ABORTED. Reaching dispatch would mean an MSK Serverless
-    # cluster gets created that this app could never seed, so "params were never built"
-    # is the assertion that matters -- a notify alone would not prove it stopped.
-    cidr, notes = _drive_infra_deploy_submit(
-        monkeypatch,
-        admission=MskSeedAdmission(blocker="no 9098 egress on this deployment"),
-    )
-    assert cidr is None
-    # "negative", matching the dialog's error tone for the same string: a refusal.
-    assert [t for t, _m in notes] == ["negative"]
-    assert "9098" in notes[0][1]
-
-    # A Lambda-seeded (MySQL) deploy still submits an EMPTY HostSubnetCidr, so no
-    # ingress rule is created -- byte-identical to before this feature.
-    cidr, notes = _drive_infra_deploy_submit(
-        monkeypatch, admission=MskSeedAdmission()
-    )
-    assert cidr == ""
-    assert notes == []
-
-
-def test_the_deploy_dialog_reports_a_failed_lookup_as_its_own_stage(monkeypatch) -> None:
-    """The ONLY test that runs `_msk_seed_admission -> discover_host_network` for real.
-
-    Every other UI test replaces `_msk_seed_admission` wholesale at the module boundary,
-    which is exactly how v0.1.503 shipped 27 green tests around a value nobody ever
-    computed. Do not add a `_msk_seed_admission` monkeypatch here.
-    """
-    from types import SimpleNamespace
-
-    import dsql_migrator.config as _config
-    import dsql_migrator.core.ec2_metadata as _em
-    import dsql_migrator.ui.data_migration._cdc_ui as cdc_ui
+@pytest.mark.parametrize("engine", ["mysql", "postgres"])
+def test_infra_deploy_does_not_look_for_this_hosts_network(monkeypatch, engine) -> None:
     from dsql_migrator.core.models import SourceType
 
-    calls = []
-
-    def _boom(*_a, **_k):
-        calls.append(1)
-        raise RuntimeError("AccessDeniedException on ec2:DescribeNetworkInterfaces")
-
-    monkeypatch.setattr(_em, "build_ec2_client", _boom)
-    monkeypatch.setattr(
-        _config,
-        "load_config",
-        lambda *_a, **_k: SimpleNamespace(
-            cdc_seed_mode="lambda", cdc_host_subnet_cidr="", cdc_msk_access=True
-        ),
+    kwargs, notes = _drive_infra_deploy_submit(
+        monkeypatch, source_type=SourceType(engine)
     )
-
-    state = DataMigrationState()
-    state.set_cdc_infra_inputs({"vpc_id": "vpc-app"})
-    pg = SimpleNamespace(
-        aws_profile=None,
-        target_config=SimpleNamespace(region="us-east-1"),
-        source_config=SimpleNamespace(source_type=SourceType.POSTGRES, database="app"),
-    )
-
-    got = cdc_ui._msk_seed_admission(state, pg)
-    # A denied describe is ITS OWN stage: it used to render the same message as
-    # "no interface found", and left no log line either.
-    assert got.header == "Could not look up this app's network"
-    assert "AccessDeniedException" in got.warning
-    assert not got.blocker
-    assert calls  # the real chain ran
-
-    # MySQL resolves to the Lambda seed, so discovery must not even be attempted --
-    # without this half, a fix that always returns "lookup-failed" would pass.
-    calls.clear()
-    mysql = SimpleNamespace(
-        aws_profile=None,
-        target_config=SimpleNamespace(region="us-east-1"),
-        source_config=SimpleNamespace(
-            source_type=SourceType.MYSQL, database="app", port=3306
-        ),
-    )
-    quiet = cdc_ui._msk_seed_admission(state, mysql)
-    assert (quiet.cidr, quiet.blocker, quiet.warning, quiet.note) == ("", "", "", "")
-    assert calls == []
+    assert kwargs is not None and notes == []
+    assert not {"seed_mode", "host_subnet_cidr"} & set(kwargs)
 
 
 # --- PostgreSQL CDC start: the publication/slot precondition --------------------
@@ -27342,9 +27094,7 @@ def test_start_cdc_is_blocked_on_the_worker_thread_when_the_publication_is_missi
         lambda *_a, **_k: ("CDC's publication does not exist on the source", "do X"),
     )
     with pytest.raises(RuntimeError) as exc:
-        _run_start_cdc_capture_seed_mode(
-            monkeypatch, source_type=SourceType.POSTGRES, host_seed_mode="lambda"
-        )
+        _run_start_cdc_capture(monkeypatch, source_type=SourceType.POSTGRES)
     # The refusal names the cause. It raises BEFORE run_cdc_start, so no connector is
     # created and the cdc-stack is untouched -- exactly the waste the block prevents.
     assert "Start CDC blocked" in str(exc.value)
@@ -27354,10 +27104,8 @@ def test_start_cdc_is_blocked_on_the_worker_thread_when_the_publication_is_missi
     # run_cdc_start. Without this half the test would pass for a backstop that refuses
     # unconditionally, which would break the mode that works.
     monkeypatch.setattr(cdc_ui, "_probe_pg_replication_objects", lambda *_a, **_k: None)
-    seed_mode, _notices, submitted = _run_start_cdc_capture_seed_mode(
-        monkeypatch, source_type=SourceType.POSTGRES, host_seed_mode="lambda"
-    )
-    assert submitted and seed_mode == "external"
+    run = _run_start_cdc_capture(monkeypatch, source_type=SourceType.POSTGRES)
+    assert run["submitted"] and run["kwargs"]
 
 
 def test_pg_connector_failures_are_diagnosed_instead_of_left_to_cloudwatch() -> None:
@@ -30783,7 +30531,7 @@ def test_a_streaming_combined_session_without_a_full_load_reads_cdc_done() -> No
 
 def test_probe_binlog_resume_gap_is_silent_on_a_real_resume(monkeypatch) -> None:
     """Review of 0efe952: a restart that RESUMES (same watermark as the stack last started
-    from; the seeder does not rewind) starts at the committed offset, so a purged watermark
+    from; a start position never rewinds) starts at the committed offset, so a purged watermark
     log must not raise 'a gapless resume is no longer possible -- re-run the Full Load'."""
     from types import SimpleNamespace
 
@@ -35067,7 +34815,7 @@ def test_g19_an_unreadable_mode_refuses_only_a_start_point_without_a_gtid_set(
     assert first["kwargs"] == {}
     # DELIBERATE G25 UPDATE (A2): a stack that streamed before, whose last Start recorded no
     # start offset, is refused a seeded start before anything is read -- the seed cannot be
-    # shown to be at or before the position it committed, so the seeder could move it
+    # shown to be at or before the position it committed, so the start could move it
     # forward under the sink's unapplied tail. (It used to proceed, unread.)
     from dsql_migrator.ui.cdc_start_point_gate import NEWER_POINT_HEADER
 
@@ -35116,7 +34864,7 @@ def test_g19_a_postgres_start_reads_no_gtid(monkeypatch) -> None:
     assert run["gtid_reads"] == []
     assert sorted(run["kwargs"]) == sorted([
         "stack_name", "params", "deployer", "on_log", "watermark", "seed_origin",
-        "template_body", "seed_mode", "pg_source_config", "pg_source_password", "log_tail",
+        "template_body", "pg_source_config", "pg_source_password", "log_tail",
     ])
 
 
@@ -35332,7 +35080,7 @@ def test_g19_a_resume_of_a_stack_offered_a_gtid_set_continues_although_the_point
     monkeypatch,
 ) -> None:
     # The stack was started (on ON) from a point WITH a GTID set; the session's Manual
-    # point was edited since to a GTID-less earlier position: a resume (the seeder skips
+    # point was edited since to a GTID-less earlier position: a resume (the connector skips
     # it), continuing after the set Debezium committed -- not refused.
     from dsql_migrator.ui.cdc_gtid_gate import ACTION_POSITION
 

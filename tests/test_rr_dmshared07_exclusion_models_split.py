@@ -14,7 +14,7 @@ Pinned here:
 * its top-level imports are the standard library and ``core`` only: ``_models`` imports this
   module at its top, so a top-level import of ``_models`` (or the package) here would be a
   cycle. The two ``_models`` names it reads are imported inside the functions that read them;
-* the engine rule and its neighbours (``session_source_type``, ``session_has_seeder_lambda``,
+* the engine rule and its neighbours (``session_source_type``, ``cdc_stack_has_lambda``,
   ``effective_target_ddls``, ``cutover_restore_block_reason``) and the migration-type
   anchor are still defined in _models, not misfiled with the exclusions;
 * no NiceGUI: no ``ui`` name and no ``nicegui`` import.
@@ -89,7 +89,7 @@ def test_the_engine_rule_and_its_neighbours_stay_in_models() -> None:
 
     for name in (
         "session_source_type",
-        "session_has_seeder_lambda",
+        "cdc_stack_has_lambda",
         "effective_target_ddls",
         "session_applied_conversions",
         "cutover_restore_block_reason",

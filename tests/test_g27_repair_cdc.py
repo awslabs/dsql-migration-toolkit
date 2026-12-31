@@ -507,7 +507,6 @@ def _deploy_brief(monkeypatch, state, job) -> str:
 
     import nicegui.run as nrun
 
-    from dsql_migrator.core.cdc import MskSeedAdmission
     from tests.test_ui_data_migration import _capture_grouped_notices, _DialogUi
 
     async def _io_bound(fn, *a, **k):
@@ -520,7 +519,6 @@ def _deploy_brief(monkeypatch, state, job) -> str:
         _cdc_ui, "_diagnose_for_dialog", lambda *_a, **_k: ("Found subnets.", "discovered", "")
     )
     monkeypatch.setattr(_cdc_ui, "_source_vpc_warning_for_dialog", lambda *_a, **_k: ("", ""))
-    monkeypatch.setattr(_cdc_ui, "_msk_seed_admission", lambda *_a, **_k: MskSeedAdmission())
     monkeypatch.setattr(_cdc_ui, "_probe_cdc_blocking_foreign_keys", lambda *_a, **_k: None)
     monkeypatch.setattr(_cdc_ui, "_render_notice", lambda _ui, **_k: None)
     _capture_grouped_notices(monkeypatch, _cdc_ui, [])

@@ -186,6 +186,29 @@ def name_source_secret(text: str, secret_name: Optional[str]) -> str:
     return text.replace(_SOURCE_SECRET, f"{_SOURCE_SECRET} ('{secret_name}')")
 
 
+# The messages of the connectors' own topic creation (dev.dsqlmigrator.topics.TopicPrep).
+_TOPIC_REFUSED_NEEDLE = "kafka refused to create the cdc topic"
+_TOPICS_NOT_ALLOWED_NEEDLE = "kafka does not allow this connector to"
+_TOPICS_NOT_CREATED_NEEDLE = "kafka created no further cdc topic in"
+_TOPIC_CREATION_NEEDLES = (
+    _TOPIC_REFUSED_NEEDLE, _TOPICS_NOT_ALLOWED_NEEDLE, _TOPICS_NOT_CREATED_NEEDLE,
+)
+
+
+def _refused_topic(text: str) -> str:
+    """``" (<topic>)"`` for the last CDC topic Kafka refused in ``text``; ``""`` without one.
+    A topic's name only. Pure."""
+    topics = re.findall(r"(?i)" + _TOPIC_REFUSED_NEEDLE + r" ([\w.-]+):", text)
+    return f" ({topics[-1]})" if topics else ""
+
+
+def _topics_last_error(text: str) -> str:
+    """What Kafka said last before the topic creation gave up, as a sentence; ``""`` when the
+    log line does not say. Masked and bounded (:func:`_sanitized_log_line`). Pure."""
+    errors = re.findall(r"(?i)" + _TOPICS_NOT_CREATED_NEEDLE + r"[^\n]*?last error: ([^\n]+)", text)
+    return f" Kafka's last answer: {_sanitized_log_line(errors[-1]).rstrip('.')}." if errors else ""
+
+
 _NULL_REQUIRED_FIELD_NEEDLE = "null used for required field"
 _SLOT_NEEDLE = "replication slot"
 
@@ -227,6 +250,31 @@ _CONNECTOR_LOG_DIAGNOSES: tuple[tuple[str, str], ...] = (
         "AUTH_SCHEME_PROVIDER) in the connector plugin. This is a plugin-packaging "
         "defect (conflicting bundled SDK jars), not an operational issue -- report it; "
         "redeploying the same plugin will not help.",
+    ),
+    # --- The CDC topics, which each connector creates before its tasks start ------------
+    # Below the partition quota: a used-up quota can be the "Last error" of the third one.
+    (
+        _TOPIC_REFUSED_NEEDLE,
+        "{connector} failed: Kafka refused to create a CDC topic{statement}. A topic on the "
+        "cluster differs from it only in a '.' against a '_', or Kafka does not allow the "
+        "name. Every Start fails the same way on this cluster. Choose Delete CDC "
+        "infrastructure on the CDC step and deploy it again: the new cluster has no old "
+        "topics. " + _QUOTA_REDEPLOY_COST,
+    ),
+    (
+        _TOPICS_NOT_ALLOWED_NEEDLE,
+        "{connector} failed: its IAM role may not create or read the CDC topics. The CDC stack "
+        "gives the role kafka-cluster:CreateTopic, DescribeTopic and "
+        "AlterTopicDynamicConfiguration, so a policy outside the stack (a permissions "
+        "boundary or a service control policy) probably denies them, or the role was changed. "
+        "Allow them, and then Start CDC.",
+    ),
+    (
+        _TOPICS_NOT_CREATED_NEEDLE,
+        "{connector} failed: Kafka did not create the CDC topics in time.{statement} The "
+        "brokers of a new MSK cluster can need a few minutes before they answer, so Start CDC "
+        "once more. If it fails the same way, check that the connectors' security group "
+        "allows port 9098 to itself, inbound and outbound.",
     ),
     # --- MySQL schema-history replay (Debezium 2.7.4) ---------------------------
     # snapshot.mode=recovery rebuilds the schema history from the source tables AS THEY
@@ -505,6 +553,9 @@ _CONNECTOR_LOG_HEADLINES: dict[str, str] = {
         "schema-history client could not authenticate to MSK"
     ),
     "auth_scheme_provider": "AWS SDK conflict in the connector plugin",
+    _TOPIC_REFUSED_NEEDLE: "Kafka refused to create a CDC topic",
+    _TOPICS_NOT_ALLOWED_NEEDLE: "the connector's IAM role may not create the CDC topics",
+    _TOPICS_NOT_CREATED_NEEDLE: "Kafka did not create the CDC topics in time",
     "internal schema size": "a captured table's column count changed after the start point",
     "trying to change column": "a column rename after the start point cannot be replayed",
     "db history topic is missing": "Debezium's schema history is missing",
@@ -642,8 +693,8 @@ def history_missing_after_failure(snapshot_mode: Optional[str], message: str) ->
     * ``schema_only`` -- the missing/incomplete-history diagnoses (G5).
     * ``recovery`` -- the unparseable-table-definition diagnosis: that snapshot failed while
       reading the table definitions, before any schema event reached the history, while
-      the seeded offset is already the start point -- so the next Start of the same seed
-      is a resume and would otherwise go ``schema_only`` on an empty or stale history.
+      a stored offset may already be at the start point -- so the next Start of the same
+      point is a resume and would otherwise go ``schema_only`` on an empty or stale history.
 
     Setting the flag only ever moves the next Start to recovery plus the start-point
     check, which is the safe side.
@@ -661,8 +712,8 @@ class ConnectorLogDiagnosis:
     """A known connector failure: a short ``headline`` and the full ``guidance``.
 
     The headline is the cause in a few words (a Pipeline-health row, an activity-log
-    action, the AI payload); the guidance is the runbook. Both are value-free: the only
-    source text either can carry is a masked, bounded head of a DDL statement.
+    action, the AI payload); the guidance is the runbook. Both are value-free: of the
+    log they carry names, and masked, bounded text only.
     """
 
     headline: str
@@ -877,11 +928,25 @@ def diagnose_connector_log(
                 headline = _UNPARSEABLE_DEFINITION_HEADLINE
         elif needle == _NULL_REQUIRED_FIELD_NEEDLE:
             statement = _null_required_field_name(text)
+        elif needle == _TOPIC_REFUSED_NEEDLE:
+            statement = _refused_topic(text)
+        elif needle == _TOPICS_NOT_CREATED_NEEDLE:
+            statement = _topics_last_error(text)
         return ConnectorLogDiagnosis(
             headline=headline,
             guidance=guidance.format(connector=connector, statement=statement),
         )
     return None
+
+
+def topic_creation_failure(connector: str, log_tail: str) -> Optional[str]:
+    """The guidance when the connector's log says that it could not create the CDC topics,
+    else ``None``. MSK Connect starts such a connector again and again and reports it FAILED
+    only after about 25 minutes, so Start CDC reads this while it waits. Pure."""
+    lowered = (log_tail or "").lower()
+    if not any(needle in lowered for needle in _TOPIC_CREATION_NEEDLES):
+        return None
+    return _diagnose_connector_log(connector, log_tail)
 
 
 def _diagnose_connector_log(connector: str, log_tail: str) -> Optional[str]:

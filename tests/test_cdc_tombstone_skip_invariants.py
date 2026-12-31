@@ -12,10 +12,8 @@ nothing only while
   row would stay on Aurora DSQL;
 - no data topic is compacted. Compaction keeps only the latest record of a key, so it could
   drop the op=d and keep the tombstone (and later drop that too). The template sets no
-  ``cleanup.policy`` (Debezium's ``topic.creation.*`` would otherwise create a data topic
-  compacted), and both topic pre-create paths -- the Lambda seeder and the External seeder's
-  plan (:func:`dsql_migrator.core.cdc_kafka_prep.plan_topics`) -- give each data topic and the
-  DLQ topic ``max.message.bytes`` only; the source offsets topic is the one compacted topic.
+  ``cleanup.policy``, and the connectors create each data topic and the DLQ topic with
+  ``max.message.bytes`` only (TopicPrep.java).
 
 The invariant tests are guards: they pass before and after v57, and fail when a later change
 breaks an invariant. The last test pins the template's comments to the v57 sink. Doubles only:
@@ -29,13 +27,9 @@ from pathlib import Path
 import pytest
 import yaml
 
-from dsql_migrator.core.cdc_kafka_prep import plan_topics
-
-from tests.test_offset_seeder_lambda import _props, seeder_env  # noqa: F401 (fixture)
-
 _TEMPLATE = Path(__file__).resolve().parents[1] / "deploy" / "cdc-stack" / "cdc-stack.yaml"
 _SOURCES = ("DebeziumSourceConnector", "PostgresSourceConnector")
-_OFFSETS = "mysql-dsql-cdc-stack-debezium-source-offsets"  # seeder_env's OFFSETS_TOPIC
+_CONNECTORS = _TEMPLATE.parents[2] / "connectors"
 
 
 @pytest.fixture(scope="module")
@@ -64,41 +58,18 @@ def test_the_template_compacts_no_topic(template_text: str) -> None:
         assert not [key for key in config if "cleanup" in key], name
 
 
-@pytest.mark.parametrize("max_bytes", [None, 4194304])
-def test_the_external_seeders_plan_compacts_only_the_offsets_topic(max_bytes) -> None:
-    specs = plan_topics(
-        offset_topic="offsets", sink_topics=["dsqlcdc.app.orders", "dsqlcdc.app.orders.v2"],
-        default_partitions=2, partitions_map={"dsqlcdc.app.orders": 4},
-        max_message_bytes=max_bytes, dlq_topic="dsql-sink-dlq",
-    )
-    by_name = {spec.name: spec.configs for spec in specs}
-    assert by_name.pop("offsets") == {"cleanup.policy": "compact"}
-    assert set(by_name) == {"dsqlcdc.app.orders", "dsqlcdc.app.orders.v2", "dsql-sink-dlq"}
-    for name, configs in by_name.items():
-        assert set(configs) <= {"max.message.bytes"}, (name, configs)
-
-
-@pytest.mark.parametrize("max_bytes", [None, "4194304"])
-def test_the_lambda_seeder_compacts_only_the_offsets_topic(seeder_env, max_bytes) -> None:  # noqa: F811
-    module, recorder = seeder_env
-    recorder.topic_partitions = set()  # a new cluster: every topic is created
-    props = _props(
-        SinkTopics="dsqlcdc.app.orders,dsqlcdc.app.orders.v2", TopicPartitions="2",
-        DlqTopicName="dsql-sink-dlq",
-    )
-    if max_bytes:
-        props["MaxMessageBytes"] = max_bytes
-    module._seed(props)
-    by_name = {name: configs for name, _parts, configs in recorder.created_topics}
-    assert by_name.pop(_OFFSETS) == {"cleanup.policy": "compact"}
-    assert set(by_name) == {"dsqlcdc.app.orders", "dsqlcdc.app.orders.v2", "dsql-sink-dlq"}
-    for name, configs in by_name.items():
-        assert set(configs or {}) <= {"max.message.bytes"}, (name, configs)
+def test_the_connectors_set_only_the_message_size_of_a_topic() -> None:
+    for module in ("source-converters", "dsql-sink"):
+        text = (
+            _CONNECTORS / module / "src/main/java/dev/dsqlmigrator/topics/TopicPrep.java"
+        ).read_text(encoding="utf-8")
+        assert text.count(".configs(") == 1, module
+        assert '.configs(Map.of("max.message.bytes", maxBytes))' in text, module
 
 
 def test_the_template_comments_describe_the_v57_sink(template_text: str) -> None:
     # FAILS WITHOUT THE FIX: the table.include.list comment said Start CDC refuses a name with
-    # a second '.', and the sink connectors' comment that delete.enabled toggles tombstone
+    # a second '.', and the sink connector's comment that delete.enabled toggles tombstone
     # apply; from v57 a '.' inside a table name streams (its entry escaped) and every tombstone
     # is skipped.
     flat = " ".join(template_text.replace("#", " ").split())
@@ -111,4 +82,4 @@ def test_the_template_comments_describe_the_v57_sink(template_text: str) -> None
     assert flat.count(
         "delete.enabled toggles applying a Debezium delete (op=d) as a DELETE; a tombstone is "
         "always skipped (the op=d before it is the delete)."
-    ) == 2
+    ) == 1

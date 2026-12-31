@@ -42,7 +42,7 @@ def test_a_running_delete_is_a_wait_not_a_remedy_and_beats_every_other_tier():
     lock = exclusion_lock_state(state, jm)
     assert lock.tier == 0 and lock.tone == "info"
     assert "being deleted" in lock.reason and "not stuck" in lock.reason
-    assert "~15-25 min" in lock.reason  # MySQL: the seeder Lambda's ENI wait
+    assert "~2-5 min" in lock.reason and "Lambda" not in lock.reason
     # Committed or not, tier 0 is a wait: never Start over while the stack goes away.
     assert lock.reason.endswith("Wait for the deletion to finish before changing these exclusions.")
     assert "Start over" not in lock.reason
@@ -50,7 +50,10 @@ def test_a_running_delete_is_a_wait_not_a_remedy_and_beats_every_other_tier():
     restored = _state(engine=SourceType.POSTGRES)
     restored.set_cdc_stack_phase("unstable", status="DELETE_IN_PROGRESS")
     lock = exclusion_lock_state(restored, _StubJobManager({}))
-    assert lock.tier == 0 and "~2-5 min" in lock.reason  # PostgreSQL: no seeder
+    assert lock.tier == 0 and "~2-5 min" in lock.reason
+    # An older stack waits for its Lambda function's network interfaces.
+    restored.set_cdc_lambda_stacks({restored.cdc_stack_name})
+    assert "~15-25 min" in exclusion_lock_state(restored, _StubJobManager({})).reason
 
 
 def test_infra_being_created_is_tier_1():
@@ -200,7 +203,7 @@ def test_the_table_picker_lock_says_wait_during_a_delete_and_delete_after_stop()
     assert "stop CDC, then delete the CDC infrastructure on the CDC step" in reason
 
 
-# --- P3-C12: structured cells, the Change & reload gate, the seeder answer ------------
+# --- P3-C12: structured cells, the Change & reload gate ----------------------------
 
 from dsql_migrator.ui.data_migration._cdc_monitoring import (  # noqa: E402
     RECONNECT_REASON,
@@ -281,21 +284,6 @@ def test_the_stack_cells():
     missing = _state(job_id="job-gone")
     missing.set_cdc_stack_phase("infra", status="CREATE_COMPLETE")
     assert exclusion_lock_state(missing, jm).cell == "R1b"
-
-
-def test_seeder_answer_honours_the_restored_engine():
-    from dsql_migrator.ui.data_migration._cdc_ui import _cdc_stack_has_seeder_lambda
-    from dsql_migrator.ui.data_migration._models import session_has_seeder_lambda
-
-    restored = SimpleNamespace(source_config=None, restored_source_type=SourceType.POSTGRES)
-    live = SimpleNamespace(source_config=SimpleNamespace(source_type=SourceType.MYSQL))
-    assert session_has_seeder_lambda(restored) is False
-    assert session_has_seeder_lambda(live) is True
-    assert session_has_seeder_lambda(None) is None
-    for session, expected in ((restored, False), (live, True), (None, None)):
-        state = DataMigrationState()
-        state._session = session
-        assert _cdc_stack_has_seeder_lambda(state) is expected
 
 
 # --- P3-C17: read-only popups, the tier-0 wait everywhere, R2/R3 wording ---------------

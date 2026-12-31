@@ -538,7 +538,6 @@ def test_the_deploy_sends_the_counts_it_was_judged_on(monkeypatch, estimates) ->
     import nicegui.run as nrun
 
     import dsql_migrator.core.ec2_metadata as _em
-    from dsql_migrator.core.cdc import MskSeedAdmission
     from dsql_migrator.ui.data_migration import _cdc_ui
 
     names = _band()
@@ -572,7 +571,6 @@ def test_the_deploy_sends_the_counts_it_was_judged_on(monkeypatch, estimates) ->
         "connector_subnet_ids": "subnet-a,subnet-b"})
     monkeypatch.setattr(_cdc_ui, "_resolve_cdc_source_secret", lambda *_a, **_k: SimpleNamespace(
         ok=True, arn="arn:secret", name="sec", error=None, error_type=None))
-    monkeypatch.setattr(_cdc_ui, "_msk_seed_admission", lambda *_a, **_k: MskSeedAdmission())
     monkeypatch.setattr(_cdc_ui, "dispatch_cdc_infra_params", _dispatch)
     notes: list = []
     session = SimpleNamespace(

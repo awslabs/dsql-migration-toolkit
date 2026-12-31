@@ -11,8 +11,7 @@ This is what lets the deploy form ask for only a VpcId.
 
 Which artifacts are uploaded depends on the SOURCE ENGINE, because the cdc-stack can
 only reference one set: the MySQL and PostgreSQL source plugins are mutually exclusive
-(``IsMySqlSource`` / ``IsPostgresSource``) and the offset-seeder Lambda seeds a MySQL
-binlog offset (``DeploySeederFunction`` ANDs ``IsMySqlSource``). The sink is shared.
+(``IsMySqlSource`` / ``IsPostgresSource``). The sink is shared.
 
 The bucket is the tool's MANAGED bucket for the account and Region (:func:`managed_bucket_name`):
 ``mysql-dsql-migrator-plugins-<account>-<region>-an``, in this account's S3 account regional
@@ -33,8 +32,8 @@ re-deploys are cheap.
 
 Read/writes share the single profile-aware boto3 session (mirroring
 :mod:`dsql_migrator.core.dsql_metadata`). Clients are injectable for tests. The
-artifact UPLOAD is large (64.1 MiB bundled; ~42.9 MiB of it for a MySQL deploy,
-~32.1 MiB for a PostgreSQL one) and MUST run in the background deploy job, never on
+artifact UPLOAD is large (about 65 MiB bundled; about 45 MiB of it for a MySQL deploy,
+35 MiB for a PostgreSQL one) and MUST run in the background deploy job, never on
 the UI thread.
 """
 
@@ -90,17 +89,12 @@ DEBEZIUM_PG_PLUGIN_KEY = "cdc-plugins/debezium-postgres-plugin.zip"
 # jar) -- not a bare jar -- because both connectors' worker configs declare the
 # AWSKafkaAvroConverter, which must be on each plugin's classpath.
 DSQL_SINK_PLUGIN_KEY = "cdc-plugins/dsql-sink-connector.zip"
-# The offset-seeder Lambda deployment zip (CFN custom resource). The cdc-stack reads its
-# key via the LambdaSeederS3Key parameter so the in-VPC Lambda code is fetched from the
-# same managed bucket as the connector plugins.
-LAMBDA_SEEDER_KEY = "cdc-plugins/offset-seeder-lambda.zip"
 
 # Local artifact paths relative to the repo root (this file is at
 # src/dsql_migrator/core/s3_provision.py, so parents[3] is the repo root).
 _DEBEZIUM_PLUGIN_RELPATH = "connectors/plugins/debezium-mysql-plugin.zip"
 _DEBEZIUM_PG_PLUGIN_RELPATH = "connectors/plugins/debezium-postgres-plugin.zip"
 _DSQL_SINK_PLUGIN_RELPATH = "connectors/plugins/dsql-sink-plugin.zip"
-_LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 
 # The PluginVersion token stamped on the cdc-stack plugin resource names. Bumped
 # only when the on-disk artifacts change in an incompatible way (MSK Connect
@@ -1180,10 +1174,23 @@ _LAMBDA_SEEDER_RELPATH = "connectors/plugins/offset-seeder-lambda.zip"
 #   unchanged, so a MySQL stack on v63 misses nothing and gets no notice. Picking up v64 needs
 #   Delete + Deploy CDC infrastructure (Start CDC does not re-register the plugins), which also
 #   restarts the stream from its start point (the PostgreSQL slot is recreated).
+# v65 (the connectors prepare Kafka themselves): all three ZIPs' CONTENT changed --
+#   * the source and the sink connectors create the CDC topics before their first task starts,
+#     each with its partitions and message size (prepare.topics.*), so nothing else in the VPC
+#     has to do it: the stack has no Lambda any more, and is deleted in minutes.
+#   * the MySQL source connector starts at the position in its configuration
+#     (start.position.*) unless Kafka holds one of it that is at or past it. It decides at
+#     every start of its task, so a restart before its first stored position loses nothing.
+#   * it streams from MySQL 8.4 with gtid_mode=ON (Debezium 2.7.4 reads the position there with a
+#     statement that 8.4 no longer has), and a source that is away when the task starts, such as
+#     during a reboot or failover, makes it try again instead of stopping it for good.
+#   The first two need the template of the same version, whose source connectors are the classes
+#   dev.dsqlmigrator.source.*. A stack deployed earlier keeps its own template and plugins
+#   (core.cdc cdc_stack_is_older). The sink writes every change as v64 does.
 # Every bump also adds its row to core.cdc SINK_PLUGIN_BUMPS: whether a stack deployed with the
 # version before writes every change the same, and what it misses then, which decides the CDC
 # step's older-plugin notice. A test fails until it does.
-PLUGIN_VERSION = "v64"
+PLUGIN_VERSION = "v65"
 
 
 class S3ProvisionError(RuntimeError):
@@ -1203,7 +1210,6 @@ class PluginUploadResult:
     debezium_key: str
     debezium_pg_key: str
     dsql_sink_key: str
-    lambda_seeder_key: str
     plugin_version: str
 
 
@@ -1668,13 +1674,12 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[3]
 
 
-def _artifact_paths() -> tuple[Path, Path, Path, Path]:
-    """Return (debezium_zip, debezium_pg_zip, dsql_sink_zip, lambda_seeder_zip).
+def _artifact_paths() -> tuple[Path, Path, Path]:
+    """Return (debezium_zip, debezium_pg_zip, dsql_sink_zip).
 
     Paths are under the repo root, overridable via env vars (so a container image
     can point elsewhere): ``DSQL_MIGRATOR_DEBEZIUM_PLUGIN_PATH`` /
-    ``DSQL_MIGRATOR_DEBEZIUM_PG_PLUGIN_PATH`` / ``DSQL_MIGRATOR_SINK_PLUGIN_PATH`` /
-    ``DSQL_MIGRATOR_LAMBDA_SEEDER_PATH``.
+    ``DSQL_MIGRATOR_DEBEZIUM_PG_PLUGIN_PATH`` / ``DSQL_MIGRATOR_SINK_PLUGIN_PATH``.
     """
     import os
 
@@ -1688,10 +1693,7 @@ def _artifact_paths() -> tuple[Path, Path, Path, Path]:
     sink = os.environ.get("DSQL_MIGRATOR_SINK_PLUGIN_PATH") or str(
         root / _DSQL_SINK_PLUGIN_RELPATH
     )
-    seeder = os.environ.get("DSQL_MIGRATOR_LAMBDA_SEEDER_PATH") or str(
-        root / _LAMBDA_SEEDER_RELPATH
-    )
-    return Path(deb), Path(deb_pg), Path(sink), Path(seeder)
+    return Path(deb), Path(deb_pg), Path(sink)
 
 
 def ensure_plugin_bucket(
@@ -1907,28 +1909,24 @@ def ensure_and_upload_plugins(
 
     ``source_engine`` selects the artifact set, because the cdc-stack can only reference
     one: the two source plugins are mutually exclusive (``IsMySqlSource`` /
-    ``IsPostgresSource``) and the offset-seeder Lambda seeds a MySQL binlog offset
-    (``DeploySeederFunction`` ANDs ``IsMySqlSource``), so a PostgreSQL stack can reference
-    NEITHER MySQL artifact. ``None`` means "engine unknown at this call site" and uploads
+    ``IsPostgresSource``). ``None`` means "engine unknown at this call site" and uploads
     everything, which is the old behavior: a miswiring must degrade to harmless redundancy,
     never to a CustomPlugin ``FileKey`` with no object behind it.
 
     A key is returned ONLY when its object was uploaded (else ``""``), so a cdc-stack
-    parameter can never name an artifact that is not in the bucket -- that is also what
-    keeps the template's ``Fn::Equals [LambdaSeederS3Key, ""]`` truthful for a PostgreSQL
-    stack without the params patcher needing to know anything about engines.
+    parameter can never name an artifact that is not in the bucket.
 
     Every request to the bucket asserts the caller's own account (``sts:GetCallerIdentity``)
     as its owner, so the bucket is used only once that account is shown to own it, and every
     artifact lands there (a bucket cannot change owner without being deleted): the objects
-    the cdc-stack's CustomPlugins and seeder Lambda read by name are the ones uploaded here.
+    the cdc-stack's CustomPlugins read by name are the ones uploaded here.
 
     Raises :class:`S3ProvisionError` on any unrecoverable failure.
     """
     account_id = get_account_id(sts_client)
     owned = _ensured_bucket(s3_client, account_id, region)
     bucket = owned.name
-    deb_path, deb_pg_path, sink_path, seeder_path = _artifact_paths()
+    deb_path, deb_pg_path, sink_path = _artifact_paths()
 
     is_mysql = source_engine is SourceType.MYSQL
     is_postgres = source_engine is SourceType.POSTGRES
@@ -1939,29 +1937,17 @@ def ensure_and_upload_plugins(
         wanted.append((DEBEZIUM_PG_PLUGIN_KEY, deb_pg_path))
     # The sink plugin has no Condition in the cdc-stack: both engines create it.
     wanted.append((DSQL_SINK_PLUGIN_KEY, sink_path))
-    if not is_postgres:
-        wanted.append((LAMBDA_SEEDER_KEY, seeder_path))
     named = {base_key for base_key, _ in wanted}
 
-    # Say what is NOT being uploaded and why, rather than silently omitting it: an
-    # operator reading this log needs to know which artifact is absent. "Not uploading" is
-    # deliberate and must not be "simplified" to "Skipping" -- upload_plugin's own
-    # "already up to date -- skipping upload." means UNCHANGED, and on a first deploy an
-    # engine-skipped object is ABSENT, not current. One verb must not mean both. Likewise
-    # "does not use" and never "is not required": a MySQL SeedMode=External deploy does
-    # not read the seeder either, so "required" would overclaim. It is named by its file
-    # name: its key would come from the hash of content this deploy never reads.
-    skipped = [
-        base_key.rpartition("/")[2]
-        for base_key in (DEBEZIUM_PLUGIN_KEY, DEBEZIUM_PG_PLUGIN_KEY, LAMBDA_SEEDER_KEY)
-        if base_key not in named
-    ]
-    if skipped and on_progress is not None:
-        engine_name = "PostgreSQL" if is_postgres else "MySQL"
-        on_progress(
-            f"Not uploading {' or '.join(skipped)} — a {engine_name} source "
-            f"does not use {'them' if len(skipped) > 1 else 'it'}."
-        )
+    # "Not uploading", never "Skipping": upload_plugin's "skipping upload." means that the
+    # object is there and unchanged, and this one may be absent.
+    if is_mysql or is_postgres:
+        other = DEBEZIUM_PLUGIN_KEY if is_postgres else DEBEZIUM_PG_PLUGIN_KEY
+        if on_progress is not None:
+            on_progress(
+                f"Not uploading {other.rpartition('/')[2]} — a "
+                f"{'PostgreSQL' if is_postgres else 'MySQL'} source does not use it."
+            )
 
     keys: dict[str, str] = {}
     for base_key, path in wanted:
@@ -1977,7 +1963,6 @@ def ensure_and_upload_plugins(
         debezium_key=keys.get(DEBEZIUM_PLUGIN_KEY, ""),
         debezium_pg_key=keys.get(DEBEZIUM_PG_PLUGIN_KEY, ""),
         dsql_sink_key=keys[DSQL_SINK_PLUGIN_KEY],
-        lambda_seeder_key=keys.get(LAMBDA_SEEDER_KEY, ""),
         plugin_version=PLUGIN_VERSION,
     )
 
@@ -1988,7 +1973,6 @@ __all__ = [
     "DEBEZIUM_PLUGIN_KEY",
     "DEBEZIUM_PG_PLUGIN_KEY",
     "DSQL_SINK_PLUGIN_KEY",
-    "LAMBDA_SEEDER_KEY",
     "PLUGIN_VERSION",
     "build_s3_client",
     "build_sts_client",

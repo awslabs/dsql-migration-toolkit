@@ -186,6 +186,7 @@ def build_cdc_teardown_hooks(
             settled_teardown_banner_state as _settled_teardown_banner_state,
             stack_status_needs_cleanup as _stack_status_needs_cleanup,
         )
+        from dsql_migrator.ui.data_migration._models import cdc_stack_has_lambda
 
         migration_state = DATA_MIGRATION_STORE.get_or_create(session_id)
         job_id = getattr(migration_state, "cdc_teardown_job_id", None)
@@ -286,6 +287,9 @@ def build_cdc_teardown_hooks(
                 "state": _settled_state,
                 "kind": getattr(migration_state, "cdc_teardown_kind", None),
                 "stack": getattr(migration_state, "cdc_teardown_stack", None),
+                "has_lambda": cdc_stack_has_lambda(
+                    migration_state, getattr(migration_state, "cdc_teardown_stack", None)
+                ),
                 "status": _last_status,
             }
         # Everything finished cleanly. Record it as a DISMISSABLE completion notice before
@@ -310,11 +314,15 @@ def build_cdc_teardown_hooks(
     def _teardown_info(migration_state, state: str, **extra) -> dict:
         """The banner info of the teardown the marker tracks."""
         from dsql_migrator.ui.data_migration._cdc_status import teardown_queue_progress
+        from dsql_migrator.ui.data_migration._models import cdc_stack_has_lambda
 
         info = {
             "state": state,
             "kind": getattr(migration_state, "cdc_teardown_kind", None),
             "stack": getattr(migration_state, "cdc_teardown_stack", None),
+            "has_lambda": cdc_stack_has_lambda(
+                migration_state, getattr(migration_state, "cdc_teardown_stack", None)
+            ),
             **extra,
         }
         if state == "failed" and _tracked_cleanup_open(migration_state):
@@ -861,9 +869,14 @@ def build_cdc_teardown_hooks(
         if job_id is None:
             job_id = getattr(migration_state, "cdc_teardown_job_id", None)
         if mode == "delete":
+            from dsql_migrator.ui.data_migration._models import cdc_stack_has_lambda
+
+            has_lambda = any(
+                cdc_stack_has_lambda(migration_state, name) for name in stack_names
+            )
             started = (
                 "Deleting CDC infrastructure in the background "
-                f"({cdc_teardown_estimate(has_seeder_lambda=None)})…"
+                f"({cdc_teardown_estimate(has_seeder_lambda=has_lambda)})…"
             )
             done = "CDC infrastructure deleted — MSK/NAT billing stopped."
         else:

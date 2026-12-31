@@ -94,9 +94,8 @@ def test_build_source_config_without_coordinates() -> None:
 
 
 def test_build_source_config_gtid_only_watermark_uses_schema_only() -> None:
-    # A watermark with a GTID set but NO binlog file:pos cannot seed the
-    # connect-offsets entry (the seeder is keyed on binlog file+pos and rejects a
-    # GTID-only watermark). Reachable when SHOW MASTER STATUS is restricted
+    # A watermark with a GTID set but NO binlog file:pos is no start
+    # position (the source connector needs binlog file+pos). Reachable when SHOW MASTER STATUS is restricted
     # (REPLICATION CLIENT missing on RDS/Aurora) but @@GLOBAL.gtid_executed reads.
     # snapshot.mode MUST be schema_only, not recovery: recovery would resume from a
     # seeded offset that was never written -> task-start failure or a silent resume
@@ -151,7 +150,7 @@ def test_build_source_config_passes_column_exclude_list() -> None:
 
 def test_build_source_config_gtid_only_override_stays_schema_only() -> None:
     # A GTID-only manual start position overrides the watermark coordinates entirely,
-    # and seeds NOTHING (both seeders key the offset on binlog file:pos) -- so the config
+    # and is no start position (that needs a binlog file:pos) -- so the config
     # must not pretend otherwise: schema_only, no start coordinates at all.
     override = CdcResumePoint(
         gtid_executed="99999999-1111-2222-3333-444444444444:1-9",

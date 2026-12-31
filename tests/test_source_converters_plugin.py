@@ -64,7 +64,8 @@ def test_the_jar_holds_every_class_the_stack_template_names() -> None:
     template = (_ROOT / "deploy/cdc-stack/cdc-stack.yaml").read_text(encoding="utf-8")
     named = set(re.findall(r"\bdev\.dsqlmigrator\.source\.\w+", template))
     assert {name.rpartition(".")[2] for name in named} == {
-        "MySqlValueConverter", "PostgresValueConverter", "ReselectTextColumns"}
+        "MySqlSourceConnector", "MySqlValueConverter", "PostgresSourceConnector",
+        "PostgresValueConverter", "ReselectTextColumns"}
     with zipfile.ZipFile(io.BytesIO(_jar("debezium-postgres-plugin.zip"))) as jar:
         assert {f"{name.replace('.', '/')}.class" for name in named} <= set(jar.namelist())
 

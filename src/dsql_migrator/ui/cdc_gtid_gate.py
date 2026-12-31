@@ -21,12 +21,12 @@ A resume continues the stack's committed offset, so it is judged by the stack's 
 records, not by whatever start point the session holds now. First by the ``gtid_mode`` its
 last Start positioned under (its ``StartGtidMode`` parameter, G20: every Start this check
 lets through writes the mode it read -- a resume with no start point included -- and Stop
-carries it forward; it is kept apart from ``Watermark*``, so the Start with no start point
-that blanks those does not erase it; a Start that could not read the mode writes nothing).
+carries it forward; it is kept apart from ``Watermark*``, so a Start with no start point,
+which blanks those on an older stack, does not erase it; a Start that could not read the mode writes nothing).
 Debezium advances the GTID set in its offset only while ``gtid_mode`` is exactly ON, so a
 stack last started under another mode holds a set that stopped advancing at that start: on
 an ON source every start of it is refused -- a resume, and a seeded start too, because the
-offset seeder keeps the committed offset whenever the new point is not later than it and
+source connector keeps its committed offset whenever the new point is not later than it and
 Start CDC cannot see where that offset is. A stack last started under ON continues by GTID.
 A stack with no such record (started by version 0.1.566 or earlier, or whose starts could
 not read the mode) is judged by the start offset its last Start offered (its ``Watermark*``
@@ -268,7 +268,7 @@ def mysql_gtid_start_verdict(
     2s. ON, and the stack holds a ``gtid_mode`` record (G20): one other than ``ON`` refuses
        every start that positions (G2, ``stack_mode``) -- the GTID set in the committed
        offset stopped advancing at that start, and a seeded start cannot replace it with
-       certainty (the offset seeder keeps the committed offset whenever the new point is
+       certainty (the source connector keeps its committed offset whenever the new point is
        not later than it); a seeded start refused here also says whether a new stack would
        start exactly at the seed (``seed_fits_new_stack``: rules 3, 5 and 6 without the
        stack's records). Record ``ON``: a resume continues after the GTID set Debezium
@@ -341,12 +341,12 @@ def mysql_gtid_start_verdict(
     # R2s (G20): ON now, and the stack records the gtid_mode its last Start positioned
     # under. Debezium advances the GTID set in its offset only while gtid_mode is exactly
     # ON, so a stack last started under another mode holds a set that stopped advancing
-    # then -- refused for a resume AND a seeded start (the seeder keeps the committed
+    # then -- refused for a resume AND a seeded start (the connector keeps its committed
     # offset whenever the new point is not later than it, unseen from here). A stack last
     # started under ON continues by GTID; its seeded start is judged on the seed below.
     if stack_mode is not None and positions:
         if stack_mode != "ON":
-            # For the copy only: a NEW stack has no committed offset for the seeder to keep,
+            # For the copy only: a NEW stack has no committed offset to keep,
             # so would it start exactly at this seed? The same rules, without the records.
             fits = not resumes and mysql_gtid_start_verdict(
                 state, seed_gtids=seed_gtids, seed_gtid_mode=seed_gtid_mode,
@@ -575,8 +575,8 @@ def _stack_mode_body(
     )
     return (
         f"{lead} A new start point cannot replace that offset on this stack: Start CDC does "
-        "not take a start point newer than where this stack last started, and the offset "
-        "seeder keeps the committed offset whenever the new point is not later than it. "
+        "not take a start point newer than where this stack last started, and the source "
+        "connector keeps its committed offset whenever the new point is not later than it. "
         # The redeploy is the only way here, not an alternative to keeping the point.
         + _capitalized(route[len("Or "):] if route.startswith("Or ") else route)
     )

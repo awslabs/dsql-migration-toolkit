@@ -46,6 +46,7 @@ from dsql_migrator.ui.data_migration._cdc_state import (
 )
 from dsql_migrator.ui.data_migration._models import (
     SPLIT_SET_FIXED,
+    cdc_stack_has_lambda,
     session_source_type,
 )
 from dsql_migrator.ui.data_migration._cdc_status import (
@@ -85,26 +86,13 @@ def cdc_stack_being_deleted(migration_state, job_manager) -> bool:
 
 
 def cdc_delete_eta(migration_state) -> "tuple[str, str]":
-    """``(estimate, why)`` for a cdc-stack delete, engine-aware (see core.cdc).
+    """``(estimate, why)`` for the delete of this session's cdc-stack (see core.cdc)."""
+    from dsql_migrator.core.cdc import cdc_teardown_estimate, cdc_teardown_reason
 
-    A PostgreSQL session (live or restored) has no seeder Lambda; a MySQL one is assumed to
-    (the conservative default -- the host seed mode is not read on a render path); an
-    unknown engine gets the covering range.
-    """
-    from dsql_migrator.core.cdc import (
-        cdc_teardown_estimate,
-        cdc_teardown_reason,
-        stack_has_seeder_lambda,
-    )
-
-    session = getattr(migration_state, "_session", None)
-    seeder: "Optional[bool]" = None
-    if session is not None:
-        engine = session_source_type(session)
-        seeder = None if engine is None else stack_has_seeder_lambda(engine, None)
+    has_lambda = cdc_stack_has_lambda(migration_state)
     return (
-        cdc_teardown_estimate(has_seeder_lambda=seeder),
-        cdc_teardown_reason(has_seeder_lambda=seeder),
+        cdc_teardown_estimate(has_seeder_lambda=has_lambda),
+        cdc_teardown_reason(has_seeder_lambda=has_lambda),
     )
 
 

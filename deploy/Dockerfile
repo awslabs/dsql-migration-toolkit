@@ -20,20 +20,15 @@ ENV UV_COMPILE_BYTECODE=1 \
 WORKDIR /app
 
 # Install dependencies first (better layer caching), then the project itself.
-# --extra cdc-external bakes the in-process CDC Kafka client (kafka-python + the MSK
-# IAM SASL signer) into the image so the Lambda-free "EC2 + MSK only" host can run
-# SeedMode=External. Both are pure-Python wheels and are imported lazily + only under
-# SeedMode=External (cdc_kafka_seed.py), so they are INERT for the default Fargate /
-# Lambda-mode deployment — this does not change existing runtime behavior.
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
-RUN uv sync --frozen --no-dev --extra cdc-external
+RUN uv sync --frozen --no-dev
 
 # Bundle the three CDC deploy artifacts so the tool can upload them to the
 # customer's S3 bucket at deploy time (s3_provision._artifact_paths resolves these
 # relative to the repo root = /app). These exact filenames are what _artifact_paths
 # reads (debezium-mysql-plugin.zip / debezium-postgres-plugin.zip /
-# dsql-sink-plugin.zip / offset-seeder-lambda.zip); they MUST stay in sync with
+# dsql-sink-plugin.zip); they MUST stay in sync with
 # s3_provision._*_RELPATH or CDC deploy fails at the upload-plugins stage on a clean
 # image. Only the needed files are copied to keep the image lean; the rest of
 # connectors/ (build scratch, extracted dirs) is not.
@@ -43,8 +38,6 @@ COPY connectors/plugins/debezium-postgres-plugin.zip \
      ./connectors/plugins/debezium-postgres-plugin.zip
 COPY connectors/plugins/dsql-sink-plugin.zip \
      ./connectors/plugins/dsql-sink-plugin.zip
-COPY connectors/plugins/offset-seeder-lambda.zip \
-     ./connectors/plugins/offset-seeder-lambda.zip
 
 # Bundle the cdc-stack CloudFormation template too: the "Deploy CDC infrastructure"
 # action reads it at runtime (ui/data_migration/_status.py:_read_cdc_template_body

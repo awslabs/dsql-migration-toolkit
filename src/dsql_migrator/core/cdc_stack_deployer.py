@@ -160,10 +160,10 @@ class CdcStackDiscovery:
     is_stable: bool
 
 
-# The offset seeder's custom resource (deploy/cdc-stack/cdc-stack.yaml). A MySQL Start in
-# SeedMode=Lambda creates it with the start offset it offers the seeder as resource properties
-# (WatermarkBinlogFile / WatermarkBinlogPos); SeedMode=External creates none -- the app seeds
-# in process.
+# The resources whose event properties carry the start position a MySQL Start offered: the
+# source connector's configuration, and on an older stack (core.cdc cdc_stack_is_older) the
+# custom resource of its offset seeder.
+MYSQL_SOURCE_RESOURCE_ID = "DebeziumSourceConnector"
 SEEDER_RESOURCE_ID = "CdcStartPrepResource"
 _STACK_RESOURCE_TYPE = "AWS::CloudFormation::Stack"
 # At most this many DescribeStackEvents pages (newest first) are read for a rolled-back
@@ -171,9 +171,10 @@ _STACK_RESOURCE_TYPE = "AWS::CloudFormation::Stack"
 _OFFER_EVENT_PAGES = 5
 
 
-def _offer_from_properties(blob: object) -> Optional[tuple[str, int]]:
-    """``(file, pos)`` from a seeder event's ``ResourceProperties`` (a JSON object), or
-    ``None`` when it is missing or malformed, or names no start offset. Pure."""
+def _offer_from_properties(logical_id: object, blob: object) -> Optional[tuple[str, int]]:
+    """``(file, pos)`` from the ``ResourceProperties`` (a JSON object) of an event of the
+    source connector or of an older stack's seeder. ``None`` for another resource, and when
+    they are missing or malformed, or name no start position. Pure."""
     if not isinstance(blob, str):
         return None
     try:
@@ -182,8 +183,17 @@ def _offer_from_properties(blob: object) -> Optional[tuple[str, int]]:
         return None
     if not isinstance(props, dict):
         return None
-    file = str(props.get("WatermarkBinlogFile") or "").strip()
-    pos = str(props.get("WatermarkBinlogPos") or "").strip()
+    if logical_id == MYSQL_SOURCE_RESOURCE_ID:
+        props = props.get("ConnectorConfiguration")
+        file_key, pos_key = "start.position.file", "start.position.pos"
+    elif logical_id == SEEDER_RESOURCE_ID:
+        file_key, pos_key = "WatermarkBinlogFile", "WatermarkBinlogPos"
+    else:
+        return None
+    if not isinstance(props, dict):
+        return None
+    file = str(props.get(file_key) or "").strip()
+    pos = str(props.get(pos_key) or "").strip()
     if validate_binlog_file(file) is not None or not (pos.isascii() and pos.isdigit()):
         return None
     return file, int(pos)
@@ -193,13 +203,14 @@ def rolled_back_start_offer_from_events(
     events: "Iterable[Mapping]", stack_name: str
 ) -> Optional[tuple[str, int]]:
     """The binlog ``(file, pos)`` the stack's latest update -- a Start CloudFormation rolled
-    back -- offered the offset seeder, from the stack's events NEWEST FIRST (as
-    ``DescribeStackEvents`` returns them); ``None`` when unknown. Pure (G26).
+    back -- offered, from the stack's events NEWEST FIRST (as ``DescribeStackEvents``
+    returns them); ``None`` when unknown. Pure (G26).
 
-    The rollback restored the stack's parameters, but each event of the seeder resource
-    carries its ``ResourceProperties``. The newest seeder event with properties in that
-    update's FORWARD phase counts: after the stack-level ``UPDATE_IN_PROGRESS`` that began it,
-    before its stack-level ``UPDATE_ROLLBACK_IN_PROGRESS``. The rollback phase carries the
+    The rollback restored the stack's parameters, but each event of the source connector (on
+    an older stack: of its seeder) carries its ``ResourceProperties``. The newest one that
+    names a start position in that update's FORWARD phase counts: after the stack-level
+    ``UPDATE_IN_PROGRESS`` that began it, before its stack-level
+    ``UPDATE_ROLLBACK_IN_PROGRESS``. The rollback phase carries the
     restored properties, and a continued rollback starts another rollback phase. The scan
     stops at that ``UPDATE_IN_PROGRESS``, so the caller's pagination stops there too.
 
@@ -207,16 +218,15 @@ def rolled_back_start_offer_from_events(
     reports a detail of a phase already begun (``CONFIGURATION_COMPLETE``: every resource
     reached that point, and one can still fail after it; ``VALIDATION_FAILED``: the template's
     properties failed validation), so it is skipped. An ``UPDATE_IN_PROGRESS`` with
-    ``CONFIGURATION_COMPLETE`` between the seeder's events and a connector's ``CREATE_FAILED``
-    therefore does not end the scan before the seeder's events (G26 repair).
+    ``CONFIGURATION_COMPLETE`` before a connector's ``CREATE_FAILED`` therefore does not end
+    the scan too early (G26 repair).
 
     ``None`` (the caller fails closed) when that event is not reached, the update did not roll
-    back, its forward phase has no seeder event with properties (SeedMode=External, or an
-    update that failed before the seeder), or the properties are malformed or name no start
-    offset.
+    back, or no event of its forward phase names a start position (an update that failed
+    before that resource, or malformed properties).
     """
     forward = False
-    blob = None
+    offer = None
     for event in events:
         logical = event.get("LogicalResourceId")
         if event.get("ResourceType") == _STACK_RESOURCE_TYPE and logical == stack_name:
@@ -224,12 +234,12 @@ def rolled_back_start_offer_from_events(
                 continue  # a point within a phase, not its start
             status = str(event.get("ResourceStatus") or "")
             if status == "UPDATE_IN_PROGRESS":
-                return _offer_from_properties(blob) if forward else None
+                return offer if forward else None
             if status == "UPDATE_ROLLBACK_IN_PROGRESS":
-                forward, blob = True, None
+                forward, offer = True, None
             continue
-        if forward and blob is None and logical == SEEDER_RESOURCE_ID:
-            blob = event.get("ResourceProperties") or None
+        if forward and offer is None:
+            offer = _offer_from_properties(logical, event.get("ResourceProperties"))
     return None
 
 
@@ -356,11 +366,6 @@ class CdcStackDeployer:
         # first owner-checked upload confirmed.
         self._template_bucket: Optional[OwnedBucket] = None
 
-    @property
-    def region(self) -> str:
-        """The AWS region this deployer targets (used by the in-process seed)."""
-        return self._region
-
     def _client(self, service_name: str) -> object:
         session = self._session or build_session(self._aws_profile)
         return session.client(service_name, region_name=self._region)
@@ -455,7 +460,7 @@ class CdcStackDeployer:
         """Stage ``template_body`` now, before the caller changes anything.
 
         Start CDC stages its template right before UpdateStack, after the column-exclusion
-        overlay, the PostgreSQL publication repair and the in-process Kafka prep have run. A
+        overlay and the PostgreSQL publication repair have run. A
         template that cannot be staged there (its bucket owned by another account, missing,
         or this deployer's account unreadable) would stop the Start only once those changes
         were made. Staged first, it stops it while nothing has changed, with the same
@@ -470,17 +475,6 @@ class CdcStackDeployer:
         if staged is not None and staged.confirmed and staged.name == self.template_s3_bucket:
             return
         self._template_kwargs(template_body)
-
-    def stack_has_resource(self, stack_name: str, logical_id: str) -> Optional[bool]:
-        """Whether the deployed stack has the logical resource ``logical_id`` (read-only);
-        ``None`` when the resources cannot be read."""
-        try:
-            resources = self._client("cloudformation").describe_stack_resources(
-                StackName=stack_name
-            ).get("StackResources", []) or []
-        except Exception:  # noqa: BLE001 - unreadable: the caller decides
-            return None
-        return any(r.get("LogicalResourceId") == logical_id for r in resources)
 
     def discover_stack(self, stack_name: str) -> CdcStackDiscovery:
         """Read the stack's status + current parameters, validating preconditions.
@@ -626,7 +620,7 @@ class CdcStackDeployer:
     def delete_detached_enis(self, resources: "Sequence[dict[str, str]]") -> None:
         """Delete the detached ENIs that pin the given subnets / security groups.
 
-        The in-VPC offset-seeder Lambda leaves AWS-managed (hyperplane) ENIs behind
+        The in-VPC Lambda of an older stack leaves AWS-managed (hyperplane) ENIs behind
         when it is deleted, and AWS reclaims them asynchronously (minutes to tens of
         minutes). While they linger, deleting the connector subnets / security group
         fails, so the whole stack lands in DELETE_FAILED. Those ENIs are
@@ -750,8 +744,7 @@ class CdcStackDeployer:
 
     def rolled_back_start_offer(self, stack_name: str) -> Optional[tuple[str, int]]:
         """The binlog ``(file, pos)`` the stack's latest update -- a Start CloudFormation
-        rolled back -- offered the offset seeder (:func:`rolled_back_start_offer_from_events`),
-        or ``None``. Read-only ``DescribeStackEvents``: at most :data:`_OFFER_EVENT_PAGES`
+        rolled back -- offered (:func:`rolled_back_start_offer_from_events`), or ``None``. Read-only ``DescribeStackEvents``: at most :data:`_OFFER_EVENT_PAGES`
         pages, and none after the one holding the stack-level ``UPDATE_IN_PROGRESS`` (with no
         ``DetailedStatus``) that began that update. ``None`` on ANY read error: unknown, which
         the caller fails closed on (G26). The stack-phase probe reads it, and so does the
@@ -777,10 +770,11 @@ class CdcStackDeployer:
             return None
 
     def seeder_eni_count(self, stack_name: str) -> Optional[int]:
-        """Count the in-VPC seeder Lambda's still-present ENIs, or ``None`` if unknown.
+        """Count the still-present ENIs of an older stack's in-VPC seeder Lambda, or ``None``
+        if unknown.
 
-        During a cdc-stack DELETE, ``MskCluster`` cannot go until AWS reclaims the
-        offset-seeder Lambda's ENIs on the connector security group, which takes
+        During the DELETE of such a stack, ``MskCluster`` cannot go until AWS reclaims the
+        Lambda's ENIs on the connector security group, which takes
         ~15-20 min and produces NO CloudFormation events -- so the deploy log looks
         frozen through the longest part of the teardown. Counting these ENIs each poll
         lets the progress loop report what it is actually waiting on ("still reclaiming
@@ -790,7 +784,7 @@ class CdcStackDeployer:
         stack still exists while the delete runs), then counts interface-type
         ``lambda`` ENIs on it. Read-only and best-effort: ``None`` on any error (the
         caller simply skips the line that poll), ``0`` when the SG is resolvable but
-        holds no seeder ENI (reclaimed / never created).
+        holds no such ENI (reclaimed / never created).
         """
         try:
             cfn = self._client("cloudformation")

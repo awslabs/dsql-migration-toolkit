@@ -283,9 +283,9 @@ _EC2_UPDATE = {
     "ja": "### 更新がホストで変えるもの",
 }
 _EC2_END = {
-    "en": "### Admit the host to MSK on 9098 (CDC only)",
-    "ko": "### 호스트를 MSK 9098에 허용 (CDC만)",
-    "ja": "### ホストを MSK 9098 に許可 (CDC のみ)",
+    "en": "### Teardown by hand",
+    "ko": "### 직접 정리하기",
+    "ja": "### 手動での削除",
 }
 
 
@@ -442,7 +442,6 @@ def test_the_ec2_guide_says_the_host_takes_its_settings_and_code_at_first_boot_o
         "SourceDbCidr",
         "SourceDbPort",
         "HttpsEgressCidr",
-        "MskEgressCidr",
         "InstanceType",
         "StateVolumeSizeGiB",
     }, lang

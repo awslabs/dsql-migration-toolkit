@@ -554,6 +554,10 @@ class DataMigrationState:
         # version bundles (core.s3_provision.PLUGIN_VERSION). None: no stack, or not read.
         # Transient/session-only.
         self.cdc_deployed_plugin_version: Optional[str] = None
+        # Every parameter of the DEPLOYED stack, from the same phase probe: a stack an earlier
+        # version deployed can lack what this Start needs (core.cdc.cdc_stack_is_older). None:
+        # no stack, or not read. Transient/session-only.
+        self.cdc_deployed_parameters: Optional[dict[str, str]] = None
         # The tables Evaluation (Step 1) reported DOTTED_SCHEMA_NAME on: tables of a database
         # or schema whose name holds a '.', which CDC refuses on every sink plugin
         # (core.cdc.topic_name_refusal's ``dotted_schema_tables``). Set from the Evaluation
@@ -561,8 +565,8 @@ class DataMigrationState:
         # fact, not a stack's, so a stack change keeps it (only Start over resets it).
         # Transient/session-only.
         self.cdc_dotted_schema_tables: Optional[frozenset[str]] = None
-        # The binlog (file, pos) the stack's LAST Start offered the offset seeder, from the
-        # same phase probe (Stop carries Watermark* forward). None: no stack / no seed.
+        # The binlog (file, pos) the stack was last started from, from the same phase probe
+        # (Stop carries Watermark* forward). None: no stack / no start position.
         self.cdc_deployed_watermark: Optional[tuple[str, str]] = None
         # ...and the GTID set offered with it (WatermarkGtids, normalized; "" when it carried
         # none), from the same describe. The MySQL GTID start check judges a resume by it: a
@@ -571,14 +575,14 @@ class DataMigrationState:
         self.cdc_deployed_watermark_gtids: Optional[str] = None
         # MySQL: the source gtid_mode the stack's last Start positioned under (its
         # StartGtidMode, G20, upper-cased), from the same describe -- or the mode this
-        # session's last Start sent. Kept apart from Watermark* (a Start with no start
-        # point blanks those). The GTID start check reads it before any later Start: a
+        # session's last Start sent. Kept apart from Watermark* (an older stack's are blanked
+        # by a Start with no start point). The GTID start check reads it before any later Start: a
         # stack last started while gtid_mode was not ON cannot continue by GTID. None: no
         # record (an older stack, one never started) or not read. Transient.
         self.cdc_deployed_gtid_mode: Optional[str] = None
-        # The LATEST binlog (file, pos) a Start offered the seeder on this stack. A Start
-        # that fails after seeding leaves it in the offsets topic, and the seeder never
-        # rewinds -- so a later, earlier start point would silently not apply.
+        # The LATEST binlog (file, pos) a Start offered on this stack. The source connector of
+        # a Start that failed can have stored a position there or later, which no Start takes
+        # back -- so an earlier start point would silently not apply.
         # Transient; cleared when the stack is gone.
         self.cdc_offered_seed: Optional[tuple[str, int]] = None
         # MySQL: the SnapshotMode of a stack whose connectors EXIST (MskBootstrapServers
@@ -787,6 +791,10 @@ class DataMigrationState:
         self.cdc_other_stack_sources: "dict[str, tuple]" = {}
         # The attach candidates that write to this session's target cluster now.
         self.cdc_other_stack_writers: "frozenset[str]" = frozenset()
+        # The cdc-stacks, this session's own included, whose deployed parameters say that they
+        # hold the Lambda of an older stack: only their teardown takes ~20 minutes. Kept across
+        # Start over, whose teardowns outlive it (reset_in_place).
+        self.cdc_lambda_stacks: "frozenset[str]" = frozenset()
         self.cdc_confirmed_source_hosts: "frozenset[tuple]" = frozenset()
         # Monotonic timestamp of the last render-time CDC discovery (describe +
         # list connectors); throttles those AWS reads across rapid re-renders.
@@ -1718,9 +1726,10 @@ class DataMigrationState:
                 self.cdc_deployed_snapshot_mode = None
                 self.cdc_deployed_gtid_mode = None
                 self.cdc_deployed_plugin_version = None
+                self.cdc_deployed_parameters = None
                 self.cdc_deployed_source = None
                 self.cdc_history_missing = False
-                # ...and so does the start offset a Start offered its seeder (G26 repair): that
+                # ...and so does the start offset a Start offered (G26 repair): that
                 # stack's offset must not refuse a seed on this one (Start's earlier-offer
                 # check). The stack-phase probe reads a rolled-back stack's offer back from
                 # its events.
@@ -1752,6 +1761,7 @@ class DataMigrationState:
                 self.cdc_deployed_snapshot_mode = None
                 self.cdc_deployed_gtid_mode = None
                 self.cdc_deployed_plugin_version = None
+                self.cdc_deployed_parameters = None
                 self.cdc_deployed_source = None
                 self.cdc_history_missing = False
                 self._clear_cdc_connector_diagnoses_locked(None)
@@ -1843,6 +1853,11 @@ class DataMigrationState:
         with self._lock:
             self.cdc_other_stack_writers = frozenset(names or ())
 
+    def set_cdc_lambda_stacks(self, names: "Iterable[str]") -> None:
+        """Cache which cdc-stacks hold the Lambda of an older stack."""
+        with self._lock:
+            self.cdc_lambda_stacks = frozenset(names or ())
+
     def confirm_cdc_source_hosts(self, confirmation: tuple) -> None:
         """Record that the operator said two host names are one database."""
         with self._lock:
@@ -1869,6 +1884,7 @@ class DataMigrationState:
             self.cdc_deployed_message_key_columns = None
             self.cdc_deployed_column_exclude_list = None
             self.cdc_deployed_plugin_version = None
+            self.cdc_deployed_parameters = None
             self.cdc_deployed_watermark = None
             self.cdc_deployed_watermark_gtids = None
             self.cdc_deployed_gtid_mode = None
@@ -2532,6 +2548,11 @@ class DataMigrationState:
         with self._lock:
             self.cdc_deployed_plugin_version = text or None
 
+    def set_cdc_deployed_parameters(self, value: "Optional[Mapping[str, str]]") -> None:
+        """Record every parameter of the DEPLOYED stack (``None``: no stack, or not read)."""
+        with self._lock:
+            self.cdc_deployed_parameters = dict(value) if value else None
+
     def set_cdc_dotted_schema_tables(self, tables: "Optional[Iterable[str]]") -> None:
         """Record the tables Evaluation reported DOTTED_SCHEMA_NAME on (``None``: no
         Evaluation report, unknown; an empty set is a real, empty answer)."""
@@ -2541,8 +2562,8 @@ class DataMigrationState:
             )
 
     def note_cdc_offered_seed(self, seed) -> None:
-        """Record a seed a Start offers the seeder, keeping the LATEST one (binlog order)."""
-        from dsql_migrator.core.cdc_kafka_prep import offset_already_at_or_past
+        """Record a start position a Start offers, keeping the LATEST one (binlog order)."""
+        from dsql_migrator.core.cdc_coords import offset_already_at_or_past
 
         f = getattr(seed, "binlog_file", None)
         pos = getattr(seed, "binlog_position", None)
@@ -3546,9 +3567,11 @@ class DataMigrationStore:
             # infrastructure deleted (dsql-cdc-stack)" stayed on every screen of the next
             # one). A teardown this Start over submits finishes after the reset and records
             # its own notice then.
+            lambda_stacks = state.cdc_lambda_stacks
             state.__init__()  # type: ignore[misc]  # re-run init on the same object
             for name, value in handles.items():
                 setattr(state, name, value)
+            state.cdc_lambda_stacks = lambda_stacks
             if teardown[0] is not None:
                 state.set_cdc_teardown(
                     teardown[0], kind=teardown[1], stack=teardown[2], ctx=teardown[3]

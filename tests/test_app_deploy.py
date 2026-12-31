@@ -1456,8 +1456,8 @@ def test_an_update_keeps_what_was_not_given_and_moves_the_image(aws: FakeAws) ->
     sent = aws.sent()
     assert sent.pop("ContainerImageUri") == PUBLISHED
     assert set(sent.values()) == {...} and "GoneParameter" not in sent
-    assert "MskEgressCidr" not in sent  # new in this template: its default applies
-    assert "MskEgressCidr = 0.0.0.0/0  (new in this version" in ask.text
+    assert "BedrockRegion" not in sent  # new in this template: its default applies
+    assert "BedrockRegion = " in ask.text and "(new in this version" in ask.text
     assert aws.last("create_change_set")["ChangeSetType"] == "UPDATE"
     assert f"ContainerImageUri = {_older()} -> {PUBLISHED}  (this checkout's version)" in ask.text
     assert "a Full Load or Validation running in it is interrupted" in ask.text
@@ -1794,6 +1794,22 @@ def test_an_ec2_update_prints_the_port_forward_and_what_it_does_not_do(aws: Fake
     ask = Person()
     _deploy(aws, ask, target="ec2")
     assert "first boot only" in ask.text
+
+
+@pytest.mark.parametrize("older", [True, False])
+def test_an_update_of_a_host_that_reaches_kafka_itself_warns_about_cdc(
+    aws: FakeAws, older: bool
+) -> None:
+    stack = _host(aws)
+    if older:
+        stack["Parameters"].append(
+            {"ParameterKey": "MskEgressCidr", "ParameterValue": "0.0.0.0/0"}
+        )
+    ask = Person(True)
+    _deploy(aws, ask, target="ec2")
+    before = ask.text.split("Applying.")[0]
+    assert ("this update takes away the access to Kafka" in before) is older
+    assert "MskEgressCidr" not in aws.sent()
 
 
 def test_the_port_forward_line_of_an_older_stack_can_be_pasted(aws: FakeAws) -> None:

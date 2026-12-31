@@ -22,8 +22,8 @@ from dsql_migrator.core.cdc import (
     cdc_scaling_params,
     compute_cdc_partition_plan,
     one_partition_refusal,
+    parse_partitions_map,
 )
-from dsql_migrator.core.cdc_kafka_prep import parse_partitions_map
 from dsql_migrator.core.key_rounding import one_partition_tables, rounded_keys
 from dsql_migrator.core.models import (
     ColumnDef,
@@ -377,7 +377,6 @@ def test_deploy_gives_the_table_one_partition(monkeypatch, target, live, one, wa
     import nicegui.run as nrun
 
     import dsql_migrator.core.ec2_metadata as _em
-    from dsql_migrator.core.cdc import MskSeedAdmission
 
     from tests.test_g12_table_set_after_load import _Jobs
     from tests.test_g131_table_list_warning import _deploy_ready
@@ -406,7 +405,6 @@ def test_deploy_gives_the_table_one_partition(monkeypatch, target, live, one, wa
         "connector_subnet_ids": "subnet-a,subnet-b"})
     monkeypatch.setattr(_cdc_ui, "_resolve_cdc_source_secret", lambda *_a, **_k: SimpleNamespace(
         ok=True, arn="arn:secret", name="sec", error=None, error_type=None))
-    monkeypatch.setattr(_cdc_ui, "_msk_seed_admission", lambda *_a, **_k: MskSeedAdmission())
     monkeypatch.setattr(_cdc_ui, "dispatch_cdc_infra_params", _dispatch)
     monkeypatch.setattr(
         DataMigrationState, "applied_conversions", lambda _self: (_applied(target), True))

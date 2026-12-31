@@ -52,7 +52,6 @@ from dsql_migrator.core.s3_provision import (
     DEBEZIUM_PG_PLUGIN_KEY,
     DEBEZIUM_PLUGIN_KEY,
     DSQL_SINK_PLUGIN_KEY,
-    LAMBDA_SEEDER_KEY,
     ensure_and_upload_plugins,
     upload_plugin,
 )
@@ -63,13 +62,12 @@ _ACCOUNT = "123456789012"
 _BUCKET = s3_provision.regional_plugin_bucket_name(_ACCOUNT, _REGION)
 _EARLIER_BUCKET = s3_provision.earlier_plugin_bucket_name(_ACCOUNT, _REGION)
 _STACK = "dsql-cdc-g25"
-_BASE_KEYS = (DEBEZIUM_PLUGIN_KEY, DEBEZIUM_PG_PLUGIN_KEY, DSQL_SINK_PLUGIN_KEY, LAMBDA_SEEDER_KEY)
+_BASE_KEYS = (DEBEZIUM_PLUGIN_KEY, DEBEZIUM_PG_PLUGIN_KEY, DSQL_SINK_PLUGIN_KEY)
 # The cdc-stack parameters that locate (or name) a plugin artifact.
 _KEY_PARAMS = (
     "DebeziumPluginS3Key",
     "DebeziumPostgresPluginS3Key",
     "DsqlSinkPluginS3Key",
-    "LambdaSeederS3Key",
 )
 _PLUGIN_PARAMS = ("PluginBucketArn", *_KEY_PARAMS, "PluginVersion")
 
@@ -260,10 +258,8 @@ def test_every_bundled_artifact_is_below_the_single_put_threshold() -> None:
             s3_provision._DEBEZIUM_PLUGIN_RELPATH,
             s3_provision._DEBEZIUM_PG_PLUGIN_RELPATH,
             s3_provision._DSQL_SINK_PLUGIN_RELPATH,
-            s3_provision._LAMBDA_SEEDER_RELPATH,
         )
     }
-    # The four the deploy uploads, the seeder zip among them, are all checked here.
     assert uploaded <= {p.name for p in bundled}
     for artifact in bundled:
         size = artifact.stat().st_size
@@ -284,12 +280,11 @@ def test_each_artifact_is_uploaded_to_the_key_its_bytes_name(
     files = _build(tmp_path, "a")
     _use(monkeypatch, files)
     bucket = _Bucket()
-    result = ensure_and_upload_plugins(bucket, _Sts(), _REGION)  # engine unknown: all four
+    result = ensure_and_upload_plugins(bucket, _Sts(), _REGION)  # engine unknown: all three
     returned = {
         DEBEZIUM_PLUGIN_KEY: result.debezium_key,
         DEBEZIUM_PG_PLUGIN_KEY: result.debezium_pg_key,
         DSQL_SINK_PLUGIN_KEY: result.dsql_sink_key,
-        LAMBDA_SEEDER_KEY: result.lambda_seeder_key,
     }
     for base_key, path in files.items():
         key = _expected_key(base_key, path)
@@ -322,10 +317,7 @@ def test_a_rebuilt_artifact_gets_a_new_key_and_never_replaces_the_old_bytes(
     # A stack created from the first upload still finds exactly its own bytes.
     assert bucket.objects[first.dsql_sink_key][0] == old_sink
     assert bucket.objects[second.dsql_sink_key][0] == new_sink
-    assert (second.debezium_key, second.lambda_seeder_key) == (
-        first.debezium_key,
-        first.lambda_seeder_key,
-    )
+    assert second.debezium_key == first.debezium_key
 
 
 def test_a_content_key_is_skipped_only_when_its_object_is_proven(
@@ -471,7 +463,7 @@ def test_another_builds_upload_cannot_change_what_the_az_retry_registers(
     def other_build_deploys() -> None:
         if other_build == "pre-G25 fixed keys":
             # The deployed older app: it uploads to the fixed, shared keys.
-            for base_key in (DEBEZIUM_PLUGIN_KEY, DSQL_SINK_PLUGIN_KEY, LAMBDA_SEEDER_KEY):
+            for base_key in (DEBEZIUM_PLUGIN_KEY, DSQL_SINK_PLUGIN_KEY):
                 upload_plugin(
                     bucket, _BUCKET, base_key, theirs[base_key], expected_owner=_ACCOUNT
                 )
@@ -502,12 +494,10 @@ def test_another_builds_upload_cannot_change_what_the_az_retry_registers(
     expected = {
         "DebeziumPluginS3Key": _expected_key(DEBEZIUM_PLUGIN_KEY, mine[DEBEZIUM_PLUGIN_KEY]),
         "DsqlSinkPluginS3Key": _expected_key(DSQL_SINK_PLUGIN_KEY, mine[DSQL_SINK_PLUGIN_KEY]),
-        "LambdaSeederS3Key": _expected_key(LAMBDA_SEEDER_KEY, mine[LAMBDA_SEEDER_KEY]),
     }
     mine_bytes = {param: mine[base].read_bytes() for param, base in (
         ("DebeziumPluginS3Key", DEBEZIUM_PLUGIN_KEY),
         ("DsqlSinkPluginS3Key", DSQL_SINK_PLUGIN_KEY),
-        ("LambdaSeederS3Key", LAMBDA_SEEDER_KEY),
     )}
     # Both attempts register exactly the bytes THIS deploy hashed (before G25 the retry
     # registered the other build's sink under this build's plugin name, with no error)...
@@ -634,7 +624,6 @@ def _deployed(engine: str, keys: str) -> dict[str, str]:
             (content + "debezium-postgres-plugin.zip") if engine == "postgres" else ""
         ),
         DsqlSinkPluginS3Key=content + "dsql-sink-connector.zip",
-        LambdaSeederS3Key=(content + "offset-seeder-lambda.zip") if engine == "mysql" else "",
         PluginVersion="v53" if keys == "content" else "v52",
     )
     return params
@@ -643,12 +632,8 @@ def _deployed(engine: str, keys: str) -> dict[str, str]:
 @pytest.mark.parametrize("keys", ["fixed", "content"], ids=["pre-G25 stack", "G25 stack"])
 @pytest.mark.parametrize("engine", ["mysql", "postgres"])
 def test_start_and_stop_send_every_plugin_parameter_as_use_previous_value(
-    engine, keys, monkeypatch
+    engine, keys
 ) -> None:
-    from dsql_migrator.core import ec2_metadata
-
-    # The PostgreSQL Start's in-process seed asks for this host's address: none, here.
-    monkeypatch.setattr(ec2_metadata, "local_ipv4", lambda: None)
     deployed = _deployed(engine, keys)
     cfn = _FakeCfn(deployed)
     deployer = CdcStackDeployer(_REGION, session=_FakeSession(cfn))
@@ -660,18 +645,15 @@ def test_start_and_stop_send_every_plugin_parameter_as_use_previous_value(
         start_params = build_cdc_stack_params(
             src, sink, target_endpoint="c.dsql.us-east-1.on.aws", stack_name=_STACK
         )
-        seed = {}
     else:
         start_params = build_pg_cdc_stack_params(
             _pg_source(), _pg_sink(), target_endpoint="c.dsql.us-east-1.on.aws",
             stack_name=_STACK,
         )
-        # PostgreSQL stacks are SeedMode=External; the in-process Kafka prep is stubbed.
-        seed = {"seed_mode": "external", "seed_fn": lambda **_kw: "stubbed"}
     common = dict(stack_name=_STACK, deployer=deployer, on_log=lambda _ts, _msg: None,
                   poll_interval_seconds=0.0, sleep=lambda _s: None)
 
-    run_cdc_start(_Handle(), params=start_params, connector_timeout_seconds=5.0, **seed, **common)
+    run_cdc_start(_Handle(), params=start_params, connector_timeout_seconds=5.0, **common)
     run_cdc_stop(_Handle(), stop_timeout_seconds=5.0, **common)
 
     assert len(cfn.updates) == 2  # the Start pass, then the Stop
@@ -750,7 +732,7 @@ def _iam_matches(pattern: str, arn: str) -> bool:
         ("cloudformation.yaml", "TaskRole", "s3:GetObject"),
         ("cloudformation-ec2.yaml", "HostRole", "s3:PutObject"),
         ("cloudformation-ec2.yaml", "HostRole", "s3:GetObject"),
-        # CloudFormation creates the CustomPlugins and the seeder Lambda as CdcDeployRole.
+        # CloudFormation creates the CustomPlugins as CdcDeployRole.
         ("cloudformation.yaml", "CdcDeployRole", "s3:GetObject"),
         ("cloudformation-ec2.yaml", "CdcDeployRole", "s3:GetObject"),
         # The connectors' execution role reads the plugin objects too.

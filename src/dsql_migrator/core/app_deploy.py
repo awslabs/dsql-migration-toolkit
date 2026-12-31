@@ -2243,6 +2243,13 @@ def _say_what_the_host_runs(
             "Note: the host installs the app and its settings at first boot only: this update "
             "does not move it to a newer version. Deploy a new stack for that."
         )
+        if "MskEgressCidr" in job.previous:
+            # The app of such a host connects to Kafka itself, which this template no longer lets it.
+            job.ask.say(
+                "WARNING: this host runs v0.1.617 or earlier, and this update takes away the "
+                "access to Kafka that its Start CDC needs. If you use CDC on this host, answer "
+                "no and deploy a new stack with another --stack-name instead."
+            )
 
 
 def _refused(aws: Aws, change_set_id: str, reason: str) -> DeployError:

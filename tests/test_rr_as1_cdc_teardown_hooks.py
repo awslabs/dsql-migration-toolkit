@@ -155,7 +155,8 @@ def test_a_multi_stack_start_over_records_every_teardown_it_launched(monkeypatch
     assert rig.state.cdc_teardown_job_id == rig.first
     assert (rig.state.cdc_teardown_kind, rig.state.cdc_teardown_stack) == ("delete", STACK)
     assert rig.hooks.cdc_teardown_banner() == {
-        "state": "running", "kind": "delete", "stack": STACK, "index": 1, "total": 2,
+        "state": "running", "kind": "delete", "stack": STACK, "has_lambda": False,
+        "index": 1, "total": 2,
     }
 
 
@@ -166,7 +167,8 @@ def test_the_banner_moves_to_the_next_unfinished_stack_when_the_tracked_one_sett
     rig.jm.run(rig.first)
 
     assert rig.hooks.cdc_teardown_banner() == {
-        "state": "running", "kind": "delete", "stack": OTHER, "index": 2, "total": 2,
+        "state": "running", "kind": "delete", "stack": OTHER, "has_lambda": False,
+        "index": 2, "total": 2,
     }
     assert (rig.state.cdc_teardown_job_id, rig.state.cdc_teardown_stack) == (
         rig.second, OTHER,
@@ -195,7 +197,7 @@ def test_the_banner_moves_past_stacks_that_finished_first_to_the_first_still_del
 
     def running(index: int) -> dict:
         return {
-            "state": "running", "kind": "delete", "stack": stacks[index - 1],
+            "state": "running", "kind": "delete", "stack": stacks[index - 1], "has_lambda": False,
             "index": index, "total": 4,
         }
 
@@ -267,7 +269,8 @@ def _read_the_banner_against_the_resolver(rig):
     else:
         job_id, stack, index, total = following
         assert banner == {
-            "state": "running", "kind": "delete", "stack": stack, "index": index,
+            "state": "running", "kind": "delete", "stack": stack, "has_lambda": False,
+            "index": index,
             "total": total,
         }
         assert (rig.state.cdc_teardown_job_id, rig.state.cdc_teardown_stack) == (

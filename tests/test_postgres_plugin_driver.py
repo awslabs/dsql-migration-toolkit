@@ -107,15 +107,15 @@ def test_the_notices_name_the_driver(script) -> None:
 
 def test_the_v64_history_note() -> None:
     source = Path(s3_provision.__file__).read_text("utf-8")
-    note = source.split("\n# v64 (", 1)[1].split("\nPLUGIN_VERSION", 1)[0]
+    note = source.split("\n# v64 (", 1)[1].split("\n# v65 (", 1)[0]
     note = " ".join(line.lstrip("# ") for line in note.splitlines())
     for fact in ("42.6.1 -> 42.7.15", "could lose a committed row", "The MySQL ZIP, the sink ZIP",
                  "INCLUDE columns of a primary key", "bytea_output=escape",
                  "(t_1 and t11)", "offset has seconds", "a domain over an enum", "a NULL in an array of an enum",
                  "needs Delete + Deploy CDC infrastructure"):
         assert fact in note, fact
-    assert s3_provision.PLUGIN_VERSION == cdc.INCLUDE_KEY_MIN_PLUGIN_VERSION == "v64"
-    assert cdc.SINK_PLUGIN_BUMPS[-1] == ("v64", "") and "v64" in cdc.POSTGRES_WRITE_BUMPS
+    assert cdc.INCLUDE_KEY_MIN_PLUGIN_VERSION == "v64"
+    assert ("v64", "") in cdc.SINK_PLUGIN_BUMPS and "v64" in cdc.POSTGRES_WRITE_BUMPS
 
 
 def test_a_v63_postgresql_stack_is_told_which_tables_need_v64(monkeypatch) -> None:
@@ -124,8 +124,8 @@ def test_a_v63_postgresql_stack_is_told_which_tables_need_v64(monkeypatch) -> No
     (hit,) = _advisories(monkeypatch, "v63", SourceType.POSTGRES)
     assert hit["tone"] == "warning"
     assert (
-        "registers v64. It matters if a table has a primary key with INCLUDE columns (every "
-        "change); a bytea column, when bytea_output is escape on the source: v63 sets such a "
+        f"registers {s3_provision.PLUGIN_VERSION}. It matters if a table has a primary key "
+        "with INCLUDE columns (every change); a bytea column, when bytea_output is escape on the source: v63 sets such a "
         "change aside, writes another value or does not find the row. It writes every other "
         "change the same way. v63 also stops CDC for every table when the source has a domain "
         "over an enum type, a time with time zone value whose offset has seconds, or two tables "
@@ -135,7 +135,7 @@ def test_a_v63_postgresql_stack_is_told_which_tables_need_v64(monkeypatch) -> No
 
 
 def test_a_v63_mysql_stack_misses_nothing_and_is_told_nothing(monkeypatch) -> None:
-    assert cdc.dead_letter_changes_since("v63", "v64") == ()
+    assert cdc.dead_letter_changes_since("v63", s3_provision.PLUGIN_VERSION) == ()
     assert cdc.plugin_writes_as_bundled("v63")
     assert not cdc.plugin_writes_as_bundled("v63", postgres=True)
     assert _advisories(monkeypatch, "v63", SourceType.MYSQL) == []

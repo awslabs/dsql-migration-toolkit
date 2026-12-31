@@ -13,7 +13,7 @@ Description: >
   count, and connector tasks.max. The app-stack control plane does NOT depend on
   this stack. PREREQUISITES: both plugin artifacts uploaded to S3. NOTE: MSK Serverless does not expose
   its bootstrap broker string via Ref/GetAtt, so it is supplied as the
-  MskBootstrapServers parameter (two-pass deploy). See deploy/cdc-stack/README.md.
+  MskBootstrapServers parameter when CDC is started. See deploy/cdc-stack/README.md.
 
 Parameters:
   VpcId:
@@ -88,18 +88,6 @@ Parameters:
       S3 object key of the custom DSQL Sink Connector plugin jar/zip (the Task
       23.2 build output, connectors/dsql-sink/target/...).
 
-  LambdaSeederS3Key:
-    Type: String
-    Default: ""
-    Description: >
-      S3 object key of the offset-seeder Lambda deployment zip (pure-Python:
-      seeder.py + cfnresponse + kafka-python + the MSK IAM SASL signer). When set
-      (alongside a watermark and a bootstrap string) the stack deploys an in-VPC
-      Lambda custom resource that creates the compacted source offsets topic and
-      seeds the Debezium connect-offsets record BEFORE the source connector is
-      created, for a gapless Full Load -> CDC handoff. Empty = no seeder (the
-      source connector then starts from the current binlog at creation time).
-
   PluginVersion:
     Type: String
     Default: v1
@@ -150,10 +138,10 @@ Parameters:
     AllowedValues: [recovery, schema_only]
     Description: >
       Debezium snapshot.mode (MySQL source; set by Start CDC). 'recovery' when Start
-      seeds a NEW start offset - Debezium rebuilds the schema history from the current
+      sets a NEW start position - Debezium rebuilds the schema history from the current
       tables there; the tool first checks that the captured tables are unchanged since
       that point. 'schema_only' to resume a stopped stack from its committed offset (the
-      recorded history is replayed in order) or when nothing is seeded.
+      recorded history is replayed in order) or when there is no start position.
 
   SourceDbServerId:
     Type: Number
@@ -272,9 +260,8 @@ Parameters:
     Description: >
       MSK Serverless IAM bootstrap broker string (e.g.
       boot-xxxx.c1.kafka-serverless.<region>.amazonaws.com:9098). NOT available
-      via Ref/GetAtt for serverless clusters — supply after the cluster exists
-      (see the two-pass note in the stack Description). Required for the
-      connectors to deploy.
+      via Ref/GetAtt for serverless clusters — supply after the cluster exists.
+      Required for the connectors to deploy.
 
   TableIncludeList:
     Type: CommaDelimitedList
@@ -347,8 +334,8 @@ Parameters:
     Description: >
       Dead-letter queue topic for poison change events (sink
       errors.deadletterqueue.topic.name). The Kafka topic itself is not a
-      CloudFormation resource; it is auto-created by the sink connector at
-      runtime (Req 12.4-12.6).
+      CloudFormation resource; the connectors create it (prepare.topics.dlq)
+      before their first task starts (Req 12.4-12.6).
 
   AlarmNotificationTopicArn:
     Type: String
@@ -534,8 +521,8 @@ Parameters:
     Default: 4
     MinValue: 1
     Description: >
-      Partitions for each auto-created per-table data topic
-      (topic.creation.default.partitions). This is the sink's unit of parallelism
+      Partitions for each per-table data topic that SinkTopicPartitions does not name
+      (prepare.topics.default.partitions, topic.creation.default.partitions). This is the sink's unit of parallelism
       (one sink task per partition) and is IRREVERSIBLE — a topic's partition
       count can only be raised, never lowered, so the tool infers it from the
       captured-table count at create time (compute_cdc_scaling_defaults). Effective
@@ -577,24 +564,21 @@ Parameters:
     Type: String
     Default: ""
     Description: >
-      Comma-separated topic-name regexes auto-created with 2 partitions (the "p2"
+      Comma-separated topic-name regexes created with 2 partitions (the "p2"
       group). Empty = no p2 group.
   TopicGroupInclude4:
     Type: String
     Default: ""
     Description: >
-      Comma-separated topic-name regexes auto-created with 4 partitions (the "p4"
+      Comma-separated topic-name regexes created with 4 partitions (the "p4"
       group). Empty = no p4 group.
   SinkTopicPartitions:
     Type: String
     Default: ""
     Description: >
-      Explicit per-topic partition map ("topic:count,...") for the seeder Lambda,
-      which PRE-CREATES the per-table topics so the source and sink connectors can
-      deploy in parallel. Debezium's topic.creation groups (above) only apply to
-      topics Debezium itself creates, but the seeder now creates them first, so the
-      seeder must reproduce the size-proportional counts here (topic partitions are
-      immutable). A topic not named here gets TopicDefaultPartitions (uniform plan: empty,
+      Partitions per topic ("topic:count,...") for the topics the connectors create
+      before their first task starts (a topic's count is never changed later).
+      A topic not named here gets TopicDefaultPartitions (uniform plan: empty,
       or only the topics that must have 1). The tool derives this from
       compute_cdc_partition_plan's partitions_by_topic, and gives 1 to a table with a key
       column whose Aurora DSQL type keeps less of the source's value: only one partition
@@ -641,42 +625,9 @@ Parameters:
     Default: "true"
     AllowedValues: ["true", "false"]
     Description: >
-      Whether to create the DSQL sink connector. Set "false" on the pass that
-      first deploys the source connector (so it creates the per-table data topic),
-      then "true" on a subsequent pass so the sink subscribes to a topic that
-      already exists. Avoids the sink-starts-before-topic race that crash-loops the
-      sink task.
-
-  SeedMode:
-    Type: String
-    Default: "Lambda"
-    AllowedValues: ["Lambda", "External"]
-    Description: >
-      Who performs the CDC Kafka prep (pre-create the compacted offset topic + the
-      per-table data topics + the DLQ topic, and seed the connect-offsets record)
-      that must happen before the connectors are created. "Lambda" (default,
-      unchanged behavior) deploys the in-VPC offset-seeder Lambda + the
-      CdcStartPrepResource custom resource to do it. "External" omits those
-      resources; the deploying app does the prep IN-PROCESS over the MSK IAM
-      bootstrap before this stack update creates the connectors. External requires
-      the app to run inside this VPC (admitted on 9098, with data-plane
-      kafka-cluster IAM) -- intended for the Lambda-free "EC2 + MSK only" host.
-
-  HostSubnetCidr:
-    Type: String
-    Default: ""
-    Description: >
-      CIDR of the network the deploying app runs in, admitted to MSK Serverless on
-      9098 so that app can do the CDC Kafka prep in-process (SeedMode=External,
-      which a PostgreSQL source always uses). The Lambda-free "EC2 + MSK only" host
-      supplies its own SUBNET CIDR (its user-data resolves it at boot); the Fargate
-      app supplies the VPC CIDR BLOCK that contains it, because its single task is
-      placed into a LIST of subnets and a replacement may land in a different one --
-      a subnet-scoped rule would then silently stop admitting it. Empty (default)
-      adds NO ingress rule, so every Lambda-mode / existing deploy is unchanged.
-      Supplied by CIDR (not an SG id) so the two stacks' teardown stays decoupled: a
-      cdc-stack rule referencing the app's SG would make an app-stack delete fail
-      with DependencyViolation while this stack still exists.
+      Whether to create the DSQL sink connector. The tool deploys the infrastructure
+      with "false", and Start CDC sets "true" together with MskBootstrapServers: both
+      connectors are then created at once.
 
   KafkaConnectVersion:
     Type: String
@@ -694,14 +645,11 @@ Parameters:
       Region for IAM token generation (sink). Defaults to the stack region when
       left empty.
 
-  # --- CDC start offset (drives the offset seeder) ----------------------------
-  # The coordinates Start CDC offers the offset seeder: the binlog file:position plus
-  # the GTID set executed there (Debezium starts after that set on a gtid_mode=ON
-  # source), of the Full Load watermark (the source connector resumes from exactly the
-  # snapshot end point -- gapless, Property 11) or of the operator's Manual start
-  # point. Empty when neither is available -> CdcStartPrepResource only pre-creates
-  # the topics and seeds no offset. A committed offset already at/past it is never
-  # rewound.
+  # --- CDC start position (MySQL) ---------------------------------------------
+  # The point of the Full Load (its watermark) or the operator's Manual start point: the
+  # binlog file:position and the GTID set executed there. The source connector starts
+  # there, unless Kafka already holds an offset of it that is at or past it. Empty: it
+  # starts at the current position.
   WatermarkBinlogFile:
     Type: String
     Default: ""
@@ -720,17 +668,12 @@ Parameters:
       point). On a gtid_mode=ON source Debezium starts after it; empty when the
       source reported none.
 
-  WatermarkTsSec:
-    Type: String
-    Default: ""
-    Description: Full Load watermark snapshot timestamp (unix seconds, as a string).
-
   # The source's gtid_mode when Start CDC last created the MySQL source connector (G20).
   # Written by Start CDC (the @@GLOBAL.gtid_mode its GTID check read just before), kept
   # by Stop CDC (UsePreviousValue), and read by the next Start's GTID check: Debezium
   # advances the GTID set in its offset only while gtid_mode is exactly ON, so a stack
-  # last started under another mode cannot continue by GTID. Not a seeder input; no
-  # resource references it. Empty: not recorded.
+  # last started under another mode cannot continue by GTID. No resource references it.
+  # Empty: not recorded.
   StartGtidMode:
     Type: String
     Default: ""
@@ -806,7 +749,7 @@ Conditions:
       - Fn::Equals: [Ref: TopicGroupInclude4, ""]
 
   # Connectors are created only once the MSK Serverless bootstrap string is
-  # supplied (it is not available via Ref/GetAtt, so it is a two-pass deploy).
+  # supplied (it is not available via Ref/GetAtt): Start CDC sets it.
   HasBootstrapServers:
     Fn::Not:
       - Fn::Equals: [Ref: MskBootstrapServers, ""]
@@ -832,117 +775,32 @@ Conditions:
     Fn::Not:
       - Fn::Equals: [Ref: PgHeartbeatQuery, ""]
 
-  # SeedMode selects who does the CDC Kafka prep, and these two conditions are the
-  # SINGLE source of truth for it -- every seeder / start-prep / sink-variant gate
-  # ANDs one of them. They are engine-aware: the in-VPC offset-seeder Lambda seeds a
-  # MySQL binlog connect-offset, which a PostgreSQL source (resuming from a logical
-  # replication slot) never uses. So a PostgreSQL stack is ALWAYS the "external"
-  # (no-Lambda) path regardless of the SeedMode value -- otherwise a PG stack in
-  # SeedMode=Lambda would create CdcStartPrepResource + the Lambda sink variant, both
-  # of which reference the IsMySqlSource-gated seeder resources -> a CloudFormation
-  # rollback. MySQL is byte-identical: IsMySqlSource is true by default so SeedByLambda
-  # collapses to Equals(SeedMode,Lambda) and IsPostgresSource is false so SeedByExternal
-  # collapses to Equals(SeedMode,External).
-  SeedByLambda:
-    Fn::And:
-      - Fn::Equals: [Ref: SeedMode, "Lambda"]
-      - Condition: IsMySqlSource
-  SeedByExternal:
-    Fn::Or:
-      - Fn::Equals: [Ref: SeedMode, "External"]
-      - Condition: IsPostgresSource
-
-  # A Lambda-free EC2 host subnet CIDR was supplied -> add the 9098 ingress that lets
-  # that host reach MSK for in-process seeding. Empty default -> no rule (unchanged).
-  HasHostSubnetCidr:
+  # Kafka Connect rejects an empty value, so an unset start position or partition map is
+  # left out of the connector configuration.
+  HasStartPosition:
     Fn::Not:
-      - Fn::Equals: [Ref: HostSubnetCidr, ""]
+      - Fn::Equals: [Ref: WatermarkBinlogFile, ""]
+  HasStartGtids:
+    Fn::And:
+      - Condition: HasStartPosition
+      - Fn::Not:
+          - Fn::Equals: [Ref: WatermarkGtids, ""]
+  HasSinkTopicPartitions:
+    Fn::Not:
+      - Fn::Equals: [Ref: SinkTopicPartitions, ""]
 
-  # Sink is created only when the bootstrap string is supplied AND DeploySink=true
-  # (deploy the source first so it creates the topic, then the sink -- gotcha #11).
+  # Sink is created only when the bootstrap string is supplied AND DeploySink=true.
   DeploySinkConnector:
     Fn::And:
       - Fn::Not:
           - Fn::Equals: [Ref: MskBootstrapServers, ""]
       - Fn::Equals: [Ref: DeploySink, "true"]
 
-  # The sink connector's ordering edge to the in-VPC prep is a hard DependsOn, which
-  # CloudFormation forbids wrapping in Fn::If. So the sink is split into two variants
-  # gated by SeedMode: the Lambda variant keeps DependsOn: CdcStartPrepResource; the
-  # External variant drops it (the app pre-created the topics in-process before this
-  # update). Exactly one is created. Both AND with DeploySinkConnector so the
-  # bootstrap+DeploySink gate is unchanged; in the default (Lambda) mode
-  # DeploySinkConnectorLambda == DeploySinkConnector, so the original resource is
-  # created identically and the External variant is absent.
-  DeploySinkConnectorLambda:
-    Fn::And:
-      - Condition: DeploySinkConnector
-      - Condition: SeedByLambda
-  DeploySinkConnectorExternal:
-    Fn::And:
-      - Condition: DeploySinkConnector
-      - Condition: SeedByExternal
-
   # An SNS topic was supplied for connector-errored-task notifications. The alarms
   # are created regardless (visible in CloudWatch); this only gates the notify action.
   HasAlarmTopic:
     Fn::Not:
       - Fn::Equals: [Ref: AlarmNotificationTopicArn, ""]
-
-  # (Formerly SeedOffset gated a separate offset-seed-only resource. Topic
-  # pre-creation + offset seeding are now the single CdcStartPrepResource, which runs
-  # on every start (HasBootstrapServers) and seeds the offset only when a watermark
-  # is present -- so no separate SeedOffset condition is needed.)
-
-  # The seeder Lambda (+ its role) is deployed whenever its code exists, INDEPENDENT
-  # of MskBootstrapServers AND of a watermark -- so it PERSISTS across a Stop (which
-  # only blanks MskBootstrapServers). This keeps the VPC-attached Lambda's slow ENI
-  # reclamation OUT of the Stop path: a Stop then only removes the connectors + the
-  # CdcStartPrepResource invoker (all fast), so the stack settles well inside the
-  # control plane's Stop timeout instead of hanging ~20-40 min on the Lambda's ENI
-  # cleanup. The Lambda is torn down only on a full stack delete (whose timeout
-  # already accommodates that). It no longer requires a watermark: the Lambda now
-  # ALSO pre-creates the per-table sink topics on every start (not just seeds an
-  # offset on a gapless handoff), so it must exist for CDC-only starts too.
-  # HasBootstrapServers (the gate on CdcStartPrepResource, which references this
-  # function's Arn) implies the code key is supplied at start, so the ServiceToken
-  # reference stays valid.
-  # Deploy the seeder Lambda whenever CDC is running (MskBootstrapServers set, so
-  # CdcStartPrepResource will invoke it) OR its code key is supplied (so it PERSISTS
-  # across a Stop, which blanks MskBootstrapServers -- keeping the Lambda's slow ENI
-  # reclamation out of the Stop path). The OR is deliberate: HasBootstrapServers
-  # implies this condition, so CdcStartPrepResource (gated on HasBootstrapServers)
-  # can always reference the function's Arn / role. In practice the deployer always
-  # supplies LambdaSeederS3Key, so this is effectively always true.
-  # AND IsMySqlSource: the offset seeder seeds a MySQL binlog connect-offset, so a
-  # PostgreSQL stack (which resumes from a replication slot, not a seeded offset)
-  # must never create it. No-op for MySQL (IsMySqlSource is true by default).
-  DeploySeederFunction:
-    Fn::And:
-      - Condition: IsMySqlSource
-      - Fn::Or:
-          - Fn::Not:
-              - Fn::Equals: [Ref: MskBootstrapServers, ""]
-          - Fn::Not:
-              - Fn::Equals: [Ref: LambdaSeederS3Key, ""]
-
-  # The in-VPC seeder Lambda (+ its role) and the CdcStartPrepResource that invokes
-  # it are created ONLY in SeedMode=Lambda. AND-ing SeedByLambda onto the existing
-  # gates keeps the default path identical (SeedByLambda is true by default) and
-  # omits all three resources when SeedMode=External (the app did the prep itself).
-  DeploySeederFunctionLambda:
-    Fn::And:
-      - Condition: DeploySeederFunction
-      - Condition: SeedByLambda
-  # CdcStartPrepResource GetAtt/DependsOn the OffsetSeeder Function+Role. Now that
-  # SeedByLambda is engine-aware (false for a PostgreSQL stack), the SeedByLambda term
-  # alone keeps this off for PostgreSQL; the explicit IsMySqlSource is belt-and-braces
-  # so the intent is local and obvious. No-op for MySQL.
-  DeployStartPrepResource:
-    Fn::And:
-      - Condition: HasBootstrapServers
-      - Condition: SeedByLambda
-      - Condition: IsMySqlSource
 
   # When no ConnectorSubnetIds are supplied, the stack creates its OWN private
   # subnets + NAT gateway + route table inside the VPC (the customer's existing
@@ -991,15 +849,12 @@ Resources:
   # TEARDOWN ORDERING: IAM policies must NOT reach the cluster ARN with
   # `Fn::GetAtt: [MskCluster, Arn]`. CloudFormation reads that as a dependency and
   # deletes in reverse, so the cluster waits for every role that names it. The
-  # in-VPC OffsetSeederFunction sits at the head of one such chain
-  # (OffsetSeederFunction -> OffsetSeederRole -> MskCluster) and its Lambda-managed
-  # ENIs take ~15-20 min to be reclaimed -- so a measured teardown spent 18m30s
-  # parked on the seeder before the cluster's own delete (93s) even STARTED.
+  # cluster's delete alone takes ~90 s; with the dependency it starts only after them.
   # Nothing in those policies is needed at teardown: the connectors are already gone
   # and IAM is only evaluated at call time, so an orphaned ARN in a doomed policy is
   # harmless. Roles therefore build the ARN with `Fn::Sub` + a wildcard for the
   # cluster UUID suffix (see MSK_CLUSTER_ARN_PATTERN comments below), which keeps the
-  # same authorization but lets the cluster and the seeder tear down in PARALLEL.
+  # same authorization but lets the cluster and the roles tear down in PARALLEL.
   # Creation order is unaffected -- the connectors still `DependsOn: MskCluster`.
   MskCluster:
     Type: AWS::MSK::ServerlessCluster
@@ -1027,45 +882,13 @@ Resources:
       GroupDescription: MSK Connect connectors and MSK Serverless egress for CDC pipeline
       VpcId:
         Ref: VpcId
-      # INLINE 443->S3 egress for the offset-seeder Lambda's CloudFormation response
-      # during TEARDOWN. The seeder's cfnresponse PUTs to the S3 bucket
-      # cloudformation-custom-resource-response-<region>; on owned networks that
-      # routes via the S3 gateway endpoint (ConnectorS3Endpoint) WITHOUT the NAT.
-      # This rule MUST be inline on the SG (not a standalone AWS::EC2::
-      # SecurityGroupEgress resource): an inline rule is part of the SG and cannot be
-      # deleted while the Lambda's ENI still references the SG -- and CloudFormation
-      # cannot delete that ENI until the custom resource's Delete has been handled
-      # (dependency chain: CdcStartPrepResource -> OffsetSeederFunction -> this SG). A
-      # STANDALONE egress resource has no such ordering and is deleted in parallel
-      # with the custom-resource Delete (the ConnectorHttpsEgress 0.0.0.0/0 rule was
-      # observed gone BEFORE the seeder Delete ran -> cfnresponse PUT timed out ->
-      # teardown hung ~1h then DELETE_FAILED).
-      #
-      # ALWAYS created, on BOTH network modes. It was previously gated on
-      # CreateOwnedNetwork, on the assumption that a customer-subnet deploy "reaches S3
-      # via their own egress" -- but the customer's NAT route is irrelevant if the SG
-      # no longer permits 443, and the SG's own standalone ConnectorHttpsEgress is
-      # exactly what CloudFormation deletes in parallel. So the BYO-subnet path kept
-      # failing the same way it was fixed for owned networks: observed on
-      # mysql-dsql-cdc-stack-0727 (ConnectorSubnetIds supplied ->
-      # ConnectorHttpsEgress DELETE_COMPLETE while CdcStartPrepResource was still
-      # waiting -> three 5-min urlopen timeouts -> DELETE_FAILED, leaving an ACTIVE
-      # MSK Serverless cluster billing).
+      # HTTPS egress (Secrets Manager, CloudWatch, the DSQL IAM token signer, STS).
       SecurityGroupEgress:
         - IpProtocol: tcp
           FromPort: 443
           ToPort: 443
           CidrIp: 0.0.0.0/0
-          # NO apostrophe (or any char outside EC2's set for rule descriptions:
-          # a-zA-Z0-9 and . _-:/()#,@[]+=&;{}!$*). "customer's" here made the whole
-          # SG CREATE_FAIL with "Invalid rule description", which rolled the stack
-          # back -- and the rollback then hit ROLLBACK_FAILED because the two
-          # CustomPlugins were still CREATING and cannot be deleted in that state.
-          Description: >-
-            HTTPS egress for the offset-seeder CloudFormation response during
-            teardown (S3 via the gateway endpoint on an owned network, or via a
-            supplied subnet NAT). Inline so it outlives the custom-resource
-            Delete (see SG comment above).
+          Description: HTTPS egress to AWS APIs (Secrets Manager, CloudWatch, STS).
 
   # MSK Serverless and the connectors share this SG; allow intra-SG Kafka traffic.
   ConnectorSelfIngress:
@@ -1080,30 +903,6 @@ Resources:
         Fn::GetAtt: [ConnectorSecurityGroup, GroupId]
       Description: Kafka IAM/TLS traffic within the connector/MSK security group.
 
-  # SeedMode=External reachability: admit the DEPLOYING APP to MSK on 9098 so it can
-  # do the CDC Kafka prep in-process (create topics + seed the offset) instead of the
-  # seeder Lambda. Two hosts arrive here -- the Lambda-free in-VPC EC2 control-plane
-  # host (its own subnet CIDR, from its user-data) and the Fargate app for a
-  # PostgreSQL source, whose cdc-stack is ALWAYS SeedMode=External (the VPC CIDR block
-  # containing its task, so a task replaced into another of the service's subnets stays
-  # admitted). Allowed BY CIDR, NOT by SG id, so the
-  # two stacks' teardown stays decoupled (an SG-id cross-reference previously blocked
-  # stack deletion). Condition-gated on a NON-EMPTY HostSubnetCidr with an empty
-  # default, so every existing deploy (and every Lambda-mode deploy) templates
-  # identically -- the rule simply does not exist unless a host CIDR is supplied.
-  ConnectorHostDiagnosticsIngress:
-    Type: AWS::EC2::SecurityGroupIngress
-    Condition: HasHostSubnetCidr
-    Properties:
-      GroupId:
-        Fn::GetAtt: [ConnectorSecurityGroup, GroupId]
-      IpProtocol: tcp
-      FromPort: 9098
-      ToPort: 9098
-      CidrIp:
-        Ref: HostSubnetCidr
-      Description: Lambda-free EC2 host subnet to MSK Serverless (IAM/TLS 9098).
-
   ConnectorKafkaEgress:
     Type: AWS::EC2::SecurityGroupEgress
     Properties:
@@ -1115,15 +914,6 @@ Resources:
       DestinationSecurityGroupId:
         Fn::GetAtt: [ConnectorSecurityGroup, GroupId]
       Description: Egress to MSK brokers (IAM/TLS) within the security group.
-
-  # NOTE: the 443 HTTPS egress rule (Secrets Manager, CloudWatch, the DSQL IAM
-  # token signer, STS -- and the offset-seeder's CloudFormation response) is INLINE on
-  # ConnectorSecurityGroup, not a standalone resource here. A standalone
-  # AWS::EC2::SecurityGroupEgress is deleted in parallel with the custom-resource
-  # Delete, which is exactly how teardown broke: the rule went away first, the seeder's
-  # cfnresponse PUT timed out, and the stack landed in DELETE_FAILED with a billable MSK
-  # cluster left behind. An inline rule is part of the SG, which CloudFormation cannot
-  # delete while the seeder Lambda's ENI still references it. See that SG's comment.
 
   ConnectorDsqlEgress:
     Type: AWS::EC2::SecurityGroupEgress
@@ -1260,25 +1050,6 @@ Resources:
       DestinationCidrBlock: 0.0.0.0/0
       NatGatewayId:
         Ref: ConnectorNatGateway
-
-  # S3 Gateway VPC endpoint on the owned private route table. The in-VPC offset
-  # seeder Lambda signals CloudFormation by PUTting to a pre-signed *S3* response
-  # URL; with only a NAT route, that egress dies the moment the NAT is torn down
-  # during stack DELETE, so the custom resource's Delete response never arrives and
-  # CloudFormation hangs ~1h then DELETE_FAILS the whole stack. A gateway endpoint
-  # routes S3 traffic via the route table (no NAT, no internet), so the cfnresponse
-  # PUT succeeds even mid-teardown. Gateway endpoints are free and region-local.
-  ConnectorS3Endpoint:
-    Type: AWS::EC2::VPCEndpoint
-    Condition: CreateOwnedNetwork
-    Properties:
-      VpcId:
-        Ref: VpcId
-      ServiceName:
-        Fn::Sub: com.amazonaws.${AWS::Region}.s3
-      VpcEndpointType: Gateway
-      RouteTableIds:
-        - Ref: ConnectorPrivateRouteTable
 
   ConnectorSubnetARouteTableAssociation:
     Type: AWS::EC2::SubnetRouteTableAssociation
@@ -1485,14 +1256,9 @@ Resources:
   # are unaffected. Result: 31 -> 3 compacted partitions per connector (~10x
   # headroom against the 120 cap) with no effect on CDC latency or correctness.
   #
-  # offset.storage.topic: the source worker pins a FIXED, predictable offsets topic
-  # name (${AWS::StackName}-debezium-source-offsets) instead of letting MSK Connect
-  # derive a per-instance UUID-named one. This is what lets the OffsetSeeder Lambda
-  # create + seed that exact topic BEFORE the source connector is created, for a
-  # gapless Full Load -> CDC handoff. The topic must already exist as a COMPACTED
-  # topic (the seeder creates it); the connector does NOT auto-create a custom
-  # offset topic. Pinning it changes PropertiesFileContent, so this immutable custom-
-  # named resource is renamed via PluginVersion (v6) just like the plugins.
+  # offset.storage.topic: a fixed name, so that a connector that Stop deleted and Start
+  # created again finds its offsets. The worker creates the topic (compacted) when it is
+  # missing. MSK Connect would otherwise derive a new name per connector.
   WorkerConfiguration:
     Type: AWS::KafkaConnect::WorkerConfiguration
     Properties:
@@ -1643,222 +1409,18 @@ Resources:
           FileKey:
             Ref: DsqlSinkPluginS3Key
 
-  # --- Offset seeder Lambda (gapless Full Load -> CDC handoff) -----------------
-  # An in-VPC CloudFormation custom-resource Lambda that, BEFORE the source
-  # connector is created, (1) creates the fixed compacted offsets topic the source
-  # worker config points at and (2) seeds the Debezium connect-offsets record from
-  # the Full Load watermark so the connector resumes streaming with no gap
-  # (Property 11). The Role + Function persist across a Stop (DeploySeederFunction,
-  # independent of MskBootstrapServers) so the VPC-Lambda ENI teardown is kept OFF
-  # the Stop path; only the CdcStartPrepResource invoker below is gated on SeedOffset.
-  # When neither applies the source connector simply starts from the current binlog.
-  OffsetSeederRole:
-    Type: AWS::IAM::Role
-    Condition: DeploySeederFunctionLambda
-    Properties:
-      AssumeRolePolicyDocument:
-        Version: "2012-10-17"
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: lambda.amazonaws.com
-            Action: sts:AssumeRole
-      # In-VPC Lambda needs ENI management; AWSLambdaVPCAccessExecutionRole grants
-      # exactly that (create/describe/delete network interfaces) plus basic logs.
-      ManagedPolicyArns:
-        - Fn::Sub: arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
-      Policies:
-        - PolicyName: msk-seed-offsets
-          PolicyDocument:
-            Version: "2012-10-17"
-            Statement:
-              # Connect to the cluster + create/describe/read/write ONLY the fixed
-              # source offsets topic (scoped to its exact name, not topic/*).
-              - Sid: MskConnect
-                Effect: Allow
-                Action:
-                  - kafka-cluster:Connect
-                  - kafka-cluster:DescribeCluster
-                  # kafka-python enables the idempotent producer under acks=all,
-                  # which sends InitProducerId -- MSK rejects that with
-                  # ClusterAuthorizationFailedError unless this CLUSTER-level grant
-                  # is present. The seeder now disables idempotence (so this isn't
-                  # strictly required), but grant it too so a future idempotent /
-                  # transactional seed path can't silently fail the gapless handoff
-                  # again. This action is cluster-scoped (not topic-scoped).
-                  - kafka-cluster:WriteDataIdempotently
-                # MSK_CLUSTER_ARN_PATTERN: built by name, NOT Fn::GetAtt. This is the
-                # site that actually caused the slow teardown -- via Fn::GetAtt the
-                # chain OffsetSeederFunction -> OffsetSeederRole -> MskCluster made
-                # the cluster wait ~18 min for the seeder's Lambda ENIs. See the
-                # MskCluster comment.
-                Resource:
-                  Fn::Sub: >-
-                    arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:cluster/${AWS::StackName}-msk/*
-              - Sid: MskSeedTopic
-                Effect: Allow
-                Action:
-                  - kafka-cluster:CreateTopic
-                  - kafka-cluster:DescribeTopic
-                  - kafka-cluster:ReadData
-                  - kafka-cluster:WriteData
-                  - kafka-cluster:DescribeTopicDynamicConfiguration
-                  - kafka-cluster:AlterTopicDynamicConfiguration
-                # Three topic scopes: (1) the fixed compacted offsets topic (seeded on
-                # a gapless handoff); (2) the per-table data topics the seeder now
-                # PRE-CREATES so both connectors deploy in parallel -- scoped to this
-                # capture's Debezium topic.prefix (<TopicPrefix>.<db>.<table>); (3) the
-                # sink DLQ topic, which the seeder also PRE-CREATES at MaxMessageBytes
-                # (its name is DlqTopicName, NOT under TopicPrefix). Without (2)/(3)
-                # CreateTopic on those is denied and every start fails.
-                Resource:
-                  - Fn::Sub: >-
-                      arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:topic/${AWS::StackName}-msk/*/${AWS::StackName}-debezium-source-offsets
-                  - Fn::Sub: >-
-                      arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:topic/${AWS::StackName}-msk/*/${TopicPrefix}.*
-                  - Fn::Sub: >-
-                      arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:topic/${AWS::StackName}-msk/*/${DlqTopicName}
-
-  OffsetSeederFunction:
-    Type: AWS::Lambda::Function
-    Condition: DeploySeederFunctionLambda
-    Properties:
-      FunctionName:
-        Fn::Sub: ${AWS::StackName}-offset-seeder
-      Description: Seeds the Debezium source connect-offsets topic for a gapless Full Load -> CDC handoff.
-      Runtime: python3.12
-      Handler: seeder.handler
-      Role:
-        Fn::GetAtt: [OffsetSeederRole, Arn]
-      # Producing/consuming over MSK IAM SASL + creating a compacted topic can take
-      # tens of seconds on a cold start; 300s is comfortably under the CFN custom-
-      # resource 1h ceiling while bounding a wedged Kafka call.
-      Timeout: 300
-      MemorySize: 256
-      Code:
-        S3Bucket:
-          # Reuse the managed plugin bucket (PluginBucketArn is arn:aws:s3:::<name>);
-          # strip the ARN prefix to the bare bucket name Lambda Code expects.
-          Fn::Select: [5, Fn::Split: [":", Ref: PluginBucketArn]]
-        S3Key:
-          Ref: LambdaSeederS3Key
-      VpcConfig:
-        # Same SG + subnets as the connectors -- already allow 9098 to MSK and 443
-        # egress (for the IAM SASL token signer's STS/region calls).
-        SecurityGroupIds:
-          - Fn::GetAtt: [ConnectorSecurityGroup, GroupId]
-        SubnetIds:
-          Fn::If:
-            - CreateOwnedNetwork
-            - - Ref: ConnectorSubnetA
-              - Ref: ConnectorSubnetB
-            - Ref: ConnectorSubnetIds
-      Environment:
-        Variables:
-          MSK_BOOTSTRAP:
-            Ref: MskBootstrapServers
-          OFFSETS_TOPIC:
-            Fn::Sub: ${AWS::StackName}-debezium-source-offsets
-          CONNECTOR_NAME:
-            Fn::Sub: ${AWS::StackName}-debezium-source
-          TOPIC_PREFIX:
-            Ref: TopicPrefix
-          # Match the source worker's offset.storage.partitions so the seeded
-          # compacted topic has the same partitioning the connector expects.
-          OFFSET_PARTITIONS: "1"
-          TARGET_REGION:
-            Fn::If: [RegionProvided, Ref: AwsRegion, Ref: "AWS::Region"]
-          # Teardown-ordering for the ROUTING half of the S3 egress path (owned-
-          # network only). The PRIMARY fix is the inline 443->S3-prefix-list egress
-          # rule on ConnectorSecurityGroup (a standalone SecurityGroupEgress resource
-          # races the custom-resource Delete and loses -- see that SG's comment). This
-          # env var complements it by keeping the ROUTE alive: the seeder's
-          # cfnresponse PUTs to S3, which the gateway endpoint routes WITHOUT the NAT,
-          # but only while the endpoint + the seeder subnet's route-table association
-          # still exist. Referencing them here forces the chain
-          #   CdcStartPrepResource --(ServiceToken)--> this function --(these Refs)-->
-          #   {S3 endpoint, BOTH subnet route-table associations}
-          # so the whole routing path is torn down strictly AFTER the custom-resource
-          # Delete responds. (Route table is pinned transitively: endpoint & the
-          # associations both DependsOn it.) Unused by the handler; ordering only.
-          S3_EGRESS_ORDERING:
-            Fn::If:
-              - CreateOwnedNetwork
-              - Fn::Join:
-                  - ","
-                  - - Ref: ConnectorS3Endpoint
-                    - Ref: ConnectorSubnetARouteTableAssociation
-                    - Ref: ConnectorSubnetBRouteTableAssociation
-              - "none"
-
-  # The custom resource that invokes the seeder Lambda on every CDC start. It runs
-  # whenever the bootstrap string is known (HasBootstrapServers) -- NOT only when a
-  # watermark exists -- because it now has TWO jobs:
-  #  (1) ALWAYS pre-create the per-table sink topics (SinkTopics) with the sink's
-  #      partition count, so the source and sink connectors can be created in one
-  #      PARALLEL pass (both DependsOn this resource) instead of source-then-sink.
-  #  (2) Seed the connect-offsets record ONLY when a watermark is present (gapless
-  #      Full-Load handoff).
-  # All properties are resource properties, so a change to ANY of them re-invokes
-  # the Lambda on the next stack update (idempotent: existing topics are skipped, an
-  # advanced offset is no-clobbered). Both connectors DependsOn this so the topics
-  # (and, when present, the seed) land before either connector is created.
-  CdcStartPrepResource:
-    Type: AWS::CloudFormation::CustomResource
-    Condition: DeployStartPrepResource
-    DependsOn:
-      - MskCluster
-      - OffsetSeederRole
-    Properties:
-      ServiceToken:
-        Fn::GetAtt: [OffsetSeederFunction, Arn]
-      SinkTopics:
-        Ref: SinkTopics
-      # Flat fallback partition count; SinkTopicPartitions (below) overrides it
-      # per-topic so the seeder reproduces the size-proportional plan.
-      TopicPartitions:
-        Ref: TopicDefaultPartitions
-      SinkTopicPartitions:
-        Ref: SinkTopicPartitions
-      # So the pre-created data topics get the same max.message.bytes the source
-      # worker's producer uses -- otherwise a >1 MiB change event RecordTooLarges.
-      MaxMessageBytes:
-        Ref: MaxMessageBytes
-      # Pre-create the sink DLQ topic at the same max.message.bytes: a record the
-      # sink dead-letters on DSQL's 1 MiB per-value limit is itself >1 MiB, so a DLQ
-      # topic left at the broker's ~1 MiB default rejects the quarantine
-      # (RecordTooLargeException) and kills the sink task. Without this the DLQ topic
-      # is lazily auto-created by Kafka Connect at the 1 MiB default.
-      DlqTopicName:
-        Ref: DlqTopicName
-      WatermarkBinlogFile:
-        Ref: WatermarkBinlogFile
-      WatermarkBinlogPos:
-        Ref: WatermarkBinlogPos
-      WatermarkGtids:
-        Ref: WatermarkGtids
-      WatermarkTsSec:
-        Ref: WatermarkTsSec
-
   # --- Debezium MySQL source connector ----------------------------------------
   # Configuration mirrors CdcPipelineOrchestrator.build_source_config:
   # table.include.list = selected tables, snapshot.mode = Ref: SnapshotMode
-  # (recovery when Start seeds a new start offset; schema_only for a resume of a
-  # stopped stack or when nothing is seeded — see below). The start offset (the
-  # binlog file:position of the Full Load watermark or of the operator's Manual start
-  # point, plus its GTID set — what Debezium positions by on a gtid_mode=ON source) is
-  # seeded by the control plane into the connect-offsets topic (gapless from a Full
-  # Load, Property 11) — it is not a static connector config key, so it is documented
-  # here rather than set inline.
+  # (recovery when Start sets a new start position; schema_only for a resume of a
+  # stopped stack or when there is no start position — see below). The start position
+  # (start.position.*) is the Full Load watermark or the operator's Manual start point.
   DebeziumSourceConnector:
     Type: AWS::KafkaConnect::Connector
     Condition: DeployMysqlSource
     DependsOn:
       - MskCluster
       - ConnectorSelfIngress
-    # Ordering after CdcStartPrepResource (topics pre-created; offset seeded on a
-    # gapless handoff) is enforced by the OffsetSeed Tag's Fn::GetAtt below, so no
-    # explicit DependsOn is needed here.
     Properties:
       ConnectorName:
         Fn::Sub: ${AWS::StackName}-debezium-source
@@ -1889,21 +1451,6 @@ Resources:
         AuthenticationType: IAM
       KafkaClusterEncryptionInTransit:
         EncryptionType: TLS
-      # Reference CdcStartPrepResource.Seeded so the connector is created AFTER the
-      # start-prep resource (topics pre-created; offset seeded on a gapless handoff).
-      # The GetAtt is the source connector's ordering edge to the in-VPC prep.
-      # SeedMode=Lambda: CdcStartPrepResource exists (it shares this connector's
-      # bootstrap gate), so this resolves to today's exact tag -- byte-identical.
-      # SeedMode=External: CdcStartPrepResource is not created, so the whole Tags
-      # property is dropped (AWS::NoValue); ordering is enforced in-process by the
-      # app seeding the topics BEFORE this stack update creates the connector.
-      Tags:
-        Fn::If:
-          - SeedByLambda
-          - - Key: OffsetSeed
-              Value:
-                Fn::GetAtt: [CdcStartPrepResource, Seeded]
-          - Ref: AWS::NoValue
       WorkerConfiguration:
         Revision:
           Fn::GetAtt: [WorkerConfiguration, Revision]
@@ -1922,7 +1469,38 @@ Resources:
             LogGroup:
               Ref: ConnectorLogGroup
       ConnectorConfiguration:
-        connector.class: io.debezium.connector.mysql.MySqlConnector
+        # Debezium's MySQL connector with the two additions below (connectors/source-converters).
+        connector.class: dev.dsqlmigrator.source.MySqlSourceConnector
+        # The connector creates the CDC topics before its first task starts, with the
+        # partitions and the message size each needs. Both connectors do, with the same
+        # settings: whichever is first creates them.
+        prepare.topics:
+          Ref: SinkTopics
+        prepare.topics.default.partitions:
+          Fn::Sub: "${TopicDefaultPartitions}"
+        prepare.topics.partitions:
+          Fn::If:
+            - HasSinkTopicPartitions
+            - Ref: SinkTopicPartitions
+            - Ref: AWS::NoValue
+        prepare.topics.max.message.bytes:
+          Fn::Sub: "${MaxMessageBytes}"
+        prepare.topics.dlq:
+          Ref: DlqTopicName
+        prepare.topics.admin.bootstrap.servers:
+          Ref: MskBootstrapServers
+        prepare.topics.admin.security.protocol: SASL_SSL
+        prepare.topics.admin.sasl.mechanism: AWS_MSK_IAM
+        prepare.topics.admin.sasl.jaas.config: software.amazon.msk.auth.iam.IAMLoginModule required;
+        prepare.topics.admin.sasl.client.callback.handler.class: software.amazon.msk.auth.iam.IAMClientCallbackHandler
+        # Where the connector starts, unless its stored offset is at or past it. Checked at
+        # every start of the task, so a restart before the first stored offset loses nothing.
+        start.position.file:
+          Fn::If: [HasStartPosition, Ref: WatermarkBinlogFile, Ref: AWS::NoValue]
+        start.position.pos:
+          Fn::If: [HasStartPosition, Ref: WatermarkBinlogPos, Ref: AWS::NoValue]
+        start.position.gtids:
+          Fn::If: [HasStartGtids, Ref: WatermarkGtids, Ref: AWS::NoValue]
         tasks.max:
           Fn::Sub: "${SourceTasksMax}"
         database.hostname:
@@ -2003,9 +1581,9 @@ Resources:
             - HasMessageKeyColumns
             - Ref: MessageKeyColumns
             - Ref: AWS::NoValue
-        # MSK Serverless does NOT auto-create topics (gotcha #8). Debezium must
-        # create per-table data topics itself. replication.factor=-1 uses the
-        # broker default (required for MSK Serverless). partitions must be a
+        # Kafka Connect's own topic creation, for a topic that prepare.topics does not
+        # name (MSK Serverless does NOT auto-create topics, gotcha #8).
+        # replication.factor=-1 uses the broker default (required for MSK Serverless). partitions must be a
         # positive integer (-1 is REJECTED with "Number of partitions is below 1").
         topic.creation.enable: "true"
         topic.creation.default.replication.factor: "-1"
@@ -2056,7 +1634,7 @@ Resources:
             - Ref: AWS::NoValue
         # Full Load already loaded the row data, so neither mode re-reads rows.
         # snapshot.mode is parameterized (SnapshotMode, chosen by Start CDC):
-        # - recovery: Start seeded a NEW start offset (the Full Load watermark, a
+        # - recovery: Start set a NEW start position (the Full Load watermark, a
         #   newer Manual point, the first Start after a redeploy). Debezium sees a
         #   recorded position but the schema-history topic never saw the binlog up
         #   to it, so it rebuilds the history from the CURRENT source tables and
@@ -2076,8 +1654,8 @@ Resources:
         # by GTID only when the source's gtid_mode is exactly ON
         # (MySqlConnection.isGtidModeEnabled). It then asks MySQL for every transaction
         # NOT in the GTID set of its offset and ignores the offset's binlog
-        # file:position. That set is the start point's: Start CDC seeds it through
-        # WatermarkGtids and refuses a start point without one on a gtid_mode=ON
+        # file:position. That set is the start point's (WatermarkGtids): Start CDC
+        # refuses a start point without one on a gtid_mode=ON
         # source. On a restart it is the set Debezium committed. Start CDC records the
         # gtid_mode each start positions under (StartGtidMode) and refuses a gtid_mode=ON
         # start of a stack last started under another mode: its GTID set stopped
@@ -2196,9 +1774,8 @@ Resources:
   # source connector's shell (capacity/auth/worker/log/plugin) and shares the same
   # ConnectorName so all monitoring/alarms stay engine-agnostic, but its config uses
   # PostgreSQL logical replication: pgoutput + a pre-created publication + a logical
-  # replication slot (no server.id/GTID/schema-history). The tool deploys with
-  # SeedMode=External (PostgreSQL resumes from the slot's LSN, not a Kafka
-  # connect-offset seed), so there is no CdcStartPrepResource ordering edge.
+  # replication slot (no server.id/GTID/schema-history). It starts at the slot's LSN, so
+  # it needs no start position.
   PostgresSourceConnector:
     Type: AWS::KafkaConnect::Connector
     Condition: DeployPostgresSource
@@ -2253,7 +1830,30 @@ Resources:
             LogGroup:
               Ref: ConnectorLogGroup
       ConnectorConfiguration:
-        connector.class: io.debezium.connector.postgresql.PostgresConnector
+        # Debezium's PostgreSQL connector with the addition below (connectors/source-converters).
+        connector.class: dev.dsqlmigrator.source.PostgresSourceConnector
+        # The connector creates the CDC topics before its first task starts, with the
+        # partitions and the message size each needs. Both connectors do, with the same
+        # settings: whichever is first creates them.
+        prepare.topics:
+          Ref: SinkTopics
+        prepare.topics.default.partitions:
+          Fn::Sub: "${TopicDefaultPartitions}"
+        prepare.topics.partitions:
+          Fn::If:
+            - HasSinkTopicPartitions
+            - Ref: SinkTopicPartitions
+            - Ref: AWS::NoValue
+        prepare.topics.max.message.bytes:
+          Fn::Sub: "${MaxMessageBytes}"
+        prepare.topics.dlq:
+          Ref: DlqTopicName
+        prepare.topics.admin.bootstrap.servers:
+          Ref: MskBootstrapServers
+        prepare.topics.admin.security.protocol: SASL_SSL
+        prepare.topics.admin.sasl.mechanism: AWS_MSK_IAM
+        prepare.topics.admin.sasl.jaas.config: software.amazon.msk.auth.iam.IAMLoginModule required;
+        prepare.topics.admin.sasl.client.callback.handler.class: software.amazon.msk.auth.iam.IAMClientCallbackHandler
         tasks.max:
           Fn::Sub: "${SourceTasksMax}"
         database.hostname:
@@ -2337,9 +1937,8 @@ Resources:
             - HasMessageKeyColumns
             - Ref: MessageKeyColumns
             - Ref: AWS::NoValue
-        # Topic creation (engine-neutral -- identical to the MySQL source): MSK
-        # Serverless does not auto-create topics, so Debezium must, sized to accept
-        # up to MaxMessageBytes.
+        # Kafka Connect's own topic creation (engine-neutral -- identical to the MySQL
+        # source), sized to accept up to MaxMessageBytes.
         topic.creation.enable: "true"
         topic.creation.default.replication.factor: "-1"
         topic.creation.default.partitions:
@@ -2463,32 +2062,15 @@ Resources:
   # transaction (or of one row's in the record-by-record fallback), IAM token
   # refresh, and the <=3,000-row batch live in the connector plugin itself
   # (Task 23.2), not in this config.
-  # Gated on DeploySinkConnector: deploy the source first (DeploySink=false) so it
-  # creates the per-table data topic, then deploy the sink (DeploySink=true) so it
-  # subscribes to an existing topic. Starting the sink before the topic exists
-  # causes an empty consumer assignment that never recovers (gotcha #11).
-  # SeedMode=Lambda variant: keeps DependsOn: CdcStartPrepResource. The sink's
-  # ordering edge to the topic pre-creation is a HARD DependsOn, which CloudFormation
-  # forbids wrapping in Fn::If -- so the sink is SPLIT into two condition-gated
-  # variants. Exactly one is created (the conditions are mutually exclusive). The two
-  # Properties bodies are IDENTICAL and MUST stay so; CloudFormation forbids YAML
-  # anchors/aliases (Template error: "YAML aliases are not allowed"), so the body is
-  # duplicated verbatim into DsqlSinkConnectorExternal below and a unit test asserts
-  # the two are byte-identical (tests/test_cdc_stack_seedmode.py). In the default
-  # (Lambda) mode DeploySinkConnectorLambda == DeploySinkConnector, so this resource
-  # is created identically to before and the External twin is absent.
+  # It may start before the source connector: it creates the topics it subscribes to. A
+  # sink task that starts before its topic exists gets an empty consumer assignment that
+  # never recovers (gotcha #11).
   DsqlSinkConnector:
     Type: AWS::KafkaConnect::Connector
-    Condition: DeploySinkConnectorLambda
+    Condition: DeploySinkConnector
     DependsOn:
       - MskCluster
       - ConnectorSelfIngress
-      # Depend on the PRE-CREATED TOPICS, not the source connector, so the sink is
-      # created IN PARALLEL with the source (both wait only for CdcStartPrepResource
-      # to pre-create the topics + partitions -- no empty-partition-assignment race).
-      # Previously this DependsOn DebeziumSourceConnector, forcing serial
-      # source-then-sink creation (~2x the connector-creation wall time).
-      - CdcStartPrepResource
     Properties:
       ConnectorName:
         Fn::Sub: ${AWS::StackName}-dsql-sink
@@ -2540,151 +2122,28 @@ Resources:
         # Our custom connector (Task 23.2, connectors/dsql-sink). Package path
         # matches DsqlSinkConnector.java in that subproject.
         connector.class: dev.dsqlmigrator.connect.DsqlSinkConnector
-        tasks.max:
-          Fn::Sub: "${SinkTasksMax}"
-        # Explicit topic list (avoids the Fn::Sub backslash-escaping trap that
-        # turned topics.regex into a literal-backslash pattern matching nothing --
-        # gotcha). Per-table topic = <TopicPrefix>.<db>.<table>. The caller must
-        # construct SinkTopics as:
-        #   ','.join(f'{prefix}.{t}' for t in build_sink_config.topics)
-        topics:
+        # The connector creates the CDC topics before its first task starts, with the
+        # partitions and the message size each needs. Both connectors do, with the same
+        # settings: whichever is first creates them.
+        prepare.topics:
           Ref: SinkTopics
-        # Idempotent apply: this custom connector always derives the PK from the
-        # Debezium record key -- except a table listed in target.key.columns -- and
-        # applies INSERT ... ON CONFLICT upsert (build_sink_config: pk_mode=record_key,
-        # insert_mode=upsert), so pk.mode/insert.mode are implicit and not set here.
-        # delete.enabled toggles applying a Debezium delete (op=d) as a DELETE; a
-        # tombstone is always skipped (the op=d before it is the delete). Keys below
-        # match DsqlSinkConnectorConfig.
-        delete.enabled: "true"
-        # Re-keyed tables keyed on the SOURCE primary key in the change stream (G15): the
-        # composite Aurora DSQL primary key the sink writes each one by. Omitted when empty.
-        target.key.columns:
-          Fn::If: [HasSinkKeyColumns, Ref: SinkKeyColumns, Ref: AWS::NoValue]
-        # DSQL connection: IAM token auth (no password). The connector generates
-        # the token and refreshes it before the 1-hour timeout (Task 23.2).
-        dsql.cluster.endpoint:
-          Ref: DsqlClusterEndpoint
-        dsql.database:
-          Ref: DsqlDatabaseName
-        dsql.username:
-          Ref: DsqlConnectUser
-        dsql.region:
-          Fn::If: [RegionProvided, Ref: AwsRegion, Ref: "AWS::Region"]
-        # DSQL constraint: <=3,000 rows per transaction.
-        batch.size:
-          Fn::Sub: "${SinkBatchMaxRows}"
-        # Per-table CDC monitor metrics (CloudWatch, best-effort): the sink emits
-        # InsertsApplied / UpdatesApplied / DeletesApplied and ReplicationLagMs per
-        # table under this Stack dimension so the UI shows CDC's applied changes and
-        # lag WITHOUT COUNT(*)-scanning the source. The stack name is the Stack
-        # dimension value the UI queries by; blank would disable emission.
-        metrics.stack:
-          Ref: AWS::StackName
-        # Dead-letter queue for poison change events (Req 12.4-12.6). The topic
-        # is auto-created at runtime; it is not a CloudFormation resource.
-        errors.tolerance: all
-        errors.deadletterqueue.topic.name:
+        prepare.topics.default.partitions:
+          Fn::Sub: "${TopicDefaultPartitions}"
+        prepare.topics.partitions:
+          Fn::If:
+            - HasSinkTopicPartitions
+            - Ref: SinkTopicPartitions
+            - Ref: AWS::NoValue
+        prepare.topics.max.message.bytes:
+          Fn::Sub: "${MaxMessageBytes}"
+        prepare.topics.dlq:
           Ref: DlqTopicName
-        errors.deadletterqueue.context.headers.enable: "true"
-        errors.deadletterqueue.topic.replication.factor: "3"
-        errors.log.enable: "true"
-        # errors.retry.timeout bounds retries of the CONVERSION stage only
-        # (converter/transform errors), for up to 10 min before dead-lettering; it
-        # never wraps put(). Transient DSQL errors (dropped connection, token
-        # expiry) are rethrown from put() as RetriableException and retried
-        # indefinitely by Connect, and OCC 40001 and Aurora DSQL's temporary XX000
-        # "server unavailable" are retried per transaction inside the plugin
-        # (OccRetry: the whole chunk, or one row in the record-by-record fallback;
-        # sink plugin v52+), then redelivered like a dropped connection -- see
-        # DsqlSinkTask.put(). (History: the original
-        # errors.retry.timeout=0 default was part of the 2026-06 contiguous-band
-        # data-loss analysis.)
-        errors.retry.timeout: "600000"
-        errors.retry.delay.max.ms: "60000"
-        # Log the failed record + exception (not just that an error occurred) so
-        # DLQ root-cause is visible in CloudWatch without consuming the DLQ topic.
-        errors.log.include.messages: "true"
-        # key.converter/value.converter are declared in SinkWorkerConfiguration.
-        # They are intentionally absent here to avoid split authority. The H13
-        # message-size limits (producer.max.request.size / consumer.fetch.max.bytes
-        # / consumer.max.partition.fetch.bytes) AND the consumer poll/session
-        # timeouts (consumer.max.poll.interval.ms / session.timeout.ms /
-        # heartbeat.interval.ms / offset.flush.timeout.ms) live in the SINK worker
-        # config: MSK Connect supports those producer.*/consumer.* keys at the worker
-        # level and applies them to the connector's task clients (per the MSK Connect
-        # "Supported worker configuration properties" doc, whose allowlist names each
-        # of them). What is NOT available is the per-connector ".override." FORM,
-        # because MSK Connect excludes connector.client.config.override.policy -- so
-        # the worker config is the only place these can be set, not a reason to leave
-        # them at Kafka's defaults.
-
-  # SeedMode=External variant: the Properties body below is a VERBATIM copy of
-  # DsqlSinkConnector's (CloudFormation forbids YAML anchors, so it cannot be shared;
-  # a unit test asserts the two bodies are byte-identical). The ONLY difference is
-  # this variant OMITS DependsOn: CdcStartPrepResource -- in External mode that
-  # resource is not created (the app pre-created the topics in-process before this
-  # update). Ordering is guaranteed by the app seeding topics BEFORE submitting this
-  # stack update, so the topics exist before this connector starts (no
-  # empty-partition-assignment race). Gated on DeploySinkConnectorExternal so it is
-  # absent in the default (Lambda) mode.
-  DsqlSinkConnectorExternal:
-    Type: AWS::KafkaConnect::Connector
-    Condition: DeploySinkConnectorExternal
-    DependsOn:
-      - MskCluster
-      - ConnectorSelfIngress
-    Properties:
-      ConnectorName:
-        Fn::Sub: ${AWS::StackName}-dsql-sink
-      KafkaConnectVersion:
-        Ref: KafkaConnectVersion
-      ServiceExecutionRoleArn:
-        Fn::GetAtt: [ConnectorExecutionRole, Arn]
-      Capacity:
-        ProvisionedCapacity:
-          McuCount:
-            Ref: SinkMcuCount
-          WorkerCount:
-            Ref: ConnectorWorkerCount
-      KafkaCluster:
-        ApacheKafkaCluster:
-          BootstrapServers:
-            Ref: MskBootstrapServers
-          Vpc:
-            SecurityGroups:
-              - Fn::GetAtt: [ConnectorSecurityGroup, GroupId]
-            Subnets:
-              Fn::If:
-                - CreateOwnedNetwork
-                - - Ref: ConnectorSubnetA
-                  - Ref: ConnectorSubnetB
-                - Ref: ConnectorSubnetIds
-      KafkaClusterClientAuthentication:
-        AuthenticationType: IAM
-      KafkaClusterEncryptionInTransit:
-        EncryptionType: TLS
-      WorkerConfiguration:
-        Revision:
-          Fn::GetAtt: [SinkWorkerConfiguration, Revision]
-        WorkerConfigurationArn:
-          Fn::GetAtt: [SinkWorkerConfiguration, WorkerConfigurationArn]
-      Plugins:
-        - CustomPlugin:
-            CustomPluginArn:
-              Fn::GetAtt: [DsqlSinkPlugin, CustomPluginArn]
-            Revision:
-              Fn::GetAtt: [DsqlSinkPlugin, Revision]
-      LogDelivery:
-        WorkerLogDelivery:
-          CloudWatchLogs:
-            Enabled: true
-            LogGroup:
-              Ref: ConnectorLogGroup
-      ConnectorConfiguration:
-        # Our custom connector (Task 23.2, connectors/dsql-sink). Package path
-        # matches DsqlSinkConnector.java in that subproject.
-        connector.class: dev.dsqlmigrator.connect.DsqlSinkConnector
+        prepare.topics.admin.bootstrap.servers:
+          Ref: MskBootstrapServers
+        prepare.topics.admin.security.protocol: SASL_SSL
+        prepare.topics.admin.sasl.mechanism: AWS_MSK_IAM
+        prepare.topics.admin.sasl.jaas.config: software.amazon.msk.auth.iam.IAMLoginModule required;
+        prepare.topics.admin.sasl.client.callback.handler.class: software.amazon.msk.auth.iam.IAMClientCallbackHandler
         tasks.max:
           Fn::Sub: "${SinkTasksMax}"
         # Explicit topic list (avoids the Fn::Sub backslash-escaping trap that
@@ -2726,8 +2185,9 @@ Resources:
         # dimension value the UI queries by; blank would disable emission.
         metrics.stack:
           Ref: AWS::StackName
-        # Dead-letter queue for poison change events (Req 12.4-12.6). The topic
-        # is auto-created at runtime; it is not a CloudFormation resource.
+        # Dead-letter queue for poison change events (Req 12.4-12.6). prepare.topics.dlq
+        # creates the topic; Kafka Connect would create it with a message size that rejects
+        # an oversized dead letter, which kills the task.
         errors.tolerance: all
         errors.deadletterqueue.topic.name:
           Ref: DlqTopicName
@@ -2868,7 +2328,7 @@ Outputs:
     # one (PostgresSourceConnector) only when IsPostgresSource. Without this Fn::If
     # the output (gated on HasBootstrapServers) would Ref DebeziumSourceConnector on
     # a PostgreSQL stack, where that resource is condition-excluded -> a hard CFN
-    # error. Same pattern as DsqlSinkConnectorArn's SeedMode Fn::If below.
+    # error.
     Value:
       Fn::If:
         - IsMySqlSource
@@ -2878,13 +2338,8 @@ Outputs:
   DsqlSinkConnectorArn:
     Condition: DeploySinkConnector
     Description: ARN of the custom DSQL sink connector (only present when DeploySink=true).
-    # Ref whichever sink variant exists for the active SeedMode. In the default
-    # (Lambda) mode this resolves to Ref DsqlSinkConnector -- byte-identical.
     Value:
-      Fn::If:
-        - SeedByLambda
-        - Ref: DsqlSinkConnector
-        - Ref: DsqlSinkConnectorExternal
+      Ref: DsqlSinkConnector
 
   ConnectorLogGroupName:
     Description: CloudWatch log group for connector worker logs (Req 12.9 monitoring).

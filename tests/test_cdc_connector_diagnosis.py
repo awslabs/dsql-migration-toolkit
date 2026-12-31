@@ -17,6 +17,8 @@ import pathlib
 import subprocess
 import sys
 
+import pytest
+
 from dsql_migrator.core import cdc_connector_diagnosis as diagnosis
 from dsql_migrator.core import cdc_deployer
 
@@ -72,7 +74,7 @@ def test_it_imports_nothing_of_the_deployer_and_no_aws() -> None:
 
 
 def test_the_deployer_re_exports_every_name() -> None:
-    assert len(_NAMES) == 50
+    assert len(_NAMES) == 57
     for name in _NAMES:
         assert getattr(cdc_deployer, name) is getattr(diagnosis, name), name
 
@@ -90,3 +92,41 @@ def test_the_reads_and_the_stack_operations_stay_in_the_deployer() -> None:
     ):
         assert name not in _NAMES, name
         assert hasattr(cdc_deployer, name), name
+
+
+# --- the CDC topics the connectors create ---------------------------------------------------------
+
+_CONNECTORS = pathlib.Path(__file__).resolve().parents[1] / "connectors"
+_REFUSED = (
+    "org.apache.kafka.connect.errors.ConnectException: Kafka refused to create the CDC topic "
+    "dsqlcdc.app.a_b: a topic already on the cluster differs from it only in a '.' against a '_'"
+)
+_DENIED = (
+    "Kafka does not allow this connector to create the CDC topic dsqlcdc.app.orders. Its IAM "
+    "role needs kafka-cluster:CreateTopic"
+)
+_LATE = "Kafka created no further CDC topic in 10 minutes. Last error: "
+
+
+@pytest.mark.parametrize("log, says", [
+    (_REFUSED, "refused to create a CDC topic (dsqlcdc.app.a_b)."),
+    (_DENIED, "its IAM role may not create or read the CDC topics"),
+    (_LATE + "TimeoutException: timed out.", "Kafka's last answer: TimeoutException: timed out."),
+    (_LATE + "x\nQuota exceeded for maximum number of partitions", "partition quota is exhausted"),
+])
+def test_a_failed_topic_creation_is_explained(log, says) -> None:
+    found = diagnosis.diagnose_connector_log("dsql-cdc-stack-dsql-sink", log)
+    assert says in found.guidance and "{" not in found.guidance
+
+
+@pytest.mark.parametrize("module", ["source-converters", "dsql-sink"])
+def test_the_topic_messages_are_those_of_the_connectors(module) -> None:
+    java = _CONNECTORS / module / "src/main/java/dev/dsqlmigrator/topics/TopicPrep.java"
+    text = java.read_text(encoding="utf-8").lower()
+    for needle in (
+        diagnosis._TOPIC_REFUSED_NEEDLE,
+        diagnosis._TOPICS_NOT_ALLOWED_NEEDLE,
+        diagnosis._TOPICS_NOT_CREATED_NEEDLE,
+        "last error: ",
+    ):
+        assert needle in text, needle

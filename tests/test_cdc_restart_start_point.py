@@ -117,7 +117,7 @@ def test_cdc_start_resumes_truth_table():
     assert f(_state(), None, my) is True
     gtid_only = Watermark(snapshot_timestamp=_NOW, gtid_executed="uuid:1-9")
     assert f(_state(), gtid_only, my) is True
-    # Streamed FROM this same watermark -> offset is at/past it -> seeder skips: resume.
+    # Streamed FROM this same watermark -> offset is at/past it -> kept: resume.
     assert f(_state(deployed=("mysql-bin-changelog.000007", "108063011")), _WM, my) is True
     # CDC-only history (no watermark seeded) + a NEW Full Load watermark -> seeded: not a resume.
     assert f(_state(), _WM, my) is False
@@ -125,7 +125,7 @@ def test_cdc_start_resumes_truth_table():
     assert f(_state(deployed=("mysql-bin-changelog.000005", "4")), _WM, my) is False
     # PostgreSQL is unchanged.
     assert f(_state(), _WM, SourceType.POSTGRES) is True
-    # The seeders' own at/past comparison, not string equality: a seed OLDER than the
+    # The source connector's own at/past comparison, not string equality: a seed OLDER than the
     # watermark the stack last started from (e.g. a Manual point) is skipped by the
     # no-clobber guard -> resume. Same file: position decides.
     assert f(_state(deployed=("mysql-bin-changelog.000009", "4")), _WM, my) is True
@@ -164,7 +164,7 @@ def _card(state, job=None, inventory=None):
 
 def test_a_manual_point_before_where_the_stack_streamed_is_disclosed_as_not_applied():
     # Committed offset + a Manual point at/before the watermark the stack started from:
-    # the seeder (no-clobber) skips it and streaming resumes. The card must say the entry
+    # the source connector keeps its own position and streaming resumes. The card must say the entry
     # is NOT applied -- and how to replay from it -- instead of letting it look honoured.
     state = _manual_state(
         _MANUAL_OLD, deployed=("mysql-bin-changelog.000007", "108063011")
@@ -458,7 +458,7 @@ def test_the_full_load_start_and_retry_reset_a_stale_manual_point() -> None:
 
 def test_a_start_earlier_than_a_seed_a_failed_start_left_behind_is_refused():
     """Review of 824a208 (high): a first Start that FAILED after seeding S leaves S in the
-    offsets topic, and the seeder never rewinds -- so a later, EARLIER start point would be
+    offsets topic, and a start position never rewinds -- so a later, EARLIER start point would be
     silently not applied (the stack never streamed, so the card treats it as a first start)."""
     from dsql_migrator.ui.data_migration._cdc_ui import seed_refused_by_an_earlier_offer
 

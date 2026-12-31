@@ -39,6 +39,7 @@ from dsql_migrator.core.cdc import (
     ConnectorStatus,
     build_cdc_status_view,
     cdc_expected_connector_names,
+    stack_has_seeder_lambda,
     unescape_include_entry,
 )
 from dsql_migrator.core.dsql_metadata import parse_dsql_cluster_id
@@ -155,8 +156,8 @@ _CDC_STAGE_LABELS = {
         "discover_stack": "Discovering cdc-stack",
         "validate_params": "Validating configuration",
         "fetch_bootstrap": "Fetching MSK bootstrap brokers",
-        "submit_connectors": "Starting connectors (topics + source + sink)",
-        "stack_connectors": "Connectors deploying",
+        "submit_connectors": "Submitting the connectors (source + sink)",
+        "stack_connectors": "Creating the CDC topics and both connectors",
         "connectors_running": "Waiting for connectors (source + sink)",
         "pipeline_running": "Pipeline running",
     },
@@ -173,6 +174,11 @@ _CDC_STAGE_LABELS = {
         "deleted": "Infrastructure deleted",
     },
 }
+# Shown under that stage while it runs.
+CDC_MANY_TOPICS_HINT = (
+    "The connectors create the CDC topics before they start. With many tables this takes a few "
+    "minutes longer: Kafka creates about 250 partitions in 5 minutes."
+)
 _CDC_ACTION_TITLE = {
     "infra": "Deploy progress",
     "start": "Start CDC progress",
@@ -189,9 +195,9 @@ _CDC_ACTION_TITLE = {
 _CDC_STAGE_ETA_SECONDS = {
     "infra": {
         # The first two stages were previously unestimated, so the total ETA
-        # under-reported the wait. They upload the three bundled artifacts
-        # (Debezium ~31 MiB + DSQL sink ~11 MiB + seeder Lambda ~1 MiB); already
-        # up-to-date objects are skipped, so this is the cold-start estimate.
+        # under-reported the wait. They upload the two bundled plugins (Debezium ~31 MiB +
+        # DSQL sink ~11 MiB); already up-to-date objects are skipped, so this is the
+        # cold-start estimate.
         "ensure_bucket": 10,
         "upload_plugins": 60,
         "check_existing": 5,
@@ -207,17 +213,18 @@ _CDC_STAGE_ETA_SECONDS = {
     "start": {
         # MSK Connect connector creation: Fargate provisioning + plugin download (our
         # plugin zips are ~70-90 MiB) + Kafka Connect worker boot + Glue Schema Registry
-        # connect. Source and sink deploy IN PARALLEL (one pass, topics pre-created), so
+        # connect. Source and sink deploy IN PARALLEL (one pass), so
         # the connector-wait stages are estimated at ONE connector's time (~max), not the
         # sum of two. LOWERED (was 13 min each → total ~26 min) after live runs finished a
         # Start CDC in ~5 min; the two dominant stages now estimate ~3 min each so the
         # hint tracks the typical wait instead of over-reporting ~20-26 min. A ballpark:
-        # a slower MSK Connect provision simply overruns the hint rather than misleads.
+        # a slower MSK Connect provision simply overruns the hint rather than misleads. With
+        # many tables it does: CDC_MANY_TOPICS_HINT says why.
         "discover_stack": 5,
         "validate_params": 2,
         "fetch_bootstrap": 5,
         "submit_connectors": 10,
-        "stack_connectors": 3 * 60,      # CFN creates topics + both connectors (parallel)
+        "stack_connectors": 3 * 60,      # both connectors, which create the CDC topics
         "connectors_running": 3 * 60,    # both reach RUNNING concurrently (~max)
         "pipeline_running": 5,
     },
@@ -621,7 +628,7 @@ def split_cleanup_by_progress(
     correctly un-attachable, so folding them was right for that decision -- but the copy
     that followed diagnosed BOTH as "a previous teardown did not finish" and recommended
     'Retain resources' in the CloudFormation console. For a delete that is simply still
-    running (~15-25 min of ENI detachment) that is wrong twice over: it is not a
+    running that is wrong twice over: it is not a
     failure, and the recommended remedy would abandon live resources that are about to
     be removed cleanly -- the opposite of the stated goal of stopping the billing.
 
@@ -640,7 +647,7 @@ def stack_status_needs_cleanup(status: Optional[str]) -> bool:
     """True when a cdc-stack is in a state that leaves resources needing cleanup.
 
     A teardown JOB finishing is not the same as the STACK being gone: a delete can end
-    in ``DELETE_FAILED`` (typically leftover Lambda ENIs pinning the subnets), and a
+    in ``DELETE_FAILED`` (typically network interfaces that still hold the subnets), and a
     job record can vanish with an app restart. In both cases the cross-view banner used
     to go silent while the leftover Amazon MSK / NAT kept BILLING with nothing in the UI
     saying so. This lets the banner stay on the (cached) stack status instead of only
@@ -883,10 +890,10 @@ def is_stack_teardown_status(status: Optional[str]) -> bool:
     """True when the stack status is a CDC-infrastructure TEARDOWN in flight.
 
     The mirror of :func:`is_infra_create_stack_status`, and for the same reason. A
-    delete takes ~15-25 min (the in-VPC Lambda's ENIs detach slowly), and during it
-    nothing streams, no connector exists to re-configure and no load is running -- so
-    the prerequisite checks are exactly what the operator should be running with that
-    time, not the thing to forbid. The generic ``_is_inflight_stack_status`` disabled
+    delete takes minutes (about 20 for an older stack with a Lambda), and during it nothing
+    streams, no connector exists to re-configure and no load is running -- so the
+    prerequisite checks are exactly what the operator should be running with that time, not
+    the thing to forbid. The generic ``_is_inflight_stack_status`` disabled
     them for the whole teardown and explained it as "a migration operation is in
     progress", which is both false and unactionable: the only way out was to wait
     without being told what for. Pure.
@@ -1078,12 +1085,11 @@ def cdc_has_committed_offset(parameters: "Optional[Mapping[str, str]]") -> bool:
     Start CDC does not need a watermark in that case: the source connector's compacted
     offsets topic (pinned to a FIXED name, ``<stack>-debezium-source-offsets``, so it is
     not a per-instance UUID topic) survives a Stop -- a Stop only blanks
-    ``MskBootstrapServers``, which deletes the two connectors and leaves MSK, the topics
-    and the seeder Lambda in place. On the next Start the seeder reads that offset and
-    SKIPS the seed when it is at/past the watermark (``seeder.py`` no-clobber guard), so
-    streaming resumes exactly where it stopped. A NEWER point (a Manual start point past
-    it, or a newer Full Load watermark) would make the seeder move the offset forward,
-    which is why "committed" alone does not mean "resumes" (see ``cdc_start_resumes``) --
+    ``MskBootstrapServers``, which deletes the two connectors and leaves MSK and the topics
+    in place. On the next Start the source connector keeps that offset when it is at/past the
+    start position it is given, so streaming resumes exactly where it stopped. A NEWER point
+    (a Manual start point past it, or a newer Full Load watermark) would make it start forward
+    from there, which is why "committed" alone does not mean "resumes" (see ``cdc_start_resumes``) --
     and Start CDC refuses such a start (:func:`newer_start_point`, G25), as the Full Load
     step refuses a Full Load that would take one (:func:`cdc_stack_has_streamed`): its sink
     would apply its unapplied tail over the reload. A
@@ -1231,11 +1237,11 @@ def drop_reload_condition_due(migration_state, job) -> bool:
 def cdc_deployed_watermark(
     parameters: "Optional[Mapping[str, str]]",
 ) -> "Optional[tuple[str, str]]":
-    """The binlog (file, pos) the stack's LAST Start offered the seeder, or None. Pure.
+    """The binlog (file, pos) this stack was last started from, or None. Pure.
 
-    Start writes Watermark* (blank without a watermark) and Stop carries them forward as
-    UsePreviousValue, so on a stopped stack this is the watermark its committed offset
-    was seeded from -- the connector began there and only advanced past it.
+    Start writes Watermark* when it has a start position (on an older stack also blank ones)
+    and Stop carries them forward as UsePreviousValue, so a stopped stack's committed offset is
+    at or past it: the connector began there and only advanced.
     """
     params = parameters or {}
     f = str(params.get("WatermarkBinlogFile", "") or "").strip()
@@ -1269,7 +1275,7 @@ def cdc_deployed_gtid_mode(parameters: "Optional[Mapping[str, str]]") -> Optiona
 
     ``StartGtidMode`` (G20): written by Start CDC from the mode its GTID start check read,
     carried forward by Stop (UsePreviousValue), independent of Watermark* (which a Start
-    with no start point blanks). Stripped, upper-cased and capped at 32 characters; ``None``
+    with no start point blanks on an older stack). Stripped, upper-cased and capped at 32 characters; ``None``
     when absent or blank -- a stack created by version 0.1.566 or earlier, one never
     started, or one whose starts could not read the mode. The GTID start check treats any
     value other than exactly ``ON`` as "not ON" (fail closed), never as ON.
@@ -1301,17 +1307,16 @@ def start_resumes_committed_offset(
 ) -> bool:
     """Will a Start RESUME the stack's committed offset rather than seed ``seed``? Pure.
 
-    The truth table behind ``_cdc_ui.cdc_start_resumes``. ``seed`` is what the Start offers
-    the offset seeder (the job watermark, or a Manual binlog point). The seeder moves the
-    committed offset FORWARD to it unless the offset is already at/past it (no-clobber). A
-    stopped stack's offset is at/past the watermark it was last seeded from
-    (``deployed_watermark``), so the seed is skipped -- a resume -- when it is at or before
-    that one, judged by the seeders' own comparison
-    (:func:`~dsql_migrator.core.cdc_kafka_prep.offset_already_at_or_past`: numeric binlog
+    The truth table behind ``_cdc_ui.cdc_start_resumes``. ``seed`` is the start position the
+    Start offers (the job watermark, or a Manual binlog point). The source connector starts
+    there unless its stored offset is already at/past it. A stopped stack's offset is at/past
+    the position it was last started from (``deployed_watermark``), so the Start is a resume
+    when ``seed`` is at or before that one, judged by the connector's own comparison
+    (:func:`~dsql_migrator.core.cdc_coords.offset_already_at_or_past`: numeric binlog
     sequence, then position). A newer seed, or one judged against an unknown deployed
-    watermark, is a seeded start. PostgreSQL resumes whenever an offset is committed.
+    position, is a seeded start. PostgreSQL resumes whenever an offset is committed.
     """
-    from dsql_migrator.core.cdc_kafka_prep import offset_already_at_or_past
+    from dsql_migrator.core.cdc_coords import offset_already_at_or_past
     from dsql_migrator.core.models import SourceType
 
     if not has_committed_offset:
@@ -1364,10 +1369,10 @@ def newer_start_point(
     The backstop of the Full Load step's new-start-point gate, which a detour gets around (the
     migration type switched to Full load only for a Re-run, then back): a stack that has
     streamed keeps its CDC topics, which may hold changes no sink applied, and its sink group
-    resumes from its last commit. A seed past the stack's committed position makes the seeder
-    move the source FORWARD to it, so the sink applies that older tail over anything loaded
+    resumes from its last commit. A seed past the stack's committed position moves the source
+    FORWARD to it, so the sink applies that older tail over anything loaded
     since while the source skips every change before the seed -- silently. So Start CDC
-    refuses it; a seed at or before it is a resume (the seeder keeps the committed offset).
+    refuses it; a seed at or before it is a resume (the committed offset stays).
 
     * Started, then stopped (``has_committed_offset``): refused unless it is a resume
       (:func:`start_resumes_committed_offset`) -- a seed past the start offset the last Start
@@ -1378,14 +1383,13 @@ def newer_start_point(
     * A first Start CloudFormation rolled back (``rolled_back``, no committed offset): its
       parameters are restored, so they no longer say which seed that Start offered. Judged
       against the record of that seed (``offered_seed``) -- this process's own, or the one
-      read from the stack's events (the offset seeder's properties, G26: by the stack-phase
+      read from the stack's events (the source connector's properties, G26: by the stack-phase
       probe, and by the Start CDC worker for its own describe), which an app restart or a
       Start made outside this session does not lose: a later seed is refused, the same one
-      (a gapless retry: the seeder keeps any offset at or past it) or an earlier one is not
+      (a gapless retry: any stored offset at or past it stays) or an earlier one is not
       here (Start's earlier-offer check, ``_cdc_ui.seed_refused_by_an_earlier_offer``,
-      refuses an earlier one). With no record -- the events unreadable, a Start that seeded in
-      the app (SeedMode=External) or malformed seeder properties -- no seed can be shown to be
-      at or before it, so any seed is refused (``last`` None), like a stopped stack judged
+      refuses an earlier one). With no record -- the events unreadable, or without a start
+      position -- no seed can be shown to be at or before it, so any seed is refused (``last`` None), like a stopped stack judged
       against none.
 
     PostgreSQL is never refused here: its Start continues from the stack's stored offset and
@@ -1393,7 +1397,7 @@ def newer_start_point(
     which leaves the slot alone -- replays the stream completely and converges. Only a Full
     Load that re-creates the slot moves it, and the Full Load step's gate refuses that one.
     """
-    from dsql_migrator.core.cdc_kafka_prep import offset_already_at_or_past
+    from dsql_migrator.core.cdc_coords import offset_already_at_or_past
     from dsql_migrator.core.models import SourceType
 
     if source_type is SourceType.POSTGRES:
@@ -1521,7 +1525,7 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
     # G26: the rollback of a Start restored the stack's parameters, which then no longer hold
     # the start offset that Start offered -- what a later MySQL Start is judged against
     # (newer_start_point, the earlier-offer check). The stack's events still hold it (the
-    # offset seeder's resource properties): read them (before the facts below are set, so the
+    # source connector's resource properties): read them (before the facts below are set, so the
     # read does not leave them half-updated), only for a rollback status, and record the offer
     # as this process records one it makes (in memory, cleared with the stack), so an app
     # restart keeps the gapless retry. Unknown: nothing is recorded (fail closed).
@@ -1544,7 +1548,8 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
         gtids=cdc_deployed_watermark_gtids(getattr(discovery, "current_parameters", None)),
     )
     # ...and the gtid_mode its last MySQL Start positioned under (StartGtidMode, G20), from
-    # the SAME describe -- kept apart from Watermark*, which a seedless Start blanks.
+    # the SAME describe -- kept apart from Watermark*, which a Start without a start position
+    # blanks on an older stack.
     _set_gtid_mode = getattr(migration_state, "set_cdc_deployed_gtid_mode", None)
     if callable(_set_gtid_mode):
         _set_gtid_mode(cdc_deployed_gtid_mode(getattr(discovery, "current_parameters", None)))
@@ -1596,6 +1601,9 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
     _set_plugin = getattr(migration_state, "set_cdc_deployed_plugin_version", None)
     if callable(_set_plugin):
         _set_plugin((_deployed_params or {}).get("PluginVersion"))
+    _set_params = getattr(migration_state, "set_cdc_deployed_parameters", None)
+    if callable(_set_params):
+        _set_params(_deployed_params)
     # The DEPLOYED re-key map, from the SAME describe: every table CDC re-keys, whether its
     # records are keyed on the composite key (MessageKeyColumns) or on the source primary key
     # with the sink writing the composite key (SinkKeyColumns, G15) -- the runtime REPLICA
@@ -1618,6 +1626,7 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
     candidate_tables: "dict[str, list[str]]" = {}
     candidate_sources: "dict[str, tuple]" = {}
     candidate_writers: "set[str]" = set()
+    lambda_stacks = {mine} if stack_has_seeder_lambda(_deployed_params) else set()
     cluster_id = parse_dsql_cluster_id(getattr(target, "cluster_endpoint", None) or "")
     for name, _status in others:
         try:
@@ -1631,6 +1640,8 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
         candidate_tables[name] = cdc_stack_tables(candidate_params)
         if cdc_stack_writes_to(candidate, cluster_id):
             candidate_writers.add(name)
+        if stack_has_seeder_lambda(candidate_params):
+            lambda_stacks.add(name)
     migration_state.set_cdc_other_stack_tables(candidate_tables)
     _set_writers = getattr(migration_state, "set_cdc_other_stack_writers", None)
     if callable(_set_writers):
@@ -1638,6 +1649,9 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
     _set_sources = getattr(migration_state, "set_cdc_other_stack_sources", None)
     if callable(_set_sources):
         _set_sources(candidate_sources)
+    _set_lambda_stacks = getattr(migration_state, "set_cdc_lambda_stacks", None)
+    if callable(_set_lambda_stacks):
+        _set_lambda_stacks(lambda_stacks)
 
 
 def _list_connectors_checked(controller) -> "tuple[bool, list]":

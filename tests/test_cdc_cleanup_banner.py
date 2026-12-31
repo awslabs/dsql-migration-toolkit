@@ -1189,7 +1189,10 @@ def test_a_stack_that_failed_to_delete_before_the_first_one_finished_is_not_repo
     assert rig.hooks.cdc_teardown_banner()["stack"] == STACK  # still running
     rig.run(first, ("slot", True))
 
-    failed = {"state": "failed", "kind": "delete", "stack": OTHER, "index": 2, "total": 2}
+    failed = {
+        "state": "failed", "kind": "delete", "stack": OTHER, "has_lambda": False,
+        "index": 2, "total": 2,
+    }
     assert rig.hooks.cdc_teardown_banner() == failed
     assert rig.hooks.cdc_teardown_banner() == failed and _done_stacks(rig) == []
 

@@ -361,7 +361,6 @@ def test_the_uis_start_sends_the_sources_setting(source_type, require_tls) -> No
 
 
 def test_the_uis_infrastructure_deploy_carries_the_sources_setting(monkeypatch) -> None:
-    from dsql_migrator.core.cdc import MskSeedAdmission
     from dsql_migrator.ui.data_migration import _cdc_ui
     from tests.test_ui_data_migration import _drive_infra_deploy_submit
 
@@ -372,7 +371,7 @@ def test_the_uis_infrastructure_deploy_carries_the_sources_setting(monkeypatch) 
         lambda *args, **kwargs: built.append(real(*args, **kwargs)) or built[-1],
     )
     monkeypatch.setattr(_cdc_ui, "_cdc_source_require_tls", lambda _session: True)
-    _drive_infra_deploy_submit(monkeypatch, admission=MskSeedAdmission())
+    _drive_infra_deploy_submit(monkeypatch)
     assert [config.require_tls for config in built] == [True]
 
 

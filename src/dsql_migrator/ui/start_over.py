@@ -203,8 +203,7 @@ def _open_start_over_dialog(
                 tone="warning",
                 header="A CDC teardown is already running",
                 body=(
-                    "Your previous CDC stop/delete is still in progress (deleting "
-                    f"the stack can take {cdc_teardown_estimate(has_seeder_lambda=None)}). "
+                    "Your previous CDC stop/delete is still in progress. "
                     "Starting over now would launch "
                     "a second teardown and then clear this session, hiding the "
                     "one already running. Wait for it to finish (watch the Data "
@@ -672,11 +671,11 @@ def _cdc_teardown_banner_copy(
             "result when it finishes.",
         )
     if kind == "delete":
+        estimate = cdc_teardown_estimate(has_seeder_lambda=bool(info.get("has_lambda")))
         return (
             "info",
             "CDC infrastructure teardown in progress",
-            f"Deleting '{stack}'{progress} in the background "
-            f"({cdc_teardown_estimate(has_seeder_lambda=None)}). MSK / NAT "
+            f"Deleting '{stack}'{progress} in the background ({estimate}). MSK / NAT "
             "keep billing until it completes. You can keep working — this banner "
             "reports the result when the teardown finishes.",
         )

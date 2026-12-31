@@ -12,6 +12,7 @@ legal-but-unusual MySQL GTID shapes.
 from __future__ import annotations
 
 from dsql_migrator.core.cdc_coords import (
+    offset_already_at_or_past,
     parse_binlog_coordinate,
     validate_binlog_file,
     validate_gtid,
@@ -151,3 +152,43 @@ def test_validate_wal_lsn_rejects_malformed_and_blank() -> None:
     assert validate_wal_lsn("not-an-lsn") is not None
     assert validate_wal_lsn("3AF012B8") is not None  # missing the '/'
     assert validate_wal_lsn("mysql-bin.000123:100") is not None  # a binlog coord
+
+
+# --------------------------------------------------------------------------- #
+# offset_already_at_or_past
+# --------------------------------------------------------------------------- #
+def test_offset_compare_none_existing_is_false() -> None:
+    assert offset_already_at_or_past(None, {"file": "f", "pos": 1}) is False
+
+
+def test_offset_compare_same_file_by_pos() -> None:
+    wm = {"file": "mysql-bin.000042", "pos": 100}
+    assert offset_already_at_or_past({"file": "mysql-bin.000042", "pos": 200}, wm)
+    assert offset_already_at_or_past({"file": "mysql-bin.000042", "pos": 100}, wm)
+    assert not offset_already_at_or_past({"file": "mysql-bin.000042", "pos": 50}, wm)
+
+
+def test_offset_compare_by_file() -> None:
+    wm = {"file": "mysql-bin.000042", "pos": 100}
+    assert offset_already_at_or_past({"file": "mysql-bin.000099", "pos": 1}, wm)
+    assert not offset_already_at_or_past({"file": "mysql-bin.000001", "pos": 999}, wm)
+
+
+def test_offset_compare_across_rollover() -> None:
+    wm = {"file": "mysql-bin.999999", "pos": 500}
+    assert offset_already_at_or_past({"file": "mysql-bin.1000000", "pos": 1}, wm)
+    wm2 = {"file": "mysql-bin.1000000", "pos": 10}
+    assert not offset_already_at_or_past({"file": "mysql-bin.999999", "pos": 999}, wm2)
+
+
+def test_offset_compare_missing_fields_is_false() -> None:
+    wm = {"file": "mysql-bin.000042", "pos": 100}
+    assert offset_already_at_or_past({"file": None, "pos": 5}, wm) is False
+    assert offset_already_at_or_past({"file": "mysql-bin.000042", "pos": None}, wm) is False
+
+
+def test_offset_compare_unparseable_suffix_lexicographic_fallback() -> None:
+    # Neither file has a numeric suffix -> lexicographic compare, no crash.
+    wm = {"file": "weird-a", "pos": 1}
+    assert offset_already_at_or_past({"file": "weird-b", "pos": 1}, wm)
+    assert not offset_already_at_or_past({"file": "weird-A", "pos": 1}, wm)

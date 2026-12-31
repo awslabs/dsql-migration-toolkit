@@ -240,7 +240,7 @@ def _start(monkeypatch, *, confirmed, state=None):
     return _run_start_cdc_capture(
         monkeypatch, source_type=SourceType.POSTGRES, job_watermark=_watermark(),
         source_password="pw", selected=["app.orders"], inventory=_g5_inventory(),
-        catch=True, msk_access=True, state=state,
+        catch=True, state=state,
     )
 
 

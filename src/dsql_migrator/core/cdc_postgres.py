@@ -151,7 +151,7 @@ def build_pg_source_config(
 
     ``force_initial_snapshot`` forces ``initial`` even when a gapless slot LSN is
     present -- the PostgreSQL analog of the operator's **Manual** start choice. Unlike
-    MySQL (whose manual binlog file:position is seeded into ``connect-offsets``), Debezium
+    MySQL (whose source connector starts at a manual binlog file:position), Debezium
     PostgreSQL resumes only from the replication slot's position and cannot be told to
     start from an arbitrary WAL LSN, so the honest manual option is to re-snapshot all
     tables from scratch (``initial``) instead of using the gapless slot. There is no
@@ -304,29 +304,19 @@ def build_pg_cdc_infra_params(
 
     Reuses :func:`~dsql_migrator.core.cdc.build_cdc_infra_params` for the entire
     engine-neutral base (VPC/subnets, plugin bucket + sink key, DSQL target,
-    table/topic/scaling params, MSK/DeploySink pins, SeedMode, ...), then swaps the
+    table/topic/scaling params, MSK/DeploySink pins, ...), then swaps the
     MySQL-only source params for the PostgreSQL ones. ``**infra_kwargs`` are the same
     neutral keyword arguments accepted by the MySQL builder (``vpc_id``,
     ``plugin_bucket_arn``, ``dsql_sink_plugin_s3_key``, ``source_db_hostname``,
     ``source_secret_arn`` / ``source_secret_name``, ``dsql_cluster_arn``,
     ``target_endpoint``, ``stack_name`` / ``topic_prefix`` / ``plugin_version``,
-    scaling inputs, ``seed_mode``, ...). ``source_db_port`` defaults to 5432.
+    scaling inputs, ...). ``source_db_port`` defaults to 5432.
 
     ``debezium_plugin_s3_key`` (the MySQL plugin key) is forced empty and dropped:
-    the MySQL source plugin resource is gated off for a PostgreSQL stack.
-
-    ``seed_mode`` is forced to ``"external"``: PostgreSQL resumes streaming from a
-    pre-created logical replication slot (not a seeded Kafka connect-offset), so the
-    in-VPC binlog offset-seeder Lambda + its CdcStartPrepResource must NOT be created
-    (they are ``IsMySqlSource``-gated in the template). Leaving the MySQL default
-    ``"lambda"`` would emit ``SeedMode=Lambda`` and, at Start, create
-    ``CdcStartPrepResource`` referencing the excluded seeder -> a CloudFormation
-    rollback. (The PostgreSQL in-process topic pre-creation that External implies is
-    wired in a later phase.) Pure.
+    the MySQL source plugin resource is gated off for a PostgreSQL stack. Pure.
     """
     infra_kwargs.pop("debezium_plugin_s3_key", None)  # MySQL plugin key: dropped
     infra_kwargs.pop("source_db_server_id", None)  # MySQL binlog server id: dropped
-    infra_kwargs["seed_mode"] = "external"  # PG uses a slot, not the Lambda seeder
     base = build_cdc_infra_params(
         source_config.as_neutral_source(),
         sink_config,
@@ -435,7 +425,7 @@ def dispatch_source_config(
     with no Full Load in this session). ``force_initial_snapshot`` (the PostgreSQL Manual
     start choice = re-snapshot) is honored only on the PG path. MySQL -> the orchestrator's
     ``build_source_config`` exactly as before (byte-identical; the flag does not apply --
-    MySQL's manual start is a seeded binlog file:position ``resume_override``).
+    MySQL's manual start is a binlog file:position ``resume_override``).
 
     ``publication.autocreate.mode`` is NOT a parameter here: it is DERIVED from the snapshot
     mode inside :func:`build_pg_source_config` (see :func:`pg_publication_autocreate_mode`).

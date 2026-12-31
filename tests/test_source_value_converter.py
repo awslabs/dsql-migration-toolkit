@@ -249,8 +249,7 @@ def test_older_plugins_get_neither_parameter() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _start(plugin, *, state: str, converter: str, columns: str = "", external: bool = False,
-           live=()):  # noqa: ANN001, ANN202
+def _start(plugin, *, state: str, converter: str, columns: str = "", live=()):  # noqa: ANN001, ANN202
     """The stack updates and the log of one Start on a stack in ``state``."""
     current = {
         **{key: value for key, value in _start_params().filled},
@@ -270,36 +269,31 @@ def _start(plugin, *, state: str, converter: str, columns: str = "", external: b
         _FakeHandle(), stack_name=STACK, params=_params(converter, columns), deployer=deployer,
         on_log=lambda _ts, message: log.append(message), sleep=lambda _s: None,
         template_body="BUNDLED", connector_timeout_seconds=5.0, poll_interval_seconds=0.0,
-        watermark=None if external else _watermark(),
-        **({"seed_mode": "external", "seed_fn": lambda **_k: "true"} if external else {}),
+        watermark=None if converter == "postgres" else _watermark(),
     )
     return [dict(update) for update in deployer.updates], log
 
 
-_ENGINES = [("mysql57", "", False), ("mysql80", "", True), ("postgres", _LIST, True)]
+_ENGINES = [("mysql57", ""), ("mysql80", ""), ("postgres", _LIST)]
 
 
-@pytest.mark.parametrize("converter, columns, external", _ENGINES)
+@pytest.mark.parametrize("converter, columns", _ENGINES)
 @pytest.mark.parametrize("state", ["never started", "stopped", "running", "running, other tables"])
 @pytest.mark.parametrize("plugin", [None, "v57", "v62"])
 def test_an_older_stack_is_never_sent_the_converter(
-    plugin, state, converter, columns, external
+    plugin, state, converter, columns
 ) -> None:
-    updates, log = _start(
-        plugin, state=state, converter=converter, columns=columns, external=external)
+    updates, log = _start(plugin, state=state, converter=converter, columns=columns)
     assert bool(updates) is (state != "running")  # unchanged and running: left alone
     for update in updates:
         assert not set(_BOTH) & set(update)
     assert not any(CDC_SOURCE_VALUE_CONVERTER_PARAM in line for line in log)
 
 
-@pytest.mark.parametrize("converter, columns, external", _ENGINES)
+@pytest.mark.parametrize("converter, columns", _ENGINES)
 @pytest.mark.parametrize("state", ["never started", "stopped"])
-def test_a_stack_of_this_version_is_started_with_the_converter(
-    state, converter, columns, external
-) -> None:
-    updates, log = _start(
-        "v63", state=state, converter=converter, columns=columns, external=external)
+def test_a_stack_of_this_version_is_started_with_the_converter(state, converter, columns) -> None:
+    updates, log = _start("v63", state=state, converter=converter, columns=columns)
     assert updates
     for update in updates:
         assert [update[name] for name in _BOTH] == [converter, columns]
@@ -307,14 +301,14 @@ def test_a_stack_of_this_version_is_started_with_the_converter(
     assert f"({CDC_SOURCE_VALUE_CONVERTER_PARAM}={converter})" in line
 
 
-@pytest.mark.parametrize("converter, columns, external", _ENGINES)
-def test_a_running_stack_is_updated_only_when_a_value_changed(converter, columns, external) -> None:
+@pytest.mark.parametrize("converter, columns", _ENGINES)
+def test_a_running_stack_is_updated_only_when_a_value_changed(converter, columns) -> None:
     same = dict(zip(_BOTH, (converter, columns)))
     updates, _log = _start("v63", state="running", converter=converter, columns=columns,
-                           external=external, live=same)
+                           live=same)
     assert updates == []
     changed = _start("v63", state="running", converter=converter, columns=r"^(a\.b\.(c))$",
-                     external=external, live=same)[0]
+                     live=same)[0]
     assert [update[CDC_SOURCE_TEXT_COLUMNS_PARAM] for update in changed] == [r"^(a\.b\.(c))$"]
 
 
@@ -325,10 +319,9 @@ def test_start_refuses_a_list_that_cloudformation_would_refuse() -> None:
     assert "4,097 bytes" in refusal and "4,096-byte limit" in refusal
     assert "Schema Conversion" in refusal and "Start over with fewer" in refusal
     with pytest.raises(CdcDeployError, match="4,096-byte limit"):
-        _start("v63", state="stopped", converter="postgres", columns=largest + "x", external=True)
+        _start("v63", state="stopped", converter="postgres", columns=largest + "x")
     # An older stack is not sent the list, so its size does not matter there.
-    assert _start("v62", state="stopped", converter="postgres", columns=largest + "x",
-                  external=True)[0]
+    assert _start("v62", state="stopped", converter="postgres", columns=largest + "x")[0]
 
 
 # ---------------------------------------------------------------------------

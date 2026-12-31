@@ -216,7 +216,7 @@ def _sink_connectors(resources: dict) -> dict[str, dict]:
         if res.get("Type") == "AWS::KafkaConnect::Connector"
         and res["Properties"]["ConnectorConfiguration"].get("connector.class") == _SINK_CLASS
     }
-    assert len(sinks) == 2, sorted(sinks)  # the Lambda-deployed sink and the external one
+    assert len(sinks) == 1, sorted(sinks)
     return sinks
 
 
@@ -250,12 +250,12 @@ def test_the_sink_role_may_put_metrics_only_under_the_namespace_the_sink_emits()
     assert statement["Condition"] == {
         "StringEquals": {"cloudwatch:namespace": sink["namespace"]}
     }
-    # ...and it is the role both sink connectors run as.
+    # ...and it is the role the sink connector runs as.
     for name, props in _sink_connectors(resources).items():
         assert props["ServiceExecutionRoleArn"] == {"Fn::GetAtt": [role, "Arn"]}, name
 
 
-def test_both_sink_connectors_set_the_stack_dimension_to_the_stack_name() -> None:
+def test_the_sink_connector_sets_the_stack_dimension_to_the_stack_name() -> None:
     # The reader queries Stack = the cdc-stack name; a blank metrics.stack disables emission.
     config = _SINK_CONFIG.read_text(encoding="utf-8")
     stack_key = re.search(r'String METRICS_STACK = "([^"]+)";', config).group(1)

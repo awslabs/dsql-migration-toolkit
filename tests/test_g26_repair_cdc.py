@@ -12,7 +12,7 @@ said the app's record "does not survive an app restart" and that the offset "cou
 from the stack's events". Both claims were false there. Now the worker reads the offer itself:
 read-only, only when its describe shows a rollback and this session holds no offer, failing closed.
 It records the offer and then runs both checks the click makes against it: A2 refuses a later
-point, and the earlier-offer check refuses an earlier one (the seeder never rewinds). Without the
+point, and the earlier-offer check refuses an earlier one (a start position never rewinds). Without the
 earlier-offer check, reading the offer would turn a fail-closed refusal of an earlier point into a
 Start that silently skips the changes in between. If the offer is still unknown, the notice names
 an app restart and a Start made outside this session only as possible reasons, and says the events
@@ -25,7 +25,7 @@ can still fail after it. VALIDATION_FAILED is the other value (StackEvent API re
 stack-level UPDATE_IN_PROGRESS without a DetailedStatus ends the scan.
 
 [C] Changing the CDC stack name kept the offer recorded for the previous stack. Start's
-earlier-offer check then refused an earlier start point on a fresh stack whose seeder was never
+earlier-offer check then refused an earlier start point on a fresh stack that was never
 offered anything. A name change now clears the offer. The probe reads a rolled-back stack's offer
 back from that stack's events.
 
@@ -251,8 +251,8 @@ def test_the_worker_refuses_a_later_point_against_the_offer_it_read(monkeypatch)
 
 def test_the_worker_refuses_an_earlier_point_than_the_offer_it_read(monkeypatch) -> None:
     # A2 does not refuse an earlier point. The click ran the earlier-offer check while it did not
-    # have the offer, so the worker runs that check again on the offer it just read. The seeder
-    # keeps the offset W1 that Start seeded, so a Start from W0 would silently skip W0..W1.
+    # have the offer, so the worker runs that check again on the offer it just read. The source
+    # connector keeps the position W1 of that Start, so a Start from W0 would silently skip W0..W1.
     cfn, state = _stale_page(monkeypatch)
     first, (tone, header, body) = _refusal(_click(monkeypatch, cfn, state, _W0), state)
     # FAILS WITHOUT THE FIX: the unknown-offer refusal.
@@ -278,8 +278,8 @@ def test_the_worker_refuses_an_earlier_point_than_an_offer_recorded_since_the_cl
     # The click judged without the offer. A probe from another render then recorded it before
     # the job's worker ran; here that happens at the worker's own describe. The offer is held,
     # so the worker reads nothing more, and the earlier-offer check refuses W0. FAILS WITHOUT
-    # THE FIX: the worker did not run that check, so the Start went ahead from W0. The seeder
-    # keeps W1, so that Start would have silently skipped W0..W1.
+    # THE FIX: the worker did not run that check, so the Start went ahead from W0. The source
+    # connector keeps W1, so that Start would have silently skipped W0..W1.
     cfn, state = _stale_page(monkeypatch)
     cfn.on_describe = lambda: state.note_cdc_offered_seed(_W1)
     first, (tone, header, body) = _refusal(_click(monkeypatch, cfn, state, _W0), state)
@@ -290,12 +290,12 @@ def test_the_worker_refuses_an_earlier_point_than_an_offer_recorded_since_the_cl
 
 @pytest.mark.parametrize(
     "unread",
-    ["events unreadable", "SeedMode=External: no seeder resource"],
+    ["events unreadable", "no start position"],
 )
 def test_the_worker_asserts_no_cause_when_the_events_do_not_give_the_offer(
     monkeypatch, unread
 ) -> None:
-    cfn, state = _stale_page(monkeypatch, seeder=False if unread.startswith("SeedMode") else None)
+    cfn, state = _stale_page(monkeypatch, seeder=False if unread.startswith("no start") else None)
     if unread == "events unreadable":
         cfn.events_error = RuntimeError("Throttling: Rate exceeded")
     first, (tone, header, body) = _refusal(_click(monkeypatch, cfn, state, _W1), state)

@@ -266,7 +266,7 @@ class DataMigrationInputs:
     # deterministically from this stack name) so CDC resumes from the slot's LSN with no
     # gap; the slot pins WAL until CDC consumes it. Left None for a Full-Load-only run
     # (a slot with no consumer would pin WAL and fill the source disk) and always for a
-    # MySQL source (which bridges via the binlog offset-seeder, not a slot). This is the
+    # MySQL source (which bridges via the recorded binlog position, not a slot). This is the
     # PostgreSQL gapless-handoff signal -- distinct from cdc_coexisting, which is MySQL's
     # CDC-live-during-load (SKIP_EXISTING) model that PostgreSQL deliberately does not use.
     cdc_stack_name: Optional[str] = None

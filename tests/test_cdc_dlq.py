@@ -692,10 +692,10 @@ def test_both_source_connectors_emit_truncates() -> None:
     ).read_text(encoding="utf-8")
 
     mysql_block = template[
-        template.index("connector.class: io.debezium.connector.mysql.MySqlConnector") :
+        template.index("connector.class: dev.dsqlmigrator.source.MySqlSourceConnector") :
     ]
     pg_start = mysql_block.index(
-        "connector.class: io.debezium.connector.postgresql.PostgresConnector"
+        "connector.class: dev.dsqlmigrator.source.PostgresSourceConnector"
     )
     pg_block = mysql_block[pg_start:]
     mysql_block = mysql_block[:pg_start]

@@ -149,7 +149,7 @@ def test_the_postgres_connector_omits_an_unknown_type_rather_than_sending_bytes(
     config = _cdc_template()["Resources"]["PostgresSourceConnector"]["Properties"][
         "ConnectorConfiguration"
     ]
-    assert config["connector.class"] == "io.debezium.connector.postgresql.PostgresConnector"
+    assert config["connector.class"] == "dev.dsqlmigrator.source.PostgresSourceConnector"
     assert "include.unknown.datatypes" not in config
     assert "hstore.handling.mode" not in config
     # The one custom converter is off by default, and it takes no type the connector does not know.

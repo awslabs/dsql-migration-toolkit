@@ -109,7 +109,7 @@ def _start(monkeypatch, *, state, confirmed=None, watermark=None, **kw):
         monkeypatch, source_type=SourceType.POSTGRES,
         job_watermark=watermark if watermark is not None else _watermark(),
         source_password="pw", selected=["app.orders"], inventory=_g5_inventory(),
-        catch=True, msk_access=True, state=state, **kw,
+        catch=True, state=state, **kw,
     )
 
 

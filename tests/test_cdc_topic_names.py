@@ -9,10 +9,8 @@ CDC names each captured table's Kafka topic ``dsqlcdc.<db>.<table>`` (MySQL) or
 ``dsqlcdc.<schema>.<table>`` (PostgreSQL) as written. Three kinds of name failed:
 
 - a character Kafka refuses in a topic name (it allows only ASCII letters, digits, '.', '_' and
-  '-'). Both topic pre-create paths caught only an existing topic, so such a table failed Start
-  CDC with an opaque Kafka error after the infrastructure was deployed (v0.1.578's Known
-  issue): a rollback on the Lambda path, about 2 minutes of retries blaming the network on the
-  External one. And a comma, or whitespace ending a PostgreSQL table name, was trimmed into a
+  '-'), so such a table failed Start CDC with an opaque Kafka error after the infrastructure was
+  deployed. And a comma, or whitespace ending a PostgreSQL table name, was trimmed into a
   legal name, so Start succeeded and the table was never captured (read from the code);
 - a '.' inside the database, schema or table name: Kafka takes it, but a sink plugin older than
   v57 splits a qualified name on every '.', so every change to such a table failed, and takes a
@@ -25,7 +23,7 @@ CDC names each captured table's Kafka topic ``dsqlcdc.<db>.<table>`` (MySQL) or
   DOTTED_SCHEMA_NAME) and a name with an empty part before its first '.' stay refused on any
   plugin;
 - two names that differ only in a '.' against a '_' (app.v2_users, app_v2.users): Kafka refuses
-  the second topic, which both seeders pre-create, so Start CDC failed after the deploy.
+  the second topic, so Start CDC failed after the deploy.
 
 A character that does not show is written as its code point. A refused name that may be a table
 of a database or schema whose name holds a '.', which no step supports (DOTTED_SCHEMA_NAME) --
@@ -363,10 +361,9 @@ def test_only_a_dot_after_the_topic_prefix_is_inside_a_name() -> None:
 
 
 def test_names_whose_topics_differ_only_in_a_dot_against_an_underscore_are_refused() -> None:
-    # FAILS WITHOUT THE FIX: Kafka refuses the second of two such topics, and both seeders
-    # pre-create every SinkTopics entry, so Start CDC failed after the infrastructure was
-    # deployed. Every member is returned, in SinkTopics order; the text sorts each group's
-    # members, then the groups.
+    # FAILS WITHOUT THE FIX: Kafka refuses the second of two such topics, so Start CDC failed
+    # after the infrastructure was deployed. Every member is returned, in SinkTopics order; the
+    # text sorts each group's members, then the groups.
     pair = ["shop.orders", "app_v2.users", "shop.items", "app.v2_users"]
     assert topic_name_refused_tables(_lists(pair)) == ["app_v2.users", "app.v2_users"]
     assert topic_name_refusal(_lists(pair)) == (
@@ -1216,8 +1213,8 @@ def test_a_pipeline_that_streamed_with_a_comma_in_a_name_is_refused_at_its_next_
 
 @pytest.mark.parametrize("retry", [False, True], ids=["start", "retry"])
 def test_start_and_retry_refuse_a_colliding_pair_before_the_submit(monkeypatch, retry) -> None:
-    # FAILS WITHOUT THE FIX: the Start was submitted (fixing the table set), then the seeder's
-    # pre-create of the second topic failed.
+    # FAILS WITHOUT THE FIX: the Start was submitted (fixing the table set), then the creation
+    # of the second topic failed.
     names = ["shop.orders", "app.v2_users", "app_v2.users"]
     jobs = _Jobs({"job-1": _loaded(names, _counts(names))})
     state = _loaded_state(names)
@@ -1817,11 +1814,8 @@ def test_deploy_takes_a_dot_inside_a_table_name_with_a_bundled_plugin_that_reads
 
 @pytest.mark.parametrize(("plugin", "kind"), _PLUGIN_KINDS)
 @pytest.mark.parametrize("engine", ["mysql", "postgres"])
-@pytest.mark.parametrize("seed_mode", ["lambda", "external"])
 @pytest.mark.parametrize("running", [False, True], ids=["create", "both_running"])
-def test_start_refuses_before_bootstrap_seed_or_update(
-    engine, seed_mode, running, plugin, kind
-) -> None:
+def test_start_refuses_before_bootstrap_or_update(engine, running, plugin, kind) -> None:
     # FAILS WITHOUT THE FIX for a deployed v56 (its plugin named) and for a pair a '.' inside
     # a table name collides in on v57: Start judged every name for an unknown plugin.
     db = "shop" if engine == "mysql" else "public"
@@ -1836,14 +1830,12 @@ def test_start_refuses_before_bootstrap_seed_or_update(
             **({"PluginVersion": plugin} if plugin else {}),
         },
     )
-    seeds: list = []
     handle = _FakeHandle()
     with pytest.raises(CdcDeployError) as exc:
         run_cdc_start(
             handle, stack_name=STACK, params=params, deployer=deployer,
             on_log=lambda ts, msg: None, sleep=lambda _s: None,
             connector_timeout_seconds=5.0, poll_interval_seconds=0.0,
-            seed_mode=seed_mode, seed_fn=lambda **kw: seeds.append(kw) or "true",
         )
     assert str(exc.value) == topic_name_refusal(params.filled, sink_plugin=plugin)
     if kind == "dotted":
@@ -1860,7 +1852,6 @@ def test_start_refuses_before_bootstrap_seed_or_update(
     assert deployer.updates == []
     assert "submit_update" not in deployer.calls
     assert "get_bootstrap_brokers" not in deployer.calls
-    assert seeds == []
     # The stage the job failed in: validate_params (discover_stack only reads).
     statuses = _statuses(handle)
     assert statuses["discover_stack"] == "DONE"
@@ -1882,10 +1873,7 @@ def test_names_cdc_can_stream_reach_the_stack_update() -> None:
 
 
 @pytest.mark.parametrize("engine", ["mysql", "postgres"])
-@pytest.mark.parametrize("seed_mode", ["lambda", "external"])
-def test_a_dot_inside_a_table_name_reaches_the_stack_update_on_a_v57_stack(
-    engine, seed_mode
-) -> None:
+def test_a_dot_inside_a_table_name_reaches_the_stack_update_on_a_v57_stack(engine) -> None:
     # FAILS WITHOUT THE FIX: Start refused it, judged for a plugin it could not identify,
     # although the describe it had just read says v57.
     db = "shop" if engine == "mysql" else "public"
@@ -1895,13 +1883,11 @@ def test_a_dot_inside_a_table_name_reaches_the_stack_update_on_a_v57_stack(
         connector_states={SRC: ["CREATING", "RUNNING"], SINK: ["CREATING", "RUNNING"]},
         discovery_params={"PluginVersion": "v57"},
     )
-    seeds: list = []
     handle = _FakeHandle()
     run_cdc_start(
         handle, stack_name=STACK, params=params, deployer=deployer,
         on_log=lambda ts, msg: None, sleep=lambda _s: None,
         connector_timeout_seconds=5.0, poll_interval_seconds=0.0,
-        seed_mode=seed_mode, seed_fn=lambda **kw: seeds.append(kw) or "true",
     )
     assert handle.job.error_count == 0
     assert deployer.calls.count("submit_update") == 1
@@ -1910,12 +1896,6 @@ def test_a_dot_inside_a_table_name_reaches_the_stack_update_on_a_v57_stack(
     assert sent["SinkTopics"] == ",".join(topics)
     # The exact escaped entry, so the source connector captures only that table.
     assert sent["TableIncludeList"] == f"{db}.orders,{table_include_entry(dotted)}"
-    if seed_mode == "external":
-        # The in-process seed pre-creates the dotted table's topic by its literal name.
-        (seed,) = seeds
-        assert seed["sink_topics"] == topics
-    else:
-        assert seeds == []
 
 
 # ---------------------------------------------------------------------------
@@ -2189,3 +2169,17 @@ def test_the_plugin_history_records_v57() -> None:
         "Streaming both tables of a '.'/'_' pair is deferred",
     ):
         assert fact in note, fact
+
+
+_LEFTOVER_TOPIC_DOC = {
+    "en": "left by an earlier Start CDC",
+    "ko": "이전 Start CDC가 남긴 토픽",
+    "ja": "以前の Start CDC が残したトピック",
+}
+
+
+@pytest.mark.parametrize("lang", sorted(_LEFTOVER_TOPIC_DOC))
+def test_the_manual_says_a_topic_left_on_the_cluster_collides_too(lang) -> None:
+    from tests.test_g25_docs import _has, _page
+
+    assert _has(lang, _page(lang, "06-limitations.md"), _LEFTOVER_TOPIC_DOC[lang])

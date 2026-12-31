@@ -6,8 +6,8 @@ and the CDC copy that named a route the gate refuses or claimed gaplessness unco
 
 A2: the Full Load step refuses a Full Load that takes a new start point on a CDC stack that has
 streamed, but a detour gets around it (the migration type switched to Full load only for a
-Re-run, then back -- or on to CDC only). On MySQL the next Start CDC would then SEED the newer
-watermark: the seeder moves the source forward while the sink group resumes from its last
+Re-run, then back -- or on to CDC only). On MySQL the next Start CDC would then START at the newer
+watermark: the source moves forward while the sink group resumes from its last
 commit on the same topics and applies its unapplied tail over the reload -- silently. So Start
 CDC itself refuses a start point newer than the one a streamed stack last started from, in the
 card, the dialog, the click and the worker (against a fresh describe), naming the route: Delete
@@ -113,7 +113,7 @@ def test_a_newer_seed_on_a_stopped_stack_is_refused_and_a_resume_is_not() -> Non
     # Stopped (committed offset), last started from W1: W2 is newer -> refused.
     refused = _truth(_W2, has_committed_offset=True, deployed_watermark=_DEPLOYED)
     assert refused == st.NewerStartPoint(_DEPLOYED)
-    # The same or an earlier seed: the seeder keeps the committed offset -- a resume.
+    # The same or an earlier seed: the source connector keeps the committed offset -- a resume.
     for seed in (_W1, _W0):
         assert _truth(seed, has_committed_offset=True, deployed_watermark=_DEPLOYED) is None
     # No seed (a resume of whatever is committed).

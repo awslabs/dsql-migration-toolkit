@@ -107,7 +107,7 @@ _INFRA_GOLDEN = [
     ("VpcId", "vpc-1"), ("ConnectorSubnetIds", ""), ("NatPublicSubnetId", ""),
     ("PrivateSubnetCidrA", ""), ("PrivateSubnetCidrB", ""), ("PrivateSubnetAzA", ""),
     ("PrivateSubnetAzB", ""), ("SourceDbSecurityGroupId", ""), ("PluginBucketArn", "arn:b"),
-    ("DebeziumPluginS3Key", "d"), ("DsqlSinkPluginS3Key", "s"), ("LambdaSeederS3Key", ""),
+    ("DebeziumPluginS3Key", "d"), ("DsqlSinkPluginS3Key", "s"),
     ("SourceDbHostname", "h"), ("SourceDbPort", "3306"), ("SourceDbServerId", "54321"),
     ("SourceSecretArn", "arn:s"), ("SourceSecretName", "n"), ("DsqlClusterArn", "arn:c"),
     ("DsqlClusterEndpoint", "ep"), ("DsqlDatabaseName", "postgres"),
@@ -117,7 +117,7 @@ _INFRA_GOLDEN = [
     ("TopicDefaultPartitions", "3"), ("SinkTasksMax", "8"), ("TopicCreationGroups", ""),
     ("TopicGroupInclude2", ""), ("TopicGroupInclude4", ""), ("SinkTopicPartitions", ""),
     ("ConnectorMcuCount", "2"), ("SinkMcuCount", "4"), ("MskBootstrapServers", ""),
-    ("DeploySink", "false"), ("SeedMode", "Lambda"), ("HostSubnetCidr", ""),
+    ("DeploySink", "false"),
 ]
 
 
@@ -151,7 +151,7 @@ def test_an_empty_config_is_byte_identical() -> None:
         ("DsqlDatabaseName", "postgres"), ("DsqlConnectUser", "admin"),
         ("SnapshotMode", "recovery"), ("SinkMcuCount", "4"), ("DeploySink", "true"),
     ]
-    block = build_cdc_infra_params(source, sink, **_INFRA_KW).filled[21:27]
+    block = build_cdc_infra_params(source, sink, **_INFRA_KW).filled[20:26]
     assert block == [
         ("TableIncludeList", ""), ("TopicPrefix", "dsqlcdc"), ("SinkTopics", ""),
         ("DlqTopicName", "d"), ("ColumnExcludeList", ""), ("MessageKeyColumns", ""),

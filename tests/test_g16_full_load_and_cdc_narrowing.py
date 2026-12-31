@@ -1475,17 +1475,15 @@ def test_a_covered_table_ticks_back_into_a_never_started_stack() -> None:
 
 
 def test_start_creates_a_ticked_back_topic_from_the_deployed_partition_plan() -> None:
-    # Why the re-tick above is safe (a premise, no fix): the first Start pre-creates every
-    # SinkTopic from the plan the never-started stack was deployed with.
-    from dsql_migrator.core.cdc import cdc_scaling_params
-    from dsql_migrator.core.cdc_kafka_prep import parse_partitions_map, plan_topics
+    # Why the re-tick above is safe (a premise, no fix): the first Start creates every
+    # SinkTopic from the plan the never-started stack was deployed with (prepare.topics.* in
+    # the template), and a topic that plan does not name gets the default.
+    from dsql_migrator.core.cdc import cdc_scaling_params, parse_partitions_map
 
     plan = dict(cdc_scaling_params(["app.a", "app.b"], "pfx", env={}))
-    specs = plan_topics(
-        offset_topic="off", sink_topics=["pfx.app.a", "pfx.app.b", "pfx.app.c"],
-        default_partitions=plan["TopicDefaultPartitions"],
-        partitions_map=parse_partitions_map(plan["SinkTopicPartitions"]))
-    assert {spec.name: spec.partitions for spec in specs if spec.name != "off"} == {
+    named = parse_partitions_map(plan["SinkTopicPartitions"])
+    assert {topic: named.get(topic, int(plan["TopicDefaultPartitions"]))
+            for topic in ("pfx.app.a", "pfx.app.b", "pfx.app.c")} == {
         "pfx.app.a": 4, "pfx.app.b": 4, "pfx.app.c": 4}
 
 

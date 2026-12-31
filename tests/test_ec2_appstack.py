@@ -1,15 +1,14 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Structural guards for the Lambda-free "EC2 + MSK only" app-stack
-(deploy/cloudformation-ec2.yaml, Option 3).
+"""Structural guards for the single-EC2-host app-stack
+(deploy/cloudformation-ec2.yaml).
 
 The EC2 stack forks the Fargate app-stack into a single in-VPC host reached via
-SSM port-forward: no ALB/ACM/Cognito/ECS, state on a retained EBS volume, and the
-in-process CDC seed (SeedMode=External) enabled by user-data. These tests parse
-the template (tolerating CFN intrinsic tags) and assert the shape the design
+SSM port-forward: no ALB/ACM/Cognito/ECS, state on a retained EBS volume. These tests
+parse the template (tolerating CFN intrinsic tags) and assert the shape the design
 requires, so a future edit can't silently reintroduce the ALB tier, drop the EBS
-retain policy, lose the data-plane MSK IAM the External seed needs, write a
+retain policy, write a
 secret the user data reads into its trace, or mount the state volume by a device
 name that can change from one boot to the next.
 """
@@ -90,28 +89,19 @@ def test_state_volume_is_retained() -> None:
     assert sv.get("UpdateReplacePolicy") == "Retain"
 
 
-def test_security_group_has_no_ingress_and_egress_9098() -> None:
+def test_security_group_has_no_ingress_and_scoped_egress() -> None:
     sg = _load()["Resources"]["HostSecurityGroup"]["Properties"]
     # No inbound: SSM port-forward uses the agent's outbound channel.
     assert not sg.get("SecurityGroupIngress")
     egress_ports = {e.get("FromPort") for e in sg.get("SecurityGroupEgress", [])}
-    assert {443, 5432, 9098} <= egress_ports, egress_ports
+    assert egress_ports == {443, 5432}, egress_ports
 
 
-def test_host_role_has_dataplane_msk_and_ssm() -> None:
+def test_host_role_has_ssm() -> None:
     role = _load()["Resources"]["HostRole"]["Properties"]
     # SSM Session Manager managed policy (for the port-forward).
     managed = str(role.get("ManagedPolicyArns"))
     assert "AmazonSSMManagedInstanceCore" in managed
-    # Data-plane kafka-cluster actions for the in-process seed (mirrors OffsetSeederRole).
-    actions = str(role["Policies"])
-    for act in (
-        "kafka-cluster:Connect",
-        "kafka-cluster:CreateTopic",
-        "kafka-cluster:WriteData",
-        "kafka-cluster:ReadData",
-    ):
-        assert act in actions, act
 
 
 def test_host_role_reuses_taskrole_sids() -> None:
@@ -130,11 +120,10 @@ def test_cdc_deploy_role_trusts_host_role() -> None:
     assert trust == {"AWS": {"Fn::GetAtt": ["HostRole", "Arn"]}}
 
 
-def test_user_data_sets_external_seed_and_ebs_state() -> None:
+def test_user_data_sets_ebs_state() -> None:
     ud = _load()["Resources"]["AppHost"]["Properties"]["UserData"]
     # UserData is Fn::Base64 of an Fn::Sub; flatten to text to assert content.
     text = str(ud)
-    assert "DSQL_MIGRATOR_CDC_SEED_MODE=external" in text
     assert "AWS_STS_REGIONAL_ENDPOINTS=regional" in text
     # State on the retained EBS mount (host paths, not the old container /state bind).
     assert "/var/lib/dsql-migrator/job_state.sqlite" in text
@@ -149,7 +138,7 @@ def test_user_data_runs_from_source_not_docker() -> None:
     # with NO Docker and NO ECR image.
     ud = str(_load()["Resources"]["AppHost"]["Properties"]["UserData"])
     assert "docker" not in ud  # no Docker install / run
-    assert "uv sync" in ud and "--extra cdc-external" in ud  # deps incl. seed client
+    assert "uv sync --frozen --no-dev" in ud
     assert "git clone" in ud
     assert "dsql-migrator.service" in ud  # systemd unit
     # ExecStart keeps the command's name before v0.1.590 (a permanent alias): SourceRepoRef
@@ -187,7 +176,7 @@ def test_params_source_model_dropped_and_added() -> None:
     # New source-acquisition params.
     for added in ("SourceMode", "SourceS3Uri", "SourceRepoUrl", "SourceRepoRef",
                   "InstanceType", "HostSubnetId",
-                  "StateVolumeSizeGiB", "MskEgressCidr", "LatestAl2023Ami"):
+                  "StateVolumeSizeGiB", "LatestAl2023Ami"):
         assert added in params, added
     # Docker/ECR + ALB/Cognito/Fargate params gone.
     for dropped in ("ContainerImageUri", "CertificateArn", "AlbScheme",

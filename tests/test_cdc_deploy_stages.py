@@ -64,8 +64,8 @@ class _FakeDeployer:
     """Fake CdcStackDeployer scripting every lifecycle outcome.
 
     Records calls (``self.calls``) and the parameter overrides each update/create
-    received (``self.updates`` / ``self.created``) so tests can assert the
-    two-pass Start sends the right DeploySink / MskBootstrapServers values.
+    received (``self.updates`` / ``self.created``) so tests can assert that Start
+    sends the right DeploySink / MskBootstrapServers values.
     """
 
     def __init__(
@@ -96,7 +96,7 @@ class _FakeDeployer:
         # find_unsupported_azs: AZ names MSK rejected (reactive-retry trigger)
         unsupported_azs=None,
         # seeder_eni_count: list of counts consumed left-to-right (last sticks); the
-        # delete wait logs the seeder-ENI reclamation from these.
+        # delete wait of an older stack reports from these.
         seeder_eni_counts=None,
     ):
         self._discover_error = discover_error
@@ -122,9 +122,6 @@ class _FakeDeployer:
         # The template_body each update received (None: UsePreviousTemplate).
         self.template_bodies: list = []
         self.created: list[tuple[str, list[tuple[str, str]]]] = []
-
-    # The in-process External seed reads the deployer's region.
-    region = "us-east-1"
 
     def discover_stack(self, stack_name):
         self.calls.append("discover_stack")
@@ -306,12 +303,10 @@ def _run_infra(handle, deployer, on_log, *, s3_client=None, **kw):
         deb = Path(d) / "debezium-mysql-plugin.zip"
         deb_pg = Path(d) / "debezium-postgres-plugin.zip"
         sink = Path(d) / "dsql-sink-connector.zip"
-        seeder = Path(d) / "offset-seeder-lambda.zip"
         deb.write_bytes(b"")  # size 0 → matches the fake head_object skip
         deb_pg.write_bytes(b"")
         sink.write_bytes(b"")
-        seeder.write_bytes(b"")
-        s3p._artifact_paths = lambda: (deb, deb_pg, sink, seeder)
+        s3p._artifact_paths = lambda: (deb, deb_pg, sink)
         try:
             run_cdc_infra_deploy(
                 handle, deployer=deployer, on_log=on_log,
@@ -650,9 +645,7 @@ def test_start_happy_path_single_pass() -> None:
     )
     _run_start(handle, deployer)
     assert all(s == "DONE" for s in _statuses(handle).values())
-    # ONE update creates BOTH connectors: bootstrap + DeploySink=true. The stack's
-    # CdcStartPrepResource pre-creates the topics so source + sink deploy in parallel
-    # (no source-then-sink two-pass).
+    # ONE update creates BOTH connectors: bootstrap + DeploySink=true.
     assert len(deployer.updates) == 1
     only = dict(deployer.updates[0])
     assert only["MskBootstrapServers"] == "b-1:9098"
@@ -669,111 +662,6 @@ def _connector_overrides() -> dict:
         for k, v in params.filled
         if k not in {"MskBootstrapServers", "DeploySink"}
     }
-
-
-# ---------------------------------------------------------------------------
-# run_cdc_start — SeedMode=External (Lambda-free in-process seed)
-# ---------------------------------------------------------------------------
-
-
-def _run_start_external(handle, deployer, seed_calls, logs=None):
-    """Run start in External mode with an injected seed_fn that records its call."""
-    def _seed_fn(**kwargs):
-        seed_calls.append(kwargs)
-        return "true"
-
-    captured = logs if logs is not None else []
-    run_cdc_start(
-        handle, stack_name=STACK, params=_start_params(), deployer=deployer,
-        on_log=lambda ts, msg: captured.append(msg), sleep=lambda _s: None,
-        connector_timeout_seconds=5.0, poll_interval_seconds=0.0,
-        seed_mode="external", seed_fn=_seed_fn,
-    )
-    return captured
-
-
-def test_start_external_seeds_before_submit_and_appends_seedmode() -> None:
-    handle = _FakeHandle()
-    deployer = _FakeDeployer(
-        connector_states={SRC: ["CREATING", "RUNNING"], SINK: ["CREATING", "RUNNING"]}
-    )
-    seed_calls: list[dict] = []
-    _run_start_external(handle, deployer, seed_calls)
-    assert all(s == "DONE" for s in _statuses(handle).values())
-    # The in-process seed ran exactly once, BEFORE the single connector-creating
-    # update (fake records order via deployer.calls: seed is not a deployer call, so
-    # assert the seed happened and the update carries the CAPITALIZED SeedMode token
-    # the template's AllowedValues ["Lambda","External"] require -- real CFN
-    # validates case-sensitively, so this must be "External", not "external").
-    assert len(seed_calls) == 1
-    assert len(deployer.updates) == 1
-    only = dict(deployer.updates[0])
-    assert only["SeedMode"] == "External"
-    assert only["MskBootstrapServers"] == "b-1:9098"
-    # The seed used the fetched bootstrap + the fixed offset topic name.
-    call = seed_calls[0]
-    assert call["bootstrap"] == "b-1:9098"
-    assert call["offset_topic"] == f"{STACK}-debezium-source-offsets"
-    assert call["connector_name"] == SRC
-
-
-def test_start_default_lambda_does_not_seed_or_set_seedmode() -> None:
-    handle = _FakeHandle()
-    deployer = _FakeDeployer(
-        connector_states={SRC: ["CREATING", "RUNNING"], SINK: ["CREATING", "RUNNING"]}
-    )
-    seed_calls: list[dict] = []
-
-    def _seed_fn(**kwargs):
-        seed_calls.append(kwargs)
-        return "true"
-
-    # Default seed_mode='lambda': the seed_fn must never be called and SeedMode must
-    # NOT appear in the update (the template keeps its Default=Lambda).
-    run_cdc_start(
-        handle, stack_name=STACK, params=_start_params(), deployer=deployer,
-        on_log=lambda ts, msg: None, sleep=lambda _s: None,
-        connector_timeout_seconds=5.0, poll_interval_seconds=0.0,
-        seed_fn=_seed_fn,
-    )
-    assert seed_calls == []
-    only = dict(deployer.updates[0])
-    assert "SeedMode" not in only
-
-
-def test_start_external_fastpath_both_running_skips_seed() -> None:
-    handle = _FakeHandle()
-    # Both connectors RUNNING with matching config -> the whole else branch is
-    # skipped, so the in-process seed must NOT run (quota-safe idempotent no-op).
-    deployer = _FakeDeployer(
-        connector_states={SRC: ["RUNNING"], SINK: ["RUNNING"]},
-        discovery_params=_connector_overrides(),
-    )
-    seed_calls: list[dict] = []
-    _run_start_external(handle, deployer, seed_calls)
-    assert deployer.updates == []
-    assert seed_calls == []  # seed skipped along with the update
-
-
-def test_start_external_seed_failure_raises_before_submit() -> None:
-    handle = _FakeHandle()
-    deployer = _FakeDeployer(
-        connector_states={SRC: ["CREATING", "RUNNING"], SINK: ["CREATING", "RUNNING"]}
-    )
-
-    def _boom(**kwargs):
-        raise RuntimeError("cluster unreachable")
-
-    with pytest.raises(CdcDeployError) as exc:
-        run_cdc_start(
-            handle, stack_name=STACK, params=_start_params(), deployer=deployer,
-            on_log=lambda ts, msg: None, sleep=lambda _s: None,
-            connector_timeout_seconds=5.0, poll_interval_seconds=0.0,
-            seed_mode="external", seed_fn=_boom,
-        )
-    # Fails loudly and NO connector-creating update was submitted (no silent gap).
-    assert "No connectors were created" in str(exc.value)
-    assert deployer.updates == []
 
 
 def test_start_idempotent_both_running_same_config_skips_updates() -> None:
@@ -873,27 +761,24 @@ def test_start_passes_watermark_params_on_single_pass() -> None:
         watermark=_watermark(), template_body="BUNDLED-TEMPLATE",
         connector_timeout_seconds=5.0, poll_interval_seconds=0.0,
     )
-    # The single pass carries the watermark coordinates + DeploySink=true, so the
-    # in-VPC CdcStartPrepResource seeds the offset and both connectors are created.
+    # The single pass carries the start position + DeploySink=true: the source connector is
+    # created with it.
     assert len(deployer.updates) == 1
-    # ...and the BUNDLED template, never UsePreviousTemplate: that is how a stack deployed
-    # by an earlier version gets this version's connector configuration (G19: no
-    # gtid.source.excludes ".*") at its next Start, without an infrastructure redeploy.
+    # ...and the BUNDLED template: that is how a stack gets this version's connector
+    # configuration at its next Start, without an infrastructure redeploy.
     assert deployer.template_bodies == ["BUNDLED-TEMPLATE"]
     only = dict(deployer.updates[0])
     assert only["WatermarkBinlogFile"] == "mysql-bin.000042"
     assert only["WatermarkBinlogPos"] == "15324"
     assert only["WatermarkGtids"] == "UUID:1-9"
     assert only["DeploySink"] == "true"
-    # Neutral: the seeder may legitimately skip it (no-clobber), so no "gapless" claim.
-    offered = [m for m in captured if "Offering CDC start offset" in m]
+    offered = [m for m in captured if m.startswith("Start position ")]
     # G19: the GTID set offered with the position is named (on a gtid_mode=ON source
     # Debezium starts after it).
     assert offered and (
         "mysql-bin.000042:15324 with GTID set UUID:1-9 (Full Load watermark)" in offered[0]
     )
-    assert "not applied if the committed offset is already at/past it" in offered[0]
-    assert not any("Seeding gapless" in m for m in captured)
+    assert "unless its stored position is already at or past it" in offered[0]
 
 
 def _manual_seed():
@@ -910,7 +795,7 @@ def _manual_seed():
     return seed
 
 
-def test_start_passes_a_manual_seed_to_the_lambda_seeder_params() -> None:
+def test_start_passes_a_manual_start_point() -> None:
     handle = _FakeHandle()
     deployer = _FakeDeployer(
         connector_states={SRC: ["CREATING", "RUNNING"], SINK: ["CREATING", "RUNNING"]}
@@ -927,38 +812,16 @@ def test_start_passes_a_manual_seed_to_the_lambda_seeder_params() -> None:
     assert only["WatermarkBinlogPos"] == "4"
     assert only["WatermarkGtids"] == ""
     assert any(
-        "Offering CDC start offset mysql-bin.000040:4 (Manual start point)" in m
+        "Start position mysql-bin.000040:4 (Manual start point)" in m
         for m in captured
     )
-
-
-def test_start_passes_a_manual_seed_to_the_external_seed_fn() -> None:
-    handle = _FakeHandle()
-    deployer = _FakeDeployer(
-        connector_states={SRC: ["CREATING", "RUNNING"], SINK: ["CREATING", "RUNNING"]}
-    )
-    seed_calls: list[dict] = []
-
-    def _seed_fn(**kwargs):
-        seed_calls.append(kwargs)
-        return "true"
-
-    run_cdc_start(
-        handle, stack_name=STACK, params=_start_params(), deployer=deployer,
-        on_log=lambda ts, msg: None, sleep=lambda _s: None,
-        watermark=_manual_seed(), seed_origin="manual",
-        connector_timeout_seconds=5.0, poll_interval_seconds=0.0,
-        seed_mode="external", seed_fn=_seed_fn,
-    )
-    wm = seed_calls[0]["watermark"]
-    assert (wm.binlog_file, wm.binlog_position) == ("mysql-bin.000040", 4)
 
 
 def test_start_watermark_only_change_does_not_bounce_running_source() -> None:
     # A RUNNING source whose connector config already matches must NOT be torn down
     # just because a watermark is now supplied: the Watermark* params are kept out
-    # of the config-changed comparison (a watermark-only change is a create-time
-    # seed concern; the seeder's no-clobber guard handles a live connector anyway).
+    # of the config-changed comparison (the connector reads its start position only when
+    # it starts, and has a stored one by then).
     handle = _FakeHandle()
     deployer = _FakeDeployer(
         connector_states={SRC: ["RUNNING"], SINK: ["RUNNING"]},
@@ -1012,9 +875,9 @@ def test_g20_start_records_the_gtid_mode_it_positions_under() -> None:
     assert not any("StartGtidMode" in m for m in captured)
 
 
-def test_g20_a_start_with_no_start_point_blanks_watermark_but_records_the_mode() -> None:
-    # Residual (1): a Start with nothing to offer blanks every Watermark* key -- the record
-    # must not live there.
+def test_g20_a_start_with_no_start_point_keeps_the_deployed_one_and_records_the_mode() -> None:
+    # Nothing to offer: no Watermark* key is sent, so the stack keeps the deployed values
+    # (UsePreviousValue), which a connector stopped before its first stored offset needs.
     deployer = _FakeDeployer(
         connector_states={SRC: ["CREATING", "RUNNING"], SINK: ["CREATING", "RUNNING"]}
     )
@@ -1022,7 +885,7 @@ def test_g20_a_start_with_no_start_point_blanks_watermark_but_records_the_mode()
     only = dict(deployer.updates[0])
     for key in ("WatermarkBinlogFile", "WatermarkBinlogPos", "WatermarkGtids",
                 "WatermarkTsSec"):
-        assert only[key] == "", key
+        assert key not in only, key
     assert only["StartGtidMode"] == "OFF"
 
 
@@ -1510,11 +1373,11 @@ def test_delete_when_already_deleting_skips_submit_and_waits() -> None:
     assert any("already in progress" in m for m in logs)
 
 
-def test_delete_logs_seeder_eni_reclamation() -> None:
-    """The delete wait must report seeder-ENI reclamation, which CFN is silent about.
+def test_delete_logs_the_lambda_network_interfaces_of_an_older_stack() -> None:
+    """The delete wait must report the ENI reclamation, which CFN is silent about.
 
     CloudFormation emits no event during the ~15-20 min AWS spends releasing the
-    in-VPC seeder Lambda's ENIs before MskCluster can go, so the log looked frozen. The
+    ENIs of an older stack's in-VPC Lambda before MskCluster can go, so the log looked frozen. The
     wait now polls the count and logs the wait, then the release.
     """
     handle = _FakeHandle()
@@ -1531,8 +1394,8 @@ def test_delete_logs_seeder_eni_reclamation() -> None:
         sleep=lambda _s: None, delete_timeout_seconds=5.0, poll_interval_seconds=0.0,
     )
     joined = " ".join(logs)
-    assert "reclaim 2 seeder network interfaces" in joined
-    assert "Seeder network interfaces released." in joined
+    assert "Waiting for AWS to remove 2 network interfaces of the stack's Lambda" in joined
+    assert "The network interfaces of the Lambda function are gone." in joined
 
 
 def test_delete_eni_wait_not_logged_on_every_poll() -> None:
@@ -1554,12 +1417,12 @@ def test_delete_eni_wait_not_logged_on_every_poll() -> None:
         handle, stack_name=STACK, deployer=deployer, on_log=on_log,
         sleep=lambda _s: None, delete_timeout_seconds=5.0, poll_interval_seconds=0.0,
     )
-    waiting_lines = [m for m in logs if "reclaim 1 seeder network interface" in m]
+    waiting_lines = [m for m in logs if "remove 1 network interface of" in m]
     assert len(waiting_lines) == 1, f"expected one waiting line, got {waiting_lines}"
 
 
 def test_delete_eni_wait_is_re_reported_while_it_drags_on() -> None:
-    """The reported defect: an 18m30s silent gap before "released".
+    """The reported defect: an 18m30s silent gap before the interfaces were gone.
 
     Logging only on CHANGE meant that during the ~15-20 min reclamation -- which emits
     no CloudFormation events -- the log went completely silent, so the teardown read as
@@ -1593,7 +1456,7 @@ def test_delete_eni_wait_is_re_reported_while_it_drags_on() -> None:
     finally:
         time.monotonic = original
 
-    waiting = [m for m in logs if "seeder network interface" in m]
+    waiting = [m for m in logs if "Waiting for AWS to remove" in m]
     assert len(waiting) > 1, (
         f"the wait must be re-reported while it drags on, got {len(waiting)}: {waiting}"
     )
@@ -1606,10 +1469,10 @@ def test_delete_eni_wait_is_re_reported_while_it_drags_on() -> None:
 
 
 def test_delete_no_release_line_when_enis_were_never_pending() -> None:
-    """"Released" must only fire after we actually saw some pending.
+    """"Gone" must only fire after we actually saw some pending.
 
-    If the count is 0 from the first poll (a stack with no seeder, or already
-    reclaimed), announcing "released" would be a message about something that never
+    If the count is 0 from the first poll (a stack without the Lambda, or already
+    reclaimed), announcing it would be a message about something that never
     happened. The line is gated on having previously seen a positive count.
     """
     handle = _FakeHandle()
@@ -1624,14 +1487,12 @@ def test_delete_no_release_line_when_enis_were_never_pending() -> None:
         handle, stack_name=STACK, deployer=deployer, on_log=on_log,
         sleep=lambda _s: None, delete_timeout_seconds=5.0, poll_interval_seconds=0.0,
     )
-    assert not any("released" in m.lower() for m in logs), (
-        "must not claim ENIs were released when none were ever pending"
-    )
+    assert not any("network interface" in m for m in logs), logs
 
 
 def test_delete_without_eni_data_logs_no_eni_line() -> None:
     # seeder_eni_count returning None (SG unresolved / read error) must not emit a
-    # line at all -- absence of data is not "released".
+    # line at all -- absence of data is not "gone".
     handle = _FakeHandle()
     logs, on_log = _logs()
     existing = CdcStackDiscovery("CREATE_COMPLETE", {}, True)
@@ -1644,14 +1505,14 @@ def test_delete_without_eni_data_logs_no_eni_line() -> None:
         handle, stack_name=STACK, deployer=deployer, on_log=on_log,
         sleep=lambda _s: None, delete_timeout_seconds=5.0, poll_interval_seconds=0.0,
     )
-    assert not any("seeder network interface" in m for m in logs)
+    assert not any("network interface" in m for m in logs)
 
 
 def test_cdccore_8_the_eni_reporter_is_its_own_unit() -> None:
     # cdccore-8: the reporting is _SeederEniReporter, driven one poll at a time, so the
     # whole rule can be exercised without a stack wait: first reading logs, an unchanged
     # count within the interval does not, an unreadable count is not a reading, and
-    # "released" follows a count that had been pending.
+    # "gone" follows a count that had been pending.
     import time
     from types import SimpleNamespace
 
@@ -1670,9 +1531,9 @@ def test_cdccore_8_the_eni_reporter_is_its_own_unit() -> None:
     finally:
         time.monotonic = original
     assert len(logs) == 2, logs
-    assert "reclaim 2 seeder network interfaces" in logs[0]
+    assert "remove 2 network interfaces of" in logs[0]
     assert "min so far" not in logs[0]
-    assert logs[1] == "Seeder network interfaces released."
+    assert logs[1] == "The network interfaces of the Lambda function are gone."
 
 
 def test_delete_cleans_up_source_secret_when_region_given(monkeypatch) -> None:
@@ -2054,215 +1915,19 @@ def test_wait_connector_running_fails_fast_on_expired_credentials() -> None:
     assert "Could not read" in msg and ("expired" in msg.lower() or "Credentials" in msg)
 
 
-# --- External seed: does the DEPLOYED stack actually admit this host? ----------
-# HostSubnetCidr (the cdc-stack's 9098 ingress source) is fixed when the stack is
-# CREATED and rides UsePreviousValue into the Start pass, so it cannot be added now.
-# Judging the deployed stack -- not local config -- is what covers an ADOPTED stack and
-# a stack created from a different host, where local config says nothing.
-
-
-def _run_start_external_with_admitted(admitted, own_ip, monkeypatch, seed_calls):
-    import dsql_migrator.core.ec2_metadata as _em
-
-    monkeypatch.setattr(_em, "local_ipv4", lambda: own_ip)
-    handle = _FakeHandle()
-    deployer = _FakeDeployer(
-        connector_states={SRC: ["CREATING", "RUNNING"], SINK: ["CREATING", "RUNNING"]},
-        discovery_params={"HostSubnetCidr": admitted} if admitted is not None else None,
-    )
-    _run_start_external(handle, deployer, seed_calls)
-    return deployer
-
-
-def test_external_seed_refuses_only_when_the_stack_admits_a_different_network(
-    monkeypatch,
-) -> None:
-    import dsql_migrator.core.ec2_metadata as _em
-
-    # REFUSE: a non-empty admitted CIDR that does not contain this host. Raised before
-    # any Kafka I/O and before any submit_update, so nothing was created or changed --
-    # and the message names the remedy instead of a 60s KafkaTimeoutError.
-    monkeypatch.setattr(_em, "local_ipv4", lambda: "10.9.9.9")
-    handle = _FakeHandle()
-    deployer = _FakeDeployer(
-        connector_states={SRC: ["CREATING", "RUNNING"], SINK: ["CREATING", "RUNNING"]},
-        discovery_params={"HostSubnetCidr": "10.0.0.0/16"},
-    )
-    seed_calls: list[dict] = []
-    with pytest.raises(CdcDeployError) as exc:
-        _run_start_external(handle, deployer, seed_calls)
-    msg = str(exc.value)
-    assert "10.0.0.0/16" in msg and "10.9.9.9" in msg
-    assert "No connectors were created" in msg
-    assert seed_calls == []  # refused BEFORE any Kafka I/O
-    assert deployer.updates == []
-
-
-def test_external_seed_refuses_a_default_vpc_host_the_stack_does_not_admit(monkeypatch) -> None:
-    """The removed bastion rule no longer counts as an admission path: a host in
-    172.31.0.0/20 that the stack's HostSubnetCidr does not contain is refused up front."""
-    seed_calls: list[dict] = []
-    with pytest.raises(CdcDeployError) as exc:
-        # A stack deployed after the rule's removal: it has no legacy bastion resource.
-        _run_start_external_with_resources("10.0.0.0/16", "172.31.5.9", monkeypatch, seed_calls,
-                                           resources=lambda lid: False)
-    msg = str(exc.value)
-    assert "10.0.0.0/16" in msg and "172.31.5.9" in msg
-    assert seed_calls == []
-
-
-@pytest.mark.parametrize(
-    "admitted,own_ip",
-    [
-        # Admitted: this host is inside the registered network.
-        ("10.0.0.0/16", "10.0.11.31"),
-        # Empty admitted value: fails OPEN. This keeps the documented manual-ingress
-        # maintainer flow and the laptop-deploy / in-VPC-start harness flow working.
-        ("", "10.9.9.9"),
-        (None, "10.9.9.9"),
-        # Unknown local address (a sandbox with no route): fails OPEN, never guesses.
-        ("10.0.0.0/16", None),
-    ],
-)
-def test_external_seed_proceeds_whenever_refusal_is_not_certain(
-    admitted, own_ip, monkeypatch
-) -> None:
-    seed_calls: list[dict] = []
-    deployer = _run_start_external_with_admitted(
-        admitted, own_ip, monkeypatch, seed_calls
-    )
-    assert len(seed_calls) == 1
-    assert len(deployer.updates) == 1
-
-
-# --- The DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR escape hatch, end to end -----------
-# v0.1.503 shipped this chain broken while EVERY link passed in isolation: the dialog
-# was fine, the param plumbing was fine, the capability gate was fine -- and Start CDC
-# refused, because the backstop compared the admitted CIDR against a link-local address
-# that local_ipv4() wrongly reported as the app's own. So this runs the whole chain, and
-# deliberately does NOT monkeypatch local_ipv4: it patches the module's `socket` global
-# so the REAL function executes. Patching local_ipv4 is what let the bug through.
-
-
-def _link_local_socket(monkeypatch, bound="169.254.172.2"):
-    from types import SimpleNamespace
-
-    from dsql_migrator.core import ec2_metadata as _em
-
-    class _S:
-        def settimeout(self, _t):
-            return None
-
-        def connect(self, _a):
-            return None
-
-        def getsockname(self):
-            return (bound, 0)
-
-        def close(self):
-            return None
-
-    monkeypatch.delenv("ECS_CONTAINER_METADATA_URI_V4", raising=False)
-    monkeypatch.setattr(
-        _em,
-        "socket",
-        SimpleNamespace(AF_INET=2, SOCK_DGRAM=2, socket=lambda *_a, **_k: _S()),
-    )
-
-
-def test_the_configured_host_cidr_escape_hatch_works_end_to_end(monkeypatch) -> None:
-    from dsql_migrator.core.cdc import msk_seed_admission
-
-    cidr = "10.0.11.0/24"
-
-    # Link 1: an explicitly configured CIDR is accepted and is NOT blocked.
-    adm = msk_seed_admission(
-        seed_mode="external",
-        cdc_seed_mode="lambda",
-        cdc_msk_access=True,
-        configured_host_cidr=cidr,
-        vpc_id="vpc-app",
-        lookup=None,
-    )
-    assert adm.cidr == cidr and adm.blocker == ""
-
-    # Link 2: it reaches the cdc-stack parameter that arms the 9098 ingress.
-    from tests.test_cdc_stack_params import _infra  # noqa: PLC0415
-
-    assert dict(_infra(seed_mode="external", host_subnet_cidr=cidr).filled)[
-        "HostSubnetCidr"
-    ] == cidr
-
-    # Link 3: Start CDC proceeds. With the REAL local_ipv4 over a link-local bind this
-    # raised CdcDeployError at 0.1.503 ("this app's address 169.254.172.2 is not in it").
-    _link_local_socket(monkeypatch)
-    handle = _FakeHandle()
-    deployer = _FakeDeployer(
-        connector_states={SRC: ["CREATING", "RUNNING"], SINK: ["CREATING", "RUNNING"]},
-        discovery_params={"HostSubnetCidr": cidr},
-    )
-    seed_calls: list[dict] = []
-    _run_start_external(handle, deployer, seed_calls)
-    # Counts, not "no exception": a no-raise assertion cannot tell "proceeded" from
-    # "returned early".
-    assert len(seed_calls) == 1
-    assert len(deployer.updates) == 1
-
-
-def test_external_seed_honours_an_explicitly_configured_host_cidr(monkeypatch) -> None:
-    # A wrong-but-ROUTABLE own address (bridge-mode ECS, a multi-homed VPN laptop, a
-    # multi-ENI instance) is the case the address-class guard cannot catch. An operator
-    # who set the env var to exactly what the stack admits has attested to this host's
-    # network, and that attestation outranks an address heuristic.
-    from types import SimpleNamespace
-
-    import dsql_migrator.config as _config
-    import dsql_migrator.core.ec2_metadata as _em
-
-    monkeypatch.setattr(_em, "local_ipv4", lambda: "172.17.0.5")
-
-    def _cfg(cidr):
-        return lambda *_a, **_k: SimpleNamespace(cdc_host_subnet_cidr=cidr)
-
-    monkeypatch.setattr(_config, "load_config", _cfg("10.0.11.0/24"))
-    deployer = _FakeDeployer(
-        connector_states={SRC: ["CREATING", "RUNNING"], SINK: ["CREATING", "RUNNING"]},
-        discovery_params={"HostSubnetCidr": "10.0.11.0/24"},
-    )
-    seed_calls: list[dict] = []
-    _run_start_external(_FakeHandle(), deployer, seed_calls)
-    assert len(seed_calls) == 1 and len(deployer.updates) == 1
-
-    # PAIRED negative -- the trap: without it, `admitted != attested` could be replaced
-    # by an unconditional "never refuse" and this test would still pass, silently
-    # deleting the gate that protects an adopted stack.
-    monkeypatch.setattr(_config, "load_config", _cfg(""))
-    deployer2 = _FakeDeployer(
-        connector_states={SRC: ["CREATING", "RUNNING"], SINK: ["CREATING", "RUNNING"]},
-        discovery_params={"HostSubnetCidr": "10.0.11.0/24"},
-    )
-    with pytest.raises(CdcDeployError) as exc:
-        _run_start_external(_FakeHandle(), deployer2, [])
-    # The refusal leads with the CHEAP remedy, not "delete and re-deploy".
-    assert "ConnectorSecurityGroup" in str(exc.value)
-    assert deployer2.updates == []
-
-
 # --- The upload set must match the stack the deploy is about to create ---------
-# A PostgreSQL cdc-stack references NEITHER MySQL artifact (DebeziumSourcePlugin is
-# Condition IsMySqlSource; DeploySeederFunction ANDs IsMySqlSource), so uploading them
-# is work whose result nothing can read -- and it put a MySQL plugin line at the top of
-# every PostgreSQL deploy log. A LIVE deploy cannot catch a wrong-engine regression: the
-# four object keys depend only on the artifacts' content and uploads skip on match, so in
-# any account that ever ran a MySQL deploy of this build all four objects already exist
-# and a wrong set still works. This test is the only detector.
+# A PostgreSQL cdc-stack does not reference the MySQL source plugin (DebeziumSourcePlugin is
+# Condition IsMySqlSource), so uploading it is work whose result nothing can read -- and it
+# put a MySQL plugin line at the top of every PostgreSQL deploy log. A LIVE deploy cannot
+# catch a wrong-engine regression: the object keys depend only on the artifacts' content and
+# uploads skip on match, so in any account that ever ran both deploys of this build all the
+# objects already exist and a wrong set still works. This test is the only detector.
 
 # The content-addressed keys (G25) of _run_infra's size-0 artifacts.
 _CONTENT_DIR = f"cdc-plugins/{_EMPTY_SHA256[:16]}/"
 _MYSQL_PLUGIN = _CONTENT_DIR + "debezium-mysql-plugin.zip"
 _PG_PLUGIN = _CONTENT_DIR + "debezium-postgres-plugin.zip"
 _SINK_PLUGIN = _CONTENT_DIR + "dsql-sink-connector.zip"
-_SEEDER = _CONTENT_DIR + "offset-seeder-lambda.zip"
 
 
 def _pg_infra_params():
@@ -2277,7 +1942,7 @@ def test_the_infra_deploy_uploads_exactly_the_artifacts_its_stack_references(
 ) -> None:
     expected = {
         "postgres": {_PG_PLUGIN, _SINK_PLUGIN},
-        "mysql": {_MYSQL_PLUGIN, _SINK_PLUGIN, _SEEDER},
+        "mysql": {_MYSQL_PLUGIN, _SINK_PLUGIN},
     }
     for engine, params in (("postgres", _pg_infra_params()), ("mysql", _infra_params())):
         s3 = _FakeS3(absent=fresh_bucket)
@@ -2304,20 +1969,13 @@ def test_the_infra_deploy_uploads_exactly_the_artifacts_its_stack_references(
                 "DebeziumPluginS3Key",
                 "DebeziumPostgresPluginS3Key",
                 "DsqlSinkPluginS3Key",
-                "LambdaSeederS3Key",
             )
         } - {""}
         assert named == expected[engine], (engine, named)
-        # A PostgreSQL stack must leave the seeder key EMPTY -- that is what keeps the
-        # template's Fn::Equals [LambdaSeederS3Key, ""] truthful, and it falls out of
-        # PluginUploadResult returning "" for a key it did not upload, with no
-        # engine-awareness needed in _patch_plugin_params at all.
         if engine == "postgres":
-            assert pdict.get("LambdaSeederS3Key", "") == ""
             assert pdict["DebeziumPostgresPluginS3Key"] == _PG_PLUGIN
             assert pdict.get("DebeziumPluginS3Key", "") == ""
         else:
-            assert pdict["LambdaSeederS3Key"] == _SEEDER
             assert pdict["DebeziumPluginS3Key"] == _MYSQL_PLUGIN
 
         # The log explains the absence instead of silently omitting it.
@@ -2326,11 +1984,10 @@ def test_the_infra_deploy_uploads_exactly_the_artifacts_its_stack_references(
             assert "Not uploading" in joined
             # Named by file name: a skipped artifact is never hashed, so it has no key.
             assert "debezium-mysql-plugin.zip" in joined
-            assert "offset-seeder-lambda.zip" in joined
-            assert "a PostgreSQL source does not use them" in joined
+            assert "a PostgreSQL source does not use it" in joined
             # ...and never claims the MySQL plugin was handled.
             assert f"{_MYSQL_PLUGIN}: already up to date" not in joined
-            assert _MYSQL_PLUGIN not in joined and _SEEDER not in joined
+            assert _MYSQL_PLUGIN not in joined
         else:
             assert "debezium-postgres-plugin.zip" in joined
             assert "a MySQL source does not use it" in joined
@@ -2517,57 +2174,6 @@ def test_a_failed_secret_read_is_not_reported_as_the_secret_being_absent(monkeyp
     assert len(calls) == 2, calls
 
 
-def test_a_failed_external_seed_points_at_retry_not_at_correct_configuration() -> None:
-    """The generic seed-failure branch must not assert the three static preconditions.
-
-    It catches ANY exception, and the seed already exhausts a ~14-minute broker wait before
-    giving up -- that exhaustion path (CdcSeedError) is the one entitled to say "the path is
-    the likely cause", and it does. Asserting it here sent a live operator auditing a VPC, a
-    security group and an IAM policy that were all verified correct afterwards: the real
-    cause was an MSK Serverless cluster minutes old whose brokers were not yet accepting a
-    SASL/IAM handshake, and the identical code bootstrapped in 0.17s once they were.
-
-    So the message must lead with "nothing was created, retry is safe" and name warm-up,
-    while still keeping the path as the fallback suspect.
-    """
-    from types import SimpleNamespace
-
-    from dsql_migrator.core.cdc_deployer import CdcDeployError, _run_external_seed
-
-    logs: list[str] = []
-
-    def boom(**_kw):
-        raise RuntimeError("KafkaTimeoutError: Unable to bootstrap from boot-x:9098")
-
-    with pytest.raises(CdcDeployError) as excinfo:
-        _run_external_seed(
-            stack_name="dsql-cdc-stack",
-            bootstrap="boot-x:9098",
-            region="us-east-1",
-            params=SimpleNamespace(filled={"SinkTopics": "app.t", "TopicPrefix": "pfx"}),
-            # Empty HostSubnetCidr -> the admission gate proceeds (it refuses only on a
-            # certainty), which is what puts us in the branch under test.
-            discovery=SimpleNamespace(current_parameters={}),
-            watermark=None,
-            src_name="src",
-            driver=SimpleNamespace(log=logs.append),
-            seed_fn=boom,
-        )
-    msg = str(excinfo.value)
-    # The underlying failure is still reported verbatim.
-    assert "Unable to bootstrap" in msg
-    # What the operator should DO comes first, and it is cheap.
-    assert "No connectors were created" in msg
-    assert "can simply be retried" in msg
-    assert "a retry is usually all this needs" in msg
-    # The actual common cause is named.
-    assert "ACTIVE before its brokers" in msg
-    # The three static conditions survive, but CONDITIONALLY -- not as the opening verdict.
-    path_at = msg.index("must run inside the cdc-stack VPC")
-    assert msg.index("retried") < path_at, "retry advice must precede the path audit"
-    assert "If retrying keeps failing" in msg
-
-
 def test_start_repairs_the_publication_before_it_can_create_the_connector() -> None:
     """The repair must run in run_cdc_start, BEFORE the update that creates the connector.
 
@@ -2697,47 +2303,6 @@ def test_the_session_credential_helper_handles_the_secret_wrapper_it_is_given() 
     assert _session_source_credentials(
         SimpleNamespace(source_config=None, source_password=SecretValue("   "))
     ) is None
-
-
-def _run_start_external_with_resources(admitted, own_ip, monkeypatch, seed_calls, *, resources):
-    import dsql_migrator.core.ec2_metadata as _em
-
-    monkeypatch.setattr(_em, "local_ipv4", lambda: own_ip)
-    monkeypatch.delenv("DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR", raising=False)
-    deployer = _FakeDeployer(
-        connector_states={SRC: ["CREATING", "RUNNING"], SINK: ["CREATING", "RUNNING"]},
-        discovery_params={"HostSubnetCidr": admitted},
-    )
-    deployer.stack_has_resource = lambda _stack, logical_id: resources(logical_id)
-    _run_start_external(_FakeHandle(), deployer, seed_calls)
-    return deployer
-
-
-def test_a_stack_still_carrying_the_legacy_bastion_rule_admits_that_range(monkeypatch) -> None:
-    """Review of 3dd968e: a stack deployed BEFORE the rule was removed still admits
-    172.31.0.0/20 until a Start updates its template -- and the gate runs BEFORE that
-    update, so refusing there would wedge every Start."""
-    seed_calls: list[dict] = []
-    _run_start_external_with_resources("172.31.16.0/20", "172.31.5.9", monkeypatch, seed_calls,
-                                       resources=lambda lid: lid == "ConnectorBastionDiagnosticsIngress")
-    assert len(seed_calls) == 1
-    # Unreadable resources (None): not a certainty -> proceed (the gate refuses only on one).
-    seed_calls.clear()
-    _run_start_external_with_resources("172.31.16.0/20", "172.31.5.9", monkeypatch, seed_calls,
-                                       resources=lambda lid: None)
-    assert len(seed_calls) == 1
-
-
-def test_a_stack_without_the_legacy_rule_refuses_with_a_remedy_that_works(monkeypatch) -> None:
-    seed_calls: list[dict] = []
-    with pytest.raises(CdcDeployError) as exc:
-        _run_start_external_with_resources("172.31.16.0/20", "172.31.5.9", monkeypatch, seed_calls,
-                                           resources=lambda lid: False)
-    msg = str(exc.value)
-    assert seed_calls == []
-    # The only in-app bypass the gate honours is the attestation; name it.
-    assert "DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR=172.31.16.0/20" in msg
-    assert "start again" not in msg
 
 
 # ---------------------------------------------------------------------------
@@ -3324,7 +2889,7 @@ def test_every_needle_has_a_short_headline() -> None:
 
     needles = [n for n, _g in _CONNECTOR_LOG_DIAGNOSES]
     assert set(needles) == set(_CONNECTOR_LOG_HEADLINES)
-    proper = {"Debezium", "Debezium's", "AWS", "MSK", "PostgreSQL"}
+    proper = {"Debezium", "Debezium's", "AWS", "Kafka", "MSK", "PostgreSQL"}
     for headline in (*_CONNECTOR_LOG_HEADLINES.values(), _UNPARSEABLE_DEFINITION_HEADLINE):
         assert 0 < len(headline) <= 80 and "{" not in headline
         assert not headline.endswith(".")
@@ -3567,6 +3132,45 @@ def _run_start_with_reader(deployer, reader):
     return str(exc.value), captured
 
 
+_REFUSED_TOPIC_TAIL = (
+    "ERROR Failed to start connector\n"
+    "Caused by: org.apache.kafka.connect.errors.ConnectException: Kafka refused to create the "
+    "CDC topic shop.app.a_b: a topic already on the cluster differs from it only in a '.'"
+)
+
+
+def test_a_start_reports_topics_that_cannot_be_created_while_the_stack_is_still_busy(
+    monkeypatch,
+):
+    from dsql_migrator.core import cdc_deployer
+
+    # MSK Connect reported a connector whose topic creation failed as FAILED only after about
+    # 25 minutes (measured), and its log had the reason after 3.
+    monkeypatch.setattr(cdc_deployer, "_TOPIC_FAILURE_CHECK_SECONDS", 0.0)
+    deployer = _FakeDeployer(
+        stack_statuses=("UPDATE_IN_PROGRESS",) * 4 + ("UPDATE_ROLLBACK_COMPLETE",)
+    )
+    msg, logs = _run_start_with_reader(deployer, _AppReader({SINK: _REFUSED_TOPIC_TAIL}))
+    early = [line for line in logs if cdc_deployer._TOPIC_FAILURE_WAIT_NOTE in line]
+    assert len(early) == 1  # once, not at every read
+    assert "Kafka refused to create a CDC topic (shop.app.a_b)" in early[0]
+    assert "Kafka refused to create a CDC topic (shop.app.a_b)" in msg
+
+
+def test_a_start_that_waits_reports_no_other_line_of_the_log_as_a_failure(monkeypatch):
+    from dsql_migrator.core import cdc_deployer
+
+    # A link error during a start is usual and heals: only the final result decides.
+    monkeypatch.setattr(cdc_deployer, "_TOPIC_FAILURE_CHECK_SECONDS", 0.0)
+    deployer = _FakeDeployer(
+        stack_statuses=("UPDATE_IN_PROGRESS",) * 3 + ("UPDATE_ROLLBACK_COMPLETE",)
+    )
+    _msg, logs = _run_start_with_reader(
+        deployer, _AppReader({SRC: "ERROR Communications link failure"})
+    )
+    assert not [line for line in logs if cdc_deployer._TOPIC_FAILURE_WAIT_NOTE in line]
+
+
 def test_a_rollback_is_diagnosed_through_the_app_reader_when_the_deploy_role_cannot_read():
     deployer = _FakeDeployer(stack_statuses=("UPDATE_ROLLBACK_COMPLETE",))  # deployer tail ""
     reader = _AppReader({SRC: _SEOUL_TAIL})
@@ -3691,23 +3295,23 @@ def test_the_offer_line_names_the_gtid_set_only_when_the_seed_carries_one():
         run_cdc_start(
             _FakeHandle(), stack_name=STACK, params=_start_params(),
             deployer=_FakeDeployer(
-                connector_states={SRC: ["RUNNING"], SINK: ["CREATING", "RUNNING"]}
+                connector_states={SRC: ["CREATING", "RUNNING"], SINK: ["CREATING", "RUNNING"]}
             ),
             on_log=lambda ts, msg: captured.append(msg), sleep=lambda _s: None,
             watermark=wm, connector_timeout_seconds=5.0, poll_interval_seconds=0.0,
         )
-        return next(m for m in captured if "Offering CDC start offset" in m)
+        return next(m for m in captured if m.startswith("Start position "))
 
     ts = datetime(2026, 6, 27, 12, 0, tzinfo=timezone.utc)
     with_set = _offer(Watermark(binlog_file="F", binlog_position=7, gtid_executed="U:1-5",
                                 snapshot_timestamp=ts))
     assert with_set.startswith(
-        "Offering CDC start offset F:7 with GTID set U:1-5 (Full Load watermark)"
+        "Start position F:7 with GTID set U:1-5 (Full Load watermark)"
     )
     without = _offer(Watermark(binlog_file="F", binlog_position=7, snapshot_timestamp=ts))
     assert without == (
-        "Offering CDC start offset F:7 (Full Load watermark) to the seeder; not applied if "
-        "the committed offset is already at/past it."
+        "Start position F:7 (Full Load watermark): the source connector starts there, unless "
+        "its stored position is already at or past it."
     )
     long_set = ",".join(f"{i:08d}-0000-0000-0000-000000000000:1-9" for i in range(10))
     capped = _offer(Watermark(binlog_file="F", binlog_position=7, gtid_executed=long_set,
@@ -3892,7 +3496,7 @@ def _rollback_now(monkeypatch, events, streams):
     return msg, logs
 
 
-def test_a_seeder_failure_is_named_and_never_diagnosed_from_an_earlier_starts_log(monkeypatch):
+def test_another_resources_failure_is_named_and_never_diagnosed_from_an_earlier_starts_log(monkeypatch):
     msg, logs = _rollback_now(
         monkeypatch,
         [("CdcStartPrepResource", "CREATE_FAILED",
@@ -3910,11 +3514,11 @@ def test_a_seeder_failure_is_named_and_never_diagnosed_from_an_earlier_starts_lo
     # A reason ending in a period reads as one sentence.
     msg2, _ = _rollback_now(
         monkeypatch,
-        [("CdcStartPrepResource", "CREATE_FAILED", "Seeder timed out after 60.0 secs.")],
+        [("CdcStartPrepResource", "CREATE_FAILED", "Timed out after 60.0 secs.")],
         [_STALE_SRC],
     )
     assert msg2.endswith(
-        "CdcStartPrepResource failed — Seeder timed out after 60.0 secs. No connector "
+        "CdcStartPrepResource failed — Timed out after 60.0 secs. No connector "
         "reported a failure, so no connector worker log is shown."
     )
 

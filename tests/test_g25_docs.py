@@ -644,8 +644,8 @@ def test_the_sink_readme_and_the_plugin_history_describe_the_g25_hold() -> None:
     # text) past the released v59, v61 (a value written by its column's type) past v60, and
     # v62 (a value written as Full Load writes it) past the released v61, and v63 (a value in
     # the source's own text) past the released v62, and v64 (a newer PostgreSQL driver) past
-    # the released v63.
-    assert 'PLUGIN_VERSION = "v64"' in source
+    # the released v63, v65 (the connectors prepare Kafka) past the released v64.
+    assert 'PLUGIN_VERSION = "v65"' in source
     assert "v53, rebuilt in place (G25" in history
     assert "lastTransientNanos" in history and "recordLag" in history
 

@@ -885,7 +885,7 @@ def test_g20_a_resume_of_a_stack_last_started_while_not_on_is_refused_on_on(
 def test_g20_a_seeded_start_of_a_stack_last_started_while_not_on_is_refused_on_on(
     record,
 ) -> None:
-    # The seeder keeps the committed offset whenever the new point is not later than it,
+    # The source connector keeps the committed offset whenever the new point is not later than it,
     # and Start CDC cannot see where it is: even a usable seed is refused.
     verdict = _v(GtidSourceState(mode="ON", **_OK_SUBSET), gtids=_SET, cap="ON",
                  stack_mode=record)
@@ -1016,7 +1016,7 @@ def test_g20_the_stack_record_refusal_copy() -> None:
     cdc_only = _notice(r["G2S-resume"][0], migration_type=_CDC_ONLY)[3]
     assert "correct them on Aurora DSQL" in cdc_only and "Re-run Full Load" not in cdc_only
     seeded = _notice(r["G2S-seeded"][0])[3]
-    assert "the offset seeder keeps the committed offset whenever the new point is not later " \
+    assert "the source connector keeps its committed offset whenever the new point is not later " \
            "than it" in seeded
     # G25 (A2): no way to keep this point on this stack -- only the redeploy.
     assert (
@@ -1090,7 +1090,7 @@ def test_g20_a_seed_a_new_stack_would_start_from_is_offered_after_the_redeploy(
         assert _v(ok, first_start=True, **kw).kind == "proceed", kw  # what a new stack says
         body = _notice(verdict, origin=origin, migration_type=migration_type)[3]
         assert _HELD_POINT_LEAD in body and _NEW_POINT_LEAD not in body, kw
-        assert "the offset seeder keeps the committed offset whenever the new point" in body
+        assert "the source connector keeps its committed offset whenever the new point" in body
         # G25 (A2): keeping the point on THIS stack would be refused -- only the redeploy.
         assert "set the source's gtid_mode back to ON_PERMISSIVE until cut over" not in body
 

@@ -130,9 +130,9 @@ def cdc_streaming_started(migration_state, job_manager) -> bool:
 
     "Started" means the pipeline is live (:func:`cdc_pipeline_live` -- detected
     connectors or cdc-stack phase ``running``), or a **connector-level** CDC
-    lifecycle job (start/stop/delete) is in flight. After this point the start
-    position is already seeded into the MSK connect-offsets topic and the table set
-    is fixed by the running source connector, so editing the CDC start point or the
+    lifecycle job (start/stop/delete) is in flight. After this point the
+    connector has its start position and the table set is fixed by the running source
+    connector, so editing the CDC start point or the
     table selection would have no effect on the live pipeline and only mislead the
     operator. Mirrors the "running" detection in :func:`_render_cdc_start_action`.
     Read-only/best-effort.

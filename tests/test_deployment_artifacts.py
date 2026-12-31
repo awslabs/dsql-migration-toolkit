@@ -37,6 +37,10 @@ BUILDSPEC = DEPLOY_DIR / "buildspec.yml"
 # --- Container image (Dockerfile) --------------------------------------------
 
 
+def _load_template(name: str) -> dict:
+    return yaml.safe_load((DEPLOY_DIR / name).read_text(encoding="utf-8"))
+
+
 def _dockerfile_text() -> str:
     return DOCKERFILE.read_text(encoding="utf-8")
 
@@ -60,13 +64,21 @@ def test_the_image_and_the_ec2_host_install_the_same_uv() -> None:
     assert host == image
 
 
-def test_dockerfile_bakes_cdc_external_extra() -> None:
-    # The image must include the [cdc-external] extra (kafka-python + MSK IAM SASL
-    # signer) so the Lambda-free "EC2 + MSK only" host can run SeedMode=External.
-    # The wheels are pure-Python and imported lazily only under External, so they
-    # are inert for the default Fargate / Lambda-mode deployment.
-    text = _dockerfile_text()
-    assert "--extra cdc-external" in text
+def test_the_app_installs_no_kafka_client() -> None:
+    # The CDC connectors prepare Kafka. The extra stays defined, and empty: the boot script
+    # of a single EC2 host that an earlier version deployed asks for it, and uv refuses an
+    # extra that the project does not define.
+    root = DEPLOY_DIR.parent
+    project = (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert re.search(r"(?m)^cdc-external = \[\]$", project)
+    lock = (root / "uv.lock").read_text(encoding="utf-8")
+    assert 'provides-extras = ["cdc-external"]' in lock
+    assert "kafka" not in lock and "msk" not in lock
+    for text in (
+        _dockerfile_text(),
+        (DEPLOY_DIR / "cloudformation-ec2.yaml").read_text(encoding="utf-8"),
+    ):
+        assert "uv sync --frozen --no-dev" in text and "--extra" not in text
 
 
 def test_dockerfile_runs_nicegui_ui_entrypoint() -> None:
@@ -108,13 +120,12 @@ def test_dockerfile_bundles_runtime_cdc_artifacts() -> None:
     for plugin in (
         "connectors/plugins/debezium-mysql-plugin.zip",
         # Now that the upload stage is engine-aware, a missing PostgreSQL plugin no
-        # longer breaks EVERY deploy (it used to, because the upload stat'd all four
+        # longer breaks EVERY deploy (it used to, because the upload stat'd all of the
         # artifacts and raised on any absent one) -- it would break only PostgreSQL
         # deploys. That accidental coverage disappeared exactly when it started to
         # matter, so guard this one explicitly.
         "connectors/plugins/debezium-postgres-plugin.zip",
         "connectors/plugins/dsql-sink-plugin.zip",
-        "connectors/plugins/offset-seeder-lambda.zip",
     ):
         assert plugin in text, f"Dockerfile must bundle {plugin}"
 
@@ -714,47 +725,39 @@ def test_kafkaconnect_create_connector_is_unscoped(template: dict) -> None:
         )
 
 
-def test_cdc_deploy_role_can_deploy_offset_seeder(template: dict) -> None:
-    # The gapless Full Load -> CDC handoff (SeedOffset) makes the cdc-stack create
-    # an in-VPC offset-seeder Lambda + its own IAM role, invoked by a custom
-    # resource. The assumed CdcDeployRole must therefore (1) manage that Lambda,
-    # (2) manage the seeder's auto-named role -- not only the connector role -- and
-    # (3) PassRole it to lambda.amazonaws.com. Without these the SeedOffset deploy
-    # fails with AccessDenied and rolls back.
-    stmts = [
-        s
+def _cdc_deploy_statements(name: str) -> dict:
+    template = _load_template(name)
+    return {
+        s["Sid"]: s
         for p in template["Resources"]["CdcDeployRole"]["Properties"]["Policies"]
         for s in p["PolicyDocument"]["Statement"]
-    ]
-    by_sid = {s.get("Sid"): s for s in stmts}
+    }
 
-    # (1) Lambda lifecycle, scoped to the cdc-stack's function-name family.
-    lam = by_sid.get("LambdaOffsetSeeder")
-    assert lam is not None, "CdcDeployRole must allow managing the offset-seeder Lambda"
-    lam_acts = lam["Action"] if isinstance(lam["Action"], list) else [lam["Action"]]
-    assert {
-        "lambda:CreateFunction",
+
+@pytest.mark.parametrize("name", ["cloudformation.yaml", "cloudformation-ec2.yaml"])
+def test_the_cdc_deploy_role_runs_an_older_stacks_lambda_but_creates_none(name: str) -> None:
+    # A MySQL CDC stack that v0.1.617 or earlier deployed keeps its Lambda: Start and Stop
+    # CDC change its settings (the MSK endpoint) and invoke it, Delete deletes it. CloudTrail
+    # of such runs shows no other write.
+    by_sid = _cdc_deploy_statements(name)
+    function = by_sid["LambdaOfOlderCdcStacks"]
+    assert sorted(function["Action"]) == [
         "lambda:DeleteFunction",
+        "lambda:GetFunction",
+        "lambda:GetFunctionConfiguration",
         "lambda:InvokeFunction",
-    } <= set(lam_acts)
-    assert "function:mysql-dsql-cdc-*" in str(lam["Resource"])
-
-    # (2) Role management covers ANY mysql-dsql-cdc-* role (seeder + connector),
-    # not just the connector role.
-    roles_stmt = by_sid.get("IamCdcStackRoles")
-    assert roles_stmt is not None, "expected the broadened cdc-stack role-management statement"
-    res = str(roles_stmt["Resource"])
-    assert "role/mysql-dsql-cdc-*" in res and "ConnectorExecutionRole" not in res, (
-        "role management must cover all cdc-stack roles (incl. OffsetSeederRole)"
-    )
-
-    # (3) PassRole allows lambda (for the seeder) in addition to MSK Connect.
-    passrole = by_sid.get("IamPassRoleToCdcServices")
-    assert passrole is not None
-    passed_to = passrole["Condition"]["StringEquals"]["iam:PassedToService"]
-    passed_to = passed_to if isinstance(passed_to, list) else [passed_to]
-    assert "lambda.amazonaws.com" in passed_to
-    assert "kafkaconnect.amazonaws.com" in passed_to
+        "lambda:UpdateFunctionConfiguration",
+    ]
+    assert "function:dsql-cdc-*" in str(function["Resource"])
+    assert "function:mysql-dsql-cdc-*" in str(function["Resource"])
+    assert by_sid["IamOlderCdcStackManagedPolicy"]["Action"] == "iam:DetachRolePolicy"
+    passed_to = by_sid["IamPassRoleToCdcServices"]["Condition"]["StringEquals"][
+        "iam:PassedToService"
+    ]
+    assert sorted(passed_to) == ["kafkaconnect.amazonaws.com", "lambda.amazonaws.com"]
+    # The current template needs neither.
+    cdc = (DEPLOY_DIR / "cdc-stack" / "cdc-stack.yaml").read_text(encoding="utf-8")
+    assert "AWS::Lambda::" not in cdc and "ManagedPolicyArns" not in cdc
 
 
 _EC2_SCOPED_TYPES = (
@@ -816,45 +819,15 @@ def test_cdc_deploy_role_ec2_writes_are_scoped_to_the_types_it_creates(
     assert all(a.startswith("ec2:Describe") for a in reads["Action"]), reads["Action"]
 
 
-def test_cdc_deploy_role_cannot_attach_an_arbitrary_managed_policy(
-    template: dict,
-) -> None:
-    """The escalation path this closes is real, so pin it rather than trust review.
-
-    With `iam:AttachRolePolicy` unrestricted on `role/mysql-dsql-cdc-*`, this role could
-    create a role in that family, attach `AdministratorAccess`, pass it to a Lambda it may
-    also create (`IamPassRoleToCdcServices` + `LambdaOffsetSeeder`), and invoke it --
-    account administrator. The cdc-stack attaches exactly ONE managed policy
-    (`AWSLambdaVPCAccessExecutionRole`, the only `ManagedPolicyArns` in cdc-stack.yaml), so
-    the grant is conditioned on that policy ARN. No scanner rule flags this now that the
-    wildcards are scoped, which is precisely why it needs a test.
-    """
-    stmts = [
-        s
-        for p in template["Resources"]["CdcDeployRole"]["Properties"]["Policies"]
-        for s in p["PolicyDocument"]["Statement"]
-    ]
-    attach = [
-        s
-        for s in stmts
-        if "iam:AttachRolePolicy"
-        in (s["Action"] if isinstance(s["Action"], list) else [s["Action"]])
-    ]
-    assert len(attach) == 1, "iam:AttachRolePolicy must live in exactly one statement"
-    condition = attach[0].get("Condition") or {}
-    rendered = json.dumps(condition)
-    assert "iam:PolicyARN" in rendered, (
-        "iam:AttachRolePolicy must be conditioned on iam:PolicyARN, or this role can "
-        f"attach AdministratorAccess to a mysql-dsql-cdc-* role (condition={condition!r})"
-    )
-    assert "AWSLambdaVPCAccessExecutionRole" in rendered, rendered
-    # The unconditioned role-management statement must NOT carry Attach/Detach.
-    others = [s for s in stmts if s.get("Sid") == "IamCdcStackRoles"]
-    assert others, "IamCdcStackRoles statement missing"
-    for s in others:
-        actions = s["Action"] if isinstance(s["Action"], list) else [s["Action"]]
-        assert "iam:AttachRolePolicy" not in actions
-        assert "iam:DetachRolePolicy" not in actions
+@pytest.mark.parametrize("name", ["cloudformation.yaml", "cloudformation-ec2.yaml"])
+def test_the_cdc_deploy_role_cannot_attach_a_managed_policy(name: str) -> None:
+    # With it, this role could create a dsql-cdc-* role, attach AdministratorAccess and pass
+    # it to a service it may use.
+    for statement in _cdc_deploy_statements(name).values():
+        actions = statement["Action"]
+        actions = actions if isinstance(actions, list) else [actions]
+        assert "iam:AttachRolePolicy" not in actions, statement["Sid"]
+        assert "iam:*" not in actions and "*" not in actions, statement["Sid"]
 
 
 def test_cdc_deploy_role_grants_the_reads_cloudformation_actually_makes(
@@ -968,8 +941,8 @@ def test_cdc_deploy_role_passrole_is_conditioned_to_msk_connect(template: dict) 
     }
     passrole = stmts["IamPassRoleToCdcServices"]
     assert passrole["Action"] == "iam:PassRole"
-    # Least privilege: only the two services that consume cdc-stack roles -- MSK
-    # Connect (connector exec role) and Lambda (offset-seeder role), nothing else.
+    # Only MSK Connect (the connectors' role) and Lambda (the function of a CDC stack that
+    # v0.1.617 or earlier deployed).
     passed_to = passrole["Condition"]["StringEquals"]["iam:PassedToService"]
     assert sorted(passed_to) == [
         "kafkaconnect.amazonaws.com",
@@ -1195,10 +1168,7 @@ def test_a_plugin_version_bump_renames_only_the_plugins_and_worker_configs(
     cdc_template: dict,
 ) -> None:
     # What a PLUGIN_VERSION bump replaces: the three CustomPlugins and the two worker
-    # configurations carry ${PluginVersion}; nothing else does -- the offset-seeder Lambda keeps
-    # ${AWS::StackName}-offset-seeder and a fixed S3 key, so a bump does not reload its code.
-    # The PLUGIN_VERSION history in core/s3_provision.py says so (G21 review: the v52 note
-    # said the bump renamed the seeder Lambda's resources too).
+    # configurations carry ${PluginVersion}; nothing else does.
     versioned = {
         name for name, resource in cdc_template["Resources"].items()
         if "PluginVersion" in json.dumps(resource)
@@ -1207,15 +1177,6 @@ def test_a_plugin_version_bump_renames_only_the_plugins_and_worker_configs(
         "DebeziumSourcePlugin", "PostgresSourcePlugin", "DsqlSinkPlugin",
         "WorkerConfiguration", "SinkWorkerConfiguration",
     }
-    source = Path(__file__).resolve().parent.parent / "src" / "dsql_migrator" / "core"
-    history = " ".join(
-        (source / "s3_provision.py").read_text(encoding="utf-8").replace("#", " ").split()
-    )
-    assert "the bump only renames their resources" not in history
-    assert (
-        "the bump renames only the CustomPlugins and the worker configurations; the seeder "
-        "Lambda keeps its name" in history
-    )
 
 
 def test_cdc_source_connector_has_heartbeat_without_source_write(cdc_template: dict) -> None:
@@ -1986,267 +1947,39 @@ def test_buildspec_builds_amd64_and_pushes() -> None:
     assert "deploy/Dockerfile" in text
 
 
-# --- cdc-stack template: automatic gapless offset seeder ---------------------
+# --- cdc-stack template: where the source connector stores its position -------
 
-_OFFSET_SEED_FIXED_TOPIC = "${AWS::StackName}-debezium-source-offsets"
+_SOURCE_OFFSETS_TOPIC = "${AWS::StackName}-debezium-source-offsets"
 
 
 def test_cdc_stack_source_worker_pins_fixed_offset_topic_not_sink(
     cdc_template: dict,
 ) -> None:
-    # The SOURCE worker config pins a fixed offset.storage.topic so the seeder
-    # Lambda can create + seed that exact topic before the connector exists. The
-    # SINK worker config must NOT pin it (it has its own offsets, and a shared
-    # fixed name would collide).
+    # A connector that Stop deleted and Start creates again finds its position there. The
+    # SINK worker config must NOT pin it (a shared fixed name would collide).
     resources = cdc_template["Resources"]
     src = json.dumps(resources["WorkerConfiguration"]["Properties"]["PropertiesFileContent"])
     sink = json.dumps(resources["SinkWorkerConfiguration"]["Properties"]["PropertiesFileContent"])
-    assert f"offset.storage.topic={_OFFSET_SEED_FIXED_TOPIC}" in src
+    assert f"offset.storage.topic={_SOURCE_OFFSETS_TOPIC}" in src
     assert "offset.storage.topic=" not in sink
 
 
-def test_cdc_stack_seeder_function_persists_across_stop(
-    cdc_template: dict,
-) -> None:
-    # The seeder Role + Function are gated on DeploySeederFunctionLambda = the
-    # existing DeploySeederFunction (Fn::Or: bootstrap present OR code key supplied)
-    # AND SeedByLambda. In the default (Lambda) mode SeedByLambda is true, so this
-    # equals the old DeploySeederFunction gate exactly: the OR still means the code
-    # key alone keeps the Function deployed when a Stop blanks MskBootstrapServers
-    # (persists across Stop, keeping the slow VPC-Lambda ENI teardown off the Stop
-    # path). SeedMode=External drops all three seeder resources instead.
-    resources = cdc_template["Resources"]
-    for name in ("OffsetSeederRole", "OffsetSeederFunction"):
-        assert name in resources, name
-        assert resources[name].get("Condition") == "DeploySeederFunctionLambda", name
-    # The invoker (pre-creates topics + seeds the offset) is gated on
-    # DeployStartPrepResource = HasBootstrapServers AND SeedByLambda, so a Stop
-    # removes it (fast) and a Lambda-mode Start re-creates + reruns it.
-    assert resources["CdcStartPrepResource"].get("Condition") == "DeployStartPrepResource"
-
-    conds = cdc_template["Conditions"]
-    # DeploySeederFunctionLambda ANDs the DeploySeederFunction with SeedByLambda.
-    lambda_gate = json.dumps(conds["DeploySeederFunctionLambda"])
-    assert "DeploySeederFunction" in lambda_gate
-    assert "SeedByLambda" in lambda_gate
-    deploy = conds["DeploySeederFunction"]
-    deploy_text = json.dumps(deploy)
-    # The MySQL binlog offset seeder is gated on IsMySqlSource (a PostgreSQL stack
-    # resumes from a replication slot, not a Kafka connect-offset, so it must never
-    # create this Lambda). No-op for MySQL (IsMySqlSource is true by default).
-    assert "IsMySqlSource" in deploy_text
-    # Nested under that AND, the original Fn::Or (bootstrap present OR key present)
-    # still keeps the Function deployed across a Stop (which blanks MskBootstrapServers).
-    assert "Fn::Or" in deploy_text
-    assert "LambdaSeederS3Key" in deploy_text
-    assert "MskBootstrapServers" in deploy_text
-
-
-def test_cdc_stack_seeder_is_in_vpc_python_lambda_from_plugin_bucket(
-    cdc_template: dict,
-) -> None:
-    fn = cdc_template["Resources"]["OffsetSeederFunction"]["Properties"]
-    assert fn["Handler"] == "seeder.handler"
-    assert str(fn["Runtime"]).startswith("python3")
-    # Runs in the connector SG + subnets (already allow 9098 to MSK + 443 egress).
-    assert "VpcConfig" in fn
-    vpc = fn["VpcConfig"]
-    assert "SecurityGroupIds" in vpc and "SubnetIds" in vpc
-    # Code is fetched from the managed plugin bucket via the seeder key.
-    assert fn["Code"]["S3Key"] == {"Ref": "LambdaSeederS3Key"}
-    # Environment carries the fixed topic + connector identity the handler needs.
-    env = fn["Environment"]["Variables"]
-    assert env["OFFSETS_TOPIC"] == {"Fn::Sub": _OFFSET_SEED_FIXED_TOPIC}
-    assert "CONNECTOR_NAME" in env and "MSK_BOOTSTRAP" in env
-
-
-def test_cdc_stack_seeder_pins_full_s3_egress_path_for_teardown(
-    cdc_template: dict,
-) -> None:
-    # Regression (cdc-stack delete hung ~1h on OffsetSeedResource): the seeder
-    # Lambda's Delete handler PUTs to CloudFormation's S3 ResponseURL, which routes
-    # via the S3 GATEWAY endpoint (no NAT). For that route to survive teardown, the
-    # WHOLE path must be deleted AFTER the custom-resource Delete responds. We force
-    # that ordering with an implicit-dependency env var that References every link.
-    # Referencing only the endpoint (the earlier, insufficient fix) let CloudFormation
-    # delete the subnet<->route-table ASSOCIATIONS in parallel during the Delete,
-    # dropping the seeder subnet to the VPC main route table (no S3 route) -> PUT
-    # timed out -> hang. So assert all three links are pinned.
-    env = cdc_template["Resources"]["OffsetSeederFunction"]["Properties"][
-        "Environment"
-    ]["Variables"]
-    # The ordering var is owned-network-conditional (Fn::If on CreateOwnedNetwork).
-    ordering = next(
-        (v for k, v in env.items() if "EGRESS" in k or "ENDPOINT_ORDERING" in k), None
-    )
-    assert ordering is not None, "seeder must carry an S3 egress-ordering env var"
-    refs = set(_collect_refs(ordering))
-    for link in (
-        "ConnectorS3Endpoint",
-        "ConnectorSubnetARouteTableAssociation",
-        "ConnectorSubnetBRouteTableAssociation",
-    ):
-        assert link in refs, f"egress-ordering env must Ref {link} (got {sorted(refs)})"
-
-
-def test_cdc_stack_sg_has_inline_443_egress_for_seeder_teardown(
-    cdc_template: dict,
-) -> None:
-    # Regression / PRIMARY fix for the teardown hang: the offset-seeder's
-    # cfnresponse PUT (to S3) needs an SG rule allowing 443 outbound, and that rule
-    # MUST be INLINE on ConnectorSecurityGroup -- an inline rule is part of the SG
-    # and cannot be deleted while the Lambda's ENI references the SG, which CFN can't
-    # delete until the custom-resource Delete is handled. A standalone
-    # AWS::EC2::SecurityGroupEgress resource has no such ordering and is deleted in
-    # parallel with the Delete -> PUT times out -> ~1h hang, then DELETE_FAILED with a
-    # billable MSK cluster left behind.
-    #
-    # The rule must exist on BOTH network modes. It used to be gated on
-    # CreateOwnedNetwork ("customer subnets reach S3 via their own egress"), but the
-    # customer's NAT route is irrelevant once the SG stops permitting 443 -- so the
-    # BYO-subnet path failed exactly as the owned path had: observed on
-    # mysql-dsql-cdc-stack-0727 (ConnectorSubnetIds supplied), where the standalone
-    # egress rule was DELETE_COMPLETE while the custom resource was still waiting.
-    sg = cdc_template["Resources"]["ConnectorSecurityGroup"]["Properties"]
-    inline = sg.get("SecurityGroupEgress")
-    assert inline is not None, "ConnectorSecurityGroup must have an inline egress rule"
-    assert not (isinstance(inline, dict) and "Fn::If" in inline), (
-        "the inline 443 egress must NOT be conditional on the network mode -- a "
-        "BYO-subnet deploy needs it for the seeder's teardown response too"
-    )
-    rule_list = inline
-    https = [
-        r
-        for r in rule_list
-        if r.get("FromPort") == 443 and r.get("ToPort") == 443
-    ]
-    assert https, f"inline SG egress must allow 443 (got {rule_list})"
-    # 443 egress uses CidrIp 0.0.0.0/0 (S3 still routes via the gateway endpoint).
-    # The S3 managed prefix-list id is NOT a CloudFormation attribute of the VPC
-    # endpoint -- a !GetAtt on it fails template validation. The teardown fix is that
-    # the rule is INLINE on the SG (asserted above), not its destination scope.
-    assert https[0].get("CidrIp") == "0.0.0.0/0", (
-        f"inline 443 egress should use CidrIp 0.0.0.0/0 (got {https[0]})"
-    )
-    assert "DestinationPrefixListId" not in https[0], (
-        "must not reference a (nonexistent) AWS::EC2::VPCEndpoint PrefixListId"
-    )
-    # And the standalone duplicate must be GONE: keeping it would re-introduce the
-    # very resource whose parallel deletion broke the teardown (and it is now exactly
-    # redundant with the inline rule).
-    assert "ConnectorHttpsEgress" not in cdc_template["Resources"], (
-        "the standalone 443 egress resource must not come back -- it is deleted in "
-        "parallel with the custom-resource Delete"
-    )
-
-
-def test_cdc_stack_seeder_role_scoped_to_the_fixed_offset_topic(
-    cdc_template: dict,
-) -> None:
-    # Least privilege: the seeder may only touch the one fixed offsets topic, not
-    # topic/* on the cluster.
-    policies = cdc_template["Resources"]["OffsetSeederRole"]["Properties"]["Policies"]
-    topic_stmt = next(
-        s
-        for p in policies
-        for s in p["PolicyDocument"]["Statement"]
-        if s["Sid"] == "MskSeedTopic"
-    )
-    resource = json.dumps(topic_stmt["Resource"])
-    assert "debezium-source-offsets" in resource
-    # The VPC ENI permissions come from the managed AWSLambdaVPCAccessExecutionRole.
-    managed = json.dumps(
-        cdc_template["Resources"]["OffsetSeederRole"]["Properties"]["ManagedPolicyArns"]
-    )
-    assert "AWSLambdaVPCAccessExecutionRole" in managed
-
-
-def test_cdc_stack_connectors_deploy_in_parallel_via_start_prep(
-    cdc_template: dict,
-) -> None:
-    # Both connectors depend on CdcStartPrepResource (pre-created topics), NOT on
-    # each other, so they deploy in ONE parallel pass. The source expresses the
-    # ordering via the OffsetSeed tag's Fn::GetAtt; SeedMode gating wraps the whole
-    # Tags property in Fn::If [SeedByLambda, <the tag>, AWS::NoValue] so it resolves
-    # to today's exact tag in the default (Lambda) mode and drops in External. The
-    # sink expresses ordering via a hard DependsOn. Crucially the sink must NOT
-    # DependsOn the source connector -- that was the old serial ordering.
-    resources = cdc_template["Resources"]
-    src = resources["DebeziumSourceConnector"]["Properties"]
-    tags = src["Tags"]
-    assert "Fn::If" in tags and tags["Fn::If"][0] == "SeedByLambda"
-    lambda_tags = tags["Fn::If"][1]  # the Lambda-mode Tags list
-    seed_tag = next(t for t in lambda_tags if t["Key"] == "OffsetSeed")
-    assert seed_tag["Value"] == {"Fn::GetAtt": ["CdcStartPrepResource", "Seeded"]}
-
-    # The Lambda-mode sink variant keeps the hard DependsOn on CdcStartPrepResource.
-    sink_depends = resources["DsqlSinkConnector"].get("DependsOn", [])
-    assert "CdcStartPrepResource" in sink_depends
-    assert "DebeziumSourceConnector" not in sink_depends
-
-
-def test_cdc_start_prep_passes_partition_map_and_max_bytes(cdc_template: dict) -> None:
-    # Pre-creation must reproduce Debezium topic.creation's shaping, so the seeder
-    # gets the per-topic partition map (SinkTopicPartitions) and max.message.bytes.
-    props = cdc_template["Resources"]["CdcStartPrepResource"]["Properties"]
-    assert props["SinkTopics"] == {"Ref": "SinkTopics"}
-    assert props["SinkTopicPartitions"] == {"Ref": "SinkTopicPartitions"}
-    assert props["MaxMessageBytes"] == {"Ref": "MaxMessageBytes"}
-    assert "SinkTopicPartitions" in cdc_template["Parameters"]
-    # The seeder also pre-creates the sink DLQ topic at MaxMessageBytes so a >1 MiB
-    # dead-lettered record isn't RecordTooLarge'd against a 1 MiB auto-created DLQ.
-    assert props["DlqTopicName"] == {"Ref": "DlqTopicName"}
-    # G19: the offset seeder reads its start point ONLY from these resource properties.
-    # Without WatermarkGtids a gtid_mode=ON source re-reads its whole retained binary log
-    # (the seeded offset carries no GTID set); without WatermarkBinlogFile/Pos nothing is
-    # seeded. Every key the app emits must be forwarded.
-    from dsql_migrator.core.cdc import CDC_WATERMARK_PARAM_KEYS
-
-    for key in CDC_WATERMARK_PARAM_KEYS:
-        assert props[key] == {"Ref": key}, key
-
-
-def test_cdc_stack_seeder_iam_covers_per_table_topics(cdc_template: dict) -> None:
-    # The seeder now CREATES the per-table data topics too, so its IAM CreateTopic
-    # grant must cover them (scoped to <TopicPrefix>.*), not only the fixed offsets
-    # topic -- else every start fails with a Kafka authorization error.
-    role = cdc_template["Resources"]["OffsetSeederRole"]["Properties"]
-    stmts = role["Policies"][0]["PolicyDocument"]["Statement"]
-    seed = next(s for s in stmts if s.get("Sid") == "MskSeedTopic")
-    assert "kafka-cluster:CreateTopic" in seed["Action"]
-    resources = seed["Resource"]
-    assert isinstance(resources, list)
-    blob = json.dumps(resources)
-    assert "debezium-source-offsets" in blob  # the fixed offsets topic
-    assert "${TopicPrefix}." in blob           # the per-table data topics
-    assert "${DlqTopicName}" in blob           # the pre-created sink DLQ topic
-
-
-def test_cdc_stack_declares_watermark_and_seeder_params(cdc_template: dict) -> None:
-    params = cdc_template["Parameters"]
-    for p in (
-        "LambdaSeederS3Key",
-        "WatermarkBinlogFile",
-        "WatermarkBinlogPos",
-        "WatermarkGtids",
-        "WatermarkTsSec",
-    ):
-        assert p in params, p
-        # All default to empty so a deploy without a watermark is valid (no seeder).
-        assert params[p].get("Default", None) == "", p
+def test_the_connectors_may_reach_https_in_both_network_modes(cdc_template: dict) -> None:
+    # Unconditional: with BYO subnets too, a connector must reach Secrets Manager, STS and
+    # CloudWatch. Inline, so it goes only with the group itself.
+    rules = cdc_template["Resources"]["ConnectorSecurityGroup"]["Properties"]["SecurityGroupEgress"]
+    assert [r["CidrIp"] for r in rules if r["FromPort"] == r["ToPort"] == 443] == ["0.0.0.0/0"]
+    assert "ConnectorHttpsEgress" not in cdc_template["Resources"]
 
 
 def test_cdc_stack_declares_the_start_gtid_mode_record(cdc_template: dict) -> None:
     # G20: Start CDC records the source gtid_mode each start positions under. Default "" so
     # a stack deployed by an earlier version takes it at its next Start (Start sends the
     # bundled template); no AllowedValues, so no recorded value can fail UpdateStack
-    # mid-Start; and it is no seeder input (the seeder ZIP is unchanged) -- nothing refers
-    # to it at all.
+    # mid-Start; and nothing refers to it, so it never changes a resource.
     param = cdc_template["Parameters"]["StartGtidMode"]
     assert param["Type"] == "String" and param["Default"] == ""
     assert "AllowedValues" not in param and "AllowedPattern" not in param
-    prep = cdc_template["Resources"]["CdcStartPrepResource"]["Properties"]
-    assert "StartGtidMode" not in prep
     assert "StartGtidMode" not in _collect_refs(cdc_template["Resources"])
     assert "StartGtidMode" not in _collect_refs(cdc_template.get("Conditions", {}))
     text = CDC_STACK_TEMPLATE.read_text(encoding="utf-8")
@@ -2504,9 +2237,9 @@ def test_sink_retry_timeout_comment_does_not_claim_it_retries_put() -> None:
     # the plugin retries a single statement.
     text = CDC_STACK_TEMPLATE.read_text(encoding="utf-8")
     assert "absorbed by the" not in text
-    assert text.count("CONVERSION stage only") == 2
+    assert text.count("CONVERSION stage only") == 1
     assert "retried per statement" not in text
-    assert text.count("retried per transaction") == 2
+    assert text.count("retried per transaction") == 1
 
 
 def test_manual_4_says_the_sink_retries_occ_per_transaction_not_per_statement() -> None:
@@ -2695,100 +2428,19 @@ def test_06_schema_only_restart_names_the_missing_history_exception() -> None:
         assert stale.replace(" ", "" if lang == "ja" else " ") not in item, lang
 
 
-# --- PostgreSQL CDC: the app seeds MSK itself (SeedMode=External) --------------
-# A PostgreSQL cdc-stack has no in-VPC offset-seeder Lambda, so THIS task creates the
-# Kafka topics and the CDC start offset over the MSK Serverless IAM endpoint on 9098
-# before any connector exists. That needs three things from this template, and without
-# them Start CDC dies with KafkaTimeoutError -- after the MSK cluster is already billing.
-
-
-def test_service_can_reach_msk_9098_for_the_external_seed(template: dict) -> None:
-    # The task SG declares an explicit inline SecurityGroupEgress list, which SUPPRESSES
-    # the default allow-all egress. So 9098 needs its own rule or it is a deny at the
-    # source. Asserted on the PARSED rule, not on the text: grepping for "9098" would
-    # also match the explanatory comments and the parameter description.
-    rule = template["Resources"]["MskEgress"]
-    assert rule["Type"] == "AWS::EC2::SecurityGroupEgress"
-    props = rule["Properties"]
-    assert props["GroupId"] == {"Fn::GetAtt": ["ServiceSecurityGroup", "GroupId"]}
-    assert (props["IpProtocol"], props["FromPort"], props["ToPort"]) == ("tcp", 9098, 9098)
-    # Its OWN destination parameter, NOT HttpsEgressCidr: that one is documented as the
-    # NAT/PrivateLink range for AWS PUBLIC endpoints, while the MSK bootstrap resolves
-    # inside the cdc-stack VPC -- an operator narrowing it would silently break PG CDC.
-    assert props["CidrIp"] == {"Ref": "MskEgressCidr"}
-    assert template["Parameters"]["MskEgressCidr"]["Default"] == "0.0.0.0/0"
-    # It must be the TASK security group that gets the rule, not some other SG.
-    net = template["Resources"]["Service"]["Properties"]["NetworkConfiguration"]
-    assert net["AwsvpcConfiguration"]["SecurityGroups"] == [
-        {"Fn::GetAtt": ["ServiceSecurityGroup", "GroupId"]}
-    ]
-
-
-def test_task_role_can_seed_msk_in_process_with_offsets_only_data_access(
-    template: dict,
-) -> None:
-    statements = _task_role_statements(template)
-    # It must be the TASK role: the seed runs on the ambient credential chain
-    # (core/cdc_kafka_seed.py threads no session), NOT as the assumed CdcDeployRole.
-    connect = statements["MskConnect"]
-    assert set(connect["Action"]) == {
-        "kafka-cluster:Connect",
-        "kafka-cluster:DescribeCluster",
-        "kafka-cluster:WriteDataIdempotently",
-    }
-    create = statements["MskSeedCreateTopics"]
-    assert set(create["Action"]) == {
-        "kafka-cluster:CreateTopic",
-        "kafka-cluster:DescribeTopic",
-        "kafka-cluster:DescribeTopicDynamicConfiguration",
-        "kafka-cluster:AlterTopicDynamicConfiguration",
-    }
-
-    def _arns(stmt):
-        return [r["Fn::Sub"] for r in stmt["Resource"]]
-
-    # Bounded to the tool's cdc-stack family, and BOTH prefixes: the canonical
-    # "dsql-cdc-*" and the legacy "mysql-dsql-cdc-*" that existing deploys still use.
-    for stmt in (connect, create):
-        arns = _arns(stmt)
-        assert any("cluster/dsql-cdc-*-msk" in a or "topic/dsql-cdc-*-msk" in a for a in arns)
-        assert any("mysql-dsql-cdc-*-msk" in a for a in arns)
-        assert not any(a.strip() == "*" for a in arns)
-
-    # The load-bearing narrowing: the seed reads and writes ONLY the offsets topic, so
-    # this long-lived, ALB-fronted role must NOT be able to consume the replicated data
-    # topics of every cdc-stack in the account. A "topic/<family>/*/*" resource here
-    # would be that over-grant, so assert the offsets suffix on EVERY arn.
-    data = statements["MskSeedOffsetTopicData"]
-    assert set(data["Action"]) == {"kafka-cluster:ReadData", "kafka-cluster:WriteData"}
-    assert _arns(data) and all(
-        a.endswith("-debezium-source-offsets") for a in _arns(data)
-    )
-    # No consumer-group action at all: the seed uses consumer.assign() and joins none.
-    all_actions = {
-        a
-        for stmt in statements.values()
-        for a in (
-            stmt["Action"] if isinstance(stmt["Action"], list) else [stmt["Action"]]
-        )
-    }
-    assert not any("Group" in a for a in all_actions if a.startswith("kafka-cluster:"))
-
-
-def test_container_attests_the_msk_seed_capability(template: dict) -> None:
-    # The app cannot observe either of the two grants above at runtime (it holds no
-    # iam:Simulate*, and ec2:DescribeSecurityGroups belongs to CdcDeployRole), so this
-    # template revision DECLARES the capability. Shipped in the same revision as both
-    # grants, so its presence implies them -- which is what lets the pre-flight refuse
-    # an un-updated stack in seconds instead of spending 5-20 min of billable MSK.
-    container = template["Resources"]["TaskDefinition"]["Properties"][
-        "ContainerDefinitions"
-    ][0]
-    env = {e["Name"]: e["Value"] for e in container["Environment"]}
-    assert env["DSQL_MIGRATOR_CDC_MSK_ACCESS"] == "true"
-    # NOT via DSQL_MIGRATOR_CDC_SEED_MODE: that would also switch MySQL off the
-    # cdc-stack's in-VPC seeder Lambda, which is its live-verified path.
-    assert "DSQL_MIGRATOR_CDC_SEED_MODE" not in env
+@pytest.mark.parametrize("name", ["cloudformation.yaml", "cloudformation-ec2.yaml"])
+def test_the_app_has_no_way_into_the_cdc_kafka_cluster(name: str) -> None:
+    # Only the connectors use Kafka: the app's own role gets no data access to a cluster that
+    # holds the source's rows, and its security group no port for it.
+    template = _load_template(name)
+    role = "TaskRole" if name == "cloudformation.yaml" else "HostRole"
+    assert "kafka-cluster:" not in str(template["Resources"][role])
+    assert "9098" not in str(template)
+    assert "MskEgressCidr" not in template["Parameters"]
+    text = (DEPLOY_DIR / name).read_text(encoding="utf-8")
+    for gone in ("DSQL_MIGRATOR_CDC_SEED_MODE", "DSQL_MIGRATOR_CDC_MSK_ACCESS",
+                 "DSQL_MIGRATOR_CDC_HOST_SUBNET_CIDR"):
+        assert gone not in text, gone
 
 
 def test_the_task_role_can_read_the_source_network_for_the_vpc_prefill(
@@ -2834,8 +2486,7 @@ def test_the_committed_sink_zip_contains_the_current_java_sources() -> None:
     silently, because an UPDATE that never lands changes no row count.
 
     The deployed sink is the committed ZIP, not the source tree (MSK Connect registers the
-    ZIP), and nothing checked that the two agree. The Lambda already has this guard
-    (`test_committed_zip_embeds_current_lambda_sources`); the sink did not, so a rebuilt
+    ZIP), and nothing checked that the two agree, so a rebuilt
     source with a stale ZIP would deploy the OLD behaviour while every unit test passed.
 
     Checked by MARKER rather than by recompiling: a byte-for-byte comparison would need the
@@ -3763,8 +3414,8 @@ def test_plugin_v52_history_records_the_g22_rebuild() -> None:
     # v55 A7, v56 T1, v57 dotted table names, v58 network-address types, v59 the column a
     # 22001 / 22003 refused, v60 inet held as text, v61 a value written by its column's type,
     # v62 a value written as Full Load writes it, v63 a value in the source's own text, v64 a
-    # newer PostgreSQL driver (s3_provision's history lists every bump).
-    assert 'PLUGIN_VERSION = "v64"' in text
+    # newer PostgreSQL driver, v65 topics and start position set by the connectors (s3_provision's history lists every bump).
+    assert 'PLUGIN_VERSION = "v65"' in text
     assert "rebuilt in place (G22" in history
     assert "XX000" in history
     # G22 also changed paths other than XX000 (a failed error-path rollback drops the

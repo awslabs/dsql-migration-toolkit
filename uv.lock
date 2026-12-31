@@ -266,20 +266,6 @@ wheels = [
 ]
 
 [[package]]
-name = "aws-msk-iam-sasl-signer-python"
-version = "1.0.2"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "boto3" },
-    { name = "botocore" },
-    { name = "click" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/38/8b/9af0a7def4ba357afadc89c06019d3735944cb3d6065a455f41580ba7fd6/aws_msk_iam_sasl_signer_python-1.0.2.tar.gz", hash = "sha256:3432d88a7c6db4887ceb1130ebaed0113bfda48b79ea811537add5f1d25fa13f", size = 24034, upload-time = "2025-03-05T20:49:48.582Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/06/43/f3ffd79fc4941b8d610530d81e1f600cfa1b8651affc25cb929fd0f2f2c9/aws_msk_iam_sasl_signer_python-1.0.2-py2.py3-none-any.whl", hash = "sha256:310eb2db9ca0ff55ed06a24212739b87533e7f1cf6f34e43aabbd97a3b21290e", size = 13279, upload-time = "2025-03-05T20:49:46.611Z" },
-]
-
-[[package]]
 name = "bidict"
 version = "0.23.1"
 source = { registry = "https://pypi.org/simple" }
@@ -372,12 +358,6 @@ dependencies = [
     { name = "tomli", marker = "python_full_version < '3.11'" },
 ]
 
-[package.optional-dependencies]
-cdc-external = [
-    { name = "aws-msk-iam-sasl-signer-python" },
-    { name = "kafka-python" },
-]
-
 [package.dev-dependencies]
 dev = [
     { name = "playwright" },
@@ -386,10 +366,8 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "aws-msk-iam-sasl-signer-python", marker = "extra == 'cdc-external'", specifier = "==1.0.2" },
     { name = "boto3", specifier = "==1.43.28" },
     { name = "certifi", specifier = "==2026.10.23" },
-    { name = "kafka-python", marker = "extra == 'cdc-external'", specifier = "==3.0.10" },
     { name = "nicegui", specifier = "==3.19.0" },
     { name = "psycopg", extras = ["binary"], specifier = "==3.3.11" },
     { name = "pydantic", specifier = "==2.13.4" },
@@ -784,15 +762,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/d3/59/322338183ecda247fb5d1763a6cbe46eff7222eaeebafd9fa65d4bf5cb11/jmespath-1.1.0.tar.gz", hash = "sha256:472c87d80f36026ae83c6ddd0f1d05d4e510134ed462851fd5f754c8c3cbb88d", size = 27377, upload-time = "2026-01-22T16:35:26.279Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/14/2f/967ba146e6d58cf6a652da73885f52fc68001525b4197effc174321d70b4/jmespath-1.1.0-py3-none-any.whl", hash = "sha256:a5663118de4908c91729bea0acadca56526eb2698e83de10cd116ae0f4e97c64", size = 20419, upload-time = "2026-01-22T16:35:24.919Z" },
-]
-
-[[package]]
-name = "kafka-python"
-version = "3.0.10"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/2b/1a/828be30211d0c78d02a7b3bd6dd36d6cc39539693600960315d41192bd5e/kafka_python-3.0.10.tar.gz", hash = "sha256:06950fed5e705ec5207458ca6ae43b6c0ae1de4146ddbf7877f42a893830100c", size = 513160, upload-time = "2026-08-04T23:44:15.106Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/87/e1/23a30f129281533f14c09616f3182dee952eaf70d62c2342387b888d9047/kafka_python-3.0.10-py3-none-any.whl", hash = "sha256:9b2597f194009dcab8f7207ce9a15d59cb5d30bf5aa742fea69dffbd2866b2d1", size = 614240, upload-time = "2026-08-04T23:44:12.336Z" },
 ]
 
 [[package]]

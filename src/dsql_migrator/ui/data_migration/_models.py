@@ -2572,18 +2572,12 @@ def session_source_type(session) -> SourceType:
     return getattr(session, "restored_source_type", None) or SourceType.MYSQL
 
 
-def session_has_seeder_lambda(session) -> "Optional[bool]":
-    """Does this session's cdc-stack contain the in-VPC offset-seeder Lambda? ``None`` with
-    no session (the caller shows a range covering both). Read through
-    :func:`session_source_type`, so a RESTORED PostgreSQL session (no live source_config)
-    is not taken for MySQL. The seed mode only matters for MySQL (PostgreSQL is forced
-    external), and reading the host config would be I/O on a render path: the default IS
-    lambda, so the MySQL answer stays the conservative "expect the ENI wait"."""
-    if session is None:
-        return None
-    from dsql_migrator.core.cdc import stack_has_seeder_lambda
-
-    return stack_has_seeder_lambda(session_source_type(session), None)
+def cdc_stack_has_lambda(migration_state, stack_name: "Optional[str]" = None) -> bool:
+    """Does this cdc-stack (``None``: the session's own) hold the Lambda of an older stack? By
+    the parameters the last stack probe read (core.cdc.stack_has_seeder_lambda); ``False`` for
+    a stack it did not read."""
+    name = stack_name or getattr(migration_state, "cdc_stack_name", None)
+    return name in (getattr(migration_state, "cdc_lambda_stacks", None) or ())
 
 
 # The migration-type heading's CSS marker and the ONE scroll script that brings it into

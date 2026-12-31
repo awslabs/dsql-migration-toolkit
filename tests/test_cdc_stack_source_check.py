@@ -555,7 +555,6 @@ def _deploy(monkeypatch, connect, *, meanwhile=None):
     import dsql_migrator.core.ec2_metadata as ec2
     import dsql_migrator.core.rds_metadata as rds
     import dsql_migrator.core.secrets as secrets
-    from dsql_migrator.core.cdc import MskSeedAdmission
 
     from tests import test_g131_table_list_warning as g131
 
@@ -586,7 +585,6 @@ def _deploy(monkeypatch, connect, *, meanwhile=None):
             saved.append((source_login[0], source_login[1].reveal()))
 
     monkeypatch.setattr(deployer, "run_cdc_infra_deploy", _job)
-    monkeypatch.setattr(_cdc_ui, "_msk_seed_admission", lambda *a, **k: MskSeedAdmission())
     monkeypatch.setattr(_cdc_ui, "_estimate_cdc_table_rows", lambda *a: None)
     monkeypatch.setattr(_cdc_ui, "_deploy_one_partition_tables", lambda *a: [])
     monkeypatch.setattr(_cdc_ui, "_log_cdc_event", lambda *a, **k: None)

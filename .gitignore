@@ -32,7 +32,6 @@ migration_activity.log
 #   connectors/plugins/debezium-mysql-plugin.zip
 #   connectors/plugins/debezium-postgres-plugin.zip
 #   connectors/plugins/dsql-sink-plugin.zip
-#   connectors/plugins/offset-seeder-lambda.zip
 # s3_provision.py uploads these exact files to S3 for the CDC stack, so a fresh
 # clone can deploy without a Java/Maven toolchain (deployment-convenience first).
 #

@@ -7,8 +7,8 @@ The tool names its managed bucket ``mysql-dsql-migrator-plugins-<account>-<regio
 ECS Fargate app template points the job and session state at the same name. Anyone who knows
 the account ID can create that bucket first, in their own account, and let the victim's
 identities in through its bucket policy. Before this fix the tool adopted such a bucket
-(HeadBucket answered 200): it uploaded the CDC connector plugins, the seeder Lambda and the
-cdc-stack template there -- MSK Connect, Lambda and CloudFormation then read them back from it
+(HeadBucket answered 200): it uploaded the CDC connector plugins and the
+cdc-stack template there -- MSK Connect and CloudFormation then read them back from it
 -- and wrote and restored the job, session and overlay-ledger state there.
 
 Now every request names the caller's own account (``sts:GetCallerIdentity``) as the bucket's
@@ -561,7 +561,6 @@ def _artifacts(tmp_path: Path, monkeypatch) -> dict[str, Path]:
         s3_provision.DEBEZIUM_PLUGIN_KEY,
         s3_provision.DEBEZIUM_PG_PLUGIN_KEY,
         s3_provision.DSQL_SINK_PLUGIN_KEY,
-        s3_provision.LAMBDA_SEEDER_KEY,
     )
     files = {}
     for key in keys:
@@ -577,7 +576,7 @@ def test_a_plugin_bucket_another_account_holds_under_the_earlier_name_is_never_u
     client, tmp_path: Path, monkeypatch
 ) -> None:
     # FAILS WITHOUT THE FIX: before v0.1.587, HeadBucket answered 200 (the squatter's policy
-    # lets us in) and the bucket was adopted: the four artifacts went into it and their keys
+    # lets us in) and the bucket was adopted: the artifacts went into it and their keys
     # into the cdc-stack. v0.1.587 refused it, and Deploy CDC infrastructure could not go on
     # in this account and Region at all. Now the tool creates its bucket in this account's S3
     # account regional namespace, where no other account can create one, and the other
@@ -591,7 +590,7 @@ def test_a_plugin_bucket_another_account_holds_under_the_earlier_name_is_never_u
     assert [p["Bucket"] for _op, p in s3.calls[:2]] == [_REGIONAL, _BUCKET]
     assert s3.calls[3][1]["BucketNamespace"] == "account-regional"
     assert {p["Bucket"] for _op, p in s3.calls[2:]} == {_REGIONAL}
-    assert s3.buckets[_REGIONAL].owner == _ME and len(s3.buckets[_REGIONAL].objects) == 3
+    assert s3.buckets[_REGIONAL].owner == _ME and len(s3.buckets[_REGIONAL].objects) == 2
     assert theirs.objects == {} and s3.reads == []
     assert s3.violations == []
 
@@ -1052,14 +1051,9 @@ def test_a_template_preflight_in_another_accounts_bucket_is_the_refusal() -> Non
     assert theirs.objects == {} and cfn.calls == [] and s3.violations == []
 
 
-@pytest.mark.parametrize("seed_mode", ["lambda", "external"])
-def test_start_cdc_refuses_another_accounts_template_bucket_before_the_kafka_prep(
-    seed_mode: str,
-) -> None:
-    # FAILS WITHOUT THE FIX: the template was first staged in submit_update, after the
-    # in-process Kafka prep (SeedMode=External: EC2 hosts, every PostgreSQL source) had
-    # created the topics and seeded connect-offsets. run_cdc_start now stages it while it
-    # validates, before anything changes.
+def test_start_cdc_refuses_another_accounts_template_bucket_before_it_changes_anything() -> None:
+    # run_cdc_start stages the template while it validates, before the publication repair and
+    # the stack update.
     from dsql_migrator.core.cdc import (
         DebeziumSourceConfig,
         SinkConnectorConfig,
@@ -1081,17 +1075,15 @@ def test_start_cdc_refuses_another_accounts_template_bucket_before_the_kafka_pre
         target_endpoint="c.dsql.us-east-1.on.aws",
         stack_name=g25._STACK,
     )
-    seeded: list = []
     handle = g25._Handle()
     with pytest.raises(CdcDeployError) as exc:
         run_cdc_start(
             handle, stack_name=g25._STACK, params=params, deployer=deployer,
-            on_log=lambda _ts, _msg: None, template_body=_BIG, seed_mode=seed_mode,
-            seed_fn=lambda *a, **k: seeded.append(k) or "seeded",
+            on_log=lambda _ts, _msg: None, template_body=_BIG,
             connector_timeout_seconds=5.0, poll_interval_seconds=0.0, sleep=lambda _s: None,
         )
     _assert_refusal(str(exc.value), g25._EARLIER_BUCKET, remedy=_MOVES_TO_REGIONAL)
-    assert seeded == [] and cfn.updates == [] and theirs.objects == {}
+    assert cfn.updates == [] and theirs.objects == {}
     assert s3.ops() == ["PutObject"] and s3.violations == []
     # Stopped while validating: the bootstrap brokers were never even read.
     stages = {c.chunk_id: str(c.status) for c in handle.job.chunks}

@@ -69,8 +69,7 @@ aws ecr get-login-password --region "${REGION}" \
 DEBEZIUM_ZIP="${REPO_ROOT}/connectors/plugins/debezium-mysql-plugin.zip"
 DEBEZIUM_PG_ZIP="${REPO_ROOT}/connectors/plugins/debezium-postgres-plugin.zip"
 SINK_ZIP="${REPO_ROOT}/connectors/plugins/dsql-sink-plugin.zip"
-SEEDER_ZIP="${REPO_ROOT}/connectors/plugins/offset-seeder-lambda.zip"
-for artifact in "${DEBEZIUM_ZIP}" "${DEBEZIUM_PG_ZIP}" "${SINK_ZIP}" "${SEEDER_ZIP}"; do
+for artifact in "${DEBEZIUM_ZIP}" "${DEBEZIUM_PG_ZIP}" "${SINK_ZIP}"; do
   if [ ! -f "${artifact}" ]; then
     echo "error: missing committed CDC deploy artifact:" >&2
     echo "  ${artifact}" >&2

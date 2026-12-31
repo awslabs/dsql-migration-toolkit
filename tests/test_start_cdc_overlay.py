@@ -433,7 +433,7 @@ def _drive_start_cdc(monkeypatch, *, overlay_raises=False, run_raises=False, bac
     monkeypatch.setattr(_cdcui, "_apply_start_cdc_overlay", _overlay)
     monkeypatch.setattr(_cdcui, "classify_restored_exclusions", lambda *a, **k: order.append("classify"))
     monkeypatch.setattr(_config, "load_config", lambda *a, **k: SimpleNamespace(
-        cdc_seed_mode="lambda", cdc_host_subnet_cidr="", cdc_msk_access=True, cdc_sink_mcu_count=1))
+        cdc_sink_mcu_count=1))
     monkeypatch.setattr(_cdcui, "render_notice", lambda ui, **kw: None)
 
     class _JM:

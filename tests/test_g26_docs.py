@@ -6,11 +6,10 @@ what it said before is pinned as stale so it cannot come back.
 
 * Item [2]: a first MySQL Start that CloudFormation rolled back. The rollback restores the
   stack's parameters, but the stack's CloudFormation events still hold the start point that
-  Start offered (the offset seeder's properties), and the stack-phase probe reads it back. So
+  Start offered (the source connector's properties), and the stack-phase probe reads it back. So
   after an app restart, or for a Start made in another session, the next Start is judged as
   before it: a later point is refused, a retry from the same one is not, and an earlier one is
-  refused at the click. Only when the events do not give it (they cannot be read, or the Start
-  seeded Kafka in the app, as the single EC2 host does) is every start point refused, under a
+  refused at the click. Only when the events do not give it is every start point refused, under a
   header that does not call that point newer. Chapters 3, 4 and 6 said the offer lived only in
   the app's memory, so that every start point was refused after any restart.
 * Item [1]: with CDC only, Start CDC's refusal of the Full Load's watermark (the newer start
@@ -77,8 +76,8 @@ def _entry(template: str, name: str) -> str:
 
 _OFFER_READ = {
     _P03: {
-        # Chapter 3 is a user guide (2026-10-25): the offset seeder's properties, the
-        # CloudFormation events and the seeder Lambda behind a rolled-back Start are CHANGELOG
+        # Chapter 3 is a user guide (2026-10-25): the CloudFormation events
+        # behind a rolled-back Start are CHANGELOG
         # detail. The page keeps that the next Start is still judged against the point the
         # rolled-back Start offered, and that an unknown point refuses every start point.
         "judged": {
@@ -86,8 +85,8 @@ _OFFER_READ = {
             "ko": "CloudFormation이 첫 Start를 롤백했는데, 새 지점이 그보다 뒤입니다",
             "ja": "CloudFormation が最初の Start をロールバックしていて、新しい位置のほうが後です",
         },
-        # (2026-10-28) The refusal's wording (the "cannot be applied" header, the quoted offer lead,
-        # the events and the single EC2 host's seeding) is what the screen says: the page keeps the
+        # (2026-10-28) The refusal's wording (the "cannot be applied" header, the quoted offer lead
+        # and the events) is what the screen says: the page keeps the
         # rule and the header of the unknown-offer refusal.
         "unknown": {
             "en": "the tool cannot find the start point it used. Every start point is refused",
@@ -132,7 +131,7 @@ _OFFER_READ_STALE = {
 def test_a_rolled_back_first_starts_point_is_read_back_from_the_stacks_events(
     monkeypatch, lang: str
 ) -> None:
-    from dsql_migrator.core.cdc_stack_deployer import SEEDER_RESOURCE_ID
+    from dsql_migrator.core.cdc_stack_deployer import MYSQL_SOURCE_RESOURCE_ID
     from dsql_migrator.core.models import SourceType
     from dsql_migrator.ui.cdc_start_point_gate import NEWER_POINT_HEADER, OFFER_UNKNOWN_HEADER
     from dsql_migrator.ui.data_migration import _cdc_ui
@@ -140,17 +139,11 @@ def test_a_rolled_back_first_starts_point_is_read_back_from_the_stacks_events(
     from tests.test_g26_cdc import _restarted_reading, _rolled_back_start
 
     mysql = SourceType.MYSQL
-    # The code first. The offset seeder's custom resource carries the start offset a Start
-    # offers as its properties, and only a MySQL Start seeded by the Lambda creates it: the
-    # single EC2 host seeds Kafka in the app (SeedMode=External).
+    # The code first. The source connector carries the start position a Start offers.
     template = (DEPLOY / "cdc-stack" / "cdc-stack.yaml").read_text(encoding="utf-8")
-    seeder = _entry(template, SEEDER_RESOURCE_ID)
-    assert "Condition: DeployStartPrepResource" in seeder
-    for prop in ("WatermarkBinlogFile:", "WatermarkBinlogPos:"):
-        assert prop in seeder, prop
-    assert "- Condition: SeedByLambda" in _entry(template, "DeployStartPrepResource")
-    ec2 = (DEPLOY / "cloudformation-ec2.yaml").read_text(encoding="utf-8")
-    assert "DSQL_MIGRATOR_CDC_SEED_MODE=external" in ec2
+    source = _entry(template, MYSQL_SOURCE_RESOURCE_ID)
+    for prop in ("start.position.file:", "start.position.pos:"):
+        assert prop in source, prop
     # After an app restart (a new state), the REAL stack-phase probe over the REAL deployer
     # reads that offer from the rolled-back update's events, and the next Start is judged
     # against it: the retry is taken, a later point refused, an earlier one refused at the
@@ -160,10 +153,9 @@ def test_a_rolled_back_first_starts_point_is_read_back_from_the_stacks_events(
     assert _cdc_ui.newer_start_point_refusal(state, _W1, mysql) is None
     assert _cdc_ui.newer_start_point_refusal(state, _W2, mysql)[0][2] == NEWER_POINT_HEADER
     earlier = _cdc_ui.seed_refused_by_an_earlier_offer(state, _W0, mysql)
-    assert "that offset stays seeded and the seeder never rewinds" in earlier
+    assert "at or past it, which no Start takes back" in earlier
     assert 'header="This start point cannot be applied", body=_seed_refusal' in _joined(_CDC_UI)
-    # Events that do not give it -- unreadable, or a Start seeded in the app (no seeder
-    # resource): every start point is refused, that same one included, under a header that does
+    # Events that do not give it -- unreadable, or without a start point: every start point is refused, that same one included, under a header that does
     # not call it newer.
     for pages in (RuntimeError("AccessDenied"), [_rolled_back_start(seeder=False)]):
         state, _cfn = _restarted_reading(monkeypatch, pages)
@@ -383,7 +375,7 @@ def test_an_earlier_point_is_refused_by_the_job_when_this_session_had_not_read_i
     assert _EARLIER == "This start point cannot be applied"
     assert (tone, header) == ("error", _EARLIER)
     assert first.startswith(f"Start CDC blocked: {_EARLIER}. ")
-    assert "that offset stays seeded and the seeder never rewinds" in body
+    assert "at or past it, which no Start takes back" in body
     # When the job's read does not give the point, the notice it records says a read did not
     # give it and asserts no cause: an app restart and a Start made outside this session are
     # named only as possible reasons. Chapter 3 quotes the header and the unchanged start of it.
