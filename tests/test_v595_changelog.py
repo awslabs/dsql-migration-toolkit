@@ -9,8 +9,8 @@ the code fails here rather than leaving the entry wrong.
 * The entry sits directly below v0.1.596's (it was the top one, and pyproject's version,
   until v0.1.596 was released), and it has v0.1.594's headings in order.
 * Changed: ``deploy/teardown.sh`` has no default stack name (the Upgrade notes name the old
-  one, ``mysql-dsql-migrator``), and the lockfile's ``lxml-html-clean`` is 0.4.7 or later
-  (the bullet names both advisories).
+  one, ``mysql-dsql-migrator``), and a ``lxml-html-clean`` in the lockfile is 0.4.7 or later
+  (the bullet names both advisories). NiceGUI does not need it since v0.1.615, so none is there.
 * Fixed: each bullet that says it was v0.1.594's known issue (a chained COMMIT / ROLLBACK,
   MySQL session SETs, a comparison before IS, the PostgreSQL CDC domain chain) names the
   code or form the converter now gives, and so do the RELEASE and number-as-condition
@@ -127,15 +127,16 @@ def test_the_teardown_bullets_name_the_script_and_the_old_stack_name(language: s
     assert "`mysql-dsql-migrator`" in upgrade, language
 
 
-def _locked_version(package: str) -> tuple[int, ...]:
+def _locked_versions(package: str) -> "list[tuple[int, ...]]":
     lock = tomllib.loads((_ROOT / "uv.lock").read_text(encoding="utf-8"))
-    (version,) = [p["version"] for p in lock["package"] if p["name"] == package]
-    return tuple(int(part) for part in version.split("."))
+    versions = [p["version"] for p in lock["package"] if p["name"] == package]
+    return [tuple(int(part) for part in version.split(".")) for version in versions]
 
 
-def test_the_lockfile_ships_a_fixed_lxml_html_clean() -> None:
-    # Both advisories are fixed in 0.4.7.
-    assert _locked_version("lxml-html-clean") >= (0, 4, 7)
+def test_the_lockfile_ships_no_lxml_html_clean_before_0_4_7() -> None:
+    # Both advisories are fixed in 0.4.7. NiceGUI does not need the package since v0.1.615:
+    # none in the lockfile is fine, an older one that comes back is not.
+    assert [v for v in _locked_versions("lxml-html-clean") if v < (0, 4, 7)] == []
 
 
 @pytest.mark.parametrize("language", LANGUAGES)
