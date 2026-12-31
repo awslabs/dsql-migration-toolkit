@@ -166,7 +166,8 @@ def test_a_start_cloudformation_rolled_back_counts_as_started(monkeypatch, lang:
     assert mode == "never" and block[0] == _PUBLICATION_MISSING[0]
     assert block[1] == f"{_PUBLICATION_MISSING[1]} {cu._pg_block_route(state, block[0])}"
     assert _gate(monkeypatch, "UPDATE_COMPLETE")[0] == _PUBLICATION_MISSING
-    dialog = inspect.getsource(cu._open_cdc_start_dialog)
+    dialog = inspect.getsource(cu._cdc_start_checks) + inspect.getsource(
+        cu._open_cdc_start_dialog)
     # No re-snapshot offered there (G25 round 5: the started rule, rollback included).
     assert "and _pg_stack_started(\n        migration_state\n    )" in dialog
     assert "not _pg_resumes and pg_objects_block[0] not in BLOCKS_WITH_THEIR_OWN_FIX" in dialog
@@ -285,7 +286,8 @@ def test_the_re_snapshot_remedy_is_offered_only_when_its_own_start_passes(
     )
     assert _gate(monkeypatch, "UPDATE_COMPLETE", force_initial=True)[1] == "initial"
     assert _gate(monkeypatch, "UPDATE_COMPLETE")[1] == "never"
-    dialog = inspect.getsource(cu._open_cdc_start_dialog)
+    dialog = inspect.getsource(cu._cdc_start_checks) + inspect.getsource(
+        cu._open_cdc_start_dialog)
     # (Round 4d: that read keeps its own unread reason, and the refusal is followed by the route
     # that works -- tests/test_g25_pg_r4d.py.)
     assert "on_unread=pg_resnapshot_unread.append, force_initial=True," in dialog

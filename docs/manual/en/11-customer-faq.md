@@ -296,7 +296,8 @@ none of this.
 
 Deploying often takes 2–5 minutes, and starting 5–6 minutes. They are separate steps, so plan
 time for both, and plan for the longer times in this table. With Full load + CDC, deploy while
-the Full Load runs: then you wait only for the start. Most of the time is AWS creating or
+the Full Load runs: then only the start is left, and the tool can make it by itself
+([§4.3](04-cdc-and-dsql-constraints.md#start-cdc)). Most of the time is AWS creating or
 removing resources.
 
 | Operation | Time | What it waits for |

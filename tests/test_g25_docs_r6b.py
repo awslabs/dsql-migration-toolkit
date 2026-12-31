@@ -413,7 +413,7 @@ def test_the_inheritance_block_names_only_the_fixes_the_ui_can_carry_out(lang: s
     )
     assert "untick" not in pg._inheritance_snapshot_block(parents, untick=False)[1]
     assert "_pg_untick = _cdc_source_type(session) is SourceType.POSTGRES and _table_set_open(" in (
-        inspect.getsource(cu._open_cdc_start_dialog)
+        inspect.getsource(cu._cdc_start_checks)
     )
     assert "untick=False," in _function(_CDC_UI, "_start_cdc_deploy")
     assert (

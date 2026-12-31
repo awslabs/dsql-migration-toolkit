@@ -49,7 +49,8 @@ only reads your tables, and you can retry it without creating duplicate rows.
    | **Drop & reload** | The tables are dropped, recreated from your applied schema and loaded again. | You want a fresh copy, or CDC will start from this load. |
 
 5. Read the other notices in the dialog, such as triggers on the target
-   ([§3.4](#triggers-on-the-target-tables)). Then confirm.
+   ([§3.4](#triggers-on-the-target-tables)). With Full load + CDC, the tool can also start CDC
+   when the load is done ([§4.3](04-cdc-and-dsql-constraints.md#start-cdc)). Then confirm.
 
 > [!WARNING]
 > **Drop & reload** permanently deletes the rows those tables hold on Aurora DSQL. Their

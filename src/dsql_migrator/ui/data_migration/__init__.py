@@ -2182,11 +2182,30 @@ def build_data_migration_screen(
                 migration_state.set_active_substep(substep)
                 refresh()
 
+            def _follow_load() -> None:
+                follow_job(
+                    migration_state, job_manager, migration_state.job_id,
+                    session=session, inventory=inventory, refresh=refresh,
+                )
+
             def start_full_load() -> None:
                 migration_state.close_prereq_review()
                 migration_state.set_active_substep("full_load")
+                _job_before = migration_state.job_id
                 runner()
+                if migration_state.job_id != _job_before:
+                    _follow_load()
+                elif not full_load_running(_current_job(job_manager, _job_before)):
+                    migration_state.cdc_auto_start.disarm()  # refused: nothing to wait for
                 refresh()
+
+            def open_cdc_deploy() -> Optional[Callable[[], object]]:
+                if not cdc_infra_can_deploy_now(migration_state, job_manager):
+                    return None
+                return partial(
+                    open_cdc_infra_deploy, ui, migration_state, job_manager, refresh,
+                    inventory=inventory, session=session,
+                )
 
             def stop_full_load() -> None:
                 # Cooperatively stop the running Full Load: already-loaded tables
@@ -2506,6 +2525,7 @@ def build_data_migration_screen(
                 migration_state.before_load = before_load
                 _mark_overlay_use(migration_state, retry_inputs.overlay_columns)
                 migration_state.job_id = job_manager.submit(work)
+                _follow_load()
                 ui.notify(
                     f"Retrying {len(names)} table(s) — progress below.",
                     type="positive",
@@ -3163,6 +3183,8 @@ def build_data_migration_screen(
                             pre_load_inet_key_warning=_inet_key_warning,
                             pre_load_edited_type_warning=_edited_type_warning,
                             start_full_load=start_full_load,
+                            open_cdc_deploy=open_cdc_deploy,
+                            inventory=inventory,
                             retry_failed_load=retry_failed_load,
                             retry_tables=retry_tables,
                             reload_table=reload_table,
@@ -5856,6 +5878,9 @@ from dsql_migrator.ui.data_migration._cdc_ui import (  # noqa: E402
     _diagnose_for_dialog,
     _open_cdc_infra_dialog,
     _render_cdc_infra_form,
+    cdc_infra_can_deploy_now,
+    full_load_running,
+    open_cdc_infra_deploy,
     _render_cdc_infra_prep_section,
     _render_cdc_attach_row,
     cdc_infra_prep_state,
@@ -5891,6 +5916,7 @@ from dsql_migrator.ui.data_migration._cdc_state import (  # noqa: E402
     cdc_infra_deploy_in_flight,
     cdc_streaming_started,
 )
+from dsql_migrator.ui.data_migration._cdc_auto_start import follow_job  # noqa: E402
 from dsql_migrator.ui.data_migration._cdc_monitoring import _render_cdc_dlq_panel  # noqa: E402
 from dsql_migrator.ui.data_migration._table_set_lock import (  # noqa: E402
     exclusion_lock_state,

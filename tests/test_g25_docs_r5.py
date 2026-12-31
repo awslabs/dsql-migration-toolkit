@@ -450,7 +450,8 @@ def test_a_withheld_re_snapshot_names_the_route_that_works_for_its_refusal(lang)
     # The code first: the withheld notice follows the refusal with the route rule's route for
     # the refusal's own header -- a step after its fix for a slot it cannot use, and no Full
     # Load step with CDC only before the type switch.
-    dialog = inspect.getsource(cu._open_cdc_start_dialog)
+    dialog = inspect.getsource(cu._cdc_start_checks) + inspect.getsource(
+        cu._open_cdc_start_dialog)
     assert 'f"{PG_RESNAPSHOT_REFUSED_LEAD} {pg_resnapshot_block[1]}",' in dialog
     refusal_route = (
         "pg_resnapshot_block[0],\n                                resnapshot=RESNAPSHOT_REFUSED,"
@@ -500,7 +501,8 @@ def test_a_never_started_stacks_coverage_block_ends_with_its_route(lang) -> None
 
     # The code first: a refusal for the block's own reason appends the route to the block (no
     # second notice); the Start CDC job's refusal on a stack never started appends it too.
-    dialog = inspect.getsource(cu._open_cdc_start_dialog)
+    dialog = inspect.getsource(cu._cdc_start_checks) + inspect.getsource(
+        cu._open_cdc_start_dialog)
     same = dialog[dialog.index("if pg_resnapshot_block[0] == pg_objects_block[0]:"):]
     assert same.index("_pg_block_body = _with_route(") < same.index("else:")
     job = _function(_CDC_UI, "_start_cdc_deploy")

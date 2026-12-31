@@ -482,7 +482,20 @@ Serverless cluster, its networking in your VPC, the connector plugins and an IAM
 > With Full load + CDC, deploy the infrastructure when you start the Full Load. It is then ready
 > when the load ends. Until you start CDC, it costs about half of what running CDC costs.
 
-**To start CDC**
+**To let CDC start by itself after the Full Load** (Full load + CDC)
+
+1. In the Start Full Load dialog, keep **Start CDC when the load is done** selected, then confirm.
+2. If the infrastructure is not deployed yet and the tool knows your VPC, the deploy dialog
+   opens. Check the values, then choose **Deploy**. Otherwise, deploy it as above.
+3. You can now close the browser. CDC starts when every table is loaded and the infrastructure
+   is ready.
+
+The tool first makes the checks of the Start CDC dialog. If a check fails or warns, CDC does not
+start. The CDC step and the activity log then show *CDC did not start by itself* and the reason.
+Solve it, then start CDC yourself. Also start it yourself if the app restarted before CDC
+started, because the tool does not store this choice.
+
+**To start CDC yourself**
 
 1. When the Full Load is complete, open the CDC step.
 2. On the **CDC start point** card, keep **Automatic**.

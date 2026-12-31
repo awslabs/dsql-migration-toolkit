@@ -33,6 +33,7 @@ import inspect
 
 from dataclasses import (
     dataclass,
+    field,
 )
 from datetime import (
     datetime,
@@ -40,6 +41,7 @@ from datetime import (
 )
 from functools import partial
 from typing import (
+    Any,
     Callable,
     Mapping,
     NamedTuple,
@@ -263,6 +265,13 @@ from dsql_migrator.ui.trigger_notices import firing_notice, trigger_log_detail
 # not satisfy a function's LOAD_GLOBAL) and tests patch them here.
 # ``migration_type_lock_reason`` was imported and never used; it is gone.
 from dsql_migrator.core.activity_log import ActivityStatus
+from dsql_migrator.ui.data_migration._cdc_auto_start import (
+    DEPLOY_CHOICE_LABEL,
+    LOAD_AND_DEPLOY_CHOICE_LABEL,
+    auto_start_of,
+    follow_job,
+    render_auto_start,
+)
 from dsql_migrator.ui.data_migration._cdc_log import _log_cdc_event
 # Which source a stack reads, against this session's (its imports are core and leaf modules).
 from dsql_migrator.ui.data_migration._cdc_cleanup import (
@@ -304,6 +313,7 @@ from dsql_migrator.ui.data_migration._cdc_state import (
 from dsql_migrator.ui.data_migration._table_set_lock import (
     _cdc_started_for_migration,
     capture_error_with_remedy,
+    cdc_operation_in_flight,
     cdc_stack_being_deleted,
     cdc_uncovered_selection,
     fl_cdc_pending_additions,
@@ -688,6 +698,9 @@ def _render_cdc_step(
 
     # 4. START: actually deploy the connectors (cloudformation update_stack) and
     #    show step-by-step progress.
+    render_auto_start(
+        ui, migration_state, job_manager, refresh, session=session, inventory=inventory
+    )
     _render_cdc_start_action(
         ui, migration_state, job_manager, refresh,
         inventory=inventory, session=session,
@@ -4122,16 +4135,51 @@ def _older_stack_refusal(migration_state, session, inventory, watermark, seed) -
     return _older_stack_params_refusal(stack_name, parameters, seed, params)
 
 
+def cdc_start_point_ready(migration_state, session, *, watermark, resumes: bool) -> bool:
+    """Whether Start CDC has a point to start from (``resumes``: :func:`cdc_start_resumes`,
+    the stack's own recorded position). Pure."""
+    override = migration_state.cdc_start_override()
+    wm_resume = CdcResumePoint.from_watermark(watermark) if watermark is not None else None
+    is_pg = _cdc_source_type(session) is SourceType.POSTGRES
+    mode = migration_state.cdc_start_mode()
+    # A MySQL Manual start is ready only on a SEEDABLE point (binlog file:position) -- the
+    # offset Start seeds is keyed on it (cdc_seed_watermark). A GTID set alone cannot seed
+    # it, and in Manual the job watermark is NOT a fallback, so neither may enable Start
+    # there. (Whether a gtid_mode=ON source can start from the point is Start's GTID check.)
+    manual_mysql = not is_pg and mode == "manual"
+    return (
+        resumes
+        or (override is not None and override.can_seed_offset())
+        # The AUTOMATIC gapless handoff resumes from the Full Load watermark. MySQL seeds
+        # the connect-offset from a binlog file:position (can_seed_offset); PostgreSQL
+        # resumes from the logical-replication slot's WAL LSN (can_resume_from_lsn). Accept
+        # EITHER so a PostgreSQL Full Load watermark (a WAL LSN, no binlog/GTID) enables
+        # Start CDC. Gate MySQL on can_seed_offset() -- NOT has_coordinates() -- because a
+        # GTID-only watermark (SHOW MASTER STATUS needs REPLICATION CLIENT, commonly
+        # restricted on RDS, while @@GLOBAL.gtid_executed is a plain read) has no file:pos
+        # to seed: auto mode would then silently resume from the CURRENT binlog and lose
+        # every change made during the load. Such a watermark must steer the operator to
+        # Manual (or grant REPLICATION CLIENT), so it must NOT enable auto Start.
+        or (
+            not manual_mysql
+            and wm_resume is not None
+            and (wm_resume.can_seed_offset() or wm_resume.can_resume_from_lsn())
+        )
+        or (
+            is_pg
+            and pg_start_resnapshots(
+                watermark, source_type=_cdc_source_type(session), start_mode=mode
+            )
+        )
+    )
+
+
 def _render_cdc_start_button(
     ui, migration_state, job_manager, refresh, *, inventory=None, session=None
 ) -> None:
     """The 'Start CDC' button shown when infra is deployed but no connectors run."""
     job = _current_job(job_manager, migration_state.job_id)
     watermark = _cdc_watermark(job, migration_state)
-    override = migration_state.cdc_start_override()
-    wm_resume = (
-        CdcResumePoint.from_watermark(watermark) if watermark is not None else None
-    )
     # A RESTART needs no start point. When this stack has streamed before, its resume
     # offset is already committed to the source connector's offsets topic -- which is
     # pinned to a fixed name and survives a Stop (a Stop only deletes the connectors) --
@@ -4194,30 +4242,8 @@ def _render_cdc_start_button(
     _resnapshots = pg_start_resnapshots(
         watermark, source_type=_cdc_source_type(session), start_mode=mode
     )
-    # A MySQL Manual start is ready only on a SEEDABLE point (binlog file:position) -- the
-    # offset Start seeds is keyed on it (cdc_seed_watermark). A GTID set alone cannot seed
-    # it, and in Manual the job watermark is NOT a fallback, so neither may enable Start
-    # there. (Whether a gtid_mode=ON source can start from the point is Start's GTID check.)
-    manual_mysql = not is_pg and mode == "manual"
-    ready = (
-        resumes_from_offset
-        or (override is not None and override.can_seed_offset())
-        # The AUTOMATIC gapless handoff resumes from the Full Load watermark. MySQL seeds
-        # the connect-offset from a binlog file:position (can_seed_offset); PostgreSQL
-        # resumes from the logical-replication slot's WAL LSN (can_resume_from_lsn). Accept
-        # EITHER so a PostgreSQL Full Load watermark (a WAL LSN, no binlog/GTID) enables
-        # Start CDC. Gate MySQL on can_seed_offset() -- NOT has_coordinates() -- because a
-        # GTID-only watermark (SHOW MASTER STATUS needs REPLICATION CLIENT, commonly
-        # restricted on RDS, while @@GLOBAL.gtid_executed is a plain read) has no file:pos
-        # to seed: auto mode would then silently resume from the CURRENT binlog and lose
-        # every change made during the load. Such a watermark must steer the operator to
-        # Manual (or grant REPLICATION CLIENT), so it must NOT enable auto Start.
-        or (
-            not manual_mysql
-            and wm_resume is not None
-            and (wm_resume.can_seed_offset() or wm_resume.can_resume_from_lsn())
-        )
-        or (is_pg and _resnapshots)
+    ready = cdc_start_point_ready(
+        migration_state, session, watermark=watermark, resumes=resumes_from_offset
     )
     # G16: every table of the Full Load's snapshot unticked -- nothing would stream, so no
     # "Ready to ..." claim: the WILL_STREAM_NONE line below and the disabled Start say so.
@@ -4238,10 +4264,13 @@ def _render_cdc_start_button(
     # whether stopping had cost them their place (and the answer, "no", is the one thing
     # they need before pressing this).
     if _load_running:
-        # A normal state, not a failure: Start becomes available when the load ends.
-        render_notice(
-            ui, tone="info", header=START_LOAD_RUNNING_HEADER, body=START_LOAD_RUNNING_BODY
-        )
+        # A normal state, not a failure: Start becomes available when the load ends. The notice
+        # of the automatic start, right above, already says that CDC waits for the load.
+        _auto = auto_start_of(migration_state)
+        if not _auto.armed or _auto.held is not None:
+            render_notice(
+                ui, tone="info", header=START_LOAD_RUNNING_HEADER, body=START_LOAD_RUNNING_BODY
+            )
     elif _source_block is not None:
         pass  # no "Ready to start CDC" for a start that is held
     elif _empty_capture:
@@ -4950,7 +4979,8 @@ def _render_cdc_infra_prep_section(
         _next_step = (
             "You start streaming with Start CDC on the CDC step below."
             if _cdc_only
-            else "You start streaming on the CDC step after the Full Load."
+            else "CDC starts after the Full Load: by itself if you choose so when you start "
+            "the load, or with Start CDC on the CDC step."
         )
         render_notice(
             ui,
@@ -4984,7 +5014,7 @@ def _render_cdc_infra_prep_section(
             f"CDC needs Amazon MSK, which takes {CDC_DEPLOY_TIME} to provision and bills "
             "while it exists. Deploying it here lets it run WHILE your Full Load "
             "does, instead of waiting afterwards — the snapshot is unaffected, and "
-            "no data streams until you explicitly start CDC. You can also skip this "
+            "no data streams until CDC starts. You can also skip this "
             "and deploy later from the CDC step."
         ),
     )
@@ -5204,6 +5234,35 @@ def _render_cdc_adopt_or_deploy_choice(
         )
 
 
+async def open_cdc_infra_deploy(
+    ui, migration_state, job_manager, refresh, *, inventory=None, session=None
+) -> None:
+    """Open the dialog of Deploy CDC infrastructure for the saved inputs."""
+    _job = _current_job(job_manager, getattr(migration_state, "job_id", None))
+    _needs_objects = pg_objects_required_before_deploy(migration_state, _job)
+    await _open_cdc_infra_dialog(
+        ui, migration_state,
+        lambda: _start_cdc_infra_deploy(
+            ui, migration_state, job_manager, refresh,
+            inventory=inventory, session=session,
+        ),
+        session=session,
+        pg_objects_required=_needs_objects,
+        # The gate inside needs the same inputs the connector config gets: the captured
+        # table set (from the inventory + watermark) and the re-snapshot intent.
+        inventory=inventory,
+        job=_job,
+    )
+
+
+def cdc_infra_can_deploy_now(migration_state, job_manager) -> bool:
+    """Whether Deploy CDC infrastructure needs nothing more from the operator than its dialog:
+    the account has none, and the VPC is known. Pure."""
+    return cdc_infra_prep_state(migration_state, job_manager) == "deploy" and bool(
+        (migration_state.cdc_infra_inputs().get("vpc_id") or "").strip()
+    )
+
+
 def _render_cdc_infra_deploy_action(
     ui, migration_state, job_manager, refresh, *, inventory=None, session=None
 ) -> None:
@@ -5246,20 +5305,8 @@ def _render_cdc_infra_deploy_action(
         # first. A rejected suffix opens no dialog: its notice says why, the field reverted.
         if not _flush_form():
             return
-        _job = _current_job(job_manager, getattr(migration_state, "job_id", None))
-        _needs_objects = pg_objects_required_before_deploy(migration_state, _job)
-        await _open_cdc_infra_dialog(
-            ui, migration_state,
-            lambda: _start_cdc_infra_deploy(
-                ui, migration_state, job_manager, refresh,
-                inventory=inventory, session=session,
-            ),
-            session=session,
-            pg_objects_required=_needs_objects,
-            # The gate inside needs the same inputs the connector config gets: the captured
-            # table set (from the inventory + watermark) and the re-snapshot intent.
-            inventory=inventory,
-            job=_job,
+        await open_cdc_infra_deploy(
+            ui, migration_state, job_manager, refresh, inventory=inventory, session=session
         )
 
     # Explicit CDC-prerequisite gate. MSK is billable and takes minutes to
@@ -6664,7 +6711,7 @@ async def _open_cdc_infra_dialog(
             f"This creates the cdc-stack '{stack_name}' (CloudFormation): an MSK "
             "Serverless cluster, connector networking in your VPC, the plugins and "
             f"an IAM role. It usually takes {CDC_DEPLOY_TIME} and creates billable AWS "
-            "resources. No connectors are created yet — run Start CDC afterwards."
+            "resources. Start CDC creates the connectors afterwards."
         ).classes("text-sm text-gray-700")
         # BLOCKERS FIRST, and as ONE box. These three are the only conditions that grey out
         # Deploy, and they used to render in source order -- so the two that fire last sat
@@ -6799,8 +6846,13 @@ async def _open_cdc_infra_dialog(
                     for _term, _body in _creates:
                         definition_row(ui, _term, _body)
 
+        _auto = auto_start_of(migration_state)
+        _auto_choice = None
+
         async def _go() -> None:
             dialog.close()
+            if _auto_choice is not None:
+                _auto.arm(bool(_auto_choice.value))
             # on_confirm is the async _start_cdc_infra_deploy (it offloads its AWS
             # round-trips); await it so failures surface and it isn't a no-op.
             result = on_confirm()
@@ -6814,6 +6866,13 @@ async def _open_cdc_infra_dialog(
             _render_notice(ui, tone="info", header=_disclosure[0], body="")
             with ui.expansion("show").classes("w-full text-xs"):  # type: ignore[attr-defined]
                 ui.label(_disclosure[1]).classes("text-xs font-mono wrap-anywhere")  # type: ignore[attr-defined]
+
+        if _deploy_offers_auto_start(migration_state, session, job):
+            # Unticked only where the operator unticked it when they started this load.
+            _auto_choice = ui.checkbox(  # type: ignore[attr-defined]
+                LOAD_AND_DEPLOY_CHOICE_LABEL if full_load_running(job) else DEPLOY_CHOICE_LABEL,
+                value=_auto.armed or not full_load_running(job),
+            )
 
         with ui.row().classes("justify-end gap-2 w-full"):  # type: ignore[attr-defined]
             ui.button("Cancel", on_click=dialog.close).props("flat")  # type: ignore[attr-defined]
@@ -6831,6 +6890,17 @@ async def _open_cdc_infra_dialog(
                 deploy_btn.props("disable")
                 deploy_btn.tooltip(pg_infra_block[1])
     dialog.open()
+
+def _deploy_offers_auto_start(migration_state, session, job) -> bool:
+    """Whether the Deploy dialog asks to start CDC afterwards: not before the Full Load, whose
+    own dialog asks, nor in CDC only without a start point. Pure."""
+    if getattr(migration_state, "migration_type", None) is MigrationType.CDC_ONLY:
+        return cdc_start_point_ready(
+            migration_state, session, watermark=_cdc_watermark(job, migration_state),
+            resumes=False,
+        )
+    return job is not None
+
 
 def derive_cdc_vpc_from_source(migration_state, session) -> bool:
     """Prefill the CDC VpcId from the source DB's own DBSubnetGroup. True when it changed.
@@ -8365,14 +8435,60 @@ def _probe_pg_replication_objects(
     )
 
 
-async def _open_cdc_start_dialog(
-    ui, migration_state, on_confirm, *, session=None, job_manager=None, inventory=None,
-    refresh_after_drop=None,
-) -> None:
-    """Confirm dialog before the (billable, partition-quota-using) Start.
+@dataclass
+class _CdcStartChecks:
+    """What the read-only checks before Start CDC found; every default is "nothing"."""
 
-    Two read-only pre-flight checks run first, so a doomed Start is caught before it
-    consumes ~26 min of billable connector create and MSK partition quota:
+    #: No source password or no target: Start CDC would fail.
+    conn_blocker: Optional[str] = None
+    #: Selected tables that are not loaded under the Full Load's start point yet (G17).
+    uncovered: list[str] = field(default_factory=list)
+    #: A MySQL start that would move a stack that has streamed forward (G25, A2).
+    newer: Optional[tuple] = None
+    #: This Full Load is not the migration's first copy (G27).
+    reload_notice: Optional[tuple] = None
+    #: The start point is a binlog position that no commit fence made exact (G147).
+    unfenced_notice: Optional[tuple] = None
+    #: The binary log of the start point has been purged.
+    binlog_gap: Optional[str] = None
+    #: Enforced foreign keys on the target, or their unread state.
+    fk_block: Any = None
+    #: A captured table the deployed sink plugin cannot stream, by the live target.
+    network_block: Optional[str] = None
+    #: A captured PostgreSQL inet primary key that is text on the target.
+    inet_key_notice: Optional[list] = None
+    #: A column whose edited type the deployed sink plugin cannot write.
+    edited_type_notice: Optional[tuple] = None
+    #: Enabled triggers on the captured tables: header, body, the DISABLE statements.
+    trigger_notice: Optional[tuple] = None
+    #: CDC only: the ALTERs that Start CDC runs for excluded columns.
+    overlay_changes: object = None
+    #: The MySQL start-point check (cdc_start_point_gate).
+    sp_verdict: Any = None
+    #: ...and its notice.
+    sp_notice: Optional[tuple] = None
+    #: The MySQL GTID start check (cdc_gtid_gate).
+    gtid_verdict: Any = None
+    #: ...and its notice.
+    gtid_notice: Optional[tuple] = None
+    #: A PostgreSQL stack that was started before: it continues from its slot.
+    pg_resumes: bool = False
+    #: PostgreSQL: the publication or the slot does not work for this start.
+    pg_objects_block: Optional[tuple] = None
+    #: The same for the start that the re-snapshot remedy would unlock (G25).
+    pg_resnapshot_block: Optional[tuple] = None
+    #: Why the publication and slot checks could not read the source.
+    pg_unread: list[str] = field(default_factory=list)
+    #: Why the re-snapshot's own checks could not.
+    pg_resnapshot_unread: list[str] = field(default_factory=list)
+
+
+async def _cdc_start_checks(
+    migration_state, *, session=None, job_manager=None, inventory=None
+) -> _CdcStartChecks:
+    """Read-only checks before Start CDC, so a doomed start is caught before it creates
+    billable connectors and uses MSK partition quota. The dialog shows what they found, and an
+    automatic start (:mod:`._cdc_auto_start`) stops at it.
 
     * :func:`cdc_deploy_connection_blocker` -- Start CDC builds the source
       connector's credentials secret from the in-memory source password (not
@@ -8383,12 +8499,10 @@ async def _open_cdc_start_dialog(
       streaming cannot begin there. This one is
       a **warning**, not a block: starting with a gap can be a deliberate choice,
       and the check degrades to silence whenever the answer is unknown.
+    * ...and those of :class:`_CdcStartChecks`.
 
-    The binlog probe is blocking source I/O, so it runs via ``run.io_bound`` -- which
-    is why this helper is async and MUST be awaited (an un-awaited coroutine would
-    silently never open the dialog).
+    Their blocking I/O runs via ``run.io_bound``, never on the event loop.
     """
-    stack_name = getattr(migration_state, "cdc_stack_name", CDC_DEFAULT_STACK_NAME)
     conn_blocker = cdc_deploy_connection_blocker(session)
     overlay_changes: object = None
     binlog_gap: Optional[str] = None
@@ -8745,6 +8859,158 @@ async def _open_cdc_start_dialog(
                     "it cannot read the source either"
                 ),
             )
+    return _CdcStartChecks(
+        conn_blocker=conn_blocker,
+        uncovered=_uncovered,
+        newer=newer,
+        reload_notice=reload_notice,
+        unfenced_notice=unfenced_notice,
+        binlog_gap=binlog_gap,
+        fk_block=fk_block,
+        network_block=network_block,
+        inet_key_notice=inet_key_notice,
+        edited_type_notice=edited_type_notice,
+        trigger_notice=trigger_notice,
+        overlay_changes=overlay_changes,
+        sp_verdict=sp_verdict,
+        sp_notice=sp_notice,
+        gtid_verdict=gtid_verdict,
+        gtid_notice=gtid_notice,
+        pg_resumes=_pg_resumes,
+        pg_objects_block=pg_objects_block,
+        pg_resnapshot_block=pg_resnapshot_block,
+        pg_unread=pg_unread,
+        pg_resnapshot_unread=pg_resnapshot_unread,
+    )
+
+
+async def cdc_start_hold(
+    migration_state, job_manager, *, session, inventory
+) -> Optional[tuple[str, str]]:
+    """What stops an automatic Start CDC, as (header, body): the first thing that the Start
+    CDC section or its dialog would hold the button for, or warn about."""
+    if not getattr(getattr(session, "target_config", None), "region", None):
+        return "The target is not connected", "Test the target connection on the Connect step."
+    source_block = own_cdc_source_block(migration_state, session)
+    if source_block is not None:
+        return source_block.header, source_block.body
+    report = migration_state.get_prereq_report(MigrationMode.CDC)
+    checks_passed = (
+        getattr(migration_state, "prereq_gated_mode", None) is MigrationMode.CDC
+    )
+    prereq_block = cdc_prerequisite_block_reason(
+        report, cdc_checks_already_passed=checks_passed,
+        plugin_tier=cdc_plugin_tier(migration_state, job_manager),
+    )
+    if prereq_block:
+        header = cdc_prerequisite_block_header(report, cdc_checks_already_passed=checks_passed)
+        return header, prereq_block
+    source_type = _cdc_source_type(session)
+    job = _current_job(job_manager, migration_state.job_id)
+    watermark = _cdc_watermark(job, migration_state)
+    for diagnosis in (getattr(migration_state, "cdc_connector_diagnoses", None) or {}).values():
+        return f"The last CDC run stopped: {diagnosis.headline}", diagnosis.guidance
+    chain = _cdc_start_point_chain(migration_state, job_manager, job, watermark, source_type)
+    if not cdc_start_point_ready(
+        migration_state, session, watermark=watermark, resumes=chain.resumes
+    ):
+        return "CDC has no start point", "Set it on the CDC step."
+    resnapshot = pg_resnapshot_reason(
+        job, source_type=source_type, start_mode=migration_state.cdc_start_mode(),
+        migration_state=migration_state,
+    )
+    if resnapshot in _PG_RESNAPSHOT_AFTER_LOAD:
+        return pg_resnapshot_notice(
+            resnapshot, brief=True, recopied=drop_reload_condition_due(migration_state, job)
+        )[:2]
+    ambiguity = capture_ambiguity_warning(
+        cdc_capture_exclusions(
+            migration_state, inventory,
+            _cdc_tables_for_config(migration_state, inventory, watermark),
+        )
+    )
+    if ambiguity:
+        return "CDC capture needs attention", ambiguity
+    checks = await _cdc_start_checks(
+        migration_state, session=session, job_manager=job_manager, inventory=inventory
+    )
+    return _first_hold(checks, getattr(migration_state, "migration_type", None))
+
+
+def _first_hold(checks: _CdcStartChecks, migration_type) -> Optional[tuple[str, str]]:
+    """The first of the dialog's blocks and warnings, as (header, body). Pure."""
+    if checks.conn_blocker:
+        return "Reconnect before starting CDC", checks.conn_blocker
+    if checks.uncovered:
+        return START_UNCOVERED_HEADER, start_uncovered_body(checks.uncovered, migration_type)
+    if checks.newer is not None:
+        return checks.newer[0][2], checks.newer[0][3]
+    if checks.pg_objects_block is not None:
+        return checks.pg_objects_block[0], checks.pg_objects_block[1]
+    if checks.pg_unread:
+        return PG_CHECKS_NOT_RUN_HEADER, pg_checks_not_run_body(checks.pg_unread[0])
+    if checks.fk_block is not None:
+        return _cdc_fk_block_reason(checks.fk_block)[1], _cdc_fk_block_body(checks.fk_block)
+    if checks.network_block:
+        return CDC_NETWORK_TYPE_HEADER, checks.network_block
+    if checks.binlog_gap:
+        return "The start point's binary log has been purged", checks.binlog_gap
+    # (tone, icon, header, body), then (tone, header, body): an "info" one holds nothing.
+    for tone, _icon, header, body in filter(None, (checks.gtid_notice, checks.sp_notice)):
+        if tone != "info":
+            return header, body
+    for tone, header, body in checks.inet_key_notice or ():
+        if tone != "info":
+            return header, body
+    for notice in (
+        checks.reload_notice, checks.unfenced_notice, checks.edited_type_notice,
+        checks.trigger_notice,
+    ):
+        if notice is not None:
+            return notice[0], notice[1]
+    if checks.overlay_changes:
+        return (
+            "Start CDC changes columns on Aurora DSQL",
+            "The Start CDC dialog shows the statements that it runs for the excluded columns.",
+        )
+    return None
+
+
+async def _open_cdc_start_dialog(
+    ui, migration_state, on_confirm, *, session=None, job_manager=None, inventory=None,
+    refresh_after_drop=None,
+) -> None:
+    """Confirm dialog before the (billable, partition-quota-using) Start: what the checks
+    found (:func:`_cdc_start_checks`), and Start, held by those that block.
+
+    The checks read the source and the target, so this helper is async and MUST be awaited
+    (an un-awaited coroutine would silently never open the dialog).
+    """
+    stack_name = getattr(migration_state, "cdc_stack_name", CDC_DEFAULT_STACK_NAME)
+    _checks = await _cdc_start_checks(
+        migration_state, session=session, job_manager=job_manager, inventory=inventory
+    )
+    conn_blocker = _checks.conn_blocker
+    _uncovered = _checks.uncovered
+    newer = _checks.newer
+    reload_notice = _checks.reload_notice
+    unfenced_notice = _checks.unfenced_notice
+    binlog_gap = _checks.binlog_gap
+    fk_block = _checks.fk_block
+    network_block = _checks.network_block
+    inet_key_notice = _checks.inet_key_notice
+    edited_type_notice = _checks.edited_type_notice
+    trigger_notice = _checks.trigger_notice
+    overlay_changes = _checks.overlay_changes
+    sp_verdict = _checks.sp_verdict
+    sp_notice = _checks.sp_notice
+    gtid_verdict = _checks.gtid_verdict
+    gtid_notice = _checks.gtid_notice
+    _pg_resumes = _checks.pg_resumes
+    pg_objects_block = _checks.pg_objects_block
+    pg_resnapshot_block = _checks.pg_resnapshot_block
+    pg_unread = _checks.pg_unread
+    pg_resnapshot_unread = _checks.pg_resnapshot_unread
     with ui.dialog() as dialog, ui.card().classes("gap-2").style("min-width: 460px"):  # type: ignore[attr-defined]
         ui.label("Start CDC — create connectors").classes("text-lg font-semibold")  # type: ignore[attr-defined]
         ui.label(  # type: ignore[attr-defined]
@@ -10189,28 +10455,47 @@ def _cdc_target_region(ui, session):
     return target, region
 
 def _start_cdc_deploy(
-    ui, migration_state, job_manager, refresh, *, inventory=None, session=None
-) -> None:
-    """Build connector params and submit the two-pass Start CDC as a background job."""
+    ui, migration_state, job_manager, refresh, *, inventory=None, session=None,
+    on_refused: "Optional[Callable[[str, str], None]]" = None,
+) -> bool:
+    """Build connector params and submit the two-pass Start CDC as a background job.
+
+    Returns whether it was submitted. A refusal is drawn on the page, or given to
+    ``on_refused`` as (header, body) by an automatic start, which has no page (``ui`` is
+    then not used).
+    """
     from dsql_migrator.core.cdc_deployer import build_cdc_stack_deployer, run_cdc_start
 
+    def _refuse(*, tone: str, header: str, body: str, **look) -> bool:
+        if on_refused is not None:
+            on_refused(header, body)
+        else:
+            render_notice(ui, tone=tone, header=header, body=body, **look)
+        return False
+
+    _operation = cdc_operation_in_flight(migration_state, job_manager)
+    if _operation is not None or cdc_infra_deploy_in_flight(migration_state, job_manager):
+        # An automatic start, or another tab, can come between the page and this click.
+        return _refuse(
+            tone="info",
+            header="A CDC operation is already in progress",
+            body="Wait for it to finish. Its progress is on the CDC step.",
+        )
     # A running cut-over DEFAULT restore: Start CDC would drop those DEFAULTs again.
     _restore_block = cutover_restore_block_reason(migration_state)
     if _restore_block:
-        render_notice(
-            ui, tone="error", header="Start CDC is waiting for cut over", body=_restore_block
+        return _refuse(
+            tone="error", header="Start CDC is waiting for cut over", body=_restore_block
         )
-        return
     # Settle a restored pre-overlay session's exclusions before any set is read.
     classify_restored_exclusions(migration_state, job_manager)
     job = _current_job(job_manager, migration_state.job_id)
     # G129 backstop (the Start button says it first; Retry CDC comes here directly): a Full
     # Load still copying is refused before any parameter is built or job submitted.
     if full_load_running(job):
-        render_notice(
-            ui, tone="error", header=START_LOAD_RUNNING_HEADER, body=START_LOAD_RUNNING_BODY
+        return _refuse(
+            tone="error", header=START_LOAD_RUNNING_HEADER, body=START_LOAD_RUNNING_BODY
         )
-        return
     # The stack must read this session's source: its host, port and credentials were fixed at
     # its deploy, and nothing this Start sends changes them. Judged again by the job, on a
     # fresh describe, against the source every parameter below is built for.
@@ -10220,23 +10505,20 @@ def _start_cdc_deploy(
     _start_login = _CdcSourceLogin.of(session)
     _source_block = own_cdc_source_block(migration_state, session)
     if _source_block is not None:
-        render_notice(ui, tone="error", header=_source_block.header, body=_source_block.body)
-        return
+        return _refuse(tone="error", header=_source_block.header, body=_source_block.body)
     # G17 backstop (the Start button and its dialog say it first; Retry CDC comes here
     # directly): a selected table not loaded under the Full Load's start point yet. Refused
     # before any parameter is built or job submitted -- CDC would not capture it, and once
     # CDC starts the set is fixed.
     _uncovered = cdc_start_uncovered(migration_state, job_manager, job)
     if _uncovered:
-        render_notice(
-            ui,
+        return _refuse(
             tone="error",
             header=START_UNCOVERED_HEADER,
             body=start_uncovered_body(
                 _uncovered, getattr(migration_state, "migration_type", None)
             ),
         )
-        return
     # The JOB watermark: it decides the table set, the FK probe, the PostgreSQL gates and
     # the ops window. What the source connector is OFFERED is the seed below (MySQL: a Manual binlog
     # point beats it -- the card and the preview already show that point as the start).
@@ -10251,29 +10533,25 @@ def _start_cdc_deploy(
         migration_state, seed, _cdc_source_type(session)
     )
     if _seed_refusal:
-        render_notice(
-            ui, tone="error", header="This start point cannot be applied", body=_seed_refusal
+        return _refuse(
+            tone="error", header="This start point cannot be applied", body=_seed_refusal
         )
-        return
     # G25 (A2): a stack that has streamed never moves forward to a newer start point (Retry
     # CDC comes here directly; the worker judges it again against a fresh describe).
     _newer = _chain.newer
     if _newer is not None:
-        render_notice(
-            ui, tone="error", icon=_newer[0][1], header=_newer[0][2], body=_newer[0][3]
+        return _refuse(
+            tone="error", icon=_newer[0][1], header=_newer[0][2], body=_newer[0][3]
         )
-        return
     _older = _older_stack_refusal(migration_state, session, inventory, watermark, seed)
     if _older:
-        render_notice(ui, tone="error", header=OLDER_STACK_START_HEADER, body=_older)
-        return
+        return _refuse(tone="error", header=OLDER_STACK_START_HEADER, body=_older)
     # G137 backstop (the card and the Start button say it first; Retry CDC comes here
     # directly): a Manual point later than the Full Load's while a table read in parts is
     # captured.
     _split_refusal = _chain.split
     if _split_refusal:
-        render_notice(ui, tone="error", header=SPLIT_READ_HEADER, body=_split_refusal)
-        return
+        return _refuse(tone="error", header=SPLIT_READ_HEADER, body=_split_refusal)
     # ...and what the worker's GTID / start-point refusals add after a Fetch current position
     # remedy while such a table is captured.
     _split_qualifier = _split_later_qualifier(migration_state, job_manager, job)
@@ -10291,13 +10569,11 @@ def _start_cdc_deploy(
         migration_state, inventory, _capture, tables_for_config
     )
     if _exclusion_mismatch:
-        render_notice(
-            ui,
+        return _refuse(
             tone="error",
             header="The excluded columns cannot be sent to CDC",
             body=_exclusion_mismatch,
         )
-        return
     # The builder below reads the same signal for the connector config (pure; no await
     # between): Start's activity line says whether it forces a snapshot.
     _force_initial_snapshot = _cdc_resume_signal(migration_state, session)[1]
@@ -10306,8 +10582,7 @@ def _start_cdc_deploy(
     # connector create fails later with an opaque HTTP 400, ~minutes into a
     # billable deploy). Stop here with an actionable message before submitting.
     if not tables_for_config:
-        render_notice(
-            ui,
+        return _refuse(
             tone="warning",
             header="Select at least one table before starting CDC",
             body=(
@@ -10315,7 +10590,6 @@ def _start_cdc_deploy(
                 "no topics to write. Choose the tables to migrate, then start CDC."
             ),
         )
-        return
     # Composite-PK re-key: scope the stored key map to the tables actually being
     # replicated, then gate the ONE precondition -- a composite key column must not
     # be dropped at capture (column.exclude.list), or CDC can't build the composite key
@@ -10323,8 +10597,7 @@ def _start_cdc_deploy(
     # The same scoping the connector-config builder sends (_cdc_start_connector_params).
     message_key_columns = _cdc_scoped_message_key_columns(migration_state, tables_for_config)
     if _capture.error:
-        render_notice(
-            ui,
+        return _refuse(
             tone="error",
             header="The excluded columns cannot be sent to CDC",
             body=capture_error_with_remedy(
@@ -10332,15 +10605,13 @@ def _start_cdc_deploy(
                 table_lock=_table_lock(migration_state, job_manager, session),
             ),
         )
-        return
     # Retry CDC skips the dialog and the Start button: the table lists this Start sends
     # must each fit one stack parameter, refused before any parameter is built.
     _tables_refusal = cdc_table_list_refusal(
         [t.name for t in tables_for_config], deploy=False
     )
     if _tables_refusal:
-        render_notice(
-            ui,
+        return _refuse(
             tone="error",
             header=CDC_TABLE_LIST_HEADER,
             body=_table_list_hold_remedy(
@@ -10348,7 +10619,6 @@ def _start_cdc_deploy(
                 _table_lock(migration_state, job_manager, session),
             ),
         )
-        return
     # ...and each captured table's name must be one CDC can stream on the deployed stack's
     # sink plugin -- refused before the submit below stamps the CDC operations window, which
     # fixes the table set (G16).
@@ -10357,8 +10627,7 @@ def _start_cdc_deploy(
         **_topic_name_context(migration_state, deploy=False),
     )
     if _topic_refusal:
-        render_notice(
-            ui,
+        return _refuse(
             tone="error",
             header=CDC_TOPIC_NAME_HEADER,
             body=_topic_name_hold_remedy(
@@ -10366,7 +10635,6 @@ def _start_cdc_deploy(
                 _table_lock(migration_state, job_manager, session), deploy=False,
             ),
         )
-        return
     # ...and a captured table with an inet, cidr, macaddr or macaddr8 column CDC sends must be
     # one the deployed stack's sink plugin streams: an older one would dead-letter its every
     # change. On PostgreSQL only a table the catalog read holds with one is refused here; one
@@ -10380,8 +10648,7 @@ def _start_cdc_deploy(
         catalog_only=_network_catalog_only,
     )
     if _network_refusal:
-        render_notice(
-            ui,
+        return _refuse(
             tone="error",
             header=CDC_NETWORK_TYPE_HEADER,
             body=_network_type_hold_remedy(
@@ -10391,26 +10658,22 @@ def _start_cdc_deploy(
                 catalog_only=_network_catalog_only,
             ),
         )
-        return
     # ...and a captured table whose database, table or a column CDC sends has a name over 63
     # bytes: the CDC sink would write its values unchecked.
     _long_name_refusal = _long_name_refused(
         migration_state, job_manager, session, tables_for_config, _capture
     )
     if _long_name_refusal:
-        render_notice(ui, tone="error", header=CDC_LONG_NAME_HEADER, body=_long_name_refusal)
-        return
+        return _refuse(tone="error", header=CDC_LONG_NAME_HEADER, body=_long_name_refusal)
     _missing = missing_column_block_reason(
         migration_state, inventory, job_manager=job_manager
     )
     if _missing:
-        render_notice(
-            ui,
+        return _refuse(
             tone="error",
             header="A source column is missing from the Aurora DSQL table",
             body=_missing,
         )
-        return
     # Judged on the STRUCTURED set: the formatted entries are escaped / case-flagged /
     # grouped, so comparing strings against them would miss an excluded key column.
     bad_key_cols = composite_cdc_excluded_key_columns(
@@ -10426,8 +10689,7 @@ def _start_cdc_deploy(
             message_key_columns, _capture.legacy.split(",")
         )
         if _legacy_bad:
-            render_notice(
-                ui,
+            return _refuse(
                 tone="error",
                 header="The deployed capture list excludes a composite key column",
                 body=(
@@ -10438,10 +10700,8 @@ def _start_cdc_deploy(
                     "Start CDC: a new stack gets a capture list without key columns."
                 ),
             )
-            return
     if bad_key_cols:
-        render_notice(
-            ui,
+        return _refuse(
             tone="error",
             header="Composite key column is excluded from capture",
             body=(
@@ -10452,7 +10712,6 @@ def _start_cdc_deploy(
                 "(a key column is small and safe to capture)."
             ),
         )
-        return
     # FIX 1 (PostgreSQL): a COMPOSITE_KEY re-key prepends a non-PK "leading" column to the
     # target primary key. Under REPLICA IDENTITY DEFAULT the UPDATE/DELETE before-image
     # carries only the source PK, so the DELETE does not carry the leading column: Debezium
@@ -10482,7 +10741,7 @@ def _start_cdc_deploy(
             message_key_columns,
             {t.name: list(t.primary_key) for t in tables_for_config},
         )
-        if _rekeyed_full:
+        if _rekeyed_full and on_refused is None:
             # WARNING, not info, and it no longer says the tool has handled it. The old copy
             # read "The tool sets REPLICA IDENTITY FULL on them during Full Load" -- true
             # ONLY when the Full Load provisions the slot, which a Full-load-ONLY run does
@@ -10534,7 +10793,7 @@ def _start_cdc_deploy(
     _sent_snapshot_mode = getattr(source_config, "snapshot_mode", None)
     target, region = _cdc_target_region(ui, session)
     if region is None:
-        return
+        return False
     params = params.model_copy(update={"column_exclude_legacy": _capture.legacy})
     # The stack value the exclusion-mismatch refusal judged: the job refuses if the LIVE
     # stack carries another one by the time it runs (another session started it).
@@ -11216,8 +11475,11 @@ def _start_cdc_deploy(
         watermark.snapshot_timestamp if watermark is not None else None
     )
     _log_cdc_event(_action, detail=_detail)
-    ui.notify("Start CDC submitted — watch the progress below.", type="positive", position="top")  # type: ignore[attr-defined]
+    auto_start_of(migration_state).disarm()
+    if on_refused is None:
+        ui.notify("Start CDC submitted — watch the progress below.", type="positive", position="top")  # type: ignore[attr-defined]
     refresh()
+    return True
 
 @dataclass(frozen=True)
 class _CdcSourceSecret:
@@ -11785,6 +12047,10 @@ async def _start_cdc_infra_deploy(
         _logged_cdc_lifecycle(_action, detail=_detail, work=work)
     )
     migration_state.set_cdc_deploy_job_id(job_id, kind="infra")
+    follow_job(
+        migration_state, job_manager, job_id,
+        session=session, inventory=inventory, refresh=refresh,
+    )
     _log_cdc_event(_action, detail=_detail)
     ui.notify(  # type: ignore[attr-defined]
         f"Infrastructure deploy started ({CDC_DEPLOY_TIME}).", type="positive", position="top"

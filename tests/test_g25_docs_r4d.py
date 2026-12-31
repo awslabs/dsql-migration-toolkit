@@ -517,7 +517,8 @@ def test_a_withheld_re_snapshot_names_the_full_load_rerun(lang: str) -> None:
         f"{RERUN} instead: it creates the slot again at its own snapshot point, and the Start "
         "CDC after it takes no snapshot."
     )
-    dialog = inspect.getsource(cu._open_cdc_start_dialog)
+    dialog = inspect.getsource(cu._cdc_start_checks) + inspect.getsource(
+        cu._open_cdc_start_dialog)
     assert 'f"{PG_RESNAPSHOT_REFUSED_LEAD} {pg_resnapshot_block[1]}",' in dialog
     assert "resnapshot=RESNAPSHOT_REFUSED" in dialog
     assert pg_snapshot_mode(_watermark()) == "never"
@@ -564,7 +565,8 @@ def test_a_failed_re_snapshot_check_read_is_reported_as_that(lang: str) -> None:
     assert body.endswith("The remedy is still offered; the Start CDC job runs those checks before "
                          "it creates any connector, and goes ahead without them if it cannot read "
                          "the source either.")
-    dialog = inspect.getsource(cu._open_cdc_start_dialog)
+    dialog = inspect.getsource(cu._cdc_start_checks) + inspect.getsource(
+        cu._open_cdc_start_dialog)
     assert "on_unread=pg_resnapshot_unread.append, force_initial=True," in dialog
     assert "elif pg_resnapshot_unread and not conn_blocker:" in dialog
     assert "header=PG_RESNAPSHOT_NOT_CHECKED_HEADER," in dialog

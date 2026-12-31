@@ -451,7 +451,18 @@ binlog가 이미 없어졌다면 **Drop & reload**로 Re-run Full Load를 실행
 > Full load + CDC라면 Full Load를 시작할 때 인프라를 배포하세요. 그러면 적재가 끝났을 때 인프라가 준비되어
 > 있습니다. CDC를 시작하기 전까지는 CDC가 실행될 때의 절반 정도만 비용이 듭니다.
 
-**CDC를 시작하려면**
+**Full Load가 끝난 뒤 CDC가 자동으로 시작되게 하려면** (Full load + CDC)
+
+1. Start Full Load 대화 상자에서 **Start CDC when the load is done**을 선택된 그대로 두고 확인합니다.
+2. 인프라를 아직 배포하지 않았고 도구가 VPC를 알고 있으면 배포 대화 상자가 열립니다. 값을 확인하고 **Deploy**를
+   선택합니다. 열리지 않으면 위의 방법으로 배포합니다.
+3. 이제 브라우저를 닫아도 됩니다. 모든 테이블이 적재되고 인프라가 준비되면 CDC가 시작됩니다.
+
+도구는 먼저 Start CDC 대화 상자와 같은 점검을 합니다. 점검이 하나라도 실패하거나 경고하면 CDC를 시작하지 않고,
+CDC 단계와 활동 로그에 *CDC did not start by itself*와 그 이유를 표시합니다. 원인을 해결한 뒤 직접 시작하세요.
+CDC가 시작되기 전에 앱이 재시작된 경우에도 직접 시작하세요. 도구는 이 선택을 저장하지 않습니다.
+
+**CDC를 직접 시작하려면**
 
 1. Full Load가 끝나면 CDC 단계를 엽니다.
 2. **CDC start point** 카드에서 **Automatic**을 그대로 둡니다.

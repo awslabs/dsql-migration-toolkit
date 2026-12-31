@@ -17021,31 +17021,25 @@ def test_cdc_start_button_ready_accepts_postgres_lsn_resume() -> None:
     LSN as set (it keys on ``can_resume_from_lsn()``). The readiness gate must accept the
     PostgreSQL LSN resume too.
     """
-    import ast
-    import inspect
+    from types import SimpleNamespace
 
-    from dsql_migrator.ui.data_migration import _cdc_ui
+    from dsql_migrator.core.models import SourceType
+    from dsql_migrator.ui.data_migration._cdc_ui import cdc_start_point_ready
+    from dsql_migrator.ui.data_migration._state import DataMigrationState
 
-    tree = ast.parse(inspect.getsource(_cdc_ui._render_cdc_start_button))
-    ready_assigns = [
-        ast.unparse(node)
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Assign)
-        and any(isinstance(t, ast.Name) and t.id == "ready" for t in node.targets)
-    ]
-    joined = " ".join(ready_assigns)
-    assert "can_resume_from_lsn" in joined, (
-        "Start CDC readiness must accept a PostgreSQL WAL-LSN resume "
-        "(can_resume_from_lsn), not only MySQL has_coordinates()"
-    )
-    # FIX LOW: the AUTOMATIC watermark clause must gate on can_seed_offset() (a seedable
-    # binlog file:position), NOT the broad wm_resume.has_coordinates() (which a GTID-only
-    # watermark satisfies but no start position can be built from). The manual `override.has_coordinates()`
-    # clause is unrelated and may remain.
-    assert "wm_resume.can_seed_offset()" in joined
-    assert "wm_resume.has_coordinates()" not in joined, (
-        "auto-mode Start must not enable on a GTID-only watermark (no seedable file:pos)"
-    )
+    def ready(engine: SourceType, **watermark) -> bool:
+        return cdc_start_point_ready(
+            DataMigrationState(),
+            SimpleNamespace(source_config=SimpleNamespace(source_type=engine)),
+            watermark=Watermark(snapshot_timestamp=datetime.now(timezone.utc), **watermark),
+            resumes=False,
+        )
+
+    assert ready(SourceType.POSTGRES, wal_lsn="0/16B3748", slot_name="s") is True
+    assert ready(SourceType.MYSQL, binlog_file="bin.000001", binlog_position=4) is True
+    # The AUTOMATIC start needs a seedable binlog file:position: a GTID-only watermark has
+    # coordinates, but no start position can be built from it.
+    assert ready(SourceType.MYSQL, gtid_executed="a-b:1-5") is False
 
 
 class _StartButtonUi:
@@ -28100,7 +28094,8 @@ def test_the_deploy_action_derives_the_gate_rather_than_reading_the_tile() -> No
 
     from dsql_migrator.ui.data_migration import _cdc_ui
 
-    src = inspect.getsource(_cdc_ui._render_cdc_infra_deploy_action)
+    assert "open_cdc_infra_deploy(" in inspect.getsource(_cdc_ui._render_cdc_infra_deploy_action)
+    src = inspect.getsource(_cdc_ui.open_cdc_infra_deploy)
     assert "pg_objects_required_before_deploy(" in src
     assert "pg_objects_required=_needs_objects" in src
 

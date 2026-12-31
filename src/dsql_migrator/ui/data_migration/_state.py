@@ -58,6 +58,7 @@ from dsql_migrator.ui.data_migration._cdc_source_check import (
     is_same_source,
     session_cdc_source,
 )
+from dsql_migrator.ui.data_migration._cdc_auto_start import CdcAutoStart
 from dsql_migrator.ui.data_migration._models import MigrationType
 
 # The types whose prerequisite checks run in MigrationMode.CDC (prereq_mode_for_type).
@@ -106,6 +107,9 @@ class DataMigrationState:
         # job thread refused it (undo_refused_load). Neither is persisted.
         self.before_load: Optional[BeforeLoad] = None
         self.load_refusal: Optional[str] = None
+        # Whether CDC starts by itself once the load and the infrastructure are ready. Not
+        # persisted: the start needs the source password, which a restart loses too.
+        self.cdc_auto_start = CdcAutoStart()
         self._error: Optional[str] = None
         # The migration type selected when _error was recorded, so the screen can tell
         # a live failure from one carried over across a type switch. None = unknown.
@@ -3229,6 +3233,7 @@ class DataMigrationState:
             # start removes the keys a Full load only pass added), so they are read again
             # before any screen says the keys are in place.
             self.invalidate_fk_validation_reads()
+            self.cdc_auto_start.disarm()  # it was asked for in the previous type's journey
 
     def open_prereq_review(self) -> None:
         """A prerequisite run just ended: keep its results open (UI thread)."""

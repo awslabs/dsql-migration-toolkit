@@ -105,7 +105,7 @@ _CDC_ACTION_NOUN = {
 }
 _CDC_ACTION_TERMINAL = {
     "infra": (
-        "Infrastructure is ready — run Start CDC to create the connectors.",
+        "Infrastructure is ready. Start CDC creates the connectors.",
         "See the log above. If the stack rolled back, use Delete CDC "
         "infrastructure before retrying.",
     ),

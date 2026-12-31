@@ -366,6 +366,20 @@ def test_start_cdc_waits_while_the_full_load_runs(status) -> None:
     assert done.start_disabled is False and START_LOAD_RUNNING_HEADER not in done.texts
 
 
+def test_an_automatic_start_says_the_wait_once() -> None:
+    # Its own notice, right above the button, says that CDC waits for the load.
+    from dsql_migrator.ui.data_migration._cdc_auto_start import CdcAutoStart
+    from tests.test_ui_data_migration import _StartButtonUi
+
+    state = _start_state()
+    state.cdc_auto_start = CdcAutoStart()
+    state.cdc_auto_start.arm()
+    ui = _StartButtonUi()
+    _cdc_ui._render_cdc_start_button(ui, state, _JM(_load("RUNNING")), lambda: None,
+                                     inventory=None, session=None)
+    assert ui.start_disabled is True and START_LOAD_RUNNING_HEADER not in ui.texts
+
+
 def test_the_start_cdc_job_is_not_submitted_while_the_full_load_runs(monkeypatch) -> None:
     # The backstop: Retry CDC reaches _start_cdc_deploy without the Start button.
     notices: list = []

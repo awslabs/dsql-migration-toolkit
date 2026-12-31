@@ -151,6 +151,9 @@ class _JobRecord:
     stall_message: Optional[str] = None
     # False: never written to the store (see JobManager.submit).
     durable: bool = True
+    # The worker thread has nothing left to do, and what to call then (JobManager.when_done).
+    finished: bool = False
+    on_done: list[Callable[[], None]] = field(default_factory=list)
 
 
 class JobHandle:
@@ -618,6 +621,37 @@ class JobManager:
             else:
                 self._mark_done(job_id)
         self._wait_saved(job_id)
+        with self._lock:
+            record = self._records.get(job_id)
+            callbacks = list(record.on_done) if record is not None else []
+            if record is not None:
+                record.finished = True
+                record.on_done.clear()
+        for callback in callbacks:
+            self._call_back(callback)
+
+    def when_done(self, job_id: str, callback: Callable[[], None]) -> None:
+        """Call ``callback`` once the job has ended, however it ended (now, if it has).
+
+        On the job's worker thread, after its last status is recorded; the callback reads
+        the status itself, and reports its own errors: what it raises is dropped, because
+        this module logs nothing. Nothing is called for an unknown id.
+        """
+        with self._lock:
+            record = self._records.get(job_id)
+            if record is None:
+                return
+            if record.thread is not None and not record.finished:
+                record.on_done.append(callback)
+                return
+        self._call_back(callback)
+
+    @staticmethod
+    def _call_back(callback: Callable[[], None]) -> None:
+        try:
+            callback()
+        except Exception:  # noqa: BLE001 - a listener must not touch the job it follows
+            pass
 
     def _set_status(
         self, job_id: str, status: str

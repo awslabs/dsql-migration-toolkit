@@ -10,7 +10,7 @@ quarantine helpers, the progress/completeness/error-log renderers -- plus the ti
 package ``__init__`` re-exports at its bottom the names its screen code uses and the ones
 its readers reach as ``dm.<name>`` / ``from ...data_migration import <name>``. One-directional: this
 module imports, at its top, from ``_full_load_engine`` / ``_models`` / ``_cdc_status`` /
-``_cdc_state`` / ``_cdc_live_writers`` / ``_index_builds`` and the shared ``core`` + ``ui`` modules -- never from
+``_cdc_state`` / ``_cdc_auto_start`` / ``_cdc_live_writers`` / ``_index_builds`` and the shared ``core`` + ``ui`` modules -- never from
 the package ``__init__``, or from ``_cdc_ui``, which imports this module through
 ``_cdc_monitoring``.
 """
@@ -27,6 +27,7 @@ from dsql_migrator.core.error_log import ErrorLogStore
 from dsql_migrator.core.job_manager import JobNotFoundError
 from dsql_migrator.core.models import (
     MigrationJob,
+    SourceInventory,
     SourceType,
     StepStatus,
 )
@@ -103,6 +104,11 @@ from dsql_migrator.ui.data_migration._cdc_status import (
     full_load_error_summary_for,
     full_load_latest_messages,
     full_load_latest_messages_for,
+)
+from dsql_migrator.ui.data_migration._cdc_auto_start import (
+    auto_start_of,
+    render_auto_start,
+    render_load_choice,
 )
 from dsql_migrator.ui.data_migration._cdc_state import cdc_streaming_started
 from dsql_migrator.ui.data_migration._cdc_live_writers import (
@@ -748,6 +754,7 @@ def _open_confirm_dialog_now(
     engine, pg_publication, schema_recreate_candidates,
     refuse_new_start_point, refuse_cdc_live, triggers, view_drops=None,
     cdc_writers: "Optional[CdcWriters]" = None,
+    open_cdc_deploy: "Optional[Callable[[], object]]" = None,
 ) -> None:
     """Build + open the Full-Load confirm dialog in the TOP-LEVEL client.
 
@@ -817,6 +824,11 @@ def _open_confirm_dialog_now(
     ``cdc_writers`` is what the click read of the CDC pipelines that write to the load tables
     now, whichever session started them. A run over such a table is refused; in a checklist
     dialog only while that table is ticked. None: nothing was read.
+
+    A new Full load + CDC load also asks whether CDC starts by itself afterwards
+    (:mod:`._cdc_auto_start`). ``open_cdc_deploy`` opens the dialog of Deploy CDC
+    infrastructure, once the load has started; None where the account has it already, or the
+    operator must first fill in its form.
     """
     from nicegui import context as _ctx
 
@@ -1223,6 +1235,9 @@ def _open_confirm_dialog_now(
                     confirm_dialog.close()
                     return
                 confirmed["v"] = True
+                auto = auto_start_of(migration_state)
+                if cdc_choice is not None:
+                    auto.arm(bool(cdc_choice.value))
                 # Hand the forced set and the disclosed overlay to the run being built.
                 migration_state.confirm_exclusion_forced_replace()
                 confirm_dialog.close()
@@ -1233,7 +1248,21 @@ def _open_confirm_dialog_now(
                     on_confirm(chosen)
                 else:
                     on_confirm()
+                # Still armed: the load started. Its own tick, as the dialog below.
+                if cdc_choice is not None and auto.armed and open_cdc_deploy is not None:
+                    with client:  # type: ignore[attr-defined]
+                        ui.timer(0.2, open_cdc_deploy, once=True)
 
+            cdc_choice = (
+                render_load_choice(
+                    ui, migration_state, job_manager,
+                    opens_deploy=open_cdc_deploy is not None,
+                )
+                if _migration_type is MigrationType.FULL_LOAD_AND_CDC
+                and not keeps_watermark
+                and not cdc_live_now
+                else None
+            )
             with ui.row().classes("justify-end w-full gap-2"):
                 ui.button("Cancel", on_click=confirm_dialog.close).props("flat")
                 def _label_and_color(mode: str) -> "tuple[str, str]":
@@ -1403,6 +1432,10 @@ def _render_full_load_step(
     # view DDLs, which the probe resolves on its thread; the dialog reads and lists their
     # triggers too (v0.1.601). None (library callers, test doubles): the tables' triggers only.
     dependent_views: Optional[Callable[[], Optional[ViewsDroppedWith]]] = None,
+    # Asked when a Start dialog opens: what opens the dialog of Deploy CDC infrastructure, or
+    # None where there is nothing to deploy or its form is not filled in.
+    open_cdc_deploy: Optional[Callable[[], "Optional[Callable[[], object]]"]] = None,
+    inventory: Optional[SourceInventory] = None,
     # Full load + CDC before any load: one CDC pipeline cannot capture every selected table, or
     # may not (pre_load_table_list_warning: its header and body). A warning above Start Full
     # Load, never a hold.
@@ -1850,6 +1883,7 @@ def _render_full_load_step(
                 triggers=triggers,
                 view_drops=view_drops,
                 cdc_writers=cdc_writers,
+                open_cdc_deploy=open_cdc_deploy() if open_cdc_deploy is not None else None,
             )
         finally:
             _confirm_busy["value"] = False
@@ -1925,6 +1959,9 @@ def _render_full_load_step(
             ui.label(full_load_progress_caption(current)).classes(
                 "text-sm text-gray-500"
             )
+        render_auto_start(
+            ui, migration_state, job_manager, refresh, session=session, inventory=inventory
+        )
         # Full Load records ONLY: CDC writes under this same job_id (cdc_error_log_key),
         # so an unfiltered read counts dead-lettered rows as Full Load failures.
         # ..._for() resolves the retry lineage: a retry runs under a NEW job id, so
@@ -2860,6 +2897,8 @@ def undo_refused_load(session, migration_state, job_manager) -> bool:
     migration_state.before_load = None
     migration_state.job_id = before.job_id
     migration_state.load_refusal = error[len(refused):]
+    # The earlier load may be complete: CDC must not start from it by itself.
+    auto_start_of(migration_state).disarm()
     workflow = with_status(session.workflow, WorkflowStep.FULL_LOAD, before.full_load)
     # Only a new Full Load resets it; a comparison that ended meanwhile keeps its own status.
     if get_status(workflow, WorkflowStep.VALIDATION) is StepStatus.NOT_STARTED:

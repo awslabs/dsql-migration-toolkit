@@ -79,8 +79,9 @@ def test_the_button_and_the_backstop_share_the_chain_and_no_one_else_does() -> N
         ):
             assert by_hand not in src
     module = inspect.getsource(_cdc_ui)
-    # the definition, its docstring reference and the two callers
-    assert module.count("_cdc_start_point_chain(") == 3
+    # the definition, its docstring reference, the two callers and the automatic start's read
+    # of the same chain (cdc_start_hold, before the click it makes)
+    assert module.count("_cdc_start_point_chain(") == 4
 
 
 def test_the_backstop_still_checks_the_earlier_offer_before_the_chains_refusals() -> None:

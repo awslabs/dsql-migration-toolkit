@@ -1,0 +1,306 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Start CDC by itself once the Full Load and the CDC infrastructure are both ready.
+
+The operator asks for it when they start the load, or when they deploy the infrastructure.
+Both are background jobs: whichever ends last starts CDC, with or without an open browser.
+The start is the one that Start CDC and Retry CDC make (``_start_cdc_deploy``), after the
+checks that the Start CDC dialog makes. Where the dialog would stop the operator or warn
+them, CDC does not start, and the page and the activity log say why.
+
+The choice is in memory only, like the source password that the start needs: after an app
+restart the operator starts CDC themselves.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from functools import partial
+from typing import Any, Optional
+
+from dsql_migrator.core.activity_log import ActivityStatus
+from dsql_migrator.ui.design import notice_container, render_notice
+
+_LOGGER = logging.getLogger(__name__)
+
+#: How often a page looks again while CDC is about to start.
+_POLL_SECONDS = 2.0
+
+CHOICE_LABEL = "Start CDC when the load is done"
+DEPLOY_CHOICE_LABEL = "Start CDC when the infrastructure is ready"
+LOAD_AND_DEPLOY_CHOICE_LABEL = "Start CDC when the infrastructure and the load are ready"
+HELD_HEADER = "CDC did not start by itself"
+
+#: Why CDC did not start: a header and a body, as a notice shows them.
+Hold = tuple[str, str]
+
+
+class CdcAutoStart:
+    """Whether CDC starts by itself in this migration, and what stopped it."""
+
+    def __init__(self) -> None:
+        self.armed = False
+        self.held: Optional[Hold] = None
+        #: The checks run now; a call that comes meanwhile makes them run again.
+        self.checking = False
+        self.again = False
+
+    def arm(self, on: bool = True) -> None:
+        self.armed, self.held = on, None
+
+    def disarm(self) -> None:
+        self.arm(False)
+
+
+def auto_start_of(migration_state) -> CdcAutoStart:
+    """The migration's :class:`CdcAutoStart` (an unarmed one for a state without it)."""
+    return getattr(migration_state, "cdc_auto_start", None) or CdcAutoStart()
+
+
+# ---------------------------------------------------------------------------
+# When: a job ends
+# ---------------------------------------------------------------------------
+
+
+def follow_job(
+    migration_state, job_manager, job_id: Optional[str], *, session, inventory, refresh
+) -> None:
+    """Try the automatic start when ``job_id`` (a Full Load or an infrastructure deploy) ends."""
+    when_done = getattr(job_manager, "when_done", None)
+    if job_id is None or when_done is None:
+        return
+    start = partial(
+        try_start, migration_state, job_manager,
+        session=session, inventory=inventory, refresh=refresh,
+    )
+    when_done(job_id, partial(_run_on_main_loop, start))
+
+
+def _run_on_main_loop(start: Callable[[], Any]) -> None:
+    """Run ``start`` on the app's event loop, where the state is read and written."""
+    from nicegui import background_tasks, core
+
+    loop = core.loop
+    if loop is not None and not loop.is_closed():
+        loop.call_soon_threadsafe(
+            lambda: background_tasks.create(start(), name="start CDC by itself")
+        )
+
+
+async def try_start(migration_state, job_manager, *, session, inventory, refresh) -> None:
+    """Start CDC if the operator asked for it and everything is ready; else say why not.
+
+    Does nothing while the load or the deploy still runs: that job's end calls it again.
+    """
+    auto = auto_start_of(migration_state)
+    if not auto.armed:
+        return
+    if auto.checking:
+        auto.again = True
+        return
+    auto.checking, auto.held = True, None
+    try:
+        while auto.armed:
+            auto.again = False
+            held = await _start_or_hold(
+                migration_state, job_manager, auto,
+                session=session, inventory=inventory, refresh=refresh,
+            )
+            if not auto.again:
+                break
+    except Exception:  # noqa: BLE001 - nobody awaits this: say it on the page
+        _LOGGER.exception("The automatic start of CDC failed")
+        held = ("The checks before Start CDC failed", "The app's log has the error.")
+    finally:
+        auto.checking = False
+    if auto.armed and held is not None:
+        auto.held = held
+        _log(HELD_HEADER, ActivityStatus.WARNING, ". ".join(filter(None, held)))
+    try:
+        refresh()
+    except Exception:  # noqa: BLE001 - its page may be closed; an open one polls
+        pass
+
+
+async def _start_or_hold(
+    migration_state, job_manager, auto: CdcAutoStart, *, session, inventory, refresh
+) -> Optional[Hold]:
+    """Start CDC, or return why it must not start. ``None`` also when it has to wait."""
+    from nicegui import run
+
+    from dsql_migrator.ui.data_migration import _cdc_status, _cdc_ui
+
+    if waits_for(migration_state, job_manager, session, probed=False) is not None:
+        return None
+    migration_state._cdc_discovery_monotonic = None  # read the stack now, not from the cache
+    await run.io_bound(_cdc_status._ensure_cdc_controller, migration_state, session)
+    if getattr(migration_state, "cdc_connector_names", None):
+        auto.disarm()  # CDC runs, or was started meanwhile
+        return None
+    error = getattr(migration_state, "cdc_probe_error", None)
+    if error:
+        return "The CDC infrastructure could not be read", str(error)
+    phase = getattr(migration_state, "cdc_stack_phase", None)
+    if phase == "absent":
+        return None
+    if phase != "infra":
+        status = getattr(migration_state, "cdc_stack_phase_status", None) or "unknown"
+        return (
+            "The CDC infrastructure is not ready",
+            f"Its CloudFormation status is {status}. The CDC step says how to continue.",
+        )
+    hold = await _cdc_ui.cdc_start_hold(
+        migration_state, job_manager, session=session, inventory=inventory
+    )
+    if hold is not None:
+        return hold
+    if not auto.armed or auto_start_of(migration_state) is not auto:
+        return None  # turned off, or started over, while the checks ran
+    refusals: list[Hold] = []
+    started = _cdc_ui._start_cdc_deploy(
+        None, migration_state, job_manager, refresh, inventory=inventory, session=session,
+        on_refused=lambda header, body: refusals.append((header, body)),
+    )
+    if started:
+        _log(
+            "CDC started by itself", ActivityStatus.INFO,
+            "the Full Load and the CDC infrastructure are ready"
+            if _loads(migration_state)
+            else "the CDC infrastructure is ready",
+        )
+        return None
+    return refusals[0] if refusals else ("Start CDC was not possible", "")
+
+
+def _log(action: str, status: ActivityStatus, detail: str) -> None:
+    from dsql_migrator.ui.data_migration._cdc_ui import _log_cdc_event
+
+    _log_cdc_event(action, status=status, detail=detail)
+
+
+# ---------------------------------------------------------------------------
+# What it still waits for
+# ---------------------------------------------------------------------------
+
+
+def _loads(migration_state) -> bool:
+    from dsql_migrator.ui.data_migration._models import MigrationType
+
+    return (
+        getattr(migration_state, "migration_type", None) is MigrationType.FULL_LOAD_AND_CDC
+    )
+
+
+def waits_for(migration_state, job_manager, session, *, probed: bool = True) -> Optional[str]:
+    """What must end before CDC can start by itself, as the page says it; ``None``: nothing.
+
+    ``probed``: also count infrastructure that the last read of the account did not find.
+    """
+    from dsql_migrator.ui.data_migration._cdc_state import cdc_infra_deploy_in_flight
+    from dsql_migrator.ui.data_migration._cdc_ui import cdc_infra_prep_state
+    from dsql_migrator.ui.data_migration._models import MigrationType
+
+    migration_type = getattr(migration_state, "migration_type", None)
+    waits = []
+    if migration_type is MigrationType.FULL_LOAD_AND_CDC:
+        if not _load_is_done(migration_state, job_manager, session):
+            waits.append("every table is loaded")
+    elif migration_type is not MigrationType.CDC_ONLY:
+        return "the migration type has CDC"
+    if cdc_infra_deploy_in_flight(migration_state, job_manager):
+        waits.append("the CDC infrastructure is ready")
+    elif probed and cdc_infra_prep_state(migration_state, job_manager) != "ready":
+        waits.append("you have deployed the CDC infrastructure")
+    return " and ".join(waits) or None
+
+
+def _load_is_done(migration_state, job_manager, session) -> bool:
+    """Whether the Full Load is complete. Its job says so; the step too, once a page has seen
+    that the operator accepted the skipped rows or unticked the tables that failed."""
+    from dsql_migrator.ui.data_migration._cdc_status import _current_job
+    from dsql_migrator.ui.workflow import StepStatus, WorkflowStep, get_status
+
+    job = _current_job(job_manager, getattr(migration_state, "job_id", None))
+    status = getattr(job, "status", None)
+    if status in (None, "PENDING", "RUNNING"):
+        return False
+    return status == "DONE" or (
+        get_status(session.workflow, WorkflowStep.FULL_LOAD) is StepStatus.DONE
+    )
+
+
+# ---------------------------------------------------------------------------
+# On the page
+# ---------------------------------------------------------------------------
+
+
+def render_load_choice(ui, migration_state, job_manager, *, opens_deploy: bool):
+    """The checkbox in the Full Load dialog. Ticked: the operator chose "Full load + CDC"."""
+    from dsql_migrator.ui.data_migration._cdc_ui import cdc_infra_prep_state
+
+    infra = cdc_infra_prep_state(migration_state, job_manager)
+    choice = ui.checkbox(CHOICE_LABEL, value=True)
+    ui.label(
+        "The tool first makes the checks of Start CDC. If one of them fails or warns, CDC "
+        "does not start, and the CDC step says why."
+        + (
+            ""
+            if infra in ("ready", "deploying")
+            else " The CDC infrastructure is not deployed yet: its dialog opens when the load "
+            "has started."
+            if opens_deploy
+            else " Deploy the CDC infrastructure on the CDC step while the load runs."
+        )
+    ).classes("text-xs text-gray-600 pl-8 -mt-3")
+    return choice
+
+
+def render_auto_start(
+    ui, migration_state, job_manager, refresh, *, session, inventory
+) -> None:
+    """What the automatic start waits for, or why it did not start CDC."""
+    auto = auto_start_of(migration_state)
+    if not auto.armed:
+        return
+    if auto.held is not None:
+        header, body = auto.held
+        render_notice(
+            ui, tone="warning", header=HELD_HEADER,
+            body=" ".join(
+                filter(None, (f"{header}.", body, "When this is solved, choose Start CDC on "
+                              "the CDC step."))
+            ),
+        )
+        return
+    waits = waits_for(migration_state, job_manager, session)
+    if waits is None:
+        render_notice(
+            ui, tone="info", busy=True, header="CDC is about to start",
+            body="The tool makes the checks of Start CDC.",
+        )
+
+        async def _look_again() -> None:
+            # The end of the job started the checks. This is for the case that nothing did,
+            # such as infrastructure that this session attached to after the load.
+            if not auto.checking:
+                await try_start(
+                    migration_state, job_manager,
+                    session=session, inventory=inventory, refresh=refresh,
+                )
+            else:
+                refresh()
+
+        ui.timer(_POLL_SECONDS, _look_again, once=True)
+        return
+
+    def _turn_off() -> None:
+        auto.disarm()
+        refresh()
+
+    with notice_container(
+        ui, tone="info", header=f"CDC starts by itself when {waits}",
+        body="You can close the browser. The tool makes the checks of Start CDC first.",
+    ):
+        ui.button("Turn off", on_click=_turn_off).props("flat dense no-caps")
