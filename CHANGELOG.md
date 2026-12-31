@@ -5,6 +5,28 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.618
+
+This release (2027-01-01) removes the Lambda function from the CDC infrastructure. The CDC connectors now create the Kafka topics and set the start position themselves.
+
+### Changed
+
+- **The CDC infrastructure has no Lambda function.** With a MySQL source, deleting it now takes a few minutes. Before, it took 15–25 minutes, because AWS first removed the function's network interfaces.
+- **The app no longer connects to Kafka.** Its stack loses the permissions and the network rule for that, and the `MskEgressCidr` parameter.
+
+### Fixed
+
+- **CDC starts on MySQL 8.4 with `gtid_mode=ON`.** Before, the source connector failed when it started.
+- **A reboot or failover of the source no longer stops CDC.** The source connector now tries again for up to 30 minutes. Before, it could fail at the first try, and CDC stopped until you chose **Stop CDC** and **Start CDC**.
+
+### Upgrade notes
+
+- **From v0.1.608 or later, only the image and the app's permissions change.** From v0.1.607 or earlier, update the app stack as the v0.1.608 notes say. If you set `MskEgressCidr`, leave it out of the update.
+- **Single EC2 host: deploy a new stack** under another `--stack-name`. A host installs the app only at its first boot. If you run `deploy` on an existing EC2 stack instead, the host can restart once and keeps its version.
+- **CDC: the plugins are now v65.** CDC infrastructure that an earlier version deployed goes on as before, with its Lambda function. You can stop it, start it again and delete it. In [a few cases](deploy/DEPLOYMENT.md#update-to-a-new-image-version), Start CDC asks you to deploy it again.
+- **To use v65, choose Delete CDC infrastructure and deploy it again.** You need v65 for the two cases under **Fixed**. After a Full Load, this has a cost: see [section 6.2](docs/manual/en/06-limitations.md#what-a-redeploy-after-the-load-costs).
+- **If you go back to v0.1.617 or earlier,** that version cannot start CDC infrastructure that v0.1.618 deployed. It can stop and delete it.
+
 ## v0.1.617
 
 This release (2026-12-31) updates the database driver that CDC uses to read a PostgreSQL source, and repairs CDC for PostgreSQL sources that stopped it or lost rows.
