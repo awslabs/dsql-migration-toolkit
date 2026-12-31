@@ -5,6 +5,26 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.617
+
+This release (2026-12-31) updates the database driver that CDC uses to read a PostgreSQL source, and CDC writes tables whose primary key has `INCLUDE` columns.
+
+### Changed
+
+- **CDC from PostgreSQL uses PostgreSQL JDBC driver 42.7.15.** Before, it used 42.6.1. When a faulty source server never finishes a login, the connector now stops with an error. Before, it could hang with a busy CPU.
+
+### Fixed
+
+- **CDC writes a PostgreSQL table whose primary key has `INCLUDE` columns.** Before, every insert and update of such a table went to the dead-letter queue, and a delete could be lost without an entry there.
+
+### Upgrade notes
+
+- **From v0.1.608 or later, only the image changes.** From v0.1.607 or earlier, update the app stack as the v0.1.608 notes say.
+- **Single EC2 host: deploy a new stack** under another `--stack-name`. A host installs the app only at its first boot. If you run `deploy` on an existing EC2 stack instead, the host can restart once and keeps its version.
+- **CDC from PostgreSQL: the plugins are now v64.** CDC that runs on v63 goes on as before. To use v64, choose **Delete CDC infrastructure** and deploy it again. You must do this if a table's primary key has `INCLUDE` columns; then load that table again. The next Start CDC copies every table again: see [section 6.2](docs/manual/en/06-limitations.md#what-a-redeploy-after-the-load-costs).
+- **CDC with v64 cannot log in to PostgreSQL when the user's password has more than 100,000 SCRAM iterations.** PostgreSQL uses 4,096 unless you changed `scram_iterations`. Lower it, and set the password again.
+- **CDC from MySQL: there is nothing to deploy again.**
+
 ## v0.1.616
 
 This release (2026-12-31) fixes pages that did not update by themselves, and makes a prerequisite check say when it could not read the target.
