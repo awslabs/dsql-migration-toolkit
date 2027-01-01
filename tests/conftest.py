@@ -183,3 +183,16 @@ def no_cdc_stack_in_the_account():
             ),
         )
         yield
+
+
+@pytest.fixture(scope="session")
+def browser():
+    """One headless Chromium for the tests marked ``e2e``. Playwright allows a single
+    sync session per process, so the tests share it."""
+    sync_api = pytest.importorskip("playwright.sync_api")
+    with sync_api.sync_playwright() as p:
+        b = p.chromium.launch(headless=True)
+        try:
+            yield b
+        finally:
+            b.close()

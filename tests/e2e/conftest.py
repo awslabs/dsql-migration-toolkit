@@ -39,7 +39,7 @@ pytest.importorskip(
     reason="Playwright not installed; run `.venv/bin/python -m playwright install "
     "chromium` and install the dev deps to enable browser E2E.",
 )
-from playwright.sync_api import Browser, Page, sync_playwright  # noqa: E402
+from playwright.sync_api import Browser, Page  # noqa: E402
 
 
 def pytest_collection_modifyitems(items) -> None:
@@ -163,17 +163,6 @@ def app_server_unlocked() -> Iterator[str]:
         yield base_url
     finally:
         _stop_app(proc, log_file)
-
-
-@pytest.fixture(scope="session")
-def browser() -> Iterator[Browser]:
-    """A session-scoped headless Chromium (reused across tests for speed)."""
-    with sync_playwright() as p:
-        b = p.chromium.launch(headless=True)
-        try:
-            yield b
-        finally:
-            b.close()
 
 
 def _open_page(browser: Browser, base_url: str) -> "tuple[object, Page]":

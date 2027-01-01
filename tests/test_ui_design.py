@@ -1772,10 +1772,9 @@ def _table(props: str, heads: list, rows: list) -> str:
 
 
 @pytest.fixture(scope="module")
-def look():
+def look(browser):
     """Opens HTML with Quasar's and the app's stylesheets in a browser, in the layers of a
     NiceGUI page. ``look(html, width)`` returns the browser page."""
-    sync_api = pytest.importorskip("playwright.sync_api")
     import nicegui
 
     static = Path(nicegui.__file__).parent / "static"
@@ -1803,19 +1802,20 @@ def look():
         ":root { --q-primary: #006ce0; --q-positive: #00802f; --q-negative: #db0000;"
         " --q-warning: #855900 }"
     )
-    with sync_api.sync_playwright() as playwright:
-        browser = playwright.chromium.launch()
+    tabs = []
 
-        def show(html: str, width: int = 1048):
-            tab = browser.new_page(viewport={"width": 1440, "height": 900})
-            tab.set_content(
-                f"<html dir='ltr'><style>{styles}{colors}{css}</style>"
-                f"<body class='desktop'><div style='width:{width}px'>{html}</div>"
-            )
-            return tab
+    def show(html: str, width: int = 1048):
+        tab = browser.new_page(viewport={"width": 1440, "height": 900})
+        tabs.append(tab)
+        tab.set_content(
+            f"<html dir='ltr'><style>{styles}{colors}{css}</style>"
+            f"<body class='desktop'><div style='width:{width}px'>{html}</div>"
+        )
+        return tab
 
-        yield show
-        browser.close()
+    yield show
+    for tab in tabs:
+        tab.close()
 
 
 def _style(tab, selector: str, name: str, pseudo: str = "") -> str:
