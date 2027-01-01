@@ -800,14 +800,14 @@ def build_page(
         # Disable the bulk Run until the user has selected (ticked) at least one
         # object in the Schema Conversion object browser.
         conv_state = SCHEMA_CONVERSION_STORE.get_or_create(session_id)
-        if not conv_state.ticked_node_ids:
+        chosen = conv_state.selection_touched or conv_state.generated_node_ids is not None
+        if not conv_state.ticked_node_ids and chosen:
             return "Select one or more objects in the Object browser first."
         waiting = _conversion_wait_reason(conv_state.edited_target_ddls)
-        if waiting is None and not (
-            conv_state.selection_touched or conv_state.generated_node_ids is not None
-        ):
-            # Everything is selected at first: without this, opening the page would be
-            # enough to apply DDL to the target that the user neither chose nor saw.
+        if waiting is None and not chosen:
+            # Everything is selected at first, once the step below this header is drawn:
+            # without this, opening the page would be enough to apply DDL to the target that
+            # the user neither chose nor saw.
             return 'Choose "Generate DDL for selected" in the step first.'
         return waiting
 

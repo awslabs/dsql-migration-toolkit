@@ -16,6 +16,7 @@ Covers:
 
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 import pytest
@@ -343,7 +344,7 @@ def test_browse_executes_only_the_known_catalog_queries() -> None:
 
 
 class _RowProbeCursor:
-    """A cursor that returns a row only for tables listed as non-empty."""
+    """A cursor that answers each ``SELECT 1 FROM <table> LIMIT n`` of a statement."""
 
     def __init__(self, connection: "_RowProbeConnection") -> None:
         self._connection = connection
@@ -352,16 +353,17 @@ class _RowProbeCursor:
     def execute(self, statement: object, parameters: object = None) -> None:
         text = statement if isinstance(statement, str) else statement.as_string(None)
         self._connection.executed.append(text)
-        # The statement is SELECT 1 FROM "<schema>"."<table>" LIMIT 1; raise for
-        # tables the fake marks as missing, else return a row iff non-empty.
         for name in self._connection.missing:
             if _contains_table(text, name):
                 raise RuntimeError("relation does not exist")
-        self._row = (
-            (1,)
-            if any(_contains_table(text, n) for n in self._connection.nonempty)
+        reads = re.findall(r"SELECT 1 FROM (\S+) LIMIT (\d)", text)
+        values = tuple(
+            1 if limit == "1" and any(_contains_table(read, n) for n in self._connection.nonempty)
             else None
+            for read, limit in reads
         )
+        # A read on its own gives no row for an empty table; a subquery gives NULL.
+        self._row = values if text.startswith("SELECT (") or any(values) else None
 
     def fetchone(self) -> object:
         return self._row
@@ -425,6 +427,39 @@ def test_tables_with_rows_treats_missing_table_as_empty() -> None:
     )
 
     assert found == {"app.orders"}
+
+
+def test_hundreds_of_tables_are_read_in_a_few_statements() -> None:
+    # A round trip per table took minutes from a host outside the target's Region.
+    from dsql_migrator.core.target_introspector import tables_present
+
+    names = [f"app.t{i:03d}" for i in range(60)]
+    filled = {"app.t000", "app.t024", "app.t025", "app.t059"}
+    connection = _RowProbeConnection(nonempty=filled)
+    assert tables_with_rows(names, connection_factory=lambda: connection) == filled
+    assert len(connection.executed) == 3
+    assert connection.executed[0].count(" LIMIT 1") == 25
+
+    connection = _RowProbeConnection(nonempty=filled)
+    assert tables_present(names, connection_factory=lambda: connection) == set(names)
+    assert len(connection.executed) == 3 and " LIMIT 1" not in connection.executed[0]
+
+
+def test_a_missing_table_hides_no_other_of_its_statement() -> None:
+    from dsql_migrator.core.target_introspector import tables_present
+
+    names = [f"app.t{i:03d}" for i in range(60)]
+    for read, expected in (
+        (tables_with_rows, {"app.t029", "app.t031"}),
+        (tables_present, set(names) - {"app.t030"}),
+    ):
+        connection = _RowProbeConnection(
+            nonempty={"app.t029", "app.t031"}, missing={"app.t030"}
+        )
+        assert read(names, connection_factory=lambda: connection) == expected
+        # Only the statement that failed is read again, table by table.
+        assert len(connection.executed) == 3 + 25
+        assert connection.closed and connection.closed_cursors == 3 + 25
 
 
 # ---------------------------------------------------------------------------
@@ -716,34 +751,94 @@ def test_target_primary_key_columns_returns_none_when_undeterminable() -> None:
     )
 
 
-def test_target_primary_keys_reads_every_table_over_one_connection() -> None:
-    # The whole point of the bulk reader: N tables must cost ONE connect, not N
-    # (each DSQL connect is an IAM token + cross-region TLS handshake). The double
-    # returns the same key rows for each query, which is enough to prove reuse.
+class _KeysConnection:
+    """Answers the query for all the tables from ``keys``, or refuses it; the query for one
+    table always answers."""
+
+    def __init__(self, keys: "dict[tuple[str, str], list[str]]", *, refuses: bool = False) -> None:
+        self.keys, self.refuses = keys, refuses
+        self.executed: list[tuple] = []
+        self.closed = False
+
+    def cursor(self) -> "_KeysConnection":
+        self._cursor_rows: list = []
+        return self
+
+    def execute(self, statement: str, parameters: dict) -> None:
+        self.executed.append((statement, parameters))
+        if "schemas" in parameters:
+            if self.refuses:
+                raise RuntimeError("catalog unreadable")
+            # Every schema x table of the two lists, as the database answers it.
+            self._cursor_rows = [
+                (schema, table, column)
+                for (schema, table), columns in self.keys.items()
+                if schema in parameters["schemas"] and table in parameters["tables"]
+                for column in columns
+            ]
+        else:
+            one = (parameters.get("schema", "app"), parameters["table"])
+            self._cursor_rows = [(column,) for column in self.keys.get(one, ())]
+
+    def fetchall(self) -> list:
+        return self._cursor_rows
+
+    def close(self) -> None:
+        self.closed = True
+
+
+_KEYS = {
+    ("shop", "orders"): ["user_id", "id"],  # not the column order
+    ("shop", "audit"): ["id"],
+    ("app", "orders"): ["other"],  # same name, another schema: not asked for
+}
+
+
+def test_target_primary_keys_reads_every_table_in_one_query() -> None:
     from dsql_migrator.core.target_introspector import target_primary_keys
 
-    connects = {"count": 0}
-    connection = _PkConnection(rows=[("id",)])
+    connection, connects = _KeysConnection(_KEYS), []
 
     def _factory():
-        connects["count"] += 1
+        connects.append(1)
         return connection
 
-    keys = target_primary_keys(
-        ["ecommerce.orders", "ecommerce.customers", "app.audit"],
-        connection_factory=_factory,
-    )
+    names = ["shop.orders", "shop.no_key", "app.audit", "shop.audit"]
+    keys = target_primary_keys(names, connection_factory=_factory)
 
-    # One connection served all three tables (was N+... before).
-    assert connects["count"] == 1
-    # One catalog query per table, each with its own bound params (never interpolated).
-    assert len(connection.executed) == 3
     assert keys == {
-        "ecommerce.orders": ["id"],
-        "ecommerce.customers": ["id"],
-        "app.audit": ["id"],
+        "shop.orders": ["user_id", "id"], "shop.no_key": None,
+        "app.audit": None, "shop.audit": ["id"],
     }
-    assert connection.closed is True
+    assert list(keys) == names
+    assert len(connects) == len(connection.executed) == 1
+    statement, parameters = connection.executed[0]
+    assert "shop" not in statement and "k.ord <= ix.indnkeyatts" in statement
+    assert statement.endswith("k.ord")
+    assert parameters == {
+        "schemas": ["app", "shop"], "tables": ["audit", "no_key", "orders"],
+    }
+
+
+def test_target_primary_keys_reads_one_by_one_what_one_query_cannot_answer() -> None:
+    from dsql_migrator.core.target_introspector import target_primary_keys
+
+    refusing = _KeysConnection(_KEYS, refuses=True)
+    keys = target_primary_keys(
+        ["shop.orders", "shop.audit"], connection_factory=lambda: refusing
+    )
+    assert keys == {"shop.orders": ["user_id", "id"], "shop.audit": ["id"]}
+    assert len(refusing.executed) == 3 and refusing.closed
+
+    # A name without a schema is the one the search path finds.
+    mixed = _KeysConnection(_KEYS)
+    keys = target_primary_keys(
+        ["orders", "shop.orders", "shop.audit"], connection_factory=lambda: mixed
+    )
+    assert keys == {
+        "orders": ["other"], "shop.orders": ["user_id", "id"], "shop.audit": ["id"],
+    }
+    assert len(mixed.executed) == 2
 
 
 def test_target_primary_keys_maps_all_tables_to_none_when_connect_fails() -> None:

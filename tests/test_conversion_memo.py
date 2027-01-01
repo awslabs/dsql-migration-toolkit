@@ -1002,3 +1002,9 @@ def test_the_run_buttons_wait_for_the_conversion(monkeypatch, conversions) -> No
     assert schema() == 'Choose "Generate DDL for selected" in the step first.'
     conv.generated_node_ids = ["table:app.users"]
     assert schema() is None
+    # Nothing ticked yet and nothing chosen: the page selects all objects at its first draw, so the
+    # header must not ask for a selection that the page is about to make.
+    conv.generated_node_ids, conv.ticked_node_ids = None, []
+    assert schema() == 'Choose "Generate DDL for selected" in the step first.'
+    conv.selection_touched = True  # the user unticked everything
+    assert schema().startswith("Select one or more objects")

@@ -15,6 +15,8 @@ from __future__ import annotations
 
 from dataclasses import fields
 
+import pytest
+
 from dsql_migrator.core.models import (
     ConnectionResult,
     MigrationMode,

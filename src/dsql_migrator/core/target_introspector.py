@@ -601,6 +601,87 @@ def relations_blocked_on_target(
     return blocked
 
 
+# How many tables one check of tables_with_rows / tables_present reads. A round trip per table
+# took minutes for hundreds of tables from a host that is not in the target's Region.
+_TABLES_PER_CHECK = 25
+
+
+def _check_tables(
+    table_names: Sequence[str],
+    *,
+    limit: int,
+    passed: Callable[[object], bool],
+    connection_factory: Callable[[], Any],
+    on_table: Optional[Callable[[], None]],
+) -> set[str]:
+    """The ``table_names`` whose ``SELECT 1 FROM <table> LIMIT <limit>`` runs and gives a
+    first value that ``passed`` accepts (``None``: no row). One connection, read-only.
+
+    :data:`_TABLES_PER_CHECK` tables are read in one statement, each in its own scalar
+    subquery. A statement that fails names no table, so its tables are then read one by one:
+    a table that is missing or cannot be read is left out, and never hides another.
+    """
+    from psycopg import sql
+
+    def _first_row(names: "Sequence[str]") -> "Sequence[object]":
+        reads = [
+            sql.SQL("SELECT 1 FROM {table} LIMIT {limit}").format(
+                table=_table_identifier(name), limit=sql.Literal(limit)
+            )
+            for name in names
+        ]
+        statement = reads[0] if len(reads) == 1 else sql.SQL("SELECT {reads}").format(
+            reads=sql.SQL(", ").join(sql.SQL("({read})").format(read=read) for read in reads)
+        )
+        cursor = connection.cursor()
+        try:
+            cursor.execute(statement)
+            row = cursor.fetchone()
+        except Exception:
+            # A failed statement can leave the transaction aborted, and every later one would
+            # then fail as well. Harmless on an autocommit connection.
+            try:
+                connection.rollback()
+            except Exception:  # noqa: BLE001 - best effort
+                pass
+            raise
+        finally:
+            _safe_close(cursor)
+        if row is None and len(names) == 1:
+            return (None,)
+        if row is None or len(row) != len(names):
+            raise ValueError("one value a table was expected")
+        return row
+
+    found: set[str] = set()
+    names = list(table_names)
+    connection = connection_factory()
+    try:
+        for start in range(0, len(names), _TABLES_PER_CHECK):
+            group = names[start : start + _TABLES_PER_CHECK]
+            if on_table is not None:
+                for _name in group:
+                    on_table()
+            try:
+                values = list(_first_row(group))
+            except Exception:  # noqa: BLE001 - read one by one below
+                if len(group) == 1:
+                    continue
+                values = []
+            if values:
+                found.update(name for name, value in zip(group, values) if passed(value))
+                continue
+            for name in group:
+                try:
+                    if passed(_first_row([name])[0]):
+                        found.add(name)
+                except Exception:  # noqa: BLE001 - missing or unreadable: left out
+                    pass
+    finally:
+        _safe_close(connection)
+    return found
+
+
 def tables_with_rows(
     table_names: Sequence[str],
     *,
@@ -609,38 +690,19 @@ def tables_with_rows(
 ) -> set[str]:
     """Return which of ``table_names`` currently hold at least one row on target.
 
-    Read-only: runs a cheap ``SELECT 1 FROM <table> LIMIT 1`` per table over a
-    single connection. Used by the Full Load "replace existing data" warning to
-    tell the user exactly which selected target tables already contain data and
-    would be dropped and recreated. A schema-qualified name (``schema.table``) is
-    quoted with :class:`psycopg.sql.Identifier` (never interpolated). A table that
-    does not exist or errors is treated as empty (it just will not be flagged).
-    ``on_table`` is called before each table, for a caller that shows how far it is.
+    Read-only: a cheap ``SELECT 1 FROM <table> LIMIT 1`` for each table, several tables in a
+    statement (:func:`_check_tables`), over a single connection. Used by the Full Load
+    "replace existing data" warning to tell the user exactly which selected target tables
+    already contain data and would be dropped and recreated. A schema-qualified name
+    (``schema.table``) is quoted with :class:`psycopg.sql.Identifier` (never interpolated). A
+    table that does not exist or errors is treated as empty (it just will not be flagged).
+    ``on_table`` is called once a table, before it is read, for a caller that shows how far
+    it is.
     """
-    from psycopg import sql
-
-    present: set[str] = set()
-    connection = connection_factory()
-    try:
-        for name in table_names:
-            if on_table is not None:
-                on_table()
-            identifier = _table_identifier(name)
-            statement = sql.SQL("SELECT 1 FROM {table} LIMIT 1").format(
-                table=identifier
-            )
-            cursor = connection.cursor()
-            try:
-                cursor.execute(statement)
-                if cursor.fetchone() is not None:
-                    present.add(name)
-            except Exception:  # noqa: BLE001 - missing table/error means "no rows"
-                pass
-            finally:
-                _safe_close(cursor)
-    finally:
-        _safe_close(connection)
-    return present
+    return _check_tables(
+        table_names, limit=1, passed=lambda value: value is not None,
+        connection_factory=connection_factory, on_table=on_table,
+    )
 
 
 def tables_present(
@@ -655,41 +717,15 @@ def tables_present(
     (it only cares whether a table HAS rows): this tells "missing" apart from "empty",
     so the Full Load confirm can warn that an **append** into a non-existent target
     table will fail (a table deleted / never created by Schema Conversion). Read-only:
-    ``SELECT 1 FROM <table> LIMIT 0`` per table over a single connection, using the SAME
+    ``SELECT 1 FROM <table> LIMIT 0`` for each table (:func:`_check_tables`), with the SAME
     identifier quoting the load uses (so it resolves the table exactly as the load
-    would). A table that errors (does not exist) is simply absent from the result; the
-    transaction is rolled back after each check so one missing table cannot abort the
-    checks for the rest. ``on_table``: as in :func:`tables_with_rows`.
+    would). A table that errors (does not exist) is simply absent from the result.
+    ``on_table``: as in :func:`tables_with_rows`.
     """
-    from psycopg import sql
-
-    present: set[str] = set()
-    connection = connection_factory()
-    try:
-        for name in table_names:
-            if on_table is not None:
-                on_table()
-            identifier = _table_identifier(name)
-            statement = sql.SQL("SELECT 1 FROM {table} LIMIT 0").format(
-                table=identifier
-            )
-            cursor = connection.cursor()
-            try:
-                cursor.execute(statement)
-                present.add(name)  # the statement succeeded -> the table exists
-            except Exception:  # noqa: BLE001 - a missing table just is not "present"
-                # A failed statement can leave the transaction aborted (PostgreSQL),
-                # which would make every subsequent check fail; reset it so each table
-                # is tested independently. Harmless under an autocommit connection.
-                try:
-                    connection.rollback()
-                except Exception:  # noqa: BLE001 - best effort
-                    pass
-            finally:
-                _safe_close(cursor)
-    finally:
-        _safe_close(connection)
-    return present
+    return _check_tables(
+        table_names, limit=0, passed=lambda _value: True,
+        connection_factory=connection_factory, on_table=on_table,
+    )
 
 
 def count_target_rows(
@@ -1444,6 +1480,51 @@ def target_routine_names(
     return {(str(schema), str(name)) for schema, name in rows}
 
 
+# The live primary keys of many tables: _PRIMARY_KEY_COLUMNS_SQL for two lists of names.
+_PRIMARY_KEYS_SQL = (
+    "SELECT n.nspname, c.relname, a.attname "
+    "FROM pg_catalog.pg_class c "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    "JOIN pg_catalog.pg_index ix ON ix.indrelid = c.oid AND ix.indisprimary "
+    "JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) ON TRUE "
+    "JOIN pg_catalog.pg_attribute a "
+    "  ON a.attrelid = c.oid AND a.attnum = k.attnum "
+    "WHERE n.nspname = ANY(%(schemas)s) AND c.relname = ANY(%(tables)s) "
+    "AND k.ord <= ix.indnkeyatts "
+    "ORDER BY n.nspname, c.relname, k.ord"
+)
+
+
+def _read_primary_keys(
+    connection: Any, names: "Sequence[str]"
+) -> "Optional[dict[tuple[str, str], list[str]]]":
+    """``{(schema, table): key columns in key order}`` of the ``schema.table`` ``names`` that
+    have a primary key, or ``None`` when the query failed."""
+    pairs = [name.partition(".")[::2] for name in names]
+    found: "dict[tuple[str, str], list[str]]" = {}
+    try:
+        cursor = connection.cursor()
+        try:
+            cursor.execute(
+                _PRIMARY_KEYS_SQL,
+                {
+                    "schemas": sorted({schema for schema, _table in pairs}),
+                    "tables": sorted({table for _schema, table in pairs}),
+                },
+            )
+            for schema, table, column in cursor.fetchall():
+                found.setdefault((str(schema), str(table)), []).append(str(column))
+        finally:
+            _safe_close(cursor)
+    except Exception:  # noqa: BLE001 - the caller reads the tables one by one
+        try:
+            connection.rollback()
+        except Exception:  # noqa: BLE001 - best effort
+            pass
+        return None
+    return found
+
+
 def target_primary_keys(
     table_names: Sequence[str],
     *,
@@ -1452,19 +1533,15 @@ def target_primary_keys(
 ) -> dict[str, Optional[list[str]]]:
     """Return each table's ACTUAL primary-key columns, over ONE connection.
 
-    The bulk twin of :func:`target_primary_key_columns`: same per-table catalog
-    query and identical semantics (``None`` == unknown / unreadable, never a
-    guess), but every table is resolved on a SINGLE reused connection instead of
-    one connect per table. Opening a DSQL connection mints an IAM token and does a
-    full TLS handshake to a distributed endpoint (~0.5-1s each, cross-region), so
-    the per-table-connect version made the pre-Full-Load probe cost N+1 handshakes
-    -- seconds of latency before the confirm dialog could open. Mirrors how
-    :func:`count_target_rows` / :func:`tables_with_rows` already loop over one
-    connection.
+    The bulk twin of :func:`target_primary_key_columns`, with identical semantics (``None``
+    == unknown / unreadable, never a guess): the ``schema.table`` names are read in ONE
+    catalog query (:data:`_PRIMARY_KEYS_SQL`) on one connection. A connect mints an IAM
+    token and does a TLS handshake, and a round trip per table took minutes for hundreds of
+    tables from a host outside the target's Region.
 
-    A connection failure maps every table to ``None`` (all unknown); a per-table
-    query error maps just that table to ``None``, so one bad relation never hides
-    the rest. ``on_table``: as in :func:`tables_with_rows`.
+    A connection failure maps every table to ``None`` (all unknown). When the one query
+    fails, and for a name without a schema, the table is read on its own, so one bad
+    relation never hides the rest. ``on_table``: as in :func:`tables_with_rows`.
     """
     result: dict[str, Optional[list[str]]] = {}
     try:
@@ -1472,9 +1549,17 @@ def target_primary_keys(
     except Exception:  # noqa: BLE001 - cannot connect -> every table unknown
         return {name: None for name in table_names}
     try:
+        asked = {name for name in table_names if all(name.partition(".")[::2])}
+        together: "Optional[dict[tuple[str, str], list[str]]]" = None
+        if len(asked) > 1:
+            together = _read_primary_keys(connection, sorted(asked))
         for table_name in table_names:
             if on_table is not None:
                 on_table()
+            if together is not None and table_name in asked:
+                schema, _dot, relname = table_name.partition(".")
+                result[table_name] = together.get((schema, relname)) or None
+                continue
             parts = table_name.split(".", 1)
             if len(parts) == 2:
                 schema, relname = parts
