@@ -76,10 +76,17 @@ def cdc_pipeline_live(migration_state) -> bool:
     Use this for anything that asserts CDC is DONE / data has flowed (e.g. promoting
     the Data Migration step, which drives the "Success" badge and unlocks
     Validation). That is kept, so a stack that writes to another cluster than this session's
-    endpoint does not count, also while the target is not tested. Use
-    :func:`cdc_streaming_started` instead for "the start point is
+    endpoint does not count, also while the target is not tested. Nor do connectors that were
+    found by the stack's name alone, while the stack itself could not be read: they can be
+    another migration's. Use :func:`cdc_streaming_started` instead for "the start point is
     committed, stop editing inputs", which must latch the moment Start is pressed.
     """
+    read = getattr(migration_state, "cdc_stack_cluster_arns", None) or {}
+    if (
+        getattr(migration_state, "cdc_probe_error", None)
+        and getattr(migration_state, "cdc_stack_name", None) not in read
+    ):
+        return False
     return _pipeline_found(migration_state) and stack_writes_elsewhere(migration_state) is None
 
 

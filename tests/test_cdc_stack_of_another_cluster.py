@@ -365,6 +365,36 @@ def test_the_page_keeps_the_step_open_beside_another_migrations_pipeline(
     assert done is own
 
 
+@pytest.mark.parametrize("tested", [False, True])
+@pytest.mark.parametrize("cluster, own", [(MINE, True), (THEIRS, False)])
+def test_connectors_found_by_name_complete_nothing_while_the_stack_cannot_be_read(
+    monkeypatch, cluster, own, tested
+) -> None:
+    """FAILS WITHOUT THE FIX: the first read of the stack after a restart failed, the connectors
+    with its name were found all the same, and they completed the step for good."""
+    from tests.test_g25_wire_r6b import _screen
+
+    def fails(_name):
+        raise RuntimeError("Throttling: Rate exceeded")
+
+    page = _screen(monkeypatch, SourceType.MYSQL, stack="absent")
+    page.state.cdc_stack_phase, page.state.cdc_stack_phase_checked = None, False
+    _connect(page.session, _endpoint(MINE), tested=tested)
+
+    def done() -> bool:
+        page.content(lambda: None)
+        return get_status(page.session.workflow, WorkflowStep.FULL_LOAD) is StepStatus.DONE
+
+    stacks = {STACK: _running(cluster)}
+    _discover(monkeypatch, page.state, page.session, stacks, fails)
+    assert page.state.cdc_connector_names and not done()
+    _discover(monkeypatch, page.state, page.session, stacks)
+    assert done() is own
+    # A stack that was read before stays known while a later read fails.
+    _discover(monkeypatch, page.state, page.session, stacks, fails)
+    assert cdc_pipeline_live(page.state) is own
+
+
 @pytest.mark.parametrize("cluster, own", [(MINE, True), (THEIRS, False)])
 def test_only_this_sessions_stack_gives_its_excluded_columns(monkeypatch, cluster, own) -> None:
     from tests import test_exclusion_adoption as adoption
