@@ -49,6 +49,26 @@ PUBLISHED = yaml.safe_load((DEPLOY / "cloudformation.yaml").read_text())["Parame
 ]["Default"]
 
 
+SERVICE = f"arn:aws:ecs:{REGION}:{ME}:service/{NAME}-cluster/{NAME}-Service-1"
+LOGS = f"/ecs/{NAME}-mysql-dsql-migrator"
+# What the two stacks have one of, as far as the commands read it.
+APP_RESOURCES = {
+    "fargate": [
+        {"LogicalResourceId": logical, "ResourceType": kind, "PhysicalResourceId": physical}
+        for logical, kind, physical in (
+            ("LogGroup", "AWS::Logs::LogGroup", LOGS),
+            ("TargetGroup", "AWS::ElasticLoadBalancingV2::TargetGroup", "arn:tg"),
+            ("Service", "AWS::ECS::Service", SERVICE))],
+    "ec2": [{"LogicalResourceId": "AppHost", "ResourceType": "AWS::EC2::Instance",
+             "PhysicalResourceId": "i-1", "ResourceStatus": "CREATE_COMPLETE",
+             "LastUpdatedTimestamp": NOW}],
+}
+# The console of the EC2 host (its lines end in CR LF there), and what the host says on it.
+BOOT = "[    0.000000] Linux version 6.1.0 (amzn2023)\r\n[    5.1] cloud-init: done\r\nlogin: "
+READY = "\r\ndsql-migrator-host: ready\r\n"
+FAILED = "\r\ndsql-migrator-host: install failed: get the app source\r\n"
+
+
 _BOTOCORE = Session()
 _MODELS: dict[str, Any] = {}
 
@@ -154,6 +174,10 @@ class FakeAws:
         self.offered = ["a", "b"]  # the zones that offer the host's instance type
         self.stopped: list[dict] = []  # the stopped ECS tasks
         self.rules: list[dict] = [_rule("sg-1", CidrIpv4="0.0.0.0/0", IsEgress=True)]
+        self.tasks = (1, 1)  # running and desired, of the ECS service
+        self.targets: list[dict] = [{"State": "healthy"}]
+        self.console: Any = BOOT + READY  # of the EC2 host; a list: one per read
+        self.power = "running"
 
     @classmethod
     def _with(cls, **attributes: Any) -> "FakeAws":
@@ -304,8 +328,11 @@ class FakeAws:
                 return stack
         raise _error("ValidationError", "DescribeStacks", f"Stack with id {name} does not exist")
 
-    def cloudformation_describe_stacks(self, StackName: str) -> dict:
-        return {"Stacks": [self._stack(StackName)]}
+    def cloudformation_describe_stacks(self, StackName: str = "", NextToken: str = "") -> dict:
+        if StackName:
+            return {"Stacks": [self._stack(StackName)]}
+        every = list(self.stacks.values())
+        return {"Stacks": every[1:]} if NextToken else {"Stacks": every[:1], "NextToken": "2"}
 
     def cloudformation_list_stacks(self) -> dict:
         return {"StackSummaries": list(self.stacks.values())}
@@ -371,6 +398,8 @@ class FakeAws:
         for event in self.outcome:
             self.event(*event)
         self.event(stack["StackName"], self.final or "DELETE_COMPLETE", "", stack=True)
+        if not self.final:
+            del self.stacks[stack["StackName"]]
         return {}
 
     def cloudformation_describe_stack_events(self, StackName: str) -> dict:
@@ -378,7 +407,29 @@ class FakeAws:
         return {"StackEvents": self.events[::-1]}
 
     def cloudformation_list_stack_resources(self, StackName: str) -> dict:
-        return {"StackResourceSummaries": self._stack(StackName).get("_resources", [])}
+        stack = self._stack(StackName)
+        host = any(p["ParameterKey"] == "HostSubnetId" for p in stack["Parameters"])
+        rows = APP_RESOURCES["ec2" if host else "fargate"]
+        return {"StackResourceSummaries": stack.get("_resources", rows)}
+
+    def ecs_describe_services(self, cluster: str, services: list) -> dict:
+        assert (cluster, services) == (f"{NAME}-cluster", [SERVICE])
+        return {"services": [dict(zip(("runningCount", "desiredCount"), self.tasks))]}
+
+    def elbv2_describe_target_health(self, TargetGroupArn: str) -> dict:
+        assert TargetGroupArn == "arn:tg"
+        return {"TargetHealthDescriptions": [{"TargetHealth": t} for t in self.targets]}
+
+    def ec2_get_console_output(self, InstanceId: str, Latest: bool) -> dict:
+        assert InstanceId == "i-1" and Latest
+        output = self.console
+        if isinstance(output, list):
+            output = output.pop(0) if len(output) > 1 else output[0]
+        return {"InstanceId": InstanceId, **({"Output": output} if output else {})}
+
+    def ec2_describe_instances(self, InstanceIds: list) -> dict:
+        assert InstanceIds == ["i-1"]
+        return {"Reservations": [{"Instances": [{"State": {"Name": self.power}}]}]}
 
     def ecs_list_tasks(self, cluster: str, desiredStatus: str) -> dict:
         assert (cluster, desiredStatus) == (f"{NAME}-cluster", "STOPPED")
@@ -390,7 +441,7 @@ class FakeAws:
 
     # --- setup ---
     def event(self, logical: str, status: str, reason: str, stack: bool = False) -> None:
-        arn = next(iter(self.stacks.values()))["StackId"]
+        arn = (self.stacks.get(logical) or next(iter(self.stacks.values())))["StackId"]
         self.events.append({
             "EventId": f"e{len(self.events)}", "LogicalResourceId": logical,
             "ResourceType": "AWS::CloudFormation::Stack" if stack else "AWS::X::Y",
@@ -1574,7 +1625,8 @@ def test_a_change_set_still_being_made_is_waited_for(aws: FakeAws) -> None:
 
 
 def test_unreadable_outputs_do_not_fail_a_finished_deploy(aws: FakeAws) -> None:
-    aws.errors["cloudformation", "describe_stacks"] = [None, _error("ExpiredToken")]
+    # Before: this stack, and two pages of the region's stacks.
+    aws.errors["cloudformation", "describe_stacks"] = [None, None, None, _error("ExpiredToken")]
     ask = Person(True)
     assert _deploy(aws, ask, **FIRST).created
     assert "could not be read" in ask.text and f"status --stack-name {NAME}" in ask.text
@@ -1649,7 +1701,7 @@ def _service_fails(aws: FakeAws, tasks: list[dict]) -> str:
         if logical == "Service":
             aws.events[-1] |= {
                 "ResourceType": "AWS::ECS::Service", "PhysicalResourceId":
-                f"arn:aws:ecs:{REGION}:{ME}:service/{NAME}-cluster/{NAME}-Service-1"}
+                SERVICE}
 
     aws.event = event  # type: ignore[method-assign]
     with pytest.raises(DeployError) as caught:
@@ -1675,6 +1727,91 @@ def test_a_service_that_gave_up_without_a_readable_cause_still_fails_clearly(aws
     aws.errors["ecs", "list_tasks"] = _error("AccessDeniedException")
     assert f"{BREAKER}\n" in _service_fails(aws, [])
     assert f"{BREAKER}\n" in _service_fails(FakeAws(), [])
+
+
+def _task(number: int, minutes: int, reason: str, **more: Any) -> dict:
+    """A stopped task of the app's service, made ``minutes`` after :data:`NOW`."""
+    made = NOW + timedelta(minutes=minutes)
+    return {"taskArn": f"t{number}", "group": f"service:{NAME}-Service-1", "createdAt": made,
+            "stoppedAt": made + timedelta(minutes=1), "stoppedReason": reason, **more}
+
+
+def _watch_service(aws: FakeAws, stack: str, steps: dict[int, Any], *, polls: int = 60) -> Person:
+    """Follow a stack whose ECS service is starting; ``steps`` happen at those polls."""
+    arn = (aws.stacks.get(NAME) or aws.add_stack(NAME, stack, {}))["StackId"]
+    aws.stacks[NAME]["_resources"] = APP_RESOURCES["fargate"]
+    aws.event(NAME, stack, "", stack=True)
+    for physical in ("", SERVICE):  # the first event of a create has no physical ID yet
+        aws.event("Service", stack, "")
+        aws.events[-1] |= {"ResourceType": "AWS::ECS::Service", "PhysicalResourceId": physical}
+    waits: list[int] = []
+
+    def sleep(_: float) -> None:
+        waits.append(1)
+        if len(waits) in steps:
+            steps[len(waits)]()
+        if len(waits) == polls:
+            aws.event(NAME, "ROLLBACK_COMPLETE", "", stack=True)
+
+    ask = Person()
+    app_deploy.follow(
+        app_deploy.Aws(aws, REGION), NAME, arn, set(), ask, profile="work", sleep=sleep)
+    return ask
+
+
+@pytest.mark.parametrize(("stack", "stop"), [
+    ("CREATE_IN_PROGRESS", "delete-stack"), ("UPDATE_IN_PROGRESS", "cancel-update-stack")])
+def test_the_first_failed_task_is_reported_while_the_service_starts(
+    aws: FakeAws, stack: str, stop: str
+) -> None:
+    # FAILS WITHOUT THE FIX: nothing was said until the circuit breaker gave up.
+    pull = "CannotPullContainerError: not found"
+    aws.stopped = [  # of the version before: stopped by this update, and a crash before it
+        _task(1, -60, "Scaling activity initiated by (deployment x)"), _task(2, -30, "crashed")]
+    ask = _watch_service(aws, stack, {
+        10: lambda: aws.stopped.append(_task(3, 1, pull, containers=[{"reason": pull}])),
+        20: lambda: aws.stopped.append(_task(4, 3, pull, containers=[{"reason": pull}])),
+        30: lambda: aws.stopped.append(_task(5, 5, "ResourceInitializationError: no route")),
+    })
+    said = [line for line in ask.lines if "The app's task stopped" in line]
+    assert said == [f"  The app's task stopped: {pull}",
+                    "  The app's task stopped: ResourceInitializationError: no route"]
+    (next_line,) = [line for line in ask.lines if "two failed tasks in a row" in line]
+    tail = f"--stack-name {NAME} --region {REGION} --profile work"
+    assert f"To stop it now: aws cloudformation {stop} {tail}" in next_line
+    assert ask.lines.index(said[0]) + 1 == ask.lines.index(next_line)
+    assert "aws logs" not in ask.text  # no container of them ever started
+    # Every 15 seconds, not on every poll.
+    assert aws.names().count("list_tasks") <= 60 / 3
+
+
+def test_a_crashed_container_shows_its_exit_code_and_the_log(aws: FakeAws) -> None:
+    aws.stopped = [_task(1, 1, "Essential container in task exited",
+                         stopCode="EssentialContainerExited", containers=[{"exitCode": 1}])]
+    ask = _watch_service(aws, "CREATE_IN_PROGRESS", {})
+    assert "  The app's task stopped: Essential container in task exited (exit code 1)" in ask.lines
+    assert (f"  Its log: aws logs tail {LOGS} --since 15m --region {REGION} --profile work"
+            in ask.lines)
+    # ECS stopped this one itself: the code is the signal's, but it ran, so it has a log.
+    aws.stopped = [_task(1, 1, "Task failed ELB health checks", containers=[{"exitCode": 143}])]
+    aws.errors["cloudformation", "list_stack_resources"] = _error("AccessDenied")
+    aws.events.clear()
+    ask = _watch_service(aws, "UPDATE_IN_PROGRESS", {})
+    assert "  The app's task stopped: Task failed ELB health checks" in ask.lines
+    assert "exit code" not in ask.text and "Its log" not in ask.text
+
+
+def test_a_watch_that_may_not_read_the_tasks_goes_on_without_them(aws: FakeAws) -> None:
+    aws.errors["ecs", "list_tasks"] = _error("AccessDeniedException")
+    ask = _watch_service(aws, "CREATE_IN_PROGRESS", {}, polls=200)
+    assert aws.names().count("list_tasks") == 1
+    assert "task stopped" not in ask.text and "No news for 10 minutes" in ask.text
+    other = FakeAws()
+    other.errors["ecs", "list_tasks"] = [_error("ThrottlingException"), None]
+    other.stopped = [_task(1, 1, "crashed")]
+    ask = _watch_service(other, "CREATE_IN_PROGRESS", {}, polls=200)
+    assert ask.text.count("The app's task stopped: crashed") == 1
+    assert "No news for 10 minutes" not in ask.text  # its guess is no longer needed
 
 
 @pytest.mark.parametrize("stack", ["CREATE_IN_PROGRESS", "UPDATE_IN_PROGRESS",
@@ -2088,8 +2225,69 @@ def test_a_stack_that_cannot_be_updated_says_what_to_do(
 ) -> None:
     _deployed(aws, status=status)
     with pytest.raises(DeployError, match=text):
-        _deploy(aws, Person(), **FIRST)
+        _deploy(aws, _nobody(), **FIRST, **YES)
     assert _changed_nothing(aws)
+
+
+def test_a_failed_first_deploy_is_deleted_after_a_yes_and_deployed_again(aws: FakeAws) -> None:
+    failed = _deployed(aws, status="ROLLBACK_COMPLETE")["StackId"]
+    ask = Person(True, True)
+    assert _deploy(aws, ask, **FIRST).created
+    assert ask.asked == [
+        f"Delete the failed stack {NAME} and deploy again?", f"Apply this to {NAME}?"]
+    names = aws.names()
+    assert names.index("delete_stack") < names.index("create_change_set")
+    assert aws.last("delete_stack") == {"StackName": failed}  # the ID, not the name
+    assert aws.last("create_change_set")["ChangeSetType"] == "CREATE"
+    assert ask.text.index(f"Done: {NAME} is deleted.") < ask.text.index("Creating the ECS")
+    assert "state volume" not in ask.text
+
+
+@pytest.mark.parametrize("why", ["no", "--yes", "no terminal", "--dry-run", "protected", "no dsql"])
+def test_a_failed_first_deploy_is_never_deleted_without_a_yes(aws: FakeAws, why: str) -> None:
+    stack = _deployed(aws, status="ROLLBACK_COMPLETE")
+    stack["EnableTerminationProtection"] = why == "protected"
+    ask = {"no": Person(False), "no terminal": _nobody()}.get(why, Person())
+    options = {"--yes": YES, "no terminal": YES, "--dry-run": {"dry_run": True}}.get(why, {})
+    with pytest.raises(DeployError, match=f"is ROLLBACK_COMPLETE. .*destroy --stack-name {NAME}"):
+        _deploy(aws, ask, **({} if why == "no dsql" else FIRST), **options)
+    assert _changed_nothing(aws)
+
+
+@pytest.mark.parametrize("state", ["CREATE_FAILED", "ROLLBACK_FAILED", "DELETE_FAILED",
+                                   "ROLLBACK_IN_PROGRESS", "UPDATE_ROLLBACK_FAILED"])
+def test_only_a_rolled_back_create_is_offered_for_deletion(aws: FakeAws, state: str) -> None:
+    _deployed(aws, status=state)
+    with pytest.raises(DeployError, match=f"is {state}"):
+        _deploy(aws, Person(), **FIRST)  # a question without an answer fails the test
+    assert _changed_nothing(aws)
+
+
+def test_a_failed_deletion_of_the_failed_stack_ends_the_deploy(aws: FakeAws) -> None:
+    _deployed(aws, status="ROLLBACK_COMPLETE")
+    aws.outcome, aws.final = [("Sg", "DELETE_FAILED", "in use")], "DELETE_FAILED"
+    with pytest.raises(DeployError, match="(?s)Sg .*in use.*is DELETE_FAILED"):
+        _deploy(aws, Person(True), **FIRST)
+    assert "create_change_set" not in aws.names()
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_what_a_failed_host_leaves_is_said_before_its_deletion(
+    aws: FakeAws, readable: bool
+) -> None:
+    stack = _host(aws)
+    stack |= {"StackStatus": "ROLLBACK_COMPLETE", "_resources": [
+        {"LogicalResourceId": "AppHost", "ResourceType": "AWS::EC2::Instance",
+         "PhysicalResourceId": "i-1", "ResourceStatus": "DELETE_COMPLETE"},
+        {"LogicalResourceId": "StateVolume", "ResourceType": "AWS::EC2::Volume",
+         "PhysicalResourceId": "vol-1", "ResourceStatus": "DELETE_SKIPPED"}]}
+    if not readable:
+        aws.errors["cloudformation", "list_stack_resources"] = _error("AccessDenied")
+    ask = Person(False)
+    with pytest.raises(DeployError, match="ROLLBACK_COMPLETE"):
+        _deploy(aws, ask, target="ec2", dsql=DSQL_ARN, source="shop")
+    assert "bills until you delete it" in ask.text
+    assert (f"aws ec2 delete-volume --volume-id vol-1 --region {REGION}" in ask.text) is readable
 
 
 def test_a_first_deploy_stopped_with_delete_stack_says_so(aws: FakeAws) -> None:
@@ -2140,6 +2338,71 @@ def test_an_ec2_host_deploy(aws: FakeAws) -> None:
     assert aws.names("acm") == []
     assert "about 4 minutes" in ask.text
     assert result.inputs["target"] == "ec2" and result.inputs["subnets"] == ["subnet-priv-a"]
+
+
+NEW_HOST = {"target": "ec2", "dsql": DSQL_ARN, "source": "shop"}
+STOPPED_AT = "get the app source"  # the step in FAILED
+
+
+def test_a_new_host_is_ready_when_it_says_so(aws: FakeAws) -> None:
+    # FAILS WITHOUT THE FIX: "Done" came about 4 minutes before the app existed.
+    aws.console = ["", *[BOOT] * 25, BOOT + READY]
+    waits: list[float] = []
+    ask = Person(True)
+    request = DeployRequest(**NEW_HOST)
+    assert app_deploy.deploy(
+        request, session=aws, ask=ask, sleep=waits.append, now=lambda: NOW).created
+    assert sum(waits) == 260  # seconds
+    assert [line for line in ask.lines if "Still installing" in line] == [
+        "  Still installing (2 minutes).", "  Still installing (4 minutes)."]
+    done = ask.lines.index(f"Done: {HOST} is CREATE_COMPLETE, and the app is ready.")
+    assert "takes about 4 minutes" in "\n".join(ask.lines[:done])
+    assert "minutes" not in "\n".join(ask.lines[done:])
+
+
+def test_a_failed_install_names_the_step_and_where_to_read_why(aws: FakeAws) -> None:
+    aws.console = ["", BOOT + FAILED]
+    ask = Person(True)
+    with pytest.raises(DeployError) as caught:
+        _deploy(aws, ask, **NEW_HOST, profile="work")
+    tail = f"--region {REGION} --profile work"
+    assert str(caught.value).splitlines() == [
+        f"The stack {HOST} exists, but its host could not install the app. It stopped at the "
+        f"step: {STOPPED_AT}.",
+        f"To read why, open a shell on the host: aws ssm start-session --target i-1 {tail}",
+        "and run there: sudo tail -n 40 /var/log/dsql-migrator-userdata.log",
+        "A host installs the app at its first boot only. Fix the cause, delete the stack with: "
+        f"uv run {NAME} destroy --stack-name {HOST} {tail} -- then deploy again."]
+    assert caught.value.exit_code == 1 and "Done:" not in ask.text
+
+
+@pytest.mark.parametrize(("console", "error", "text", "reads"), [
+    (BOOT, None, "After 12 minutes the host has not said that the app is ready. To read why", 72),
+    (BOOT, _error("UnauthorizedOperation"), "ec2:GetConsoleOutput was denied", 1),
+    (BOOT, _error("UnsupportedOperation"), "Could not read the host's console", 5),
+    (BOOT, KeyboardInterrupt(), "Stopped waiting. The host goes on installing the app", 1),
+    (BOOT + READY, [_error("RequestLimitExceeded"), None], "and the app is ready.", 2),
+])
+def test_a_host_that_cannot_be_waited_for_is_still_deployed(
+    aws: FakeAws, console: str, error: Any, text: str, reads: int
+) -> None:
+    aws.console = console
+    if error:
+        aws.errors["ec2", "get_console_output"] = error
+    ask = Person(True)
+    assert _deploy(aws, ask, **NEW_HOST).created
+    assert text in ask.text and aws.names().count("get_console_output") == reads
+    assert f"Done: {HOST} is CREATE_COMPLETE" in ask.text
+    unknown = text.startswith(("ec2:", "Could not", "Stopped"))
+    assert ("allow about 4 minutes before you connect" in ask.text) is unknown
+
+
+def test_an_update_of_a_host_does_not_wait_for_its_first_boot(aws: FakeAws) -> None:
+    _host(aws)
+    aws.console = BOOT
+    ask = Person(True)
+    _deploy(aws, ask, target="ec2")
+    assert "get_console_output" not in aws.names() and "installs the app, which" not in ask.text
 
 
 def test_an_ec2_update_prints_the_port_forward_and_what_it_does_not_do(aws: FakeAws) -> None:
@@ -2388,10 +2651,21 @@ def test_a_fargate_deploy_without_two_zones_points_at_the_ec2_host(aws: FakeAws)
 # --- status and destroy ----------------------------------------------------------------------
 
 
-def _status(aws: FakeAws, name: Optional[str] = None) -> str:
+def _status(
+    aws: FakeAws, name: Optional[str] = None, profile: Optional[str] = None,
+    now: datetime = NOW + timedelta(days=1),
+) -> str:
     ask = _nobody()
-    app_deploy.status(session=aws, ask=ask, stack_name=name, region=None)
+    app_deploy.status(
+        session=aws, ask=ask, stack_name=name, region=None, profile=profile, now=lambda: now)
     return ask.text
+
+
+def _app(text: str) -> list[str]:
+    """What ``status`` says of the app, between the version and how to open it."""
+    lines = text.splitlines()
+    version = next(i for i, line in enumerate(lines) if line.startswith(("Image", "App source")))
+    return [line for line in lines[version + 1:] if "URL" not in line and "internal" not in line]
 
 
 def test_status(aws: FakeAws) -> None:
@@ -2404,7 +2678,7 @@ def test_status(aws: FakeAws) -> None:
     assert FORWARD in text and "https://example.test/x.git main" in text
     aws.stacks[NAME]["StackStatus"] = "ROLLBACK_COMPLETE"
     assert "destroy --stack-name" in _status(aws)
-    assert set(aws.names()) == {"describe_stacks"}
+    assert {name.split("_")[0] for name in aws.names()} == {"describe", "list", "get"}
 
 
 def test_status_of_a_wrong_name(aws: FakeAws) -> None:
@@ -2413,6 +2687,194 @@ def test_status_of_a_wrong_name(aws: FakeAws) -> None:
     aws.add_stack(NAME, "CREATE_COMPLETE", {})
     with pytest.raises(DeployError, match="not an app stack"):
         _status(aws)
+
+
+def test_status_of_a_healthy_app_is_one_line_and_its_log(aws: FakeAws) -> None:
+    _deployed(aws)
+    aws.stopped = [_task(1, 1, "Scaling activity initiated by (deployment x)"),
+                   _task(2, 2, "Task failed ELB health checks")]
+    log = f"Log: aws logs tail {LOGS} --since 1h --region {REGION}"
+    assert _app(_status(aws)) == [
+        "App: running (1 of 1 task), and the load balancer sees it healthy.", log]
+    assert f"{log} --profile work" in _status(aws, profile="work").splitlines()
+
+
+@pytest.mark.parametrize(("tasks", "targets", "stopped", "lines"), [
+    ((0, 1), [], 1, ["App: NOT running (0 of 1 task).", "  Its last task that failed: boom 1"]),
+    ((0, 1), [], 0, ["App: NOT running (0 of 1 task)."]),
+    ((1, 1), [{"State": "draining"}, {"State": "unhealthy", "Description": "codes: [502]"}], 1,
+     ["App: running (1 of 1 task). The load balancer does not see it healthy: unhealthy "
+      "(codes: [502]).", "  Its last task that failed: boom 1"]),
+    ((1, 1), [], 0,
+     ["App: running (1 of 1 task). The load balancer has no task to send requests to yet."]),
+    # Healthy at this moment, but its tasks keep stopping.
+    ((1, 1), [{"State": "healthy"}], 2,
+     ["App: running (1 of 1 task), and the load balancer sees it healthy.",
+      "  Its last task that failed (2 stopped in about the last hour): boom 2"]),
+])
+def test_status_says_why_the_app_does_not_run(
+    aws: FakeAws, tasks: tuple, targets: list, stopped: int, lines: list
+) -> None:
+    _deployed(aws)
+    aws.tasks, aws.targets = tasks, targets
+    aws.stopped = [_task(n, n, f"boom {n}") for n in range(1, stopped + 1)]
+    assert _app(_status(aws))[:-1] == lines
+
+
+def test_status_during_a_deploy_shows_the_task_and_how_to_stop(aws: FakeAws) -> None:
+    _deployed(aws, status="CREATE_IN_PROGRESS")
+    aws.tasks, aws.stopped = (0, 1), [_task(1, 1, "boom")]
+    text = _status(aws)
+    assert "App: NOT running" in text and "that failed: boom" in text
+    assert "aws cloudformation delete-stack" in text
+    # The service is not made yet: its row has no physical ID.
+    aws.stacks[NAME]["_resources"] = [
+        {"LogicalResourceId": "Service", "ResourceType": "AWS::ECS::Service"}]
+    assert "App:" not in _status(aws)
+
+
+@pytest.mark.parametrize(("service", "operation", "text"), [
+    ("cloudformation", "list_stack_resources", "App: whether it runs is not known."),
+    ("ecs", "describe_services", "App: whether it runs is not known."),
+    ("elbv2", "describe_target_health", "Whether the load balancer sees it healthy could not"),
+    ("ecs", "list_tasks", "Why its last task stopped could not be read"),
+])
+def test_status_goes_on_without_what_it_may_not_read(
+    aws: FakeAws, service: str, operation: str, text: str
+) -> None:
+    _deployed(aws)
+    aws.errors[service, operation] = _error("AccessDeniedException")
+    aws.tasks = (0, 1) if operation == "list_tasks" else (1, 1)
+    said = _status(aws)
+    assert text in said and "App URL: https://" in said
+
+
+@pytest.mark.parametrize(("console", "first"), [
+    (BOOT + READY, "App: ready. It answered after the host's last start."),
+    (BOOT + READY + BOOT, "App: starting. The host restarted, and the app has not answered since."),
+    (BOOT + READY + BOOT + READY, "App: ready. It answered after the host's last start."),
+    (BOOT + FAILED, f"App: NOT installed. The host stopped at the step: {STOPPED_AT}."),
+    # It installs at the first boot only: a restart does not help.
+    (BOOT + FAILED + BOOT, f"App: NOT installed. The host stopped at the step: {STOPPED_AT}."),
+])
+def test_status_of_a_host_is_what_it_says_on_its_console(
+    aws: FakeAws, console: str, first: str
+) -> None:
+    _host(aws)
+    aws.console = console
+    text = _status(aws, HOST, profile="work")
+    assert _app(text)[0] == first and FORWARD in text
+    shell = f"aws ssm start-session --target i-1 --region {REGION} --profile work"
+    assert (shell in text and "sudo tail -n 40 /var/log/dsql-migrator-userdata.log" in text) is (
+        "NOT installed" in first)
+
+
+@pytest.mark.parametrize("console", ["", BOOT, None])
+def test_status_of_a_host_that_says_nothing(aws: FakeAws, console: Any) -> None:
+    _host(aws)
+    aws.console = console
+    installing = "App: the host is still installing it. That takes about 4 minutes."
+    assert installing in _status(aws, HOST, now=NOW + timedelta(minutes=3))
+    # An older template's host never says anything, also not after an update of its stack.
+    assert "App:" not in _status(aws, HOST, now=NOW + timedelta(minutes=30))
+    updated = {**APP_RESOURCES["ec2"][0], "ResourceStatus": "UPDATE_COMPLETE"}
+    aws.stacks[HOST]["_resources"] = [updated]
+    assert "App:" not in _status(aws, HOST, now=NOW + timedelta(minutes=3))
+
+
+def test_status_of_a_stopped_host_does_not_say_it_is_ready(aws: FakeAws) -> None:
+    _host(aws)
+    aws.power = "stopped"
+    assert ("App: NOT running. The host i-1 is stopped. To start it: aws ec2 start-instances "
+            f"--instance-ids i-1 --region {REGION}") in _status(aws, HOST)
+    aws.errors["ec2", "describe_instances"] = _error("UnauthorizedOperation")
+    assert "App: ready. It answered after the host's last start." in _status(aws, HOST)
+    aws.errors["ec2", "get_console_output"] = _error("UnauthorizedOperation")
+    text = _status(aws, HOST)
+    assert "App: whether it runs is not known." in text and "ec2:GetConsoleOutput" in text
+    assert FORWARD in text
+
+
+# --- Finding the stack -----------------------------------------------------------------------
+
+
+def _two_apps(aws: FakeAws) -> None:
+    aws.add_stack("someone-elses", "CREATE_COMPLETE", {"VpcId": "vpc-1"})
+    _deployed(aws, "app-one")
+    _host(aws, "app-two")["StackStatus"] = "UPDATE_ROLLBACK_COMPLETE"
+
+
+def test_status_without_a_name_shows_the_only_app_stack(aws: FakeAws) -> None:
+    aws.add_stack("someone-elses", "CREATE_COMPLETE", {"VpcId": "vpc-1"})
+    _host(aws)
+    text = _status(aws)
+    assert f"No stack {NAME} in {REGION}. This is the tool's only app stack there:" in text
+    assert f"Stack: {HOST} in {REGION} (single EC2 host app stack)" in text and FORWARD in text
+    # A name that was typed is never replaced by another stack.
+    with pytest.raises(DeployError, match=f"(?s)No stack mine .*- {HOST} .*status --stack-name"):
+        _status(aws, "mine")
+
+
+@pytest.mark.parametrize("verb", ["status", "destroy", "deploy"])
+def test_a_stack_not_found_names_every_app_stack_with_its_command(
+    aws: FakeAws, verb: str
+) -> None:
+    _two_apps(aws)
+    run = {"status": lambda: _status(aws), "destroy": lambda: _destroy(aws, Person()),
+           "deploy": lambda: _deploy(aws, Person())}[verb]
+    with pytest.raises(DeployError) as caught:
+        run()
+    lines = str(caught.value).splitlines()
+    assert lines[0] == f"No stack {NAME} in {REGION}. This tool's app stacks there:"
+    base = f"uv run {NAME} {verb} --stack-name"
+    target = " --target ec2" if verb == "deploy" else ""
+    assert lines[1:3] == [
+        f"  - app-one (ECS Fargate app stack, CREATE_COMPLETE): {base} app-one --region {REGION}",
+        "  - app-two (single EC2 host app stack, UPDATE_ROLLBACK_COMPLETE): "
+        f"{base} app-two --region {REGION}{target}"]
+    assert caught.value.exit_code == (2 if verb == "deploy" else 1)
+    assert _changed_nothing(aws)
+
+
+def test_destroy_never_picks_the_only_app_stack(aws: FakeAws) -> None:
+    _host(aws)
+    with pytest.raises(DeployError, match=f"- {HOST} .*destroy --stack-name {HOST}"):
+        _destroy(aws, _nobody(), yes=True)
+    assert "delete_stack" not in aws.names()
+
+
+def test_without_the_right_to_list_stacks_the_answer_is_the_plain_one(aws: FakeAws) -> None:
+    _two_apps(aws)
+    gone = _error("ValidationError", "DescribeStacks", "Stack with id x does not exist")
+    for run, text in (
+        (lambda: _status(aws), "Check --stack-name, --region"),
+        (lambda: _destroy(aws, Person()), "Check --stack-name, --region"),
+        (lambda: _deploy(aws, Person()), "first deploy needs --dsql"),
+    ):
+        aws.errors["cloudformation", "describe_stacks"] = [gone, _error("AccessDenied")]
+        with pytest.raises(DeployError, match=text) as caught:
+            run()
+        assert "app-one" not in str(caught.value)
+
+
+def test_a_second_app_in_the_region_is_said_before_the_question(aws: FakeAws) -> None:
+    _deployed(aws, "app-one")
+    _deployed(aws, "undone", status="ROLLBACK_COMPLETE")
+    ask = Person(False)
+    with pytest.raises(Declined):
+        _deploy(aws, ask, **FIRST)
+    assert ask.asked == [f"Apply this to {NAME}?"]
+    note = ask.text[ask.text.index("Note: this tool already has an app"):]
+    assert f"uv run {NAME} deploy --stack-name app-one --region {REGION}" in note
+    assert "undone" not in note  # nothing to update there
+    # Neither an update nor the first app of a region says it.
+    for stacks in (["app-one", NAME], []):
+        aws = FakeAws()
+        for name in stacks:
+            _deployed(aws, name)
+        ask = Person(True)
+        _deploy(aws, ask, **({} if stacks else FIRST))
+        assert "already has an app" not in ask.text
 
 
 def _destroy(aws: FakeAws, ask: Person, name: Optional[str] = None, yes: bool = False) -> None:
@@ -2630,6 +3092,75 @@ def test_no_file_is_written_with_config(shell: FakeAws, tmp_path: Path) -> None:
     assert main(["deploy", "--config", "my.toml", "--yes"]) == 0
     assert not (tmp_path / "deploy.toml").exists()
     assert shell.sent()["EnableActivityLogCloudWatch"] == "true"
+
+
+def _from_file(tmp_path: Path, text: str) -> None:
+    (tmp_path / "deploy.toml").write_text(text)
+
+
+def test_the_first_deploys_file_says_which_stack_is_meant(
+    shell: FakeAws, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    seen: list[Optional[str]] = []
+    monkeypatch.setattr(cli, "_session", lambda profile: seen.append(profile) or shell)
+    shell.region_name = "us-west-2"  # FakeAws.client asserts the file's region
+    assert main(["deploy", "--target", "ec2", *ARGS[1:5], "--stack-name", "mine", "--profile",
+                 "work", "--yes"]) == 0
+    shell.stacks["mine"] = {**_host(shell, "mine")}
+    shell.events.clear()
+    capsys.readouterr()
+    said = f"From ./deploy.toml: the stack mine in {REGION}, profile work. For another one, give"
+    for command in (["status"], ["deploy", "--yes"]):
+        seen.clear()
+        assert main(command) == 0
+        assert said in capsys.readouterr().out and seen == ["work"]
+    assert shell.sent()["SourceDbSecurityGroupId"] is ...  # only which stack, not its values
+    monkeypatch.setattr(_Tty, "isatty", lambda self: True)
+    monkeypatch.setattr("builtins.input", lambda text: "")
+    assert main(["destroy"]) == 1
+    out, err = capsys.readouterr()
+    assert said in out and "Deleting the single EC2 host app stack mine" in out
+    assert "nothing was deleted" in err
+
+
+@pytest.mark.parametrize("command", [
+    ["status", "--stack-name", "x"], ["status", "--region", REGION], ["destroy", "--yes"],
+    ["deploy", "--yes", "--target", "ec2"], ["deploy", "--yes", "--stack-name", "x"],
+    ["deploy", "--yes", "--region", REGION], [*ARGS, "--dry-run"],
+    ["deploy", "--yes", "--source", "shop"],
+])
+def test_the_file_is_not_used_when_the_command_says_what_it_means(
+    shell: FakeAws, tmp_path: Path, capsys: pytest.CaptureFixture, command: list[str]
+) -> None:
+    _from_file(tmp_path, f"stack-name = 'mine'\nregion = '{REGION}'\n")
+    main(command)
+    out, err = capsys.readouterr()
+    assert "deploy.toml" not in out + err and "mine" not in out + err
+
+
+def test_the_profile_of_the_command_line_beats_the_files(
+    shell: FakeAws, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    seen: list[Optional[str]] = []
+    monkeypatch.setattr(cli, "_session", lambda profile: seen.append(profile) or shell)
+    _from_file(tmp_path, "target = 'ec2'\nprofile = 'file'\nregion = 'eu-west-1'\n")
+    _host(shell)
+    for command in (["status", "--profile", "p"], ["deploy", "--yes", "--profile", "p"]):
+        assert main(command) == 0  # no stack-name in the file: the default one of its target
+        assert f"the stack {HOST} in {REGION}, profile p." in capsys.readouterr().out
+    assert seen == ["p", "p"]
+
+
+@pytest.mark.parametrize("text", ["app = 'another program'\n", "not toml", "source = 'shop'\n"])
+def test_a_file_that_names_no_stack_does_not_stop_status(
+    shell: FakeAws, tmp_path: Path, capsys: pytest.CaptureFixture, text: str
+) -> None:
+    _from_file(tmp_path, text)
+    _deployed(shell)
+    assert main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert f"Stack: {NAME} in {REGION}" in out
+    assert ("./deploy.toml is not used: deploy.toml" in out) is ("source" not in text)
 
 
 def test_deploy_toml_is_git_ignored() -> None:

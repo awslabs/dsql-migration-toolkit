@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Optional
@@ -29,6 +29,14 @@ _OPTIONS: dict[str, type] = {
     "self-signed": bool, "public": bool, "admin-email": str, "domain": str, "allow-cidr": str,
     "ai": bool, "subnets": list, "alb-subnets": list,
 }
+
+# What a command that does not say which stack it means takes from ./deploy.toml.
+_WHICH_STACK = ("stack-name", "region", "target", "profile")
+
+_FROM_FILE = (
+    "Without --stack-name and --region, they come from ./deploy.toml, which the first deploy "
+    "writes{}."
+)
 
 # The first options, given on the command line, replace the second ones in the config file.
 _EITHER_OR = (
@@ -145,7 +153,8 @@ def add_parsers(subparsers: Any) -> None:
     more.add_argument("--dry-run", action="store_true", help="show the changes, apply none")
 
     parser = subparsers.add_parser(
-        "status", help="Show a deployed app's state and address.", allow_abbrev=False
+        "status", help="Show a deployed app's state and address.", allow_abbrev=False,
+        description=f"Show a deployed app's state and address. {_FROM_FILE.format('')}",
     )
     parser.set_defaults(func=_cmd_status)
     _add_stack_options(parser)
@@ -153,6 +162,10 @@ def add_parsers(subparsers: Any) -> None:
     parser = subparsers.add_parser(
         "destroy", help="Delete a deployed app (not the CDC infrastructure or any data).",
         allow_abbrev=False,
+        description=(
+            "Delete a deployed app (not the CDC infrastructure or any data). "
+            + _FROM_FILE.format(", unless --yes is given")
+        ),
     )
     parser.set_defaults(func=_cmd_destroy)
     _add_stack_options(parser)
@@ -300,7 +313,8 @@ def write_config(path: Path, inputs: Mapping[str, Any]) -> bool:
     """Write a first deploy's inputs as a config file, unless there is a file already."""
     lines = [
         "# Written by dsql-migration-toolkit deploy: the inputs of this deployment.",
-        f"# Nothing reads it by itself: {app_deploy.LAUNCH} deploy --config {path.name}",
+        "# status, destroy and deploy read which stack is meant from it, when they are not told.",
+        f"# To update with all of it: {app_deploy.LAUNCH} deploy --config {path.name}",
     ]
     inputs = dict(inputs)
     parameters = inputs.pop("set", {})
@@ -315,6 +329,36 @@ def write_config(path: Path, inputs: Mapping[str, Any]) -> bool:
     except FileExistsError:
         return False
     return True
+
+
+def last_deploy(args: argparse.Namespace, say: Callable[[str], None]) -> dict[str, Any]:
+    """Which stack ``./deploy.toml``, the file a first deploy writes, is about: its name, region,
+    target and profile. ``{}`` when the command line names a stack or a region itself, or there
+    is no such file."""
+    path = Path(CONFIG_FILE)
+    if args.stack_name or args.region or not path.is_file():
+        return {}
+    try:
+        config = read_config(str(path))
+    except UsageError as exc:  # it may be another program's
+        say(f"./{path} is not used: {str(exc).removeprefix('--config ')}")
+        return {}
+    found = {option: config[option] for option in _WHICH_STACK if option in config}
+    target = found.setdefault("target", app_deploy.FARGATE)
+    if not {"stack-name", "region"} & set(found) or getattr(args, "target", None) not in (
+        None, target
+    ):
+        return {}
+    name = found.setdefault("stack-name", app_deploy.APP_STACKS[target].default_name)
+    if args.profile:
+        found["profile"] = args.profile
+    region = f" in {found['region']}" if "region" in found else ""
+    profile = f", profile {found['profile']}" if "profile" in found else ""
+    say(
+        f"From ./{path}: the stack {name}{region}{profile}. For another one, give --stack-name "
+        "and --region."
+    )
+    return found
 
 
 # --- Commands --------------------------------------------------------------------------------
@@ -350,12 +394,12 @@ def _cmd_deploy(args: argparse.Namespace) -> int:
             for option in _OPTIONS
             if (value := getattr(args, option.replace("-", "_"))) is not None
         }
-        request = merge_options(
-            {**given, "set": _parse_set(args.set)}, config,
-            Path(args.config).name if args.config else "",
-        )
-        request = replace(request, yes=args.yes, dry_run=args.dry_run)
+        given["set"] = _parse_set(args.set)
+        request = merge_options(given, config, Path(args.config).name if args.config else "")
         terminal = Terminal(yes=args.yes)
+        if not (args.config or request.dsql or request.source):  # an update
+            request = merge_options(given, last_deploy(args, terminal.say), CONFIG_FILE)
+        request = replace(request, yes=args.yes, dry_run=args.dry_run)
         result = app_deploy.deploy(request, session=_session(request.profile), ask=terminal)
         if result.created and not args.config:
             path = Path(CONFIG_FILE)
@@ -372,18 +416,29 @@ def _cmd_deploy(args: argparse.Namespace) -> int:
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
-    return _run(
-        lambda: app_deploy.status(
-            session=_session(args.profile), ask=Terminal(), stack_name=args.stack_name,
-            region=args.region, profile=args.profile,
+    def action() -> None:
+        terminal = Terminal()
+        last = last_deploy(args, terminal.say)
+        profile = args.profile or last.get("profile")
+        app_deploy.status(
+            session=_session(profile), ask=terminal, profile=profile,
+            stack_name=args.stack_name or last.get("stack-name"),
+            region=args.region or last.get("region"),
         )
-    )
+
+    return _run(action)
 
 
 def _cmd_destroy(args: argparse.Namespace) -> int:
-    return _run(
-        lambda: app_deploy.destroy(
-            session=_session(args.profile), ask=Terminal(yes=args.yes),
-            stack_name=args.stack_name, region=args.region, profile=args.profile, yes=args.yes,
+    def action() -> None:
+        terminal = Terminal(yes=args.yes)
+        # Not with --yes: nobody would see which stack the file means before it is deleted.
+        last = {} if args.yes else last_deploy(args, terminal.say)
+        profile = args.profile or last.get("profile")
+        app_deploy.destroy(
+            session=_session(profile), ask=terminal, profile=profile, yes=args.yes,
+            stack_name=args.stack_name or last.get("stack-name"),
+            region=args.region or last.get("region"),
         )
-    )
+
+    return _run(action)

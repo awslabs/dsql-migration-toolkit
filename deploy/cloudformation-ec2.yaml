@@ -1377,19 +1377,28 @@ Resources:
             install -m 600 /dev/null /var/log/dsql-migrator-userdata.log
             exec > /var/log/dsql-migrator-userdata.log 2>&1
 
+            # --- A failure is said on the instance console ----------------------
+            # `deploy` and `status` read it there. A fixed text with the name of the step,
+            # never a command or its output: those stay in the root-only log.
+            STEP="install the base packages"
+            trap '[ $? -eq 0 ] || { echo; echo "dsql-migrator-host: install failed: $STEP"; } > /dev/console' EXIT
+
             # --- Base packages: git + uv + SSM agent (NO Docker) ----------------
             dnf install -y git tar gzip
             # Amazon Linux 2023 ships the SSM agent; ensure it is running so Session
             # Manager + port-forward (the only access path) work immediately.
             systemctl enable --now amazon-ssm-agent
+            STEP="install uv"
             # uv (pinned, matches deploy/Dockerfile) installed system-wide. It
             # auto-provisions CPython 3.12 (.python-version) during `uv sync`.
             export UV_INSTALL_DIR=/usr/local/bin
             curl -LsSf https://astral.sh/uv/0.13.17/install.sh | sh
 
+            STEP="create the service user"
             # --- Dedicated non-root service user (replaces the container uid) ----
             id dsqlapp &>/dev/null || useradd --system --home-dir /opt/dsql-migrator --shell /usr/sbin/nologin dsqlapp
 
+            STEP="mount the state volume"
             # --- Retained EBS state volume --------------------------------------
             # Wait for the data volume attachment (/dev/sdf, presented as an nvme
             # device on Nitro; the ec2 udev rules create the /dev/sdf symlink).
@@ -1416,6 +1425,7 @@ Resources:
             # The systemd service runs as dsqlapp; give it ownership of the state mount.
             chown -R dsqlapp:dsqlapp /var/lib/dsql-migrator
 
+            STEP="get the app source"
             # --- Obtain the app source (NO Docker/ECR) --------------------------
             # SourceMode selects how the source lands at /opt/dsql-migrator:
             #   s3   -> download+extract a source tarball from S3 (restricted network
@@ -1439,12 +1449,14 @@ Resources:
                 git clone --depth 1 --branch ${SourceRepoRef} ${SourceRepoUrl} /opt/dsql-migrator
             fi
 
+            STEP="install the Python packages"
             # --- Sync the venv from the frozen lock -------------------------------
             # Editable root install, so __file__ resolves into the checkout
             # (connectors/plugins/*.zip + deploy/cdc-stack/cdc-stack.yaml).
             sudo -u dsqlapp -H /usr/local/bin/uv sync --frozen --no-dev \
               --project /opt/dsql-migrator
 
+            STEP="read the storage secret"
             # --- Fetch the cookie-signing secret + derive the CDC deploy-role ARN ---
             # Untraced: set -x would write the secret's value to the log.
             { set +x; } 2>/dev/null
@@ -1452,6 +1464,7 @@ Resources:
             set -x
             CDC_DEPLOY_ROLE_ARN="arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AWS::StackName}-cdc-deploy"
 
+            STEP="start the service"
             # --- Runtime env (0600; read by the systemd unit) -------------------
             # APP_HOST=127.0.0.1: bind loopback only; the UI is reached via the SSM
             # port-forward to this host port, never exposed on a network interface
@@ -1509,6 +1522,25 @@ Resources:
             EOF
             systemctl daemon-reload
             systemctl enable --now dsql-migrator.service
+
+            # --- Say on the instance console when the app answers ---------------
+            # On every boot, so that `status` stays right after a restart. It is a unit of its
+            # own that the app's unit does not know, and nothing waits for it (Type=simple, and
+            # || true here): it can neither stop nor delay the app. The port is read from the
+            # env file, as the app reads it.
+            cat > /etc/systemd/system/dsql-migrator-ready.service <<'EOF' || true
+            [Unit]
+            Description=Say on the instance console when the migration tool answers
+            After=dsql-migrator.service
+
+            [Service]
+            Type=simple
+            ExecStart=/bin/sh -c 'until curl -s -o /dev/null -m 5 http://127.0.0.1:$(sed -n s/^DSQL_MIGRATOR_APP_PORT=//p /etc/dsql-migrator.env)/; do sleep 5; done; { echo; echo dsql-migrator-host: ready; } > /dev/console'
+
+            [Install]
+            WantedBy=multi-user.target
+            EOF
+            systemctl enable --now dsql-migrator-ready.service || true
 
   # Durable state volume: job/session SQLite + activity log (no table data).
   # Retain on BOTH delete and replace so the migration's state survives

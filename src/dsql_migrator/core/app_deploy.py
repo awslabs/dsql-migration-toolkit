@@ -29,7 +29,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import combinations, product
 from pathlib import Path
 from typing import Any, NamedTuple, Optional, Protocol
@@ -256,6 +256,7 @@ _POLL_SECONDS = 5.0
 _READ_FAILURES_TOLERATED = 5
 _CHANGE_SET_POLLS = 120
 _QUIET_POLLS = 120  # 10 minutes without an event: longer than a normal start of the app's task
+_TASK_POLLS = 3  # every 15 seconds while the service starts: has a task of it stopped?
 
 
 # --- AWS access ------------------------------------------------------------------------------
@@ -1426,7 +1427,43 @@ def _not_ours(name: str) -> DeployError:
     )
 
 
-def _no_stack(name: str, region: str) -> DeployError:
+def _app_stacks(aws: Aws) -> list[dict]:
+    """This tool's app stacks in the region; none when this identity may not list them."""
+    try:
+        return [
+            stack
+            for stack in aws.pages(
+                "cloudformation", "describe_stacks", "read the region's stacks", "Stacks"
+            )
+            if identify(stack)
+        ]
+    except DeployError:
+        return []
+
+
+def _named(
+    stacks: Sequence[Mapping[str, Any]], verb: str, region: str, profile: Optional[str]
+) -> str:
+    """Each app stack on a line with its state and the command line for it."""
+    lines = []
+    for stack in stacks:
+        app = identify(stack)
+        line = command(verb, str(stack["StackName"]), region, profile)
+        if verb == "deploy" and app is APP_STACKS[EC2]:
+            line += f" --target {EC2}"
+        label = app.label if app else ""
+        lines.append(f"  - {stack['StackName']} ({label}, {stack.get('StackStatus')}): {line}")
+    return "\n".join(lines)
+
+
+def _no_stack(
+    name: str, region: str, found: Sequence[Mapping[str, Any]], verb: str, profile: Optional[str]
+) -> DeployError:
+    if found:
+        return DeployError(
+            f"No stack {name} in {region}. This tool's app stacks there:\n"
+            f"{_named(found, verb, region, profile)}"
+        )
     return DeployError(
         f"No stack {name} in {region}. Check --stack-name, --region and --profile. On a single "
         f"EC2 host the default name is {APP_STACKS[EC2].default_name}. An app stack from an "
@@ -1496,12 +1533,16 @@ def follow(
 
     The end is the stack's OWN event with a finished status. ``DescribeStacks`` can still
     show the state from before the operation right after it was started.
+    While an ECS service of the stack starts, it also says why a task of it stopped.
     """
     look = f"To look at it: {command('status', name, aws.region, profile)}"
     events: list[dict] = []
     shown: dict[str, str] = {}
-    failures = quiet = 0
-    service = ""
+    failures = quiet = polls = 0
+    service = service_arn = ""
+    since: Any = None  # when this operation reached the service: an older task is not its
+    told: set[str] = set()  # why tasks stopped, as said already
+    blind = False  # this identity may not read the tasks
     try:
         while True:
             try:
@@ -1527,7 +1568,9 @@ def follow(
                 clock = f"{stamp:%H:%M:%S}  " if isinstance(stamp, datetime) else ""
                 if event.get("ResourceType") == "AWS::ECS::Service":
                     service = str(event.get("LogicalResourceId"))
-                    _add_why_no_task(aws, event)
+                    service_arn = str(event.get("PhysicalResourceId") or service_arn)
+                    since = since or stamp
+                    _add_why_no_task(aws, event, since)
                 reason = event.get("ResourceStatusReason")
                 tail = f"  {reason}" if reason and status.endswith("_FAILED") else ""
                 # CloudFormation repeats a resource's IN_PROGRESS event once it has an ID.
@@ -1540,12 +1583,33 @@ def follow(
                 ):
                     return status, events
             quiet = 0 if fresh else quiet + 1
-            if quiet == _QUIET_POLLS and {shown.get(name), shown.get(service)} <= {
+            polls += 1
+            starting = {shown.get(name), shown.get(service)} <= {
                 "CREATE_IN_PROGRESS", "UPDATE_IN_PROGRESS",
-            }:
+            }
+            if starting and not blind and polls % _TASK_POLLS == 0:
+                try:
+                    stops = _why_tasks_stopped(aws, service_arn, since)
+                except DeployError as exc:  # a help only: the deploy goes on without it
+                    stops, blind = [], exc.code in _DENIED
+                for stop in stops:
+                    if stop.why in told:
+                        continue
+                    ask.say(f"  The app's task stopped: {stop.why}")
+                    if stop.ran and (log := _log_command(aws, stack_id, "15m", profile)):
+                        ask.say(f"  Its log: {log}")
+                    if not told:
+                        ask.say(
+                            "  ECS starts another one. After two failed tasks in a row it gives "
+                            "up, and CloudFormation undoes this. "
+                            + next_step(shown[name], name, aws.region, profile).replace(
+                                "\n", "\n  ")
+                        )
+                    told.add(stop.why)
+            if quiet == _QUIET_POLLS and starting and not told:
                 ask.say(
                     "  No news for 10 minutes: the app's task may be failing to start. ECS gives "
-                    "up after a few tries, and CloudFormation then undoes this. The service's "
+                    "up after two tries, and CloudFormation then undoes this. The service's "
                     f"events and stopped tasks say why: open the cluster {name}-cluster in the "
                     f"ECS console. {next_step(shown[name], name, aws.region, profile)}"
                 )
@@ -1556,36 +1620,90 @@ def follow(
         ) from None
 
 
-def _add_why_no_task(aws: Aws, event: dict) -> None:
-    """Add to a failed ECS service's reason why its last task stopped. CloudFormation says only
-    that the circuit breaker was triggered, and a first create then deletes the cluster."""
-    reason = str(event.get("ResourceStatusReason") or "")
+class _Stop(NamedTuple):
+    why: str
+    ran: bool  # its container had started, so the app's log can say more
+
+
+def _why_tasks_stopped(aws: Aws, service: str, since: Any = None) -> list[_Stop]:
+    """Why tasks of the ECS service (an ARN) stopped, oldest first. Failures only: not the task
+    of the version before, which a deployment stops ("Scaling activity ..."), and none that was
+    made before ``since``."""
     # arn:aws:ecs:<region>:<account>:service/<cluster>/<service>
-    parts = str(event.get("PhysicalResourceId")).split("/")
-    if "circuit breaker" not in reason.lower() or len(parts) != 3:
-        return
+    parts = service.split("/")
+    if len(parts) != 3:
+        return []
     doing = "read why the app's task stopped"
-    try:
-        arns = aws.call(
-            "ecs", "list_tasks", doing, cluster=parts[1], desiredStatus="STOPPED"
-        ).get("taskArns")
-        tasks = arns and aws.call(
-            "ecs", "describe_tasks", doing, cluster=parts[1], tasks=arns
-        ).get("tasks")
-    except DeployError:
-        return
-    # Not the task of the version before, which the deployment stopped ("Scaling activity ...").
+    arns = aws.call(
+        "ecs", "list_tasks", doing, cluster=parts[1], desiredStatus="STOPPED"
+    ).get("taskArns")
+    tasks = arns and aws.call(
+        "ecs", "describe_tasks", doing, cluster=parts[1], tasks=arns
+    ).get("tasks")
     failed = [
         t for t in tasks or ()
         if t.get("stoppedAt") and t.get("group") == f"service:{parts[2]}"
         and "Scaling activity" not in str(t.get("stoppedReason"))
+        and not (since and t.get("createdAt") and t["createdAt"] < since)
     ]
-    if failed:
-        last = max(failed, key=lambda t: t["stoppedAt"])
-        why = [last.get("stoppedReason"), *(c.get("reason") for c in last.get("containers") or ())]
-        event["ResourceStatusReason"] = " ".join(
-            [reason, "The app's task stopped:", *dict.fromkeys(w for w in why if w)]
+    stops = []
+    for task in sorted(failed, key=lambda t: t["stoppedAt"]):
+        containers = task.get("containers") or ()
+        codes = [c["exitCode"] for c in containers if c.get("exitCode") is not None]
+        why = [task.get("stoppedReason"), *(c.get("reason") for c in containers)]
+        # Not for a container that ECS stopped itself: its code is that of the stop signal.
+        if codes and task.get("stopCode") == "EssentialContainerExited":
+            why.append(f"(exit code {codes[0]})")
+        stops.append(_Stop(" ".join(dict.fromkeys(w for w in why if w)), bool(codes)))
+    return stops
+
+
+def _add_why_no_task(aws: Aws, event: dict, since: Any = None) -> None:
+    """Add to a failed ECS service's reason why its last task stopped. CloudFormation says only
+    that the circuit breaker was triggered, and a first create then deletes the cluster."""
+    reason = str(event.get("ResourceStatusReason") or "")
+    if "circuit breaker" not in reason.lower():
+        return
+    try:
+        stops = _why_tasks_stopped(aws, str(event.get("PhysicalResourceId")), since)
+    except DeployError:
+        return
+    if stops:
+        event["ResourceStatusReason"] = f"{reason} The app's task stopped: {stops[-1].why}"
+
+
+def _resources_by_type(aws: Aws, stack: str) -> dict[str, dict]:
+    """The stack's resources that exist, by type. Only for a type it has one of."""
+    return {
+        str(row.get("ResourceType")): row
+        for row in aws.pages(
+            "cloudformation", "list_stack_resources", "list the stack's resources",
+            "StackResourceSummaries", StackName=stack,
         )
+        if row.get("ResourceStatus") != "DELETE_COMPLETE"
+    }
+
+
+def _resource_id(rows: Mapping[str, Mapping[str, Any]], kind: str) -> str:
+    return str(rows.get(kind, {}).get("PhysicalResourceId") or "")
+
+
+def _log_command(aws: Aws, stack: str, since: str, profile: Optional[str]) -> str:
+    """The command that prints the app's log; ``""`` when the log group is not known."""
+    try:
+        group = _resource_id(_resources_by_type(aws, stack), "AWS::Logs::LogGroup")
+    except DeployError:
+        return ""
+    return _tail_log(aws, group, since, profile) if group else ""
+
+
+def _tail_log(aws: Aws, group: str, since: str, profile: Optional[str]) -> str:
+    return f"aws logs tail {group} --since {since} {_aws_options(aws.region, profile)}"
+
+
+def _aws_options(region: str, profile: Optional[str]) -> str:
+    """How an ``aws`` command line of this region and profile ends."""
+    return f"--region {region}{f' --profile {profile}' if profile else ''}"
 
 
 def root_causes(events: Sequence[Mapping[str, Any]], stack_id: str) -> list[str]:
@@ -1754,9 +1872,19 @@ def deploy(
                     f"{found.target}, or choose another --stack-name."
                 )
             step = next_step(status, name, aws.region, request.profile)
-            if step:
+            if status == "ROLLBACK_COMPLETE" and _deletes_the_failed_stack(job, existing, sleep):
+                existing = None
+            elif step:
                 raise DeployError(f"The stack {name} is {status}. {step}")
-            job.previous = stack_parameters(existing)
+            else:
+                job.previous = stack_parameters(existing)
+    if existing is None and not (request.dsql or request.source):  # an update was meant
+        found = _app_stacks(aws)
+        if found:
+            raise UsageError(
+                f"{_no_stack(name, aws.region, found, 'deploy', request.profile)}\n"
+                "For a new app, give --dsql and --source."
+            )
     if job.previous is None:
         check_stack_name(name, stack, new=True)
     # After the stack is identified: a missing --target must not read as an unknown parameter.
@@ -1787,8 +1915,9 @@ def deploy(
     )
     if status not in {"CREATE_COMPLETE", "UPDATE_COMPLETE"}:
         raise _failed(job, status, root_causes(events, stack_id))
+    ready = not job.fargate and job.previous is None and _wait_for_the_host(job, sleep)
     ask.say("")
-    ask.say(f"Done: {name} is {status}.")
+    ask.say(f"Done: {name} is {status}{', and the app is ready' if ready else ''}.")
     look = command("status", name, aws.region, request.profile)
     try:
         _say_how_to_reach(job, values, stack_outputs(describe_stack(aws, name) or {}))
@@ -1798,6 +1927,38 @@ def deploy(
     if job.previous is not None:
         return DeployResult()
     return DeployResult(created=True, inputs=_inputs(job, values))
+
+
+def _deletes_the_failed_stack(
+    job: _Deploy, stack: Mapping[str, Any], sleep: Callable[[float], None]
+) -> bool:
+    """Offer to delete a stack whose first create failed and was undone: nothing of it can be
+    used, and CloudFormation takes no update of it. ``False`` when it is still there."""
+    request, aws, ask, name = job.request, job.aws, job.ask, job.name
+    if (
+        request.yes or request.dry_run or not ask.interactive
+        or not request.dsql  # the deploy after it would stop for want of --dsql
+        or stack.get("EnableTerminationProtection")
+    ):
+        return False
+    check_stack_name(name, job.stack, new=True)
+    ask.say(f"The stack {name} is ROLLBACK_COMPLETE: its first deploy failed and was undone.")
+    if not job.fargate:
+        try:
+            volume = _resource_id(_resources_by_type(aws, name), "AWS::EC2::Volume")
+        except DeployError:
+            ask.say("If it left a state volume, that volume bills until you delete it.")
+        else:
+            if volume:
+                ask.say(
+                    f"It leaves the state volume {volume}, which bills until you delete it: aws ec2 "
+                    f"delete-volume --volume-id {volume} "
+                    f"{_aws_options(aws.region, request.profile)}"
+                )
+    if not ask.confirm(f"Delete the failed stack {name} and deploy again?"):
+        return False
+    _delete(aws, name, str(stack["StackId"]), ask, request.profile, sleep)
+    return True
 
 
 def _caller_account(aws: Aws) -> str:
@@ -2454,6 +2615,14 @@ def _apply(
             "The update can restart the app: a Full Load or Validation running in it is "
             "interrupted. Finish or stop running jobs first."
         )
+    if job.previous is None:
+        others = [s for s in _app_stacks(aws) if s.get("StackStatus") in _UPDATABLE]
+        if others:
+            ask.say(
+                f"Note: this tool already has an app in {aws.region}, and this deploy makes "
+                "another one. To update the one that is there instead of this:\n"
+                f"{_named(others, 'deploy', aws.region, request.profile)}"
+            )
     if request.dry_run:
         ask.say("Dry run: stopped here.")
         return None
@@ -2758,9 +2927,7 @@ def _say_how_to_reach(
             f"Sign in as {parameters['CognitoAdminEmail']}: Cognito emailed a temporary password "
             "there."
         )
-    if not job.fargate and new:
-        ask.say("The host is still installing the app: allow about 4 minutes before you connect.")
-    elif job.host_replaced:
+    if job.host_replaced:
         ask.say("If the host was replaced, it installs the app again before it can be opened.")
     access = _source_access(job, values)  # read again: a rule may have been added meanwhile
     first = "Next: open the app and start at Connect."
@@ -2801,19 +2968,210 @@ def _inputs(job: _Deploy, values: Mapping[str, Value]) -> dict[str, Any]:
     return {key: value for key, value in inputs.items() if value}
 
 
+# --- What the single EC2 host says of itself -------------------------------------------------
+
+# What the host writes to its console (the UserData of cloudformation-ec2.yaml), and the line
+# a Linux kernel starts with: a host that says nothing after it has restarted since.
+_HOST_SAYS = re.compile(r"dsql-migrator-host: (ready|install failed: [A-Za-z ]+)|Linux version \d")
+_HOST_FAILED = "install failed: "
+_HOST_POLL_SECONDS = 10.0
+_HOST_MINUTES = 12  # the installation takes about 4
+
+
+def _read_host(aws: Aws, host: str) -> str:
+    """The last thing the host said: ``ready``, ``install failed: <step>``, ``restarted`` (it
+    was ready, and has not said so since it restarted), or ``""`` for nothing."""
+    answer = aws.call(
+        "ec2", "get_console_output", "read the host's console", InstanceId=host, Latest=True
+    )
+    said = [match[1] for match in _HOST_SAYS.finditer(str(answer.get("Output") or ""))]
+    last = next((line for line in reversed(said) if line), "")
+    # It installs at the first boot only, so a restart changes nothing about a failed one.
+    return "restarted" if last == "ready" and said[-1] != "ready" else last.strip()
+
+
+def _why_the_install_failed(aws: Aws, host: str, profile: Optional[str]) -> str:
+    return (
+        "To read why, open a shell on the host: aws ssm start-session --target "
+        f"{host} {_aws_options(aws.region, profile)}\n"
+        "and run there: sudo tail -n 40 /var/log/dsql-migrator-userdata.log"
+    )
+
+
+def _wait_for_the_host(job: _Deploy, sleep: Callable[[float], None]) -> bool:
+    """Wait until a new host says on its console that the app answers. ``False`` when that is
+    not known: the stack is there either way."""
+    aws, ask, profile = job.aws, job.ask, job.request.profile
+    ask.say("")
+    ask.say(
+        "The stack is there. Its host now installs the app, which takes about 4 minutes. Ctrl-C "
+        "stops only the waiting."
+    )
+    said, polls, failures = "", 0, 0
+    try:
+        host = _resource_id(_resources_by_type(aws, job.name), "AWS::EC2::Instance")
+        while not said and polls < _HOST_MINUTES * 60 / _HOST_POLL_SECONDS:
+            if polls:
+                sleep(_HOST_POLL_SECONDS)
+            minutes, rest = divmod(polls * _HOST_POLL_SECONDS, 60)
+            if minutes and minutes % 2 == 0 and not rest:
+                ask.say(f"  Still installing ({minutes:.0f} minutes).")
+            polls += 1
+            try:
+                said = _read_host(aws, host)
+                failures = 0
+            except DeployError as exc:
+                failures += 1
+                if exc.code in _DENIED or failures >= _READ_FAILURES_TOLERATED:
+                    raise
+    except DeployError as exc:
+        ask.say(
+            f"{exc}\nSo it is not known when the app is ready. The host is still installing it: "
+            "allow about 4 minutes before you connect."
+        )
+        return False
+    except KeyboardInterrupt:
+        ask.say(
+            "Stopped waiting. The host goes on installing the app: allow about 4 minutes before "
+            "you connect."
+        )
+        return False
+    if said.startswith(_HOST_FAILED):
+        raise DeployError(
+            f"The stack {job.name} exists, but its host could not install the app. It stopped "
+            f"at the step: {said.removeprefix(_HOST_FAILED)}.\n"
+            f"{_why_the_install_failed(aws, host, profile)}\n"
+            "A host installs the app at its first boot only. Fix the cause, delete the stack "
+            f"with: {command('destroy', job.name, aws.region, profile)} -- then deploy again."
+        )
+    if not said:
+        ask.say(
+            f"After {_HOST_MINUTES} minutes the host has not said that the app is ready. "
+            f"{_why_the_install_failed(aws, host, profile)}"
+        )
+    return said == "ready"
+
+
+def _host_lines(aws: Aws, name: str, profile: Optional[str], now: datetime) -> list[str]:
+    """Whether the app runs on the host. Nothing for a host that never said: the template it
+    was made from did not have it say anything."""
+    row = _resources_by_type(aws, name).get("AWS::EC2::Instance", {})
+    host = str(row.get("PhysicalResourceId") or "")
+    if not host:
+        return []
+    try:
+        (found,) = aws.call(
+            "ec2", "describe_instances", "read the host", InstanceIds=[host]
+        )["Reservations"]
+        power = str(found["Instances"][0]["State"]["Name"])
+    except (DeployError, LookupError, ValueError):
+        power = "running"  # not known: what the console says still helps
+    if power in ("stopping", "stopped"):  # its console still holds what it said before
+        return [
+            f"App: NOT running. The host {host} is {power}. To start it: aws ec2 start-instances "
+            f"--instance-ids {host} {_aws_options(aws.region, profile)}"
+        ]
+    said = _read_host(aws, host)
+    if said == "ready":
+        return ["App: ready. It answered after the host's last start."]
+    if said == "restarted":
+        return ["App: starting. The host restarted, and the app has not answered since."]
+    if said:
+        return [
+            f"App: NOT installed. The host stopped at the step: {said.removeprefix(_HOST_FAILED)}.",
+            _why_the_install_failed(aws, host, profile),
+            "A host installs the app at its first boot only: fix the cause, then deploy a new "
+            "stack.",
+        ]
+    made = row.get("LastUpdatedTimestamp")
+    if row.get("ResourceStatus") in ("CREATE_IN_PROGRESS", "CREATE_COMPLETE") and (
+        isinstance(made, datetime) and now - made < timedelta(minutes=_HOST_MINUTES)
+    ):
+        return ["App: the host is still installing it. That takes about 4 minutes."]
+    return []
+
+
 # --- status ----------------------------------------------------------------------------------
+
+
+def _service_lines(aws: Aws, name: str, profile: Optional[str]) -> list[str]:
+    """Whether the app's task runs and the load balancer sees it healthy; else why not."""
+    rows = _resources_by_type(aws, name)
+    service = _resource_id(rows, "AWS::ECS::Service")
+    if service.count("/") != 2:  # not made yet, or gone with a failed create
+        return []
+    found = aws.call(
+        "ecs", "describe_services", "read the app's service",
+        cluster=service.split("/")[1], services=[service],
+    ).get("services")
+    if not found:
+        return []
+    running, desired = int(found[0].get("runningCount", 0)), int(found[0].get("desiredCount", 0))
+    count = f"{running} of {desired} task{'' if desired == 1 else 's'}"
+    health = ""
+    if not running:
+        lines = [f"App: NOT running ({count})."]
+    else:
+        health = _target_health(aws, _resource_id(rows, "AWS::ElasticLoadBalancingV2::TargetGroup"))
+        lines = [
+            f"App: running ({count}), and the load balancer sees it healthy."
+            if health == "healthy"
+            else f"App: running ({count}). {health}"
+        ]
+    try:
+        stops = _why_tasks_stopped(aws, service)
+    except DeployError:
+        stops = []
+        if not running:
+            lines.append("  Why its last task stopped could not be read from ECS.")
+    if stops and (health != "healthy" or len(stops) > 1):
+        often = f" ({len(stops)} stopped in about the last hour)" if len(stops) > 1 else ""
+        lines.append(f"  Its last task that failed{often}: {stops[-1].why}")
+    group = _resource_id(rows, "AWS::Logs::LogGroup")
+    if group:
+        lines.append(f"Log: {_tail_log(aws, group, '1h', profile)}")
+    return lines
+
+
+def _target_health(aws: Aws, group: str) -> str:
+    """``healthy``, or a sentence on what the load balancer sees."""
+    try:
+        rows = aws.call(
+            "elbv2", "describe_target_health", "read the load balancer's health checks",
+            TargetGroupArn=group,
+        ).get("TargetHealthDescriptions") or []
+    except DeployError:
+        return "Whether the load balancer sees it healthy could not be read."
+    seen = [row.get("TargetHealth") or {} for row in rows]
+    if any(health.get("State") == "healthy" for health in seen):
+        return "healthy"
+    # A task that is being replaced leaves the load balancer as "draining".
+    seen = [health for health in seen if health.get("State") != "draining"]
+    if not seen:
+        return "The load balancer has no task to send requests to yet."
+    why = seen[0].get("Description") or seen[0].get("Reason")
+    return (
+        f"The load balancer does not see it healthy: {seen[0].get('State')}"
+        f"{f' ({why})' if why else ''}."
+    )
 
 
 def status(
     *, session: Any, ask: Operator, stack_name: Optional[str], region: Optional[str],
     profile: Optional[str] = None,
+    now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
 ) -> None:
-    """The app stack's state, version and address."""
+    """The app stack's state, whether the app runs, its version and its address."""
     aws = Aws(session, session_region(region, session))
     name = stack_name or APP_STACKS[FARGATE].default_name
     stack = describe_stack(aws, name)
     if stack is None:
-        raise _no_stack(name, aws.region)
+        found = _app_stacks(aws)
+        if stack_name or len(found) != 1:
+            raise _no_stack(name, aws.region, found, "status", profile)
+        stack = found[0]
+        ask.say(f"No stack {name} in {aws.region}. This is the tool's only app stack there:")
+        name = str(stack["StackName"])
     state = str(stack.get("StackStatus"))
     app = identify(stack)
     if app is None and state != "REVIEW_IN_PROGRESS":
@@ -2834,6 +3192,14 @@ def status(
             f"App source: {parameters.get('SourceRepoUrl')} {parameters.get('SourceRepoRef')} "
             "(as of the host's first boot)"
         )
+    try:
+        for line in (
+            _service_lines(aws, name, profile) if app.target == FARGATE
+            else _host_lines(aws, name, profile, now())
+        ):
+            ask.say(line)
+    except DeployError as exc:  # the stack's own state is known
+        ask.say(f"App: whether it runs is not known. {exc}")
     step = next_step(state, name, aws.region, profile)
     if step:
         ask.say(step)
@@ -2860,7 +3226,7 @@ def destroy(
     account = _caller_account(aws)
     stack = describe_stack(aws, name)
     if stack is None:
-        raise _no_stack(name, aws.region)
+        raise _no_stack(name, aws.region, _app_stacks(aws), "destroy", profile)
     state = str(stack.get("StackStatus"))
     aws_tail = f"--stack-name {name} --region {aws.region}" + (
         f" --profile {profile}" if profile else ""
@@ -2941,7 +3307,14 @@ def destroy(
     ask.say("A Full Load or Validation running in the app stops.")
     if not yes and ask.type_name(f"Type the stack name ({name}) to delete it:") != name:
         raise Declined("Declined: nothing was deleted.")
-    stack_id = str(stack["StackId"])
+    _delete(aws, name, str(stack["StackId"]), ask, profile, sleep)
+
+
+def _delete(
+    aws: Aws, name: str, stack_id: str, ask: Operator, profile: Optional[str],
+    sleep: Callable[[float], None],
+) -> None:
+    """Delete the stack and wait until it is gone."""
     seen: set[str] = set()
     _events(aws, stack_id, seen)
     unknown = (

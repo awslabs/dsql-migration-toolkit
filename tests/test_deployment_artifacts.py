@@ -454,10 +454,13 @@ def test_service_is_fargate_single_task(template: dict) -> None:
     assert svc["LaunchType"] == "FARGATE"
     # Single-tenant control plane: exactly one task (no horizontal scaling).
     assert svc["DesiredCount"] == 1
-    # A task that cannot start fails the deployment after a few tries, and ECS puts the
+    # A task that cannot start fails the deployment after two tries, and ECS puts the
     # previous one back. Without it CloudFormation waits for hours with the app down.
     assert svc["DeploymentConfiguration"] == {
-        "DeploymentCircuitBreaker": {"Enable": True, "Rollback": True},
+        "DeploymentCircuitBreaker": {
+            "Enable": True, "Rollback": True,
+            "ThresholdConfiguration": {"Type": "COUNT", "Value": 2},
+        },
         "MinimumHealthyPercent": 0,
         "MaximumPercent": 100,
     }
