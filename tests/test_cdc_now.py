@@ -56,6 +56,7 @@ def test_every_state_of_cdc_has_a_note_with_the_right_weight(shown) -> None:
     tone, header, body = cdc_now.cdc_state_note(BOTH_PHASES, shown)
     not_copying = {
         CdcShown.NOT_STARTED: "CDC is not running",
+        CdcShown.NAME_IN_USE: "CDC is not running",
         CdcShown.DID_NOT_START_BY_ITSELF: "CDC is not running",
         CdcShown.START_FAILED: "CDC is not running",
         CdcShown.BROKEN: "CDC is stopped",

@@ -88,6 +88,7 @@ from dsql_migrator.core.cdc import (
     topic_name_refusal,
 )
 from dsql_migrator.core.cdc_coords import gtid_set_summary, normalize_gtid_set
+from dsql_migrator.core.dsql_metadata import other_dsql_cluster
 from dsql_migrator.core.models import (
     ChunkState,
     MigrationJob,
@@ -1079,6 +1080,16 @@ def run_cdc_infra_deploy(
         existing = deployer.describe_stack_or_none(stack_name)
         if existing is not None:
             status = existing.stack_status
+            other = other_dsql_cluster(
+                (getattr(existing, "current_parameters", None) or {}).get("DsqlClusterArn"),
+                _param_value(params, "DsqlClusterEndpoint"),
+            )
+            if other is not None:
+                # Neither Start nor Delete is for the operator of this migration.
+                raise CdcDeployError(
+                    f"cdc-stack '{stack_name}' belongs to another migration: it writes to the "
+                    f"Aurora DSQL cluster {other}. Enter another CDC stack name, then deploy."
+                )
             if status.startswith("ROLLBACK"):  # not UPDATE_ROLLBACK_*: that stack is whole
                 raise CdcDeployError(
                     f"cdc-stack '{stack_name}' is in '{status}' from a failed "

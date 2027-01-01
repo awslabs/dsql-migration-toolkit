@@ -102,10 +102,20 @@ def build_cdc_teardown_hooks(
         migration_state = DATA_MIGRATION_STORE.get_or_create(session_id)
         if getattr(migration_state, "cdc_connector_names", None):
             return True
-        phase = getattr(migration_state, "cdc_stack_phase", None)
+        phase = _own_stack_phase(migration_state)
         if phase is not None and phase != "absent":
             return True
         return bool(getattr(migration_state, "cdc_other_stacks", None))
+
+    def _own_stack_phase(migration_state) -> Optional[str]:
+        """The phase of the stack with this session's name. Another migration's stack is
+        "absent" for this session, but it exists, and Start over lists every stack."""
+        phase = getattr(migration_state, "cdc_stack_phase", None)
+        if phase == "absent" and migration_state.cdc_stack_name in getattr(
+            migration_state, "cdc_stack_cluster_arns", {}
+        ):
+            return "another migration's"
+        return phase
 
     def _cdc_teardown_stack_names() -> list:
         """EVERY cdc-stack Start over lists, in teardown order (the pure
@@ -115,7 +125,7 @@ def build_cdc_teardown_hooks(
         migration_state = DATA_MIGRATION_STORE.get_or_create(session_id)
         return cdc_teardown_stack_names(
             own_stack_name=getattr(migration_state, "cdc_stack_name", None),
-            stack_phase=getattr(migration_state, "cdc_stack_phase", None),
+            stack_phase=_own_stack_phase(migration_state),
             connector_names=getattr(migration_state, "cdc_connector_names", None) or [],
             other_stacks=getattr(migration_state, "cdc_other_stacks", None) or [],
         )

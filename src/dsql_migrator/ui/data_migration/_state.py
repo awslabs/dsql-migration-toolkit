@@ -55,6 +55,7 @@ from dsql_migrator.ui.data_migration._cdc_source_check import (
     CdcSource,
     cdc_source_difference,
     cdc_stack_source,
+    cdc_stack_unread,
     is_same_source,
     session_cdc_source,
 )
@@ -832,6 +833,9 @@ class DataMigrationState:
         # The Aurora DSQL cluster id each cdc-stack of the Region was deployed for, this
         # session's own included: how Start over tells this migration's CDC from another's.
         self.cdc_stack_clusters: "dict[str, str]" = {}
+        # The ``DsqlClusterArn`` of those stacks as last described. Start over empties the ids
+        # above before its own read; what the CDC step knows of its stack must outlast that.
+        self.cdc_stack_cluster_arns: "dict[str, str]" = {}
         # The cdc-stacks, this session's own included, whose deployed parameters say that they
         # hold the Lambda of an older stack: only their teardown takes ~20 minutes. Kept across
         # Start over, whose teardowns outlive it (reset_in_place).
@@ -1841,6 +1845,19 @@ class DataMigrationState:
             self.cdc_stack_name = candidate
         return True
 
+    @property
+    def cdc_stack_phase_checked(self) -> bool:
+        """Whether ``cdc_stack_phase`` was read, and is about the stack this session has now.
+
+        Every gate that waits for that read asks here. Another migration's stack is recorded as
+        "absent"; once the session connects to that stack's own cluster, that says nothing, and
+        it must not open a gate that an unread stack holds."""
+        return self._cdc_stack_phase_checked and not cdc_stack_unread(self)
+
+    @cdc_stack_phase_checked.setter
+    def cdc_stack_phase_checked(self, read: bool) -> None:
+        self._cdc_stack_phase_checked = read
+
     def set_cdc_stack_phase(
         self, phase: Optional[str], *, status: Optional[str] = None
     ) -> None:
@@ -1859,6 +1876,7 @@ class DataMigrationState:
                 self.cdc_deployed_plugin_version = None
                 self.cdc_deployed_parameters = None
                 self.cdc_deployed_source = None
+                self.cdc_stack_cluster_arns.pop(self.cdc_stack_name, None)
                 self.cdc_history_missing = False
                 self._clear_cdc_connector_diagnoses_locked(None)
                 # ...and no table set taken from it: a stack that was only found stopped must
@@ -1954,6 +1972,11 @@ class DataMigrationState:
         (``""``, or no entry: its parameters could not be read)."""
         with self._lock:
             self.cdc_stack_clusters = dict(clusters or {})
+
+    def set_cdc_stack_cluster_arns(self, arns: "Mapping[str, str]") -> None:
+        """Cache the ``DsqlClusterArn`` of each described cdc-stack, by stack name."""
+        with self._lock:
+            self.cdc_stack_cluster_arns = {name: arn for name, arn in arns.items() if arn}
 
     def set_cdc_lambda_stacks(self, names: "Iterable[str]") -> None:
         """Cache which cdc-stacks hold the Lambda of an older stack."""

@@ -482,8 +482,11 @@ def test_rows_that_the_load_dropped_hold_it_until_they_are_accepted(monkeypatch)
     assert "3 row(s) of shop.customers." in body and "orders" not in body
     # Not a table of this migration any more, or accepted.
     assert _hold(monkeypatch, state, chunks=chunks, tables=["shop.orders"]) is None
-    state.accept_quarantined_rows = True
+    state.set_accept_quarantined_rows(True, gap=3)
     assert _hold(monkeypatch, state, chunks=chunks, tables=["shop.customers"]) is None
+    # A later reload dropped more than that.
+    state.set_accept_quarantined_rows(True, gap=2)
+    assert _hold(monkeypatch, state, chunks=chunks, tables=["shop.customers"]) is not None
 
 
 @pytest.mark.parametrize(
@@ -508,16 +511,6 @@ def test_older_plugins_that_write_differently_hold_it(
 def test_exclusions_that_the_stack_may_not_match_hold_it(monkeypatch) -> None:
     header, body = _hold(monkeypatch, DataMigrationState(), inexact=("shop.docs.col$1",))
     assert header == _cdc_ui.CAPTURE_INEXACT_HEADER and "shop.docs.col$1:" in body
-
-
-def test_infrastructure_of_another_target_cluster_holds_it(monkeypatch) -> None:
-    state = DataMigrationState()
-    arn = "arn:aws:dsql:r:111122223333:cluster/"
-    state.set_cdc_deployed_parameters({"DsqlClusterArn": arn + "xyz"})
-    header, body = _hold(monkeypatch, state)
-    assert "another Aurora DSQL cluster" in header and "xyz" in body and "abc" in body
-    state.set_cdc_deployed_parameters({"DsqlClusterArn": arn + "abc"})
-    assert _hold(monkeypatch, state) is None
 
 
 # ---------------------------------------------------------------------------

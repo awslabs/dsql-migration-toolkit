@@ -18,6 +18,7 @@ credentials are read or logged here.
 
 from __future__ import annotations
 
+import re
 from typing import Optional
 
 # Marker separating the cluster id from the rest of a DSQL endpoint, e.g.
@@ -38,6 +39,25 @@ def parse_dsql_cluster_id(endpoint: str) -> Optional[str]:
     head, marker, _rest = host.partition(_DSQL_ENDPOINT_MARKER)
     cluster_id = head if marker else host.split(".", 1)[0]
     return cluster_id or None
+
+
+_CLUSTER_ARN = re.compile(r"arn:[^:]+:dsql:([^:]+):[^:]*:cluster[/:]([a-z0-9]+)")
+# The public and the private endpoint (``<id>.dsql-<suffix>.<region>...``) of a cluster.
+_CLUSTER_ENDPOINT = re.compile(r"([a-z0-9]+)\.dsql(?:-[a-z0-9]+)?\.([a-z0-9-]+)\.")
+
+
+def other_dsql_cluster(arn: object, endpoint: object) -> Optional[str]:
+    """The id of the cluster that ``arn`` names, when it is certainly not the cluster behind
+    ``endpoint``; ``None`` when it is that one, or when that is not known. Pure.
+
+    Two ids in different Regions are not compared: they can be one linked multi-Region
+    cluster, which has an id and an endpoint in each Region. An endpoint that does not name
+    its cluster (a CNAME, a VPC endpoint) is not compared either."""
+    named = _CLUSTER_ARN.fullmatch(str(arn or "").strip().lower())
+    connected = _CLUSTER_ENDPOINT.match(str(endpoint or "").strip().lower())
+    if named is None or connected is None or named[1] != connected[2]:
+        return None
+    return named[2] if named[2] != connected[1] else None
 
 
 def _normalize_tags(raw: object) -> dict:
@@ -108,6 +128,7 @@ def build_dsql_client(aws_profile: Optional[str], region: Optional[str]) -> obje
 
 __all__ = [
     "parse_dsql_cluster_id",
+    "other_dsql_cluster",
     "fetch_dsql_cluster_name",
     "fetch_dsql_cluster_arn",
     "build_dsql_client",

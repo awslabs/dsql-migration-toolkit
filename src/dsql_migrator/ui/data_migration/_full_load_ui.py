@@ -80,6 +80,7 @@ from dsql_migrator.ui.data_migration._models import (
     _UNAVAILABLE,
     blocked_column_hint,
     build_full_load_table_rows,
+    dropped_rows_accepted,
     format_error_summary,
     format_table_timing,
     format_watermark,
@@ -2076,11 +2077,12 @@ def _render_full_load_step(
             if current.watermark is not None
             else False
         )
+        _gap_accepted = view_gap_accepted(migration_state, record, current)
         _render_completeness_banner(
             ui,
             full_load_completeness(rows),
             approximate=approximate,
-            quarantine_accepted=migration_state.accept_quarantined_rows,
+            quarantine_accepted=_gap_accepted,
             indexes_pending=len(index_pending_tables(current)),
         )
         # The action the banner just described, directly beneath its verdict.
@@ -2090,7 +2092,7 @@ def _render_full_load_step(
                 current, migration_state.error_log, _tables
             ),
             terminal=current.status in ("DONE", "FAILED", "CANCELLED"),
-            quarantine_accepted=migration_state.accept_quarantined_rows,
+            quarantine_accepted=_gap_accepted,
             accept_quarantine_and_continue=accept_quarantine_and_continue,
         )
         # Referential integrity is a SEPARATE, explicit step now -- and the load reports
@@ -2176,7 +2178,7 @@ def _render_full_load_step(
         derived = full_load_step_for_scope(
             current,
             view,
-            accepted=bool(getattr(migration_state, "accept_quarantined_rows", False)),
+            accepted=view_gap_accepted(migration_state, current, view),
             error_log=migration_state.error_log,
         )
         if derived is None:
@@ -2253,15 +2255,16 @@ def _render_full_load_step(
         # "Full Load complete -- with an accepted gap" while the sidebar said Data
         # Migration FAILED and Validation stayed locked -- a dead end, because re-running
         # drops the same rows again. Honour the decision here, exactly as the finaliser and
-        # the panel already do. Still gated on quarantine-ONLY, so a real retryable failure
-        # is never waved through by a stale flag.
+        # the panel already do -- and, as they do, only for a gap no larger than the accepted
+        # one. Still gated on quarantine-ONLY, so a real retryable failure is never waved
+        # through by a stale flag.
         # G12/G16: a changed Full load only set, or a narrowed Full load + CDC set,
         # decides itself.
         if _poll_scoped(current):
             return
         if (
             mapped is StepStatus.FAILED
-            and getattr(migration_state, "accept_quarantined_rows", False)
+            and view_gap_accepted(migration_state, current, current)
             and _incomplete_is_quarantine_only(current, migration_state.error_log)
         ):
             mapped = StepStatus.DONE
@@ -2471,7 +2474,7 @@ def _render_full_load_step(
             _scope_clears_error = job is not _record_job and full_load_step_for_scope(
                 _record_job,
                 job,
-                accepted=bool(getattr(migration_state, "accept_quarantined_rows", False)),
+                accepted=view_gap_accepted(migration_state, _record_job, job),
                 error_log=migration_state.error_log,
             ) is StepStatus.DONE
             # P4a: every table loaded and some only owe their secondary indexes -- the
@@ -2920,6 +2923,15 @@ def _incomplete_is_quarantine_only(
     if index_pending_tables(job):  # secondary indexes still owed: retryable work
         return False
     return _quarantined_row_count(job, error_log, tables) > 0
+
+
+def view_gap_accepted(migration_state, job, view) -> bool:
+    """Whether the operator accepted as many dropped rows as the tables of ``view`` have now.
+    ``view`` is ``job``, or ``job`` scoped to the current table set."""
+    return dropped_rows_accepted(
+        migration_state,
+        _quarantined_row_count(view, migration_state.error_log, _view_tables(job, view)),
+    )
 
 
 def submit_scope_identity_sync(job_manager, session, view, *, extras=None) -> bool:

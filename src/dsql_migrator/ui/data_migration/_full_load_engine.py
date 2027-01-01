@@ -214,6 +214,7 @@ from dsql_migrator.ui.data_migration._index_builds import (  # noqa: F401
     index_failure_record,
 )
 from dsql_migrator.ui.data_migration._models import (
+    gap_within_acceptance,
     is_quarantine_message,
     quarantine_message,
     schema_recreate_tables,
@@ -6104,8 +6105,7 @@ def _finalize_run(
     error_log: ErrorLogStore,
     *,
     accept_quarantined_rows: bool,
-    # The row count that acceptance covered, so a LARGER later gap re-asks instead of being
-    # waved through by a stale flag. None = not recorded (older acceptance): behave as before.
+    # How many rows that acceptance covered (gap_within_acceptance).
     accepted_quarantine_rows: "Optional[int]" = None,
     inputs: "Optional[DataMigrationInputs]" = None,
     sync_sequences: "Optional[Callable[..., dict]]" = None,
@@ -6201,21 +6201,21 @@ def _finalize_run(
     total = len(table_names)
     if not incomplete:
         _raise_indexes_pending(index_pending)
-    failed_tables = {c.chunk_id for c in _job_chunks(handle) if c.status == "FAILED"}
-    # Quarantine records are the error-log rows whose message marks an isolated
-    # dropped row (PK + reason), distinct from a table-level load failure.
-    quarantined_rows = _count_quarantined_rows(
-        error_log, job_id, error_job_ids, failed_tables
-    )
+    chunks = _job_chunks(handle)
+    failed_tables = {c.chunk_id for c in chunks if c.status == "FAILED"}
+    # Counted on the record, as the page counts them. The error log is in memory only: after an
+    # app restart it no longer lists the rows that a table this retry left alone had dropped,
+    # so a retry that dropped more passed for the gap the operator had accepted. A record
+    # without counts is read from the log's dropped-row entries.
+    quarantined_rows = sum(
+        getattr(c, "rows_quarantined", 0) or 0
+        for c in chunks
+        if c.status == "DONE" and c.chunk_id in table_names
+    ) or _count_quarantined_rows(error_log, job_id, error_job_ids, failed_tables)
     quarantine_only = counts.real_failed == 0 and counts.quarantined > 0
-    # Auto-accept only a gap NO LARGER than the one the operator actually consented to.
-    # ``accepted_quarantine_rows`` is None for an acceptance recorded before this was
-    # tracked (or by a caller that does not supply it), which keeps the old behaviour for
-    # that case rather than re-blocking a run retroactively.
-    gap_within_acceptance = (
-        accepted_quarantine_rows is None or quarantined_rows <= accepted_quarantine_rows
+    accepted = gap_within_acceptance(
+        accept_quarantined_rows, accepted_quarantine_rows, quarantined_rows
     )
-    accepted = accept_quarantined_rows and gap_within_acceptance
     if accepted and quarantine_only:
         if index_pending:
             # The accepted gap no longer blocks; the missing secondary indexes still do.
@@ -7191,6 +7191,8 @@ NEW_START_POINT_HEADER = "Delete CDC infrastructure and deploy it again before a
 # The CDC state is not read yet (or could not be): whether the stack has streamed is unknown,
 # so the gate holds, as the G17 addition guard does (_table_set_lock.cdc_addition_block_reason).
 NEW_START_POINT_UNREAD_HEADER = "A new Full Load start point waits until the CDC state is read"
+# PostgreSQL: the run would replace the replication slot named after another migration's stack.
+NEW_START_POINT_NAME_HEADER = "The Full Load needs another CDC stack name first"
 _NEW_START_POINT_WHY = (
     "Stop CDC removes the sink without a drain (a rolled-back Start removes it mid-stream), so "
     "its consumer group would re-apply changes older than the new snapshot over the reloaded "
@@ -7233,15 +7235,25 @@ def new_start_point_block(migration_state, engine) -> "Optional[tuple[str, str, 
     and deploy it again, then the Full Load with Drop & reload, then Start CDC (on PostgreSQL
     the route rule's own words, :func:`~dsql_migrator.core.cdc_pg_slot.pg_cdc_route`). Not read
     yet, or unreadable (``cdc_stack_phase_checked`` False): it waits for the read, since an
-    unread stack may have streamed. ``line`` is the one-line form, under 300 characters: the
-    tooltip of the disabled action, the refusal at its click and the engine's
-    (:func:`new_start_point_refusal`). The gate does not depend on CDC streaming now: while
-    it does, the Full Load step's own "Stop CDC first" gate comes first."""
+    unread stack may have streamed. On PostgreSQL it also waits while the stack with this
+    session's name is another migration's: the run creates the replication slot under that
+    name, and drops the one there, which the other migration may read. ``line`` is the one-line
+    form, under 300 characters: the tooltip of the disabled action, the refusal at its click
+    and the engine's (:func:`new_start_point_refusal`). The gate does not depend on CDC
+    streaming now: while it does, the Full Load step's own "Stop CDC first" gate comes first."""
+    from dsql_migrator.ui.data_migration._cdc_source_check import stack_of_another_cluster
     from dsql_migrator.ui.data_migration._cdc_status import cdc_stack_has_streamed
     from dsql_migrator.ui.data_migration._models import MigrationType
 
     if getattr(migration_state, "migration_type", None) is not MigrationType.FULL_LOAD_AND_CDC:
         return None
+    if engine is SourceType.POSTGRES and stack_of_another_cluster(migration_state) is not None:
+        line = (
+            "On a PostgreSQL source the Full Load creates the replication slot under the CDC "
+            f"stack name, and the CDC stack {migration_state.cdc_stack_name} belongs to another "
+            "migration. Enter another CDC stack name in Prerequisites, then start the Full Load."
+        )
+        return NEW_START_POINT_NAME_HEADER, line, line
     if cdc_stack_has_streamed(migration_state):
         if engine is SourceType.POSTGRES:
             from dsql_migrator.core.cdc_pg_slot import pg_cdc_route

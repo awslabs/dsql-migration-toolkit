@@ -152,6 +152,7 @@ async def _start_or_hold(
     from nicegui import run
 
     from dsql_migrator.ui.data_migration import _cdc_status, _cdc_ui
+    from dsql_migrator.ui.data_migration._cdc_source_check import stack_click_block
 
     waits = waits_for(migration_state, job_manager, session, probed=False)
     failed = infra_failed(migration_state, job_manager)
@@ -159,6 +160,9 @@ async def _start_or_hold(
         return None
     migration_state._cdc_discovery_monotonic = None  # read the stack now, not from the cache
     await run.io_bound(_cdc_status._ensure_cdc_controller, migration_state, session)
+    another = stack_click_block(migration_state, session)
+    if another is not None:
+        return another[0], ""  # the CDC step has the rest, with the field for another name
     if getattr(migration_state, "cdc_connector_names", None):
         auto.disarm()  # CDC runs, or was started meanwhile
         return None

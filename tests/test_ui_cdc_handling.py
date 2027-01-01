@@ -1384,7 +1384,7 @@ def test_pg_resnapshot_notice_never_claims_a_second_read_without_a_first() -> No
     assert pg_resnapshot_notice(None) is None
     assert pg_resnapshot_notice("not-a-cause") is None
 
-    after_load = {"no_slot", "unfinished_load", "manual"}
+    after_load = {"no_slot", "unfinished_load", "dropped_rows", "manual"}
     for reason in after_load | {"no_watermark"}:
         header, body = pg_resnapshot_notice(reason)
         assert header and body
@@ -1400,6 +1400,11 @@ def test_pg_resnapshot_notice_never_claims_a_second_read_without_a_first() -> No
     # Cause-specific remedies, each pointing at the cheapest thing that actually works.
     assert '"Full load + CDC"' in pg_resnapshot_notice("no_slot")[1]
     assert "Retry the failed tables" in pg_resnapshot_notice("unfinished_load")[1]
+    # No table failed: there is nothing to retry, and a retry would not help.
+    for shown in ({}, {"brief": True}, {"recopied": True}, {"recopied": True, "brief": True}):
+        body = pg_resnapshot_notice("dropped_rows", **shown)[1]
+        assert "accept the dropped rows or reload the table" in body and "etry" not in body
+        assert ("did not append" in body) is ("recopied" in shown)
     assert "back to Automatic" in pg_resnapshot_notice("manual")[1]
     # ...and the unfinished load is NOT told its slot was never recorded.
     assert "recorded no replication slot" not in pg_resnapshot_notice(

@@ -15691,9 +15691,9 @@ def test_an_unaccepted_or_failed_run_never_reads_as_complete() -> None:
 
 
 def test_accept_flag_is_threaded_from_state_into_both_renders() -> None:
-    """The flag must reach BOTH the panel and the banner from session state.
+    """The acceptance must reach BOTH the panel and the banner from session state.
 
-    A mutation deleting `quarantine_accepted=migration_state.accept_quarantined_rows`
+    A mutation deleting `quarantine_accepted=...`
     from the render call passed every other test here -- they all pass the flag directly,
     so the WIRING was untested. That is the same class of gap that shipped the
     restored-session table-selection bug and the CDC connector detail=None bug earlier in
@@ -15720,9 +15720,10 @@ def test_accept_flag_is_threaded_from_state_into_both_renders() -> None:
 
     for fn in ("_render_accept_quarantine_action", "_render_completeness_banner"):
         assert fn in wired, f"{fn} is not called from _render_full_load_step"
-        assert wired[fn].get("quarantine_accepted") == (
-            "migration_state.accept_quarantined_rows"
-        ), f"{fn} must receive the accepted flag from session state, got {wired[fn]}"
+        assert wired[fn].get("quarantine_accepted") == "_gap_accepted", (
+            f"{fn} must receive the acceptance from session state, got {wired[fn]}"
+        )
+    assert "_gap_accepted = view_gap_accepted(migration_state, record, current)" in src
 
 
 def test_starting_a_new_full_load_clears_a_previous_accepted_gap() -> None:
@@ -16339,7 +16340,7 @@ def test_start_over_offers_teardown_for_a_stack_under_another_name() -> None:
     )
     # The original two signals must remain -- this ADDS a case, it does not replace them.
     assert "cdc_connector_names" in body
-    assert "cdc_stack_phase" in body
+    assert "_own_stack_phase(" in body
 
 
 def test_start_over_lists_every_stack_that_exists() -> None:
@@ -16428,7 +16429,7 @@ def test_start_over_lists_what_makes_it_offer_a_teardown() -> None:
         if isinstance(node, ast.FunctionDef)
     }
     resolver = ast.unparse(by_name["_cdc_teardown_stack_names"])
-    for signal in ("cdc_stack_phase", "cdc_connector_names", "cdc_other_stacks"):
+    for signal in ("_own_stack_phase(", "cdc_connector_names", "cdc_other_stacks"):
         assert signal in resolver, signal
     assert "cdc_teardown_stack_names(" in resolver
     assert "_cdc_teardown_stack_names()" in ast.unparse(by_name["_cdc_stacks"])
@@ -19042,7 +19043,7 @@ def test_screen_passes_the_acceptance_flag_to_the_banner() -> None:
             assert "quarantine_accepted" in kwargs, (
                 "the screen must pass the acceptance state to the banner"
             )
-            assert "accept_quarantined_rows" in kwargs["quarantine_accepted"]
+            assert kwargs["quarantine_accepted"].startswith("view_gap_accepted(")
             return
     raise AssertionError("stale_error_notice call not found in the screen")
 
@@ -25898,20 +25899,38 @@ def test_accepting_a_quarantine_gap_does_not_auto_accept_a_bigger_one_later() ->
     state.set_accept_quarantined_rows(False)
     assert state.accepted_quarantine_rows is None
 
-    # The finaliser's gate: the same gap (or smaller) is covered; a larger one is not.
-    import inspect
+    # The rule: the same gap (or smaller) is covered; a larger one is not. An acceptance
+    # without a number keeps covering the gap rather than blocking a finished run.
+    from dsql_migrator.ui.data_migration._models import dropped_rows_accepted
 
-    from dsql_migrator.ui.data_migration import _full_load_engine as fle
+    assert dropped_rows_accepted(state, 0) is False
+    state.set_accept_quarantined_rows(True, gap=3)
+    assert [dropped_rows_accepted(state, n) for n in (1, 3, 4)] == [True, True, False]
+    state.set_accept_quarantined_rows(True)
+    assert dropped_rows_accepted(state, 4) is True
 
-    gate = inspect.getsource(fle._finalize_run)
-    assert "quarantined_rows <= accepted_quarantine_rows" in gate, (
-        "the auto-accept no longer compares the new gap against the accepted one"
-    )
-    assert "accepted_quarantine_rows is None" in gate, (
-        "an acceptance recorded before the count was tracked must keep the old behaviour "
-        "rather than retroactively blocking a run"
-    )
-    assert "gap_within_acceptance" in gate
+
+def test_only_the_shared_rule_reads_the_acceptance() -> None:
+    # A reader of the flag alone took the acceptance of 2 dropped rows for any number of them.
+    import re
+    from pathlib import Path
+
+    import dsql_migrator.ui.data_migration as dm
+
+    allowed = {"_models.py", "_state.py"}
+    readers = {
+        (path.name, line.strip())
+        for path in Path(dm.__file__).parent.glob("*.py")
+        if path.name not in allowed
+        for line in path.read_text().splitlines()
+        if re.search(r"migration_state[\w., \"]*accept_quarantined_rows", line)
+    }
+    # What a retry hands to the run, with the number beside it, and what sets it.
+    assert {line for _name, line in readers} == {
+        "accept_quarantined = migration_state.accept_quarantined_rows",
+        "migration_state.set_accept_quarantined_rows(False)",
+        "migration_state.set_accept_quarantined_rows(True, gap=quarantined)",
+    }
 
 
 def test_identity_sync_survives_a_dropped_connection_and_keeps_its_results() -> None:
@@ -26253,7 +26272,7 @@ def test_an_accepted_quarantine_gap_survives_the_live_poll() -> None:
     poll = inspect.getsource(flu)
     start = poll.index("mapped = job_status_to_step_status(current.status)")
     window = poll[start : start + 2200]
-    assert "accept_quarantined_rows" in window, (
+    assert "view_gap_accepted(" in window, (
         "the poll no longer honours an accepted quarantine gap, so it reverts the step"
     )
     assert "_incomplete_is_quarantine_only(current" in window, (

@@ -964,13 +964,17 @@ def test_the_slot_is_honoured_when_only_unticked_tables_did_not_load() -> None:
     ]
     for state, job in still_dropped:
         assert _cdc_watermark(job, state).slot_name is None
+        # app.a loaded: nothing to retry, its dropped rows wait for an answer.
+        why = "dropped_rows" if job.chunks[0].rows_quarantined else "unfinished_load"
         assert pg_resnapshot_reason(job, source_type=pg, start_mode="auto",
-                                    migration_state=state) == "unfinished_load"
+                                    migration_state=state) == why
     # Accepting dropped rows answers for those rows only, not for a table that did not load
     # or for a failure of the run.
     narrowed.set_accept_quarantined_rows(True, gap=2)
     accepted = (narrowed, still_dropped[2][1])
     assert _cdc_watermark(accepted[1], accepted[0]).slot_name == "dsqlmig_s"
+    narrowed.set_accept_quarantined_rows(True, gap=1)  # more rows are missing than that
+    assert _cdc_watermark(accepted[1], accepted[0]).slot_name is None
     for state, job in still_dropped:
         state.set_accept_quarantined_rows(True, gap=2)
         if (state, job) != accepted:

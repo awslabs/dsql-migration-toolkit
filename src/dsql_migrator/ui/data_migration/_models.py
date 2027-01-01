@@ -930,6 +930,29 @@ def whole_record_selected(migration_state, job) -> bool:
     return all(n in stored for n in record)
 
 
+def gap_within_acceptance(
+    accepted: bool, accepted_rows: Optional[int], dropped_rows: int
+) -> bool:
+    """Are ``dropped_rows`` rows covered by what the operator accepted? Pure.
+
+    THE rule, for the run's verdict and for every screen: they agreed to lose a number of rows,
+    so a larger gap asks again. An acceptance without a number (no release saved one) covers
+    any gap, so that nothing that is finished opens again.
+    """
+    return bool(accepted) and (accepted_rows is None or dropped_rows <= accepted_rows)
+
+
+def dropped_rows_accepted(migration_state, dropped_rows: int) -> bool:
+    """:func:`gap_within_acceptance` for this session. ``dropped_rows`` is the count over the
+    table set that is judged: what was accepted for one table does not cover the rows that a
+    table selected later dropped. Pure."""
+    return gap_within_acceptance(
+        getattr(migration_state, "accept_quarantined_rows", False),
+        getattr(migration_state, "accepted_quarantine_rows", None),
+        dropped_rows,
+    )
+
+
 def capture_load_complete(job, captured: "Iterable[str]", *, accepted: bool = False) -> bool:
     """Did every CAPTURED table load completely although the run as a whole did not? Pure.
 
