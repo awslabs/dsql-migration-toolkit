@@ -5681,6 +5681,10 @@ def _render_scope_card(
         _render_object_filter(ui, scope_tables, validation_state, status, refresh)
 
 
+# Up to this many tables, each has its chip on the page; more go into a closed list.
+_CHIPS_IN_SIGHT = 20
+
+
 def _render_object_filter(
     ui: object,
     scope_tables: "list[str]",
@@ -5730,32 +5734,11 @@ def _render_object_filter(
 
         return _handler
 
-    with ui.column().classes("gap-2 w-full"):  # type: ignore[attr-defined]
-        # Header row: label + Include all / Exclude all shortcuts + live count.
-        with ui.row().classes("items-center gap-2 no-wrap w-full"):  # type: ignore[attr-defined]
-            _kv_label(ui, "Objects to validate")
-            ui.space()  # type: ignore[attr-defined]
-            # Same props as the identical shortcuts on the other object pickers
-            # (Schema Conversion's and Data Migration's "Select all"/"Unselect all"):
-            # the affirmative action is primary + done_all, the clearing one grey-7 +
-            # remove_done. These carried only "flat dense no-caps size=sm", so beside
-            # those screens they lost both the color and the icon and read as a
-            # different app.
-            ui.button(  # type: ignore[attr-defined]
-                "Include all", on_click=_set_excluded(set())
-            ).props(
-                "flat dense no-caps size=sm color=primary icon=done_all"
-            ).set_enabled(not disabled and bool(excluded))
-            ui.button(  # type: ignore[attr-defined]
-                "Exclude all", on_click=_set_excluded(set(in_scope))
-            ).props(
-                "flat dense no-caps size=sm color=grey-7 icon=remove_done"
-            ).set_enabled(not disabled and included_count > 0)
-
-        # One chip row per schema. A chip is ON (included) unless excluded; clicking
+    def _chips(chip_groups: "list[tuple[str, list[str]]]") -> None:
+        # One row per schema. A chip is ON (included) unless excluded; clicking
         # toggles it. Schema heading shown only for a multi-schema scope.
         multi_schema = len(groups) > 1
-        for schema, names in groups:
+        for schema, names in chip_groups:
             with ui.column().classes("gap-1 w-full"):  # type: ignore[attr-defined]
                 if multi_schema:
                     ui.label(schema).classes(  # type: ignore[attr-defined]
@@ -5780,6 +5763,69 @@ def _render_object_filter(
                         )
                         if disabled:
                             chip.set_enabled(False)  # type: ignore[attr-defined]
+
+    with ui.column().classes("gap-2 w-full"):  # type: ignore[attr-defined]
+        # Header row: label + Include all / Exclude all shortcuts + live count.
+        with ui.row().classes("items-center gap-2 no-wrap w-full"):  # type: ignore[attr-defined]
+            _kv_label(ui, "Objects to validate")
+            ui.space()  # type: ignore[attr-defined]
+            # Same props as the identical shortcuts on the other object pickers
+            # (Schema Conversion's and Data Migration's "Select all"/"Unselect all"):
+            # the affirmative action is primary + done_all, the clearing one grey-7 +
+            # remove_done. These carried only "flat dense no-caps size=sm", so beside
+            # those screens they lost both the color and the icon and read as a
+            # different app.
+            ui.button(  # type: ignore[attr-defined]
+                "Include all", on_click=_set_excluded(set())
+            ).props(
+                "flat dense no-caps size=sm color=primary icon=done_all"
+            ).set_enabled(not disabled and bool(excluded))
+            ui.button(  # type: ignore[attr-defined]
+                "Exclude all", on_click=_set_excluded(set(in_scope))
+            ).props(
+                "flat dense no-caps size=sm color=grey-7 icon=remove_done"
+            ).set_enabled(not disabled and included_count > 0)
+
+        # Few tables: every chip is here. Many would push the rest of the page away: they go
+        # into a list that stays closed until it is opened, and only the tables taken out
+        # stay in sight.
+        if len(scope_tables) <= _CHIPS_IN_SIGHT:
+            _chips(groups)
+        else:
+            out = [name for name in scope_tables if name in excluded]
+            if out:
+                ui.label("Left out of the validation").classes(  # type: ignore[attr-defined]
+                    "text-xs text-gray-600"
+                )
+                _chips(group_objects_by_schema(out[:_CHIPS_IN_SIGHT]))
+                if len(out) > _CHIPS_IN_SIGHT:
+                    inline_hint(
+                        ui,
+                        f"and {len(out) - _CHIPS_IN_SIGHT:,} more, in the list below",
+                        tone="neutral",
+                    )
+            built = False
+
+            def _build() -> None:
+                nonlocal built
+                if not built:
+                    built = True
+                    with expansion:  # type: ignore[attr-defined]
+                        _chips(groups)
+
+            def _on_open(event: object) -> None:
+                # Kept in the state: taking a table out draws the page again.
+                validation_state.table_list_open = bool(getattr(event, "value", False))
+                if validation_state.table_list_open:
+                    _build()
+
+            expansion = ui.expansion(  # type: ignore[attr-defined]
+                f"Show the {len(scope_tables):,} tables",
+                value=validation_state.table_list_open,
+                on_value_change=_on_open,
+            ).classes("w-full")
+            if validation_state.table_list_open:
+                _build()
 
         # Hint: spell out exactly what will be validated + the all-by-default rule.
         total = len(scope_tables)
