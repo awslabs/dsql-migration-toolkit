@@ -677,6 +677,43 @@ def test_a_source_or_cluster_the_tool_cannot_use(aws: FakeAws) -> None:
         _deploy(aws, Person(), **FIRST)
 
 
+_NO_VPC = {"VPCNetworkingEnabled": False, "InternetAccessGatewayEnabled": True,
+           "VpcSecurityGroups": []}
+
+
+@pytest.mark.parametrize("source", ["aurora", "aurora-1"])
+def test_a_cluster_without_a_vpc_is_not_waited_for(aws: FakeAws, source: str) -> None:
+    # FAILS WITHOUT THE FIX: it asked "is it still being created?" of an available cluster.
+    del aws.clusters["aurora"]["DBSubnetGroup"]
+    aws.clusters["aurora"] |= {**_NO_VPC, "Status": "available"}
+    aws.instances["aurora-1"] = {  # its instance, which RDS describes without those two
+        "Engine": "aurora-postgresql", "Endpoint": {"Port": 5432}, "VpcSecurityGroups": [],
+        "DBInstanceStatus": "available", "DBClusterIdentifier": "aurora"}
+    with pytest.raises(DeployError, match="is in no VPC.*needs a source in a VPC") as caught:
+        _deploy(aws, Person(), **{**FIRST, "source": source})
+    message = str(caught.value)
+    assert "Wait" not in message and "use VPC networking" in message
+    assert "restore a snapshot" in message
+
+
+def test_a_cluster_in_a_vpc_is_not_taken_for_one_without(aws: FakeAws) -> None:
+    # RDS documents both facts for clusters made with express configuration only.
+    aws.clusters["aurora"] |= {"Status": "available", "VPCNetworkingEnabled": False,
+                               "InternetAccessGatewayEnabled": False}
+    _deploy(aws, Person(True), **{**FIRST, "source": "aurora"})
+    assert aws.sent()["SourceDbSecurityGroupId"] == "sg-9"
+
+
+@pytest.mark.parametrize("change", [
+    {"Status": "creating", **_NO_VPC},  # express configuration in a VPC: it moves there last
+    {"Status": "creating", "Port": None},
+])
+def test_a_cluster_being_created_is_waited_for(aws: FakeAws, change: dict) -> None:
+    aws.clusters["aurora"] |= change
+    with pytest.raises(DeployError, match="still being created.*Wait until it is available"):
+        _deploy(aws, Person(), **{**FIRST, "source": "aurora"})
+
+
 def test_a_vpc_shared_from_another_account_is_refused(aws: FakeAws) -> None:
     aws.vpc["OwnerId"] = "999988887777"
     with pytest.raises(DeployError, match="shared from account 999988887777"):

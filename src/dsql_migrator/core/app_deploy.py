@@ -629,6 +629,13 @@ def find_source(aws: Aws, source: str, ask: Operator) -> SourceFacts:
             f"DB {kind} {identifier} runs {engine or 'an unknown engine'}; the tool migrates "
             "RDS and Aurora MySQL and PostgreSQL."
         )
+    if _has_no_vpc(row):
+        raise DeployError(
+            f"DB {kind} {identifier} is in no VPC: it is reached over the internet only, so the "
+            "app cannot run next to it. The tool needs a source in a VPC: move the cluster into "
+            "one (modify it to use VPC networking; clients outside that VPC then lose their "
+            "connection), or restore a snapshot of it into one and give that copy as --source."
+        )
     groups = tuple(
         str(g["VpcSecurityGroupId"])
         for g in row.get("VpcSecurityGroups") or []
@@ -650,6 +657,16 @@ def find_source(aws: Aws, source: str, ask: Operator) -> SourceFacts:
             f"uses (is it still being created?). Wait until it is available; {_NOT_IN_RDS}."
         )
     return SourceFacts(f"{kind} {identifier} ({engine})", str(vpc_id), int(port), groups)
+
+
+def _has_no_vpc(row: Mapping[str, Any]) -> bool:
+    """Is this database outside every VPC, as an Aurora cluster made with express configuration
+    is? One that is still being created, or moved into a VPC, can say so too: that one is
+    waited for."""
+    status = row.get("Status") or row.get("DBInstanceStatus")
+    return status not in ("creating", "modifying") and (
+        row.get("InternetAccessGatewayEnabled") is True or not row.get("DBSubnetGroup")
+    )
 
 
 def _describe_db(aws: Aws, kind: str, identifier: str) -> Optional[tuple[str, dict]]:
