@@ -35,6 +35,7 @@ from dsql_migrator.ui.data_migration._cdc_live_writers import (
     writers_route,
     writers_text,
 )
+from dsql_migrator.ui.data_migration._live_loads import tables_in_use
 from dsql_migrator.ui.data_migration._models import (
     SCROLL_TO_MIGRATION_TYPE_JS,
     _CDC_MIGRATION_TYPES,
@@ -1761,6 +1762,13 @@ def _build_reload_dialog(ui, ctx: ExclusionDialogContext, *, insert_lines=(), hi
                 _run_preview_now()
                 ui.notify("The rules changed since the tables to drop were listed: check the "
                           "list and click again.", type="warning")
+                return
+            # Nor are rules saved whose reload a running load would refuse.
+            in_use = tables_in_use(
+                ctx.job_manager, ctx.session, tables, own_job_id=ctx.migration_state.job_id
+            )
+            if in_use is not None:
+                ui.notify(f"Nothing was saved. {in_use.text}", type="warning", multi_line=True)
                 return
             if tables and checked is None:
                 return _check_writers(held["shown"])  # awaited by the button's click

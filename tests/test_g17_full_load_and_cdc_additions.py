@@ -323,7 +323,7 @@ def test_the_scope_notice_names_the_guarded_load_and_its_route() -> None:
     assert (tone, header) == ("warning", "Table set changed after the last Full Load")
     assert body == (
         "1 table selected after the last Full Load (app.c) is not loaded under its start point "
-        "yet, so this step reads Failed until it is. Retry unfinished tables below loads it "
+        "yet, so this step is not complete until it is. Retry unfinished tables below loads it "
         "and keeps every loaded table. CDC then captures it from that start point with the "
         "other tables; Start CDC, Validation and Cut over wait until then.")
     guard = "Re-run the prerequisite checks — app.c was added to the selection after the last "
@@ -349,7 +349,7 @@ def test_the_scope_notice_never_promises_retry_for_a_table_retry_cannot_add() ->
     blocked = _notice(record, view, pending=["app.c"], not_addable=["app.c"])[2]
     assert blocked == (
         "1 table selected after the last Full Load (app.c) is not loaded under its start point "
-        "yet, so this step reads Failed until it is. app.c cannot be added by Retry: this Full "
+        "yet, so this step is not complete until it is. app.c cannot be added by Retry: this Full "
         "Load recorded no start-point definition for it, so CDC could not decode its "
         "binary-log changes since then. Re-run all tables (a fresh start point over every "
         "selected table) loads it, or untick it.")
@@ -718,7 +718,7 @@ def _retry_screen(monkeypatch, *, job, selected, report=(), pg=False, phase="abs
     s.session.set_target_verified(True)
     if report:
         s.state.set_prereq_report(MigrationMode.CDC, _cdc_report(*report))
-    s.jobs.submit = lambda fn: fn(SimpleNamespace()) or "job-2"
+    s.jobs.submit = lambda fn, **_kw: fn(SimpleNamespace()) or "job-2"
     return s, s.captured["ctx"].extra["run_retry_for"], calls
 
 

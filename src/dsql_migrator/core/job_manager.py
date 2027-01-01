@@ -50,8 +50,10 @@ from __future__ import annotations
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Optional
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Optional
 
 from dsql_migrator.core.models import MigrationJob
 
@@ -130,6 +132,40 @@ class JobNotFoundError(KeyError):
     """Raised when a ``job_id`` is not known to the :class:`JobManager`."""
 
 
+@dataclass(frozen=True)
+class TargetWrites:
+    """The target tables a job writes to for as long as it runs (see JobManager.submit).
+
+    ``target`` is the Aurora DSQL cluster and ``tables`` are ``schema.table`` names as that
+    cluster stores them. ``replaces``: the job drops and re-creates them and loads no row.
+    """
+
+    target: str
+    tables: frozenset[str]
+    replaces: bool = False
+
+
+@dataclass(frozen=True)
+class RunningWrites:
+    """A job that is writing to the target now: which tables, since when (UTC), how far it is,
+    and whether a stop was requested that it has not reached yet."""
+
+    job_id: str
+    writes: TargetWrites
+    since: datetime
+    progress_pct: float = 0.0
+    stopping: bool = False
+
+
+class TargetInUseError(RuntimeError):
+    """Another job already writes to one of the tables; nothing was started."""
+
+    def __init__(self, running: "Iterable[RunningWrites]") -> None:
+        """Keep the jobs that hold the tables, so the caller can name them."""
+        super().__init__("another job is writing to these target tables")
+        self.running = tuple(running)
+
+
 @dataclass
 class _JobRecord:
     """Internal per-job state: the job, its worker thread, and any error.
@@ -154,6 +190,20 @@ class _JobRecord:
     # The worker thread has nothing left to do, and what to call then (JobManager.when_done).
     finished: bool = False
     on_done: list[Callable[[], None]] = field(default_factory=list)
+    # What the job writes on the target, and since when. In memory only: a job read back from
+    # the store has no worker any more, so it holds nothing.
+    writes: Optional[TargetWrites] = None
+    started_at: Optional[datetime] = None
+
+    def is_writing(self) -> bool:
+        """Whether the job holds its tables now. Read from the job and its worker, so every
+        way a job can end frees them -- also a worker that died without reporting it."""
+        return (
+            self.writes is not None
+            and self.job.status in ("PENDING", "RUNNING")
+            and self.thread is not None
+            and (self.thread.ident is None or self.thread.is_alive())
+        )
 
 
 class JobHandle:
@@ -368,6 +418,7 @@ class JobManager:
         job_id: Optional[str] = None,
         stall_message: Optional[str] = None,
         durable: bool = True,
+        writes: Optional[TargetWrites] = None,
     ) -> str:
         """Start ``work`` on a background thread and return its ``job_id`` now.
 
@@ -385,6 +436,11 @@ class JobManager:
         otherwise a random hex id is generated. Raises :class:`ValueError` if the
         id is already in use. ``stall_message`` is what the stall watchdog records if it
         reaps this job (``{seconds}`` is replaced by the timeout).
+
+        ``writes`` names the target tables the job writes to. While another job of any
+        session writes to one of them, nothing starts and :class:`TargetInUseError` is
+        raised: the check and the registration are one step, so of two starts at the same
+        moment only one wins.
         """
         new_id = job_id or uuid.uuid4().hex
         thread = threading.Thread(
@@ -396,17 +452,77 @@ class JobManager:
         with self._lock:
             if new_id in self._records:
                 raise ValueError(f"job_id already exists: {new_id}")
+            self._refuse_held(writes)
             record = _JobRecord(
                 job=MigrationJob(job_id=new_id),
                 thread=thread,
                 last_progress_at=self._clock(),
                 stall_message=stall_message,
                 durable=durable,
+                writes=writes,
+                started_at=datetime.now(timezone.utc),
             )
             self._records[new_id] = record
             self._persist_locked(record)
-        thread.start()
+        try:
+            thread.start()
+        except BaseException as exc:
+            # No worker will ever end this job, so it would hold its tables for good.
+            self._mark_failed(new_id, exc)
+            raise
         return new_id
+
+    def _refuse_held(self, writes: Optional[TargetWrites]) -> None:
+        """Raise :class:`TargetInUseError` while a job writes to one of the tables. Must hold
+        the lock, until the caller's own ``writes`` are registered."""
+        held = self.running_writes(writes.target, writes.tables) if writes is not None else []
+        if held:
+            raise TargetInUseError(held)
+
+    @contextmanager
+    def holding(self, writes: Optional[TargetWrites]) -> "Iterator[None]":
+        """Hold the tables of ``writes`` while the calling thread itself writes to them.
+
+        For work whose caller waits for it, so that it is no job to follow or to stop. The
+        check and the registration are one step, as in :meth:`submit`:
+        :class:`TargetInUseError` while a job writes to one of them. ``None`` holds nothing.
+        """
+        hold_id = uuid.uuid4().hex
+        with self._lock:
+            self._refuse_held(writes)
+            self._records[hold_id] = _JobRecord(
+                job=MigrationJob(job_id=hold_id, status="RUNNING"),
+                thread=threading.current_thread(),
+                durable=False,
+                writes=writes,
+                started_at=datetime.now(timezone.utc),
+            )
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._records.pop(hold_id, None)
+
+    def running_writes(
+        self, target: str, tables: "Optional[Iterable[str]]" = None
+    ) -> list[RunningWrites]:
+        """The jobs that write to ``target`` now -- to any of ``tables`` when given -- in
+        start order. Memory only, so a page may ask while it is drawn."""
+        asked = None if tables is None else frozenset(tables)
+        with self._lock:
+            return [
+                RunningWrites(
+                    record.job.job_id,
+                    record.writes,
+                    record.started_at,
+                    progress_pct=record.job.progress_pct,
+                    stopping=record.cancel_event.is_set(),
+                )
+                for record in self._records.values()
+                if record.is_writing()
+                and record.writes.target == target
+                and (asked is None or record.writes.tables & asked)
+            ]
 
     def get_status(self, job_id: str) -> MigrationJob:
         """Return a deep-copied snapshot of the job's state (for UI polling).
@@ -735,6 +851,9 @@ __all__ = [
     "JobNotFoundError",
     "JobHandle",
     "JobManager",
+    "RunningWrites",
+    "TargetInUseError",
+    "TargetWrites",
     "INTERRUPTED_BY_RESTART_MESSAGE",
     "is_interrupted_by_restart",
     "job_is_live",

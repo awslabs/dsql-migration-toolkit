@@ -915,7 +915,7 @@ def test_a_retry_in_full_load_and_cdc_never_reloads_an_unticked_table(monkeypatc
     job = _job("FAILED", [_c("app.a", "FAILED"), _c("app.b", "FAILED")],
                counts={"app.a": 1, "app.b": 1})
     s = _fc_screen(monkeypatch, job=job, selected=["app.a"])
-    s.jobs.submit = lambda fn: fn(SimpleNamespace()) or "job-2"
+    s.jobs.submit = lambda fn, **_kw: fn(SimpleNamespace()) or "job-2"
     retry = s.captured["ctx"].extra["run_retry_for"]
     retry(["app.a", "app.b"])
     (prior, tables, kw), = calls
@@ -966,6 +966,15 @@ def test_the_slot_is_honoured_when_only_unticked_tables_did_not_load() -> None:
         assert _cdc_watermark(job, state).slot_name is None
         assert pg_resnapshot_reason(job, source_type=pg, start_mode="auto",
                                     migration_state=state) == "unfinished_load"
+    # Accepting dropped rows answers for those rows only, not for a table that did not load
+    # or for a failure of the run.
+    narrowed.set_accept_quarantined_rows(True, gap=2)
+    accepted = (narrowed, still_dropped[2][1])
+    assert _cdc_watermark(accepted[1], accepted[0]).slot_name == "dsqlmig_s"
+    for state, job in still_dropped:
+        state.set_accept_quarantined_rows(True, gap=2)
+        if (state, job) != accepted:
+            assert _cdc_watermark(job, state).slot_name is None
     # No state: today's record-wide rule, exactly.
     assert _cdc_watermark(failed_b).slot_name is None
     assert pg_resnapshot_reason(failed_b, source_type=pg, start_mode="auto") == (

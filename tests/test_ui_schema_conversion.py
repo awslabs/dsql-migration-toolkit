@@ -7461,7 +7461,6 @@ def test_the_report_waits_for_one_objects_apply_to_target_too(monkeypatch) -> No
     import json
 
     from dsql_migrator.ui.schema_conversion import _REPORT_WAIT_FOR_APPLY
-    from dsql_migrator.ui.schema_conversion_apply import run_schema_apply
 
     async def scenario() -> None:
         entered = asyncio.Event()
@@ -7469,7 +7468,7 @@ def test_the_report_waits_for_one_objects_apply_to_target_too(monkeypatch) -> No
         built: list = []
 
         async def io_bound(fn, *args, **kwargs):
-            if fn is run_schema_apply:
+            if fn.__name__ == "_apply_one":
                 entered.set()
                 await release.wait()
             else:

@@ -83,6 +83,16 @@ class BeforeLoad:
     validation: StepStatus
 
 
+@dataclass(frozen=True)
+class RetryOffer:
+    """The Full Load section's Retry unfinished tables, as it drew it last."""
+
+    job_id: str
+    tables: int
+    # Why the button is disabled, or None.
+    refusal: Optional[str] = None
+
+
 class DataMigrationState:
     """Per-session Data Migration sub-flow state (selection, prereqs, job, errors).
 
@@ -229,6 +239,13 @@ class DataMigrationState:
         # One-shot flag: open the Full Load confirm dialog on the next render
         # (set after the async non-empty-target check completes).
         self.pending_full_load_confirm: bool = False
+        # The same for Retry unfinished tables, asked for by the button in the page header.
+        self.pending_retry_confirm: bool = False
+        # What the Full Load section last offered as Retry unfinished tables: the header shows
+        # the same button, so it also shows the same reason when that is disabled.
+        self.retry_offer: "Optional[RetryOffer]" = None
+        # When the header's dialog began to read the target (``time.monotonic``), or None.
+        self.load_dialog_opening_since: Optional[float] = None
         # Oversized-LOB columns the user opted to EXCLUDE from the migration (H13),
         # keyed by table name -> set of column names. Empty => exclude nothing.
         # A SINGLE, migration-wide selection: it drops the column from BOTH the Full
@@ -1285,6 +1302,13 @@ class DataMigrationState:
             return list(inputs.selected)
         with self._lock:
             return None if self._resolved_selection is None else list(self._resolved_selection)
+
+    def drawn_selection(self) -> "list[str]":
+        """The table selection as the page drew it last, else the stored one. For a reader that
+        must not wait: :meth:`resolved_selection` may first convert the whole schema."""
+        with self._lock:
+            drawn = self._resolved_selection
+        return list(self.selection.selected_tables if drawn is None else drawn)
 
     def cdc_preserved_foreign_keys(self) -> "dict[str, list[str]]":
         """Return a copy of the FK constraint names this migration owns."""

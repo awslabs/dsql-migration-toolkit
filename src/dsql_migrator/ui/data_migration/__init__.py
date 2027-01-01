@@ -104,6 +104,7 @@ from dsql_migrator.core.job_manager import (
     JobHandle,
     JobManager,
     JobNotFoundError,
+    TargetInUseError,
     job_is_live,
 )
 from dsql_migrator.core.target_connection import DsqlConnector
@@ -332,6 +333,12 @@ from dsql_migrator.ui.data_migration._cdc_live_writers import (
     render_writing_banner,
 )
 from dsql_migrator.ui.data_migration._cdc_source_check import split_attachable_by_source
+from dsql_migrator.ui.data_migration._live_loads import (
+    in_use_by,
+    render_running_load,
+    running_load_text,
+    target_writes,
+)
 # CDC status / controller / deploy-formatting logic (NiceGUI-free): the render code
 # below resolves the pure helpers/constants it consumes, and the ``dm.<name>`` readers
 # the rest.
@@ -792,12 +799,34 @@ def build_data_migration_screen(
         )
         return True
 
-    def _before_load() -> BeforeLoad:
-        return BeforeLoad(
+    def _submit_load(
+        work: Callable[[JobHandle], None], names: Sequence[str], overlay_columns, workflow
+    ) -> bool:
+        """Start the job of a load over ``names`` and show the step as running (``workflow``).
+
+        False, with a toast and nothing started, while another job of the app -- a load that
+        another browser session started, or a schema REPLACE -- writes to one of them. The job
+        manager checks and registers the tables in one step, so of two sessions that confirm
+        at the same moment only one starts."""
+        before = migration_state.before_load
+        migration_state.before_load = BeforeLoad(
             job_id=migration_state.job_id,
             full_load=get_status(session.workflow, WorkflowStep.FULL_LOAD),
             validation=get_status(session.workflow, WorkflowStep.VALIDATION),
         )
+        _mark_overlay_use(migration_state, overlay_columns)
+        try:
+            job_id = job_manager.submit(work, writes=target_writes(session, names))
+        except TargetInUseError as refused:
+            migration_state.before_load = before
+            ui.notify(
+                in_use_by(refused.running, names, own_job_id=migration_state.job_id).text,
+                type="warning", position="top", multi_line=True,
+            )
+            return False
+        session.set_workflow(workflow)
+        migration_state.job_id = job_id
+        return True
 
     def runner() -> None:
         if _refuse_second_load():
@@ -1041,17 +1070,6 @@ def build_data_migration_screen(
         migration_state.set_prereq_gated_mode(
             prereq_mode_for_type(migration_state.migration_type)
         )
-        before_load = _before_load()
-        session.set_workflow(
-            with_status(
-                with_status(
-                    session.workflow, WorkflowStep.VALIDATION, StepStatus.NOT_STARTED
-                ),
-                WorkflowStep.FULL_LOAD,
-                StepStatus.IN_PROGRESS,
-            )
-        )
-
         # P4a: a table whose secondary indexes the previous Full Load ended before submitting
         # owes them still -- an append does not recreate it, so this run's index pass submits
         # the ones not on it yet. Every flagged chunk counts, whatever its status: a load that
@@ -1088,9 +1106,19 @@ def build_data_migration_screen(
                 if getattr(getattr(_run, "watermark", None), "slot_name", None) is None:
                     migration_state.release_cdc_slot(reused_slots)
 
-        migration_state.before_load = before_load
-        _mark_overlay_use(migration_state, inputs.overlay_columns)
-        migration_state.job_id = job_manager.submit(work)
+        if not _submit_load(
+            work,
+            names,
+            inputs.overlay_columns,
+            with_status(
+                with_status(
+                    session.workflow, WorkflowStep.VALIDATION, StepStatus.NOT_STARTED
+                ),
+                WorkflowStep.FULL_LOAD,
+                StepStatus.IN_PROGRESS,
+            ),
+        ):
+            return
         # Mirror the Full Load start into the AI activity feed (deterministic; the
         # completion event is posted from the live poll as the job reaches a terminal
         # state). ``tables`` is the resolved selection, so the count is exact here.
@@ -1102,6 +1130,10 @@ def build_data_migration_screen(
             )
 
     def content(refresh: Callable[[], None]) -> None:
+        # Offered again by the Full Load section, when this page draws it.
+        migration_state.retry_offer = None
+        if migration_state.job_id is None:
+            render_running_load(ui, lambda: running_load_text(job_manager, session))
         if render_conversion_wait(
             ui, refresh, conv_state, _inventory(), session_source_type(session)
         ):
@@ -1731,6 +1763,7 @@ def build_data_migration_screen(
                     "tables on Aurora DSQL are as they were.",
                 )
             error = migration_state.error
+            shown_error = ""
             if error and status is not StepStatus.IN_PROGRESS:
                 # An error recorded under a DIFFERENT migration type is carried-over
                 # context, not a live failure of the current selection: it stays (the
@@ -1746,8 +1779,8 @@ def build_data_migration_screen(
                     quarantine_accepted=migration_state.accept_quarantined_rows,
                 )
                 if notice is not None:
-                    _tone, _header, _body = notice
-                    render_notice(ui, tone=_tone, header=_header, body=_body)
+                    _tone, _header, shown_error = notice
+                    render_notice(ui, tone=_tone, header=_header, body=shown_error)
 
             async def refresh_browser() -> None:
                 """Re-introspect this session's source + target for the picker.
@@ -2442,14 +2475,6 @@ def build_data_migration_screen(
                 prior_index_builds = getattr(current, "index_builds", None)
                 accept_quarantined = migration_state.accept_quarantined_rows
                 migration_state.set_active_substep("full_load")
-                before_load = _before_load()
-                session.set_workflow(
-                    with_status(
-                        session.workflow,
-                        WorkflowStep.FULL_LOAD,
-                        StepStatus.IN_PROGRESS,
-                    )
-                )
 
                 def _supersede_previous_run() -> None:
                     # On the job thread, once the retry is not refused (as for a new load).
@@ -2511,9 +2536,15 @@ def build_data_migration_screen(
                         on_accepted=_supersede_previous_run,
                     )
 
-                migration_state.before_load = before_load
-                _mark_overlay_use(migration_state, retry_inputs.overlay_columns)
-                migration_state.job_id = job_manager.submit(work)
+                if not _submit_load(
+                    work,
+                    names,
+                    retry_inputs.overlay_columns,
+                    with_status(
+                        session.workflow, WorkflowStep.FULL_LOAD, StepStatus.IN_PROGRESS
+                    ),
+                ):
+                    return
                 _follow_load()
                 ui.notify(
                     f"Retrying {len(names)} table(s) — progress below.",
@@ -3178,6 +3209,7 @@ def build_data_migration_screen(
                             start_full_load=start_full_load,
                             open_cdc_deploy=open_cdc_deploy,
                             inventory=inventory,
+                            shown_error=shown_error,
                             retry_failed_load=retry_failed_load,
                             retry_tables=retry_tables,
                             reload_table=reload_table,

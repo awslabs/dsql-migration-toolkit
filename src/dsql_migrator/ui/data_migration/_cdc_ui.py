@@ -7246,19 +7246,28 @@ def _cdc_watermark(job, migration_state=None):
     a Full load + CDC set narrowed after a failed or cancelled run keeps the slot when every
     captured table loaded completely and the unfinished work lies only in tables no longer
     selected (:func:`capture_load_complete`) -- those are never captured, so nothing of
-    theirs needs a baseline. A run-level failure, or any gap in a captured table, still
-    suppresses it. ``None`` (no state) is the record-wide rule above.
+    theirs needs a baseline. Nor does a dropped row the operator accepted: no copy loads it.
+    A run-level failure, or any other gap in a captured table, still suppresses it. ``None``
+    (no state) is the record-wide rule above.
     """
     wm = getattr(job, "watermark", None) if job is not None else None
     if wm is None:
         return None
     if getattr(job, "status", None) != "DONE" and getattr(wm, "slot_name", None):
-        if migration_state is not None and capture_load_complete(
-            job, cdc_capture_names(migration_state, wm) or ()
-        ):
+        if _captured_tables_loaded(job, migration_state, wm):
             return wm
         return wm.model_copy(update={"slot_name": None})
     return wm
+
+
+def _captured_tables_loaded(job, migration_state, watermark) -> bool:
+    """Whether the tables CDC captures loaded although ``job`` did not end DONE: one answer
+    for :func:`_cdc_watermark` and :func:`pg_resnapshot_reason`. Pure."""
+    return migration_state is not None and capture_load_complete(
+        job,
+        cdc_capture_names(migration_state, watermark) or (),
+        accepted=bool(getattr(migration_state, "accept_quarantined_rows", False)),
+    )
 
 
 def seed_refused_by_an_earlier_offer(
@@ -7763,8 +7772,8 @@ def pg_resnapshot_reason(
     Checked against the RAW job on purpose: ``_cdc_watermark`` strips ``slot_name`` for an
     unfinished load, so the stripped watermark cannot tell those two causes apart. With
     ``migration_state`` the load is "unfinished" by the same rule ``_cdc_watermark`` uses
-    with it (G16: unfinished work only in tables CDC no longer captures keeps the slot), so
-    the two never disagree; pass it wherever ``_cdc_watermark`` gets it.
+    with it (:func:`_captured_tables_loaded`), so the two never disagree; pass it wherever
+    ``_cdc_watermark`` gets it.
     """
     if source_type is not SourceType.POSTGRES:
         return None
@@ -7774,9 +7783,8 @@ def pg_resnapshot_reason(
     slot_recorded = bool(getattr(raw, "slot_name", None))
     if not slot_recorded:
         return "no_slot"
-    if getattr(job, "status", None) != "DONE" and not (
-        migration_state is not None
-        and capture_load_complete(job, cdc_capture_names(migration_state, raw) or ())
+    if getattr(job, "status", None) != "DONE" and not _captured_tables_loaded(
+        job, migration_state, raw
     ):
         return "unfinished_load"
     return "manual" if start_mode == "manual" else None
@@ -8868,7 +8876,7 @@ def _other_cluster_hold(migration_state, session) -> Optional[tuple[str, str]]:
 
 def _dropped_rows_hold(migration_state, job, captured) -> Optional[tuple[str, str]]:
     """A captured table lost rows in the load, and the operator has not accepted that. A retry
-    that left such a table alone ends DONE, so the load's status does not say it."""
+    made while that table was not selected ends DONE, so the load's status does not say it."""
     if getattr(migration_state, "accept_quarantined_rows", False):
         return None
     names = {table.name for table in captured}

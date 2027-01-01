@@ -22562,13 +22562,13 @@ def test_the_fk_action_never_writes_the_full_load_job_slot() -> None:
     import re
 
     src = inspect.getsource(dm.build_data_migration_screen)
-    # Count ASSIGNMENTS, not mentions: exactly two are legitimate -- starting the load, and
-    # the retry (there the new job IS the load). A third means something else re-keyed the
-    # slot the Full Load panel and the CDC handoff read.
+    # Count ASSIGNMENTS, not mentions: exactly one is legitimate, in the helper that starts
+    # the job of a load or a retry (there the new job IS the load). A second means something
+    # else re-keyed the slot the Full Load panel and the CDC handoff read.
     writes = re.findall(r"migration_state\.job_id\s*=(?!=)", src)
-    assert len(writes) == 2, (
+    assert len(writes) == 1 and src.count("_submit_load(") == 3, (
         f"{len(writes)} writes to migration_state.job_id; only starting the load and the "
-        "retry may re-key it. A third erases the load's per-table rows, completion badge "
+        "retry may re-key it. Another erases the load's per-table rows, completion badge "
         "and export watermark, and blocks the CDC handoff."
     )
     # dmshared-04: the FK action lives in make_fk_actions; the screen's own writes are
@@ -22594,8 +22594,8 @@ def test_the_fk_action_never_writes_the_full_load_job_slot() -> None:
 
 def test_outstanding_foreign_keys_read_as_a_next_step_not_a_failure() -> None:
     # This notice sits directly under a GREEN "Full Load complete". A red card there reads as
-    # "my load failed" -- a workshop participant read it exactly that way. The load DID
-    # succeed; foreign keys are the next required step, which is what `warning` means here.
+    # "my load failed" -- a workshop participant read it exactly that way. The tables ARE
+    # loaded; foreign keys are the next required step, which is what `warning` means here.
     import inspect
 
     from dsql_migrator.ui.data_migration import _full_load_ui as ui_mod
@@ -22607,7 +22607,7 @@ def test_outstanding_foreign_keys_read_as_a_next_step_not_a_failure() -> None:
         "that reads as a failed load"
     )
     assert 'tone="warning"' in outstanding
-    assert "The load itself succeeded" in src
+    assert "Every table is loaded." in src
 
 
 def test_a_running_fk_apply_shows_progress_and_a_way_to_stop() -> None:
@@ -23210,7 +23210,7 @@ def test_a_reload_that_replaces_a_table_clears_the_stale_fk_result() -> None:
     # 2. a retry clears it ONLY when it will actually replace a table -- an append-only
     #    retry leaves the constraints in place, and clearing then would nag for no reason.
     retry = src[src.index("retry_replace = ("):]
-    retry = retry[:retry.index("job_manager.submit(work)")]
+    retry = retry[:retry.index("_submit_load(")]
     assert "if retry_replace:" in retry, (
         "the retry's clear must be scoped to replacements:\n" + retry
     )
@@ -23246,7 +23246,7 @@ def test_a_confirmed_schema_replace_forgets_the_applied_foreign_keys() -> None:
 
     screen = inspect.getsource(sc.build_schema_conversion_screen)
     assert "_invalidate_applied_foreign_keys(replace_table_names(objects))" in screen
-    assert "_invalidate_applied_foreign_keys(replace_table_names(one))" in screen, (
+    assert screen.count("_invalidate_applied_foreign_keys(replaced)") == 2, (
         "both apply paths (bulk and per-object) must invalidate"
     )
     guard = "confirmed and replace_table_names("

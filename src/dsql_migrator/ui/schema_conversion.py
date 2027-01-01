@@ -113,7 +113,7 @@ from dsql_migrator.core.occ import (
     SleepFunc,
     with_occ_retry,
 )
-from dsql_migrator.core.job_manager import JobManager, JobNotFoundError
+from dsql_migrator.core.job_manager import JobManager, JobNotFoundError, TargetInUseError
 from dsql_migrator.core.activity_log import (
     ActivityCategory,
     ActivityStatus,
@@ -1937,6 +1937,12 @@ def build_schema_conversion_screen(
         writers_route,
         writers_text,
     )
+    from dsql_migrator.ui.data_migration._live_loads import (
+        TablesInUse,
+        in_use_by,
+        tables_in_use,
+        target_writes,
+    )
     from dsql_migrator.ui.data_migration._models import MigrationType, session_source_type
 
     def _source_type() -> SourceType:
@@ -2214,6 +2220,21 @@ def build_schema_conversion_screen(
             pairs, _drop, on_dropped=_log, on_failed=_log_failure
         )
 
+    def _tables_in_use(tables: Sequence[str]) -> "Optional[TablesInUse]":
+        """Why a REPLACE cannot drop ``tables`` now: a Full Load, of this or another browser
+        session, or another REPLACE writes to one of them."""
+        return tables_in_use(job_manager, session, tables, own_job_id=_own_load_id())
+
+    def _own_load_id() -> Optional[str]:
+        state = data_migration_state() if data_migration_state is not None else None
+        return getattr(state, "job_id", None)
+
+    def _say_tables_in_use(in_use: "TablesInUse") -> None:
+        ui.notify(  # type: ignore[attr-defined]
+            f"Nothing was dropped. {in_use.text}",
+            type="warning", position="top", multi_line=True,
+        )
+
     def _submit_apply(
         objects: list[ApplyObject],
         applier: SchemaApplier,
@@ -2228,6 +2249,14 @@ def build_schema_conversion_screen(
         (used by "Retry failed" so a retry of a subset does not erase the rest of
         the table); the default replaces the results for a full apply run.
         """
+        replaced = (
+            replace_table_names(objects) if mode is ApplyMode.REPLACE and confirmed else []
+        )
+        in_use = _tables_in_use(replaced)
+        if in_use is not None:
+            _say_tables_in_use(in_use)
+            return
+        _before = session.workflow, session.schema_conversion_skipped, conv_state.apply_results
         status = get_status(session.workflow, WorkflowStep.SCHEMA_CONVERSION)
         if status is not StepStatus.IN_PROGRESS:
             conv_state.before_apply = (
@@ -2245,9 +2274,6 @@ def build_schema_conversion_screen(
         migration_state = data_migration_state() if data_migration_state is not None else None
 
         def work(_handle: object) -> None:
-            replaced = (
-                replace_table_names(objects) if mode is ApplyMode.REPLACE and confirmed else []
-            )
             # The dialog's check again: a CDC pipeline can start while the confirmation is open.
             refusal = (
                 cdc_writers_refusal(
@@ -2362,7 +2388,20 @@ def build_schema_conversion_screen(
         # Before the job: it asks for CDC pipelines first, and the screen would show the
         # counts of the run before.
         conv_state.start_apply(len(objects))
-        conv_state.job_id = job_manager.submit(work)
+        try:
+            conv_state.job_id = job_manager.submit(
+                work, writes=target_writes(session, replaced, replaces=True)
+            )
+        except TargetInUseError as refused:
+            # A load took one of the tables since the check above.
+            workflow, skipped, results = _before
+            session.set_workflow(workflow)
+            session.set_schema_conversion_skipped(skipped)
+            if results is not None:
+                conv_state.set_apply_results(results)
+            _say_tables_in_use(
+                in_use_by(refused.running, replaced, own_job_id=_own_load_id())
+            )
 
     def _selected_apply_names() -> set[str]:
         """Object names in the user's current apply scope (Requirement 10.1/10.4).
@@ -2481,8 +2520,12 @@ def build_schema_conversion_screen(
 
         return await _run.io_bound(read_cdc_writers, session, state, list(tables))
 
-    def _render_cdc_writers(writers: "CdcWriters") -> None:
+    def _render_replace_block(
+        writers: "CdcWriters", in_use: "Optional[TablesInUse]"
+    ) -> None:
         """In a dialog: why its REPLACE is refused, or that the pipelines are unknown."""
+        if in_use is not None:
+            render_notice(ui, tone="error", header=in_use.header, body=in_use.text)
         if not writers.found and writers.read_ok:
             return
         state = data_migration_state()  # type: ignore[misc]  # wired: something was read
@@ -2499,11 +2542,14 @@ def build_schema_conversion_screen(
         else:
             render_writers_unread(ui, state)
 
-    def _open_cdc_block_dialog(writers: "CdcWriters") -> None:
-        """The REPLACE dialog's place when a CDC pipeline writes to a table it would drop."""
+    def _open_block_dialog(
+        writers: "CdcWriters", in_use: "Optional[TablesInUse]" = None
+    ) -> None:
+        """The REPLACE dialog's place when a CDC pipeline or a Full Load writes to a table it
+        would drop."""
         with ui.dialog() as dialog, ui.card().classes("gap-2").style("min-width: 360px"):
             ui.label("REPLACE is blocked").classes("text-lg font-semibold")
-            _render_cdc_writers(writers)
+            _render_replace_block(writers, in_use)
             with ui.row().classes("justify-end w-full"):
                 ui.button("Close", on_click=dialog.close).props("flat")
         dialog.open()
@@ -2514,6 +2560,7 @@ def build_schema_conversion_screen(
         definitions: str = "",
         *,
         writers: "CdcWriters" = CdcWriters(),
+        in_use: "Optional[TablesInUse]" = None,
     ) -> None:
         """Open the action-time destructive-REPLACE confirmation dialog.
 
@@ -2525,7 +2572,7 @@ def build_schema_conversion_screen(
         moment it runs, never left armed for an accidental later click.
         ``definitions`` -- the ``CREATE TRIGGER`` of each trigger its ``DROP TABLE``
         takes, which ``detail`` names -- are shown under the warning, to copy.
-        ``writers`` with a pipeline found opens the refusal instead.
+        ``writers`` with a pipeline found, or tables ``in_use``, opens the refusal instead.
         """
         from nicegui import context as _ctx
 
@@ -2537,8 +2584,8 @@ def build_schema_conversion_screen(
         dlg_client = _ctx.client
 
         def _build_dialog() -> None:
-            if writers.found:
-                _open_cdc_block_dialog(writers)
+            if writers.found or in_use is not None:
+                _open_block_dialog(writers, in_use)
                 return
             with ui.dialog() as dialog, ui.card().classes("gap-2").style(
                 "min-width: 360px"
@@ -2548,7 +2595,7 @@ def build_schema_conversion_screen(
                 # confirm button below stays color=negative.
                 render_notice(ui, tone="warning", header="This cannot be undone", body=detail)
                 _render_trigger_definitions(ui, definitions)
-                _render_cdc_writers(writers)
+                _render_replace_block(writers, None)
                 with ui.row().classes("justify-end gap-2 w-full"):
                     ui.button("Cancel", on_click=dialog.close).props("flat")
 
@@ -2575,6 +2622,7 @@ def build_schema_conversion_screen(
         triggers: "Optional[Mapping[str, Sequence[TargetTrigger]]]" = _NO_TRIGGERS,
         view_copies: "Optional[Mapping[str, str]]" = None,
         writers: "CdcWriters" = CdcWriters(),
+        in_use: "Optional[TablesInUse]" = None,
     ) -> None:
         """Open the action-time REPLACE/SKIP choice dialog for one existing object.
 
@@ -2588,7 +2636,7 @@ def build_schema_conversion_screen(
         ``triggers`` (the target's triggers on its table, None when they could not be
         read) are named as dropped by Replace, with their ``CREATE TRIGGER`` to copy;
         ``view_copies`` are the lower-case copies of a view among what they are on.
-        ``writers`` with a pipeline found disables Replace and says why.
+        ``writers`` with a pipeline found, or tables ``in_use``, disables Replace and says why.
         """
         from nicegui import context as _ctx
 
@@ -2614,7 +2662,7 @@ def build_schema_conversion_screen(
                     + conflict_triggers_sentence(triggers, view_copies=view_copies)
                 ).classes("text-sm text-gray-600")
                 _render_trigger_definitions(ui, _replaced_trigger_definitions(triggers))
-                _render_cdc_writers(writers)
+                _render_replace_block(writers, in_use)
                 with ui.row().classes("justify-end gap-2 w-full"):
                     ui.button("Cancel", on_click=dialog.close).props("flat")
 
@@ -2636,7 +2684,7 @@ def build_schema_conversion_screen(
                     replace_btn = ui.button("Replace", on_click=_do_replace).props(
                         "unelevated no-caps color=negative icon=find_replace"
                     )
-                    if writers.found:
+                    if writers.found or in_use is not None:
                         replace_btn.disable()
             dialog.open()
 
@@ -2804,6 +2852,7 @@ def build_schema_conversion_screen(
                         _confirmed,
                         _replaced_trigger_definitions(found),
                         writers=writers,
+                        in_use=_tables_in_use(tables),
                     ),
                 )
 
@@ -2928,25 +2977,39 @@ def build_schema_conversion_screen(
             )
             return None
 
-        if mode is ApplyMode.REPLACE and confirmed and replace_table_names(one):
-            # The dialog's check again: a CDC pipeline can start while it is open.
-            writers = await _cdc_writers(replace_table_names(one))
-            if writers.found:
-                _safe_post_await_ui(client, lambda: _open_cdc_block_dialog(writers))
-                return None
-            _invalidate_applied_foreign_keys(replace_table_names(one))
-        # Applying converted DDL means the step is no longer "skipped".
-        session.set_schema_conversion_skipped(False)
-        results = await _run.io_bound(
-            run_schema_apply, one, applier=applier, mode=mode, confirmed=confirmed,
-            # The single-object path forces REPLACE for any EDITED object even in global
-            # SKIP mode, so it is the likeliest route straight after a key edit -- and it
-            # reproduced the recreate failure verbatim until it was given the pre-drop too.
-            predrop_foreign_keys=_predrop_replace_blocking_foreign_keys,
-        )
-        if mode is ApplyMode.REPLACE and confirmed and replace_table_names(one):
+        replaced = replace_table_names(one) if mode is ApplyMode.REPLACE and confirmed else []
+        # The dialog's checks again: a CDC pipeline or a Full Load can start while it is open.
+        writers = await _cdc_writers(replaced) if replaced else CdcWriters()
+        if writers.found:
+            _safe_post_await_ui(client, lambda: _open_block_dialog(writers))
+            return None
+
+        def _apply_one() -> "list[ObjectApplyResult]":
+            # Held by the thread that drops the table, so until it has finished even when this
+            # page is closed: a load confirmed meanwhile would lose the rows it had written.
+            with job_manager.holding(target_writes(session, replaced, replaces=True)):
+                if replaced:
+                    _invalidate_applied_foreign_keys(replaced)
+                # Applying converted DDL means the step is no longer "skipped".
+                session.set_schema_conversion_skipped(False)
+                return run_schema_apply(
+                    one, applier=applier, mode=mode, confirmed=confirmed,
+                    # The single-object path forces REPLACE for any EDITED object even in
+                    # global SKIP mode, so it is the likeliest route straight after a key edit
+                    # -- and it reproduced the recreate failure verbatim until it was given
+                    # the pre-drop too.
+                    predrop_foreign_keys=_predrop_replace_blocking_foreign_keys,
+                )
+
+        try:
+            results = await _run.io_bound(_apply_one)
+        except TargetInUseError as refused:
+            in_use = in_use_by(refused.running, replaced, own_job_id=_own_load_id())
+            _safe_post_await_ui(client, lambda: _open_block_dialog(writers, in_use))
+            return None
+        if replaced:
             # Again at the end, as the bulk apply does.
-            _invalidate_applied_foreign_keys(replace_table_names(one))
+            _invalidate_applied_foreign_keys(replaced)
         _invalidate_applier_cache_if_target_changed(results)
         conv_state.merge_apply_results(results)
         # The same per-object audit line the bulk path writes. Without it this button --
@@ -3286,7 +3349,7 @@ def build_schema_conversion_screen(
                 client,
                 lambda: _open_replace_dialog(
                     detail, _confirmed, _replaced_trigger_definitions(found),
-                    writers=writers,
+                    writers=writers, in_use=_tables_in_use(_tables),
                 ),
             )
             return
@@ -3332,7 +3395,7 @@ def build_schema_conversion_screen(
                 client,
                 lambda: _open_conflict_dialog(
                     object_name, _on_replace, _on_skip, old_copy=old_copy, triggers=found,
-                    view_copies=_copies, writers=writers,
+                    view_copies=_copies, writers=writers, in_use=_tables_in_use(_tables),
                 ),
             )
             return

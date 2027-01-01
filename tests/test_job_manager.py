@@ -25,7 +25,12 @@ import time
 import pytest
 
 from dsql_migrator.config import SecretValue
-from dsql_migrator.core.job_manager import JobManager, JobNotFoundError
+from dsql_migrator.core.job_manager import (
+    JobManager,
+    JobNotFoundError,
+    TargetInUseError,
+    TargetWrites,
+)
 from dsql_migrator.core.models import ChunkState, MigrationJob
 
 
@@ -731,3 +736,144 @@ def test_a_non_durable_job_never_reaches_the_store() -> None:
     stored = {p.job.job_id for p in store.load_all()}
     assert kept in stored and transient not in stored
     assert manager.get_status(transient).status == "DONE"  # still served from memory
+
+
+# ---------------------------------------------------------------------------
+# The target tables a job writes to: one job at a time over any of them
+# ---------------------------------------------------------------------------
+
+
+def _writes(*tables: str, target: str = "c1", replaces: bool = False) -> TargetWrites:
+    return TargetWrites(target, frozenset(tables), replaces)
+
+
+def test_of_two_starts_at_the_same_moment_over_one_table_only_one_wins() -> None:
+    manager, release, go = _new_manager(), threading.Event(), threading.Barrier(8)
+    won: list = []
+    refused: list = []
+
+    def start(n: int) -> None:
+        go.wait(5)
+        try:
+            won.append(manager.submit(
+                lambda _h: release.wait(10), writes=_writes("app.a", f"app.own{n}")
+            ))
+        except TargetInUseError as exc:
+            refused.append([job.job_id for job in exc.running])
+
+    starts = [threading.Thread(target=start, args=(n,)) for n in range(8)]
+    for thread in starts:
+        thread.start()
+    for thread in starts:
+        thread.join(10)
+    assert len(won) == 1 and refused == [won] * 7
+    assert [job.job_id for job in manager.list_jobs()] == won  # a loser leaves no record
+    release.set()
+
+
+def test_other_tables_another_cluster_and_jobs_that_write_none_start_beside_it() -> None:
+    manager, release = _new_manager(), threading.Event()
+
+    def work(_handle) -> None:  # noqa: ANN001
+        release.wait(10)
+
+    first = manager.submit(work, writes=_writes("app.a"))
+    manager.submit(work, writes=_writes("app.b"))
+    manager.submit(work, writes=_writes("app.a", target="c2"))
+    manager.submit(work)
+    with pytest.raises(TargetInUseError):
+        manager.submit(work, writes=_writes("app.a", "app.z", replaces=True))
+    assert [job.job_id for job in manager.running_writes("c1", ["app.a", "app.q"])] == [first]
+    assert len(manager.running_writes("c1")) == 2
+    release.set()
+
+
+def _ends_done(_handle) -> None:  # noqa: ANN001
+    return None
+
+
+def _ends_failed(_handle) -> None:  # noqa: ANN001
+    raise RuntimeError("boom")
+
+
+def _ends_without_a_word(_handle) -> None:  # noqa: ANN001
+    raise SystemExit  # the worker dies, and nothing records how its job ended
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+@pytest.mark.parametrize("work", [_ends_done, _ends_failed, _ends_without_a_word])
+def test_the_tables_are_free_once_the_job_ended_in_any_way(work) -> None:  # noqa: ANN001
+    manager = JobManager(stall_timeout_seconds=None)
+    assert manager.wait(manager.submit(work, writes=_writes("app.a")), timeout=5)
+    assert manager.running_writes("c1") == []
+    manager.wait(manager.submit(_ends_done, writes=_writes("app.a")), timeout=5)
+
+
+def test_a_stopped_job_keeps_its_tables_until_its_worker_returns() -> None:
+    manager, started, release = _new_manager(), threading.Event(), threading.Event()
+
+    def work(handle) -> None:  # noqa: ANN001
+        handle.update(lambda job: setattr(job, "progress_pct", 40.0))
+        started.set()
+        release.wait(10)
+
+    job_id = manager.submit(work, writes=_writes("app.a"))
+    started.wait(5)
+    (running,) = manager.running_writes("c1")
+    assert (running.stopping, running.progress_pct) == (False, 40.0)
+    assert running.since.tzinfo is not None
+    manager.request_cancel(job_id)
+    assert [job.stopping for job in manager.running_writes("c1")] == [True]
+    with pytest.raises(TargetInUseError):
+        manager.submit(_ends_done, writes=_writes("app.a"))
+    release.set()
+    manager.wait(job_id, timeout=5)
+    assert manager.running_writes("c1") == []
+
+
+def test_a_job_whose_worker_could_not_start_frees_its_tables(monkeypatch) -> None:  # noqa: ANN001
+    manager = JobManager(stall_timeout_seconds=None)
+
+    def _no_thread(_self) -> None:  # noqa: ANN001
+        raise RuntimeError("can't start new thread")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(threading.Thread, "start", _no_thread)
+        with pytest.raises(RuntimeError, match="new thread"):
+            manager.submit(_ends_done, writes=_writes("app.a"))
+    assert manager.running_writes("c1") == []
+    assert [job.status for job in manager.list_jobs()] == ["FAILED"]
+    manager.wait(manager.submit(_ends_done, writes=_writes("app.a")), timeout=5)
+
+
+def test_a_job_read_back_after_a_restart_holds_no_table() -> None:
+    """Its worker died with the process, so it cannot be writing any more."""
+    from dsql_migrator.core.job_store import InMemoryJobStore
+
+    store = InMemoryJobStore()
+    store.save(MigrationJob(job_id="old", status="RUNNING"), None)
+    manager = JobManager(store=store)
+    assert manager.get_status("old").status == "FAILED"
+    assert manager.running_writes("c1") == []
+
+
+def test_work_its_caller_waits_for_holds_its_tables_while_it_writes() -> None:
+    manager = JobManager(stall_timeout_seconds=0)
+    with pytest.raises(RuntimeError, match="boom"):
+        with manager.holding(_writes("app.a", replaces=True)):
+            assert manager.reap_stalled_jobs() == []  # no worker of it can hang unseen
+            with pytest.raises(TargetInUseError) as refused:
+                manager.submit(_ends_done, writes=_writes("app.a"))
+            assert refused.value.running[0].writes.replaces
+            manager.submit(_ends_done, writes=_writes("app.b"))
+            raise RuntimeError("boom")
+    assert manager.running_writes("c1") == []  # free again, however it ended
+    release = threading.Event()
+    manager.submit(lambda _h: release.wait(10), writes=_writes("app.a"))
+    with pytest.raises(TargetInUseError):
+        with manager.holding(_writes("app.a")):
+            pytest.fail("it wrote to a table that a job is filling")
+    with manager.holding(None):
+        assert len(manager.running_writes("c1")) == 1
+    assert len(manager.list_jobs()) == 2  # the two jobs, and nothing of the callers
+    release.set()

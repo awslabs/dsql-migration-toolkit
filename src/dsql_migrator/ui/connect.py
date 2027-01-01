@@ -480,6 +480,7 @@ def build_connect_page(
     open_ai_scope: Optional[Callable[..., object]] = None,
     ai_post_event: Optional[Callable[..., object]] = None,
     on_state_change: Optional[Callable[[], None]] = None,
+    running_load: Optional[Callable[[], Optional[str]]] = None,
 ) -> None:
     """Render the Connect screen for one session.
 
@@ -498,6 +499,8 @@ def build_connect_page(
     workflow-step lock state live. ``defaults`` optionally prefills the form
     fields (dev convenience, e.g. from a local ``.env``); prefilled values are
     not auto-verified, so the user must still run the connection tests.
+    ``running_load`` says that another browser session loads the connected cluster now, or
+    returns ``None``; it is asked again while the page is open.
     """
     from nicegui import run, ui
 
@@ -1920,6 +1923,11 @@ def build_connect_page(
         with ui.row().classes("w-full justify-end"):
             next_button = ui.button("Next: Evaluation", on_click=on_next_click)
         update_next_state()
+        if running_load is not None:
+            from dsql_migrator.ui.data_migration._live_loads import render_running_load
+
+            # Below the button: it can appear while the page is open and must not move it.
+            render_running_load(ui, running_load)
 
 
 __all__ = [

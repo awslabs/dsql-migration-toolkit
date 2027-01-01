@@ -13,13 +13,16 @@ Doubles only: no database, no AWS.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pytest
 
 import dsql_migrator.ui.data_migration._full_load_engine as engine
 from dsql_migrator.core.error_log import ErrorLogStore
 from dsql_migrator.core.job_manager import JobManager
-from dsql_migrator.core.models import StepStatus
+from dsql_migrator.core.models import SourceType, StepStatus, TableSelection, Watermark
 from dsql_migrator.ui.data_migration import MigrationType
+from dsql_migrator.ui.data_migration._state import DataMigrationState
 from tests.test_full_load_failure_reasons import _failed_result, _log_entries
 from tests.test_full_load_lost_record import _buttons, _load_step, _polls, _status
 from tests.test_full_load_overlay import DOCS, PLAIN, _ProcRig, no_real_identity_sync  # noqa: F401
@@ -170,6 +173,80 @@ def test_an_accepted_gap_still_covers_a_retry_beside_a_table_that_did_not_load(
     assert runs.retry([DOCS, PLAIN], accept_quarantined_rows=True,
                       accepted_quarantine_rows=2) == "DONE"
     assert runs.ended()[0] == "run completed (quarantine accepted)"
+
+
+def test_a_retry_is_not_complete_while_a_table_it_left_alone_has_dropped_rows(
+    monkeypatch,
+) -> None:
+    # FAILS WITHOUT THE FIX: the retry ended DONE with "run completed", and an automatic
+    # start of CDC took that for a complete Full Load.
+    runs = _Runs(monkeypatch)
+    runs.load(docs=_failed_result("docs"), plain=_loaded_result("plain", dropped=2))
+    runs.outcomes["docs"] = _loaded_result("docs")
+    assert runs.retry([DOCS]) == "FAILED"
+    assert "quarantined" in runs.error and "'Accept quarantined rows & continue'" in runs.error
+    action, detail = runs.ended()
+    assert action == "run incomplete"
+    assert "1 of 2 table(s) did not fully load; 2 row(s) quarantined" in detail
+    assert "plain: " in detail and "docs:" not in detail  # which table holds the run
+    # A later retry keeps asking, and an accepted gap no longer holds it.
+    assert runs.retry([DOCS]) == "FAILED"
+    asked = runs.error
+    assert runs.retry([DOCS], accept_quarantined_rows=True,
+                      accepted_quarantine_rows=2) == "DONE"
+    assert runs.ended()[0] == "run completed (quarantine accepted)"
+    # It is the verdict of one run over both tables.
+    both = _Runs(monkeypatch)
+    both.load(docs=_loaded_result("docs"), plain=_loaded_result("plain", dropped=2))
+    assert both.error == asked
+
+
+def test_dropped_rows_of_a_table_no_longer_selected_do_not_hold_the_retry(
+    monkeypatch,
+) -> None:
+    runs = _Runs(monkeypatch)
+    runs.load(docs=_failed_result("docs"), plain=_loaded_result("plain", dropped=2))
+    runs.outcomes["docs"] = _loaded_result("docs")
+    assert runs.retry([DOCS], run_table_names=["docs"]) == "DONE"
+    # Nor do they count against the gap that was accepted for the selected tables.
+    runs.outcomes["docs"] = _loaded_result("docs", dropped=1)
+    assert runs.retry([DOCS], run_table_names=["docs"], accept_quarantined_rows=True,
+                      accepted_quarantine_rows=1) == "DONE"
+
+
+@pytest.mark.parametrize("first_load", [True, False], ids=["first load", "after a retry"])
+def test_cdc_from_postgresql_resumes_from_the_slot_once_the_dropped_rows_are_accepted(
+    monkeypatch, first_load
+) -> None:
+    # FAILS WITHOUT THE FIX: accepting the rows completes the step, not the job, so Start CDC
+    # dropped the slot and copied every table again, and said "Retry the failed tables first"
+    # where no table was left to retry.
+    from dsql_migrator.ui.data_migration._cdc_ui import _cdc_watermark, pg_resnapshot_reason
+
+    start_point = Watermark(
+        snapshot_timestamp=datetime.now(timezone.utc), wal_lsn="0/16B3748",
+        slot_name="dsqlmig_s", table_row_counts={"docs": 10, "plain": 10})
+    runs = _Runs(monkeypatch)
+    monkeypatch.setattr(
+        runs.rig.migrator, "capture_watermark", lambda *_a, **_k: start_point, raising=False)
+    first = _loaded_result("docs") if first_load else _failed_result("docs")
+    assert runs.load(docs=first, plain=_loaded_result("plain", dropped=2)) == "FAILED"
+    if not first_load:
+        runs.outcomes["docs"] = _loaded_result("docs")
+        assert runs.retry([DOCS], watermark=start_point) == "FAILED"
+    runs.job.watermark = start_point
+
+    state = DataMigrationState()
+    state.migration_type = MigrationType.FULL_LOAD_AND_CDC
+    state.set_selection(TableSelection(selected_tables=["docs", "plain"]))
+
+    def _start():
+        return _cdc_watermark(runs.job, state).slot_name, pg_resnapshot_reason(
+            runs.job, source_type=SourceType.POSTGRES, start_mode="auto", migration_state=state)
+
+    assert _start() == (None, "unfinished_load")  # nobody accepted the missing rows yet
+    state.set_accept_quarantined_rows(True, gap=2)
+    assert _start() == ("dsqlmig_s", None)
 
 
 # ---------------------------------------------------------------------------
