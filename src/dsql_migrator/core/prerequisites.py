@@ -154,12 +154,12 @@ class TargetProbe(Protocol):
         the target's catalog could not be read."""
 
     def required_columns_without_default(
-        self, qualified_name: str
-    ) -> Optional[Sequence[str]]:
-        """Return the target's value-required columns, or ``None`` if unreadable.
+        self, qualified_names: Sequence[str]
+    ) -> Mapping[str, Sequence[str]]:
+        """Return the value-required columns of each of these tables on the target.
 
         Value-required = ``NOT NULL``, no ``DEFAULT``, not an identity column. Used
-        by :func:`check_target_columns_loadable`. ``None`` means the target could not
+        by :func:`check_target_columns_loadable`. A table without an entry could not
         be read (missing table / catalog error), which the check treats as "not my
         failure to own" (TARGET_SCHEMA_READY reports it).
         """
@@ -1857,22 +1857,21 @@ class PrerequisiteChecker:
         # Target-side checks
         results.append(check_target_dsql_reachable(self._target.reachable()))
         results.append(check_target_iam_auth(self._target.iam_auth()))
+        exists = {table.name: self._target.relation_exists(table.name) for table in tables}
+        # Only meaningful for a table that exists; for any other, None below makes the
+        # columns check defer to TARGET_SCHEMA_READY rather than repeating the same "apply
+        # DDL first" failure. One read for all of them.
+        existing = [name for name, found in exists.items() if found]
+        required_without_default = (
+            self._target.required_columns_without_default(existing) if existing else {}
+        )
         for table in tables:
             eff_table = effective[table.name]
-            exists = self._target.relation_exists(table.name)
-            results.append(check_target_schema_ready(eff_table, exists))
-            # Only meaningful once the table exists; when it does not, pass None so
-            # the columns check defers to TARGET_SCHEMA_READY rather than repeating
-            # the same "apply DDL first" failure.
-            required_without_default = (
-                self._target.required_columns_without_default(table.name)
-                if exists
-                else None
-            )
+            results.append(check_target_schema_ready(eff_table, exists[table.name]))
             results.append(
                 check_target_columns_loadable(
                     eff_table,
-                    required_without_default,
+                    required_without_default.get(table.name),
                     overlay_nullable=(overlay_columns or {}).get(table.name, ()),
                 )
             )

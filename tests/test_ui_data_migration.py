@@ -30600,8 +30600,8 @@ class _HealthyTarget:
     def relation_exists(self, _name):
         return True
 
-    def required_columns_without_default(self, _name):
-        return []
+    def required_columns_without_default(self, names):
+        return {name: [] for name in names}
 
 
 class _NoMsk:

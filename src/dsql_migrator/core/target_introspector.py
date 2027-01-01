@@ -2394,12 +2394,28 @@ def index_build_states(
     return result
 
 
+# The value-required columns of the tables asked for (target_required_columns_without_default):
+# one row per column, and one with a NULL column for a table that has none, so a table Aurora
+# DSQL does not hold is told apart from one with nothing required.
+REQUIRED_COLUMNS_QUERY = (
+    "SELECT n.nspname, c.relname, a.attname "
+    "FROM pg_catalog.pg_class c "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    "LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid "
+    "AND a.attnum > 0 AND NOT a.attisdropped "
+    "AND a.attnotnull AND NOT a.atthasdef AND a.attidentity = '' "
+    "WHERE n.nspname = ANY(%(schemas)s) AND c.relname = ANY(%(tables)s) "
+    "ORDER BY n.nspname, c.relname, a.attnum"
+)
+
+
 def target_required_columns_without_default(
-    table_name: str,
+    table_names: Sequence[str],
     *,
     connection_factory: Callable[[], Any],
-) -> Optional[list[str]]:
-    """Return the target columns that MUST be given a value on INSERT (read-only).
+) -> "dict[str, list[str]]":
+    """``{schema.table: [column, ...]}`` of the target columns that MUST be given a value on
+    INSERT, for the ``table_names`` that Aurora DSQL holds (read-only).
 
     Full Load builds its INSERT column list from the SOURCE table, so any column
     present only on the target is left out of every INSERT. That is fine when the
@@ -2419,60 +2435,44 @@ def target_required_columns_without_default(
     column as value-required. ``attnum > 0`` skips system columns and
     ``NOT attisdropped`` skips dropped ones.
 
-    ``table_name`` is ``schema.table`` (or bare, resolved against the search path)
-    and both halves are passed as BOUND PARAMETERS -- never interpolated
-    (Requirement 9.4). Returns ``None`` when the set cannot be determined -- the
-    table does not exist, or any error -- which callers MUST treat as "unknown",
-    distinct from ``[]`` ("the table exists and every extra column can take an
-    absent value"). Existence is checked separately so a genuinely empty result on
-    a real table is never conflated with a missing table.
-    """
-    parts = table_name.split(".", 1)
-    if len(parts) == 2:
-        schema, relname = parts
-        where_relation = "n.nspname = %(schema)s AND c.relname = %(table)s"
-        params: dict[str, object] = {"schema": schema, "table": relname}
-    else:
-        where_relation = (
-            "c.relname = %(table)s AND pg_catalog.pg_table_is_visible(c.oid)"
-        )
-        params = {"table": parts[0]}
-    # Two queries over one connection: first confirm the relation exists (so a
-    # missing table is `None`, not a misleading empty list), then list the
-    # value-required columns.
-    exists_statement = (
-        "SELECT 1 FROM pg_catalog.pg_class c "
-        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-        f"WHERE {where_relation}"
-    )
-    statement = (
-        "SELECT a.attname "
-        "FROM pg_catalog.pg_class c "
-        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-        "JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid "
-        f"WHERE {where_relation} "
-        "AND a.attnum > 0 AND NOT a.attisdropped "
-        "AND a.attnotnull AND NOT a.atthasdef AND a.attidentity = '' "
-        "ORDER BY a.attnum"
-    )
-    try:
-        connection = connection_factory()
-    except Exception:  # noqa: BLE001 - cannot connect -> unknown
-        return None
-    cursor = None
+    ONE catalog query over one connection for all the tables (none when nothing is asked
+    for): each connect mints an IAM token and does a TLS handshake, so one per table took
+    minutes for hundreds of them. The names are bound parameters, each matched in its stored
+    form (:func:`pg_stored_name`), and the answer is keyed by the names asked for.
+
+    A table that is missing, or a name without a schema, is absent from the answer: unlike
+    ``[]`` ("the table exists and every extra column can take an absent value") that is
+    "unknown". Raises when the target cannot be read, so it never reads as "no such table"."""
+    wanted: dict[tuple[str, str], list[str]] = {}
+    for name in table_names:
+        stored = _stored_qualified(name)
+        if stored is not None:
+            wanted.setdefault(stored, []).append(name)
+    if not wanted:
+        return {}
+    connection = connection_factory()
     try:
         cursor = connection.cursor()
-        cursor.execute(exists_statement, params)
-        if cursor.fetchone() is None:
-            return None  # relation not found -> unknown, not "no required columns"
-        cursor.execute(statement, params)
-        return [str(row[0]) for row in cursor.fetchall() if row and row[0]]
-    except Exception:  # noqa: BLE001 - unreadable catalog -> unknown, never a guess
-        return None
-    finally:
-        if cursor is not None:
+        try:
+            cursor.execute(
+                REQUIRED_COLUMNS_QUERY,
+                {
+                    "schemas": sorted({schema for schema, _table in wanted}),
+                    "tables": sorted({table for _schema, table in wanted}),
+                },
+            )
+            rows = list(cursor.fetchall())
+        finally:
             _safe_close(cursor)
+    finally:
         _safe_close(connection)
+    found: dict[str, list[str]] = {}
+    for schema, table, column in rows:
+        for name in wanted.get((str(schema), str(table)), ()):
+            columns = found.setdefault(name, [])
+            if column is not None:
+                columns.append(str(column))
+    return found
 
 
 def max_pk_target(
