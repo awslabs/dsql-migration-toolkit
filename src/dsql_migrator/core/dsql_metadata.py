@@ -44,20 +44,24 @@ def parse_dsql_cluster_id(endpoint: str) -> Optional[str]:
 _CLUSTER_ARN = re.compile(r"arn:[^:]+:dsql:([^:]+):[^:]*:cluster[/:]([a-z0-9]+)")
 # The public and the private endpoint (``<id>.dsql-<suffix>.<region>...``) of a cluster.
 _CLUSTER_ENDPOINT = re.compile(r"([a-z0-9]+)\.dsql(?:-[a-z0-9]+)?\.([a-z0-9-]+)\.")
+_CLUSTER_ID = re.compile(r"[a-z0-9]+")
 
 
-def other_dsql_cluster(arn: object, endpoint: object) -> Optional[str]:
-    """The id of the cluster that ``arn`` names, when it is certainly not the cluster behind
-    ``endpoint``; ``None`` when it is that one, or when that is not known. Pure.
+def other_dsql_cluster(arn: object, cluster: object) -> Optional[str]:
+    """The id of the cluster that ``arn`` names, when it is certainly not ``cluster`` (an
+    endpoint, or the id alone); ``None`` when it is that one, or when that is not known. Pure.
 
-    Two ids in different Regions are not compared: they can be one linked multi-Region
+    An endpoint in another Region is not compared: the two can be one linked multi-Region
     cluster, which has an id and an endpoint in each Region. An endpoint that does not name
     its cluster (a CNAME, a VPC endpoint) is not compared either."""
     named = _CLUSTER_ARN.fullmatch(str(arn or "").strip().lower())
-    connected = _CLUSTER_ENDPOINT.match(str(endpoint or "").strip().lower())
-    if named is None or connected is None or named[1] != connected[2]:
+    text = str(cluster or "").strip().lower()
+    endpoint = _CLUSTER_ENDPOINT.match(text)
+    if named is None or (endpoint is None and _CLUSTER_ID.fullmatch(text) is None):
         return None
-    return named[2] if named[2] != connected[1] else None
+    if endpoint is not None and endpoint[2] != named[1]:
+        return None
+    return named[2] if named[2] != (endpoint[1] if endpoint else text) else None
 
 
 def _normalize_tags(raw: object) -> dict:

@@ -1397,7 +1397,7 @@ def build_workflow_sidebar(
     nav_export: Optional[Callable[[Callable[[object], None]], None]] = None,
     footer_extra: Optional[Callable[[], None]] = None,
     on_reset: Optional[Callable[[], None]] = None,
-    on_reset_cdc: Optional[Callable[[Mapping[str, str]], None]] = None,
+    on_reset_cdc: Optional[Callable[[Mapping[str, str], Mapping[str, str]], None]] = None,
     cdc_deployed_getter: Optional[Callable[[], bool]] = None,
     cdc_stack_name_getter: Optional[Callable[[], Optional[str]]] = None,
     cdc_stacks_getter: Optional[Callable[[], Sequence[object]]] = None,

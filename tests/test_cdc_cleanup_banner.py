@@ -1653,7 +1653,7 @@ def test_the_dialog_says_when_a_clean_up_it_was_asked_for_did_not_start(monkeypa
         ),
     )
 
-    def _fail(_answer):
+    def _fail(*_answer):
         raise RuntimeError("no credentials")
 
     text, order, _boxes = _dialog(

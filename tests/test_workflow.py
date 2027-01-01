@@ -1572,7 +1572,7 @@ def test_start_over_tiles_name_the_stacks_they_would_delete() -> None:
     for names in (["cdc-a"], ["cdc-a", "cdc-b"]):
         ui = _render_start_over_dialog(
             cdc_deployed=True,
-            on_reset_cdc=lambda _choices: None,
+            on_reset_cdc=lambda _choices, _clusters: None,
             cdc_stacks=[ListedCdcStack(name, "abc", "", ours=True) for name in names],
         )
         listed = ", ".join(names)

@@ -40,6 +40,7 @@ def new_cleanup_record(
     submitted_at: Optional[str] = None,
     slot_reused: bool = False,
     submitted: Optional[bool] = None,
+    cluster: Optional[str] = None,
 ) -> dict:
     """The record of a delete that is about to be submitted. JSON-safe.
 
@@ -47,10 +48,12 @@ def new_cleanup_record(
     submitted (``DataMigrationState.reuse_cdc_slot``), so it is no leftover.
     ``submitted``: ``True`` when CloudFormation accepted a delete of this stack, or the stack
     is gone; ``False`` when it did not, so the stack is whole and uses its slot and secret;
-    ``None`` until the job says. A restart can keep it ``None`` for good: then either may be."""
+    ``None`` until the job says. A restart can keep it ``None`` for good: then either may be.
+    ``cluster``: the Aurora DSQL cluster the stack writes to, as the operator saw it."""
     captured = dict(captured or {})
     return {
         "stack": stack,
+        "cluster": cluster,
         "region": region,
         "role_arn": role_arn,
         "profile": profile,

@@ -195,7 +195,7 @@ def _open_start_over_dialog(
     connect_view: object,
     *,
     cdc_deployed: bool = False,
-    on_reset_cdc: Optional[Callable[[Mapping[str, str]], None]] = None,
+    on_reset_cdc: Optional[Callable[[Mapping[str, str], Mapping[str, str]], None]] = None,
     cdc_stack_name: Optional[str] = None,
     cdc_stacks: Sequence[object] = (),
     cdc_teardown_in_flight: bool = False,
@@ -215,7 +215,8 @@ def _open_start_over_dialog(
     ``cdc_stacks`` are the cdc-stacks of the Region (``ListedCdcStack``). Stop / delete /
     leave is asked for those that write to the connected cluster (``ours``) only; every other
     one has its own check box, off, because it can be another migration's. ``on_reset_cdc``
-    receives exactly the chosen stacks: ``{stack name: "stop" | "delete"}``.
+    receives exactly the chosen stacks, ``{stack name: "stop" | "delete"}``, and the cluster of
+    each listed stack as shown here: a stack can change hands while the dialog is open.
 
     ``cdc_teardown_in_flight`` BLOCKS the reset: when a CDC stop/delete is currently
     running (freshly probed), resetting would fire a second background teardown and
@@ -481,7 +482,7 @@ def _open_start_over_dialog(
             choices.update({stack.name: "delete" for stack in others if stack.name in also_delete})
             if choices and on_reset_cdc is not None:
                 try:
-                    on_reset_cdc(choices)
+                    on_reset_cdc(choices, {stack.name: stack.cluster for stack in cdc_stacks})
                 except Exception as exc:  # noqa: BLE001 - never block the reset
                     _report_not_started(
                         ui,
@@ -533,8 +534,10 @@ def _cdc_teardown_banner_copy(
     nothing is in flight. Pure/side-effect-free so the copy is unit-testable
     independent of the render+poll wrapper. ``info`` is ``{"state":
     "running"|"failed"|"unfinished"|"done", "kind": "stop"|"delete"|"infra"|"cleanup"|
-    "in_use", "stack": <name>}``; ``unfinished`` adds ``left`` (one text per thing left) and
-    ``submitted`` (False: the delete never started, so nothing is left; None: not known).
+    "in_use"|"taken", "stack": <name>}``; ``unfinished`` adds ``left`` (one text per thing
+    left) and ``submitted`` (False: the delete never started, so nothing is left; None: not
+    known).
+    ``failed`` adds ``refused`` (the job's message) when the stack is another migration's.
     """
     if not info:
         return None
@@ -548,6 +551,13 @@ def _cdc_teardown_banner_copy(
     if state == "done":
         stacks = [s for s in (info.get("stacks") or []) if s] or [stack]
         listed = ", ".join(stacks)
+        if kind == "taken":
+            return (
+                "info",
+                "There is no CDC cleanup to finish",
+                f"The cdc-stack {listed} belongs to another migration now, so nothing was "
+                "changed.",
+            )
         if kind == "in_use":
             return (
                 "info",
@@ -661,6 +671,14 @@ def _cdc_teardown_banner_copy(
             "yet, so this does not block the Full Load — start it now and let the two "
             "run together. This banner clears itself when the deploy finishes.",
         )
+    if state == "failed" and info.get("refused"):
+        # No retry and no console: both would act on the other migration's stack.
+        return (
+            "warning",
+            f"The CDC {'connectors were' if kind == 'stop' else 'infrastructure was'} not "
+            f"{'removed' if kind == 'stop' else 'deleted'}",
+            info["refused"],
+        )
     if state == "failed":
         # Report what was actually OBSERVED. This asserted "CloudFormation reported
         # DELETE_FAILED" for every failed teardown, including a job that timed out or was
@@ -743,7 +761,8 @@ def _render_cdc_teardown_banner(
       causes when the region is torn down) and removes itself once the getter reports
       the teardown settled.
     * ``failed`` -- an error notice with a one-click **Retry cleanup** (``on_retry``,
-      which re-runs the teardown) and **Dismiss** (``on_dismiss``, stop tracking here).
+      which re-runs the teardown; not when the stack is another migration's) and
+      **Dismiss** (``on_dismiss``, stop tracking here).
       No self-poll -- it is terminal until the user acts, then a refresh re-reads the
       state.
     * ``unfinished`` -- the stack is gone but its slot, its secret or a resource is not
@@ -818,7 +837,8 @@ def _render_cdc_teardown_banner(
             # getter then reports "running" again); dismiss clears the marker. No poll.
             with ui.row().classes("gap-2 mt-1"):  # type: ignore[attr-defined]
                 if on_retry is not None and (
-                    state == "failed" or (info or {}).get("can_finish")
+                    (state == "failed" and not info.get("refused"))
+                    or info.get("can_finish")
                 ):
 
                     def _retry(_e=None) -> None:

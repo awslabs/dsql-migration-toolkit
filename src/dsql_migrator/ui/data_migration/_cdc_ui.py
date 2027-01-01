@@ -98,6 +98,7 @@ from dsql_migrator.core.cdc_coords import (
     parse_binlog_coordinate,
     validate_gtid,
 )
+from dsql_migrator.core.cdc_deployer import another_migrations_stack
 from dsql_migrator.core.dsql_metadata import other_dsql_cluster
 from dsql_migrator.core.job_manager import (
     JobNotFoundError,
@@ -12196,6 +12197,7 @@ def submit_cdc_teardown(
     own_stack: bool = False,
     resume: Optional[dict] = None,
     slot_reused: bool = False,
+    clusters: Optional[Mapping[str, str]] = None,
 ) -> tuple[str, bool]:
     """Submit a CDC teardown as a background job; return ``(job_id, claimed_marker)``.
 
@@ -12265,6 +12267,10 @@ def submit_cdc_teardown(
     cleaned up. ``resume`` is such a record to finish: the job then deletes no stack but one
     whose own delete had begun, and takes no marker. ``slot_reused`` (Retry cleanup): a Full
     Load has created the slot again since the delete it retries, so the slot stays.
+
+    ``clusters``: by stack name, the Aurora DSQL cluster (endpoint or id) of the stack the
+    operator saw. The job refuses a stack of that name that writes to another one by then, and a
+    retry later does too: the marker and the clean-up record keep it.
     """
     from dsql_migrator.core.cdc_deployer import (
         build_cdc_stack_deployer,
@@ -12278,6 +12284,8 @@ def submit_cdc_teardown(
     deployer = build_cdc_stack_deployer(
         region, aws_profile=aws_profile, assume_role_arn=role_arn
     )
+    clusters = {name: cluster for name, cluster in (clusters or {}).items() if cluster}
+    cluster = clusters.get(stack_name)
     # What the teardown could not remove from the customer's source. Collected here and
     # read by _logged_cdc_lifecycle so the DURABLE audit line carries it -- the deploy
     # log this also goes to is in-memory and the next lifecycle action wipes it.
@@ -12306,6 +12314,7 @@ def submit_cdc_teardown(
                 # An earlier refusal says nothing about this delete.
                 submitted=_earlier.get("submitted") or None,
                 slot_reused=slot_reused,
+                cluster=cluster,
             )
 
         def work(handle) -> None:
@@ -12343,6 +12352,7 @@ def submit_cdc_teardown(
                 created_at_lsn=record.get("created_at_lsn"),
                 drop_slot=lambda: not record.get("slot_reused"),
                 on_step=partial(migration_state.note_cdc_cleanup, record),
+                cluster=cluster,
             )
 
     else:
@@ -12354,6 +12364,7 @@ def submit_cdc_teardown(
                 stack_name=stack_name,
                 deployer=deployer,
                 on_log=on_log,
+                cluster=cluster,
             )
             # The connectors are gone, so there is no live snapshot mode for the next Start
             # to keep (core.cdc.mysql_snapshot_mode); the next probe re-reads the rest.
@@ -12399,6 +12410,7 @@ def submit_cdc_teardown(
                 "cleanup_secret": cleanup_secret,
                 "source": source_identity,
                 **({"require_tls": True} if source_require_tls else {}),
+                **({"clusters": clusters} if clusters else {}),
             },
         )
     return job_id, claimed
@@ -12409,7 +12421,7 @@ def _start_cdc_stop(
     """Submit Stop CDC (blank MskBootstrapServers → delete connectors) as a job."""
     if _name_in_use(ui, migration_state, session, refresh):
         return
-    _, region = _cdc_target_region(ui, session)
+    target, region = _cdc_target_region(ui, session)
     if region is None:
         return
     migration_state.clear_cdc_deploy_log()
@@ -12427,6 +12439,7 @@ def _start_cdc_stop(
         source_credentials=None,
         source_identity=None,
         on_log=migration_state.append_cdc_deploy_log,
+        clusters={stack_name: getattr(target, "cluster_endpoint", None)},
     )
     migration_state.set_cdc_deploy_job_id(job_id, kind="stop")
 
@@ -12461,7 +12474,7 @@ def _start_cdc_delete(
     """Submit Delete CDC infrastructure (full stack delete) as a job."""
     if _name_in_use(ui, migration_state, session, refresh):
         return
-    _, region = _cdc_target_region(ui, session)
+    target, region = _cdc_target_region(ui, session)
     if region is None:
         return
     migration_state.clear_cdc_deploy_log()
@@ -12484,6 +12497,7 @@ def _start_cdc_delete(
         source_identity=_session_source_identity(session),
         source_require_tls=_session_source_require_tls(session),
         on_log=migration_state.append_cdc_deploy_log,
+        clusters={stack_name: getattr(target, "cluster_endpoint", None)},
     )
     migration_state.set_cdc_deploy_job_id(job_id, kind="delete")
     # Clear any latched redeploy answer: this teardown must prompt again when it lands,
@@ -12604,7 +12618,7 @@ def _render_cdc_deploy_live(
                     tone="error",
                     header=f"{fail_noun} failed"
                     + (f" (after {total})" if total else ""),
-                    body=(
+                    body=another_migrations_stack(job_error) or (
                         f"{fail_msg} Reported cause: {job_error}"
                         if job_error
                         else fail_msg
