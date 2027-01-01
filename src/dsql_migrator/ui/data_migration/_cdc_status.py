@@ -2343,15 +2343,32 @@ def cdc_activity_summary(
 _CDC_DIAGNOSIS_READ_INTERVAL_SECONDS = 60.0
 
 
-def _folded_connector_state(state, health_entry):
+def _last_connector_states(migration_state) -> "dict[str, str]":
+    """The state of each connector as it was last read: by the poll, or by the discovery
+    when no poll has read them since the last Start, Stop or Delete. Pure."""
+    view = getattr(migration_state, "cdc_status_view", None)
+    if view is not None:
+        return dict(getattr(view, "connector_states", None) or {})
+    running = set(getattr(migration_state, "cdc_connector_running_names", None) or [])
+    return {
+        name: (ConnectorState.RUNNING if name in running else ConnectorState.UNASSIGNED).value
+        for name in getattr(migration_state, "cdc_connector_names", None) or []
+    }
+
+
+def _folded_connector_state(state, health_entry, last=None):
     """A connector's display state with its CloudWatch task health folded in. Pure.
 
     MSK reports the CONNECTOR resource, not its task: a connector that is RUNNING while
     ``ErroredTaskCount > 0`` is not streaming, so it reads FAILED. FAILED stays FAILED and
-    every other state is unchanged. ONE rule for the status view and the log read below.
+    every other state is unchanged. Without a count (the read failed, or CloudWatch has no
+    datapoint) nothing says that a stopped task runs again: a connector that was ``last``
+    read as FAILED stays FAILED. ONE rule for the status view and the log read below.
     """
     errored = getattr(health_entry, "errored_tasks", None) if health_entry else None
-    if state is ConnectorState.RUNNING and errored and errored > 0:
+    if state is ConnectorState.RUNNING and (
+        last == ConnectorState.FAILED.value if errored is None else errored > 0
+    ):
         return ConnectorState.FAILED
     return state
 
@@ -2378,11 +2395,14 @@ def _read_connector_diagnoses(migration_state, controller, statuses, health, *, 
 
     secret = getattr(getattr(migration_state, "cdc_deployed_source", None), "secret", "")
     when = _time.monotonic() if now is None else now
+    last = _last_connector_states(migration_state)
     for status in statuses or []:
         name = getattr(status, "name", None)
         if not name:
             continue
-        state = _folded_connector_state(status.state, (health or {}).get(name))
+        state = _folded_connector_state(
+            status.state, (health or {}).get(name), last.get(name)
+        )
         if state is not ConnectorState.FAILED:
             continue
         epoch = claim(name, now=when, interval=_CDC_DIAGNOSIS_READ_INTERVAL_SECONDS)
@@ -2463,7 +2483,8 @@ def _fetch_cdc_status(migration_state, tables=None):
 
     Returns ``(statuses, health, dlq_errors, applied_ops, lag_points, lag_series)`` from
     the duck-typed ``MskConnectController``, or ``None`` when there is nothing to read
-    or the read fails. This is the only part of the CDC poll that touches the network,
+    or the read fails. ``statuses`` is ``None`` when only the connectors could not be listed:
+    the other reads still count. This is the only part of the CDC poll that touches the network,
     so the live poller runs it on a worker thread (``run.io_bound``) -- keeping the
     blocking calls off the NiceGUI event loop so the browser's WebSocket keep-alive
     is never starved. It builds no view (the apply step does that on the loop), but it
@@ -3253,6 +3274,19 @@ def _apply_cdc_status(migration_state, fetched) -> None:
     if fetched is None:
         return
     statuses, health, *rest = fetched
+    last_states = _last_connector_states(migration_state)
+    if statuses is None:  # not listed: what the last read said stands
+        statuses = [
+            ConnectorStatus(name=name, state=ConnectorState(state))
+            for name, state in last_states.items()
+        ]
+    else:  # a connector that the account no longer lists does not run
+        listed = {status.name for status in statuses}
+        running = list(getattr(migration_state, "cdc_connector_running_names", None) or [])
+        if not listed.issuperset(running):
+            migration_state.set_cdc_connector_running_names(
+                [name for name in running if name in listed]
+            )
     dlq_errors = rest[0] if rest else []
     applied_ops = rest[1] if len(rest) > 1 else {}
     lag_points = rest[2] if len(rest) > 2 else {}
@@ -3322,7 +3356,7 @@ def _apply_cdc_status(migration_state, fetched) -> None:
     adjusted = []
     for status in statuses:
         h = health.get(status.name)
-        state = _folded_connector_state(status.state, h)
+        state = _folded_connector_state(status.state, h, last_states.get(status.name))
         tasks_failed = 0
         if h is not None and h.errored_tasks:
             tasks_failed = h.errored_tasks
@@ -3422,6 +3456,13 @@ def _apply_cdc_status(migration_state, fetched) -> None:
         adjusted, error_summary, dlq_depth=dlq_depth, schema_drift=schema_drift
     )
     migration_state.set_cdc_status_view(view)
+    note_tasks = getattr(migration_state, "note_cdc_tasks_read", None)
+    if callable(note_tasks):
+        note_tasks(
+            name
+            for name, h in health.items()
+            if h.errored_tasks is not None or h.running_tasks
+        )
     # Aggregate throughput so the UI can show "no changes flowing" (cutover
     # signal) without re-deriving it on every render. The prior summary is passed in
     # so the start of the divergence behind sink_stall_confirmed carries over.
@@ -3963,6 +4004,7 @@ def read_source_version_once(session) -> Optional[str]:
 _CDC_TONE_STYLE = {
     "ok": ("border-green-200", "bg-green-50", "positive", "check_circle"),
     "warn": ("border-amber-300", "bg-amber-50", "warning", "warning"),
+    "neutral": ("border-gray-200", "bg-gray-50", "grey", "help_outline"),
     "bad": ("border-red-300", "bg-red-50", "negative", "error"),
     "alarm": ("border-red-300", "bg-red-50", "negative", "error"),
 }

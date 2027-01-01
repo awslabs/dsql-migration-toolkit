@@ -3838,6 +3838,7 @@ def connector_health_rows(
     lag_seconds: Optional[float] = None,
     lag_warn_seconds: float = 30.0,
     diagnoses: Optional[Mapping[str, str]] = None,
+    unread: Sequence[str] = (),
 ) -> list[ConnectorHealthRow]:
     """Map connector states (+ worst lag) to display health rows, name-sorted.
 
@@ -3849,8 +3850,9 @@ def connector_health_rows(
     and rows are ordered Source-then-Sink (data-flow order), not by raw name.
     ``diagnoses`` (connector name -> short cause headline, matched from its worker log)
     turns a FAILED row's detail into "Stopped — <cause>." instead of the generic restart
-    text; it is ignored for every other state. Returns ``[]`` when no connector states
-    are reported.
+    text; it is ignored for every other state. MSK reports a connector as RUNNING also when
+    its task has stopped, so one in ``unread`` (its task health is not known) is never ok.
+    Returns ``[]`` when no connector states are reported.
     """
     # Order by data flow: Source (-> Kafka) before Sink (Kafka -> DSQL), then
     # by name for any extra/unknown connectors.
@@ -3872,6 +3874,8 @@ def connector_health_rows(
             )
         elif upper not in _HEALTHY_CONNECTOR_STATES:
             tone, detail = "warn", "Starting up — not streaming yet."
+        elif name in unread:
+            tone, detail = "neutral", "CloudWatch has not reported the state of its task yet."
         elif lag_seconds is not None and lag_seconds >= lag_warn_seconds:
             tone, detail = "warn", f"Streaming — {lag_seconds:.1f}s behind source (elevated)."
         else:

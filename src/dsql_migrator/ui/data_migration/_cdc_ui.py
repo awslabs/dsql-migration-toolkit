@@ -304,8 +304,10 @@ _render_notice = render_notice
 # the ones it reads, and relays none: import them from _cdc_state.
 from dsql_migrator.ui.data_migration._cdc_state import (
     _CDC_POLL_INTERVAL_SECONDS,
+    CdcShown,
     cdc_card_state,
     cdc_infra_deploy_in_flight,
+    cdc_shown_state,
     cdc_streaming_started,
     cdc_teardown_badge,
 )
@@ -3245,9 +3247,18 @@ def _render_cdc_start_action(
             # badge read a green "Streaming" beside a body saying "Deleting
             # infrastructure". See cdc_teardown_badge.
             _teardown = cdc_teardown_badge(migration_state, job_manager)
+            # Connectors that MSK reports as running: whether they stream is what the step's
+            # header says about them.
+            _shown = cdc_shown_state(migration_state, job_manager)
+            _running = {
+                CdcShown.STREAMING: ("Streaming", "positive", "positive"),
+                CdcShown.BROKEN: ("Not streaming", "negative", "negative"),
+                CdcShown.STOPPING: ("Stopping…", "primary", "primary"),
+                CdcShown.DELETING: ("Deleting…", "primary", "primary"),
+            }.get(_shown, ("Not read yet", "grey", "grey"))
             badge_text, badge_color, icon_color = (
                 (_teardown[0], _teardown[1], _teardown[1]) if _teardown is not None
-                else ("Streaming", "positive", "positive") if phase == "running"
+                else _running if phase == "running" and not deploying
                 else ("Provisioning…", "primary", "primary") if phase == "provisioning"
                 else ("Working…", "primary", "primary") if deploying
                 else ("Incomplete", "warning", "warning") if phase == "partial"
@@ -3317,6 +3328,17 @@ def _render_cdc_start_action(
                 _CDC_POLL_INTERVAL_SECONDS, refresh, once=True
             )
         elif phase == "running":
+            if not names and _shown is CdcShown.BROKEN:
+                render_notice(
+                    ui,
+                    tone="error",
+                    header="CDC is not streaming — its connectors are gone",
+                    body=(
+                        "The cdc-stack has both connectors, but MSK Connect lists neither, so "
+                        "changes are not reaching Aurora DSQL. Stop CDC, then Start CDC "
+                        "creates them again."
+                    ),
+                )
             _render_cdc_running_actions(
                 ui, migration_state, job_manager, refresh, session=session
             )

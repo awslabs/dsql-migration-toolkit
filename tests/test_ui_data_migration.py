@@ -19466,39 +19466,24 @@ def test_non_teardown_jobs_do_not_claim_the_badge() -> None:
         )
 
 
-def test_teardown_badge_is_checked_before_the_running_phase() -> None:
+def test_teardown_badge_is_checked_before_the_running_phase(monkeypatch) -> None:
     """Wiring: the ORDER is the bug. The teardown must outrank phase == "running".
 
     The helper can be correct while the badge chain still tests "running" first --
     which is exactly the state the card was in.
     """
-    import ast
-    import inspect
-
     from dsql_migrator.ui.data_migration import _cdc_ui
 
-    src = inspect.getsource(_cdc_ui._render_cdc_start_action)
-    tree = ast.parse(src.strip())
-    # Locate the badge tuple assignment and read its conditional chain in order.
-    chain = None
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Tuple)
-            and any(
-                isinstance(e, ast.Name) and e.id == "badge_text" for e in t.elts
-            )
-            for t in node.targets
-        ):
-            chain = ast.unparse(node.value)
-    assert chain is not None, "the badge chain assignment must exist"
-    teardown_at = chain.find("_teardown")
-    streaming_at = chain.find("'Streaming'")
-    assert teardown_at != -1, "the badge chain must consult the teardown state"
-    assert streaming_at != -1, "the Streaming badge must still exist"
-    assert teardown_at < streaming_at, (
-        "the teardown check must come BEFORE phase == 'running', or a live delete "
-        "keeps showing a green Streaming badge"
-    )
+    monkeypatch.setattr(_cdc_ui, "_render_cdc_deploy_live", lambda *_a, **_k: None)
+    for kind, badge in (("delete", "Deleting…"), ("stop", "Stopping…")):
+        state = _live_cdc_state(kind=kind)
+        state.set_cdc_connector_running_names(state.cdc_connector_names)
+        state.note_cdc_tasks_read(state.cdc_connector_names)
+        jobs = _TeardownJobManager("RUNNING")
+        jobs.get_error = lambda _job_id: None
+        ui = _RecordingUi()
+        _cdc_ui._render_cdc_start_action(ui, state, jobs, lambda: None)
+        assert badge in ui.texts and "Streaming" not in ui.texts
 
 
 def _live_cdc_state(*, kind=None):

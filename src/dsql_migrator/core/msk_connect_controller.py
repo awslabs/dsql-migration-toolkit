@@ -780,19 +780,23 @@ class MskConnectController:
 
     def connector_statuses(
         self, connector_names: Sequence[str]
-    ) -> list[ConnectorStatus]:
+    ) -> Optional[list[ConnectorStatus]]:
         """Return :class:`ConnectorStatus` for the named connectors.
 
         Lists all connectors once, filters by name, and maps each
         ``connectorState`` to a coarse :class:`ConnectorState`. Unknown states map
         to ``UNASSIGNED``. Returns ``[]`` when ``connector_names`` is empty (zero
-        AWS calls) or on any access error.
+        AWS calls), and ``None`` when the list could not be read: that says nothing about
+        the connectors, while a name missing from the result is a connector that is gone.
         """
         wanted = {name for name in connector_names if name}
         if not wanted:
             return []
+        read_ok, connectors = self.list_connectors_checked()
+        if not read_ok:
+            return None
         statuses: list[ConnectorStatus] = []
-        for connector in self.list_connectors():
+        for connector in connectors:
             name = connector.get("connectorName")
             if name not in wanted:
                 continue

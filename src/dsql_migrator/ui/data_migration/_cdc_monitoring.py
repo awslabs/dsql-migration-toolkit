@@ -44,6 +44,8 @@ from dsql_migrator.ui.data_migration._cdc_state import (
     cdc_card_state,
     cdc_monitoring_visible,
     cdc_pipeline_live,
+    cdc_shown_state,
+    cdc_unread_tasks,
 )
 from dsql_migrator.ui.data_migration._models import (
     assess_dlq_health,
@@ -1341,7 +1343,12 @@ def _render_cdc_live_monitoring(
     """
     if not cdc_monitoring_visible(migration_state, job_manager):
         return
-    drawn_card = cdc_card_state(migration_state)
+
+    def _shown() -> tuple:
+        """What the page around this region shows of the connectors."""
+        return cdc_card_state(migration_state), cdc_shown_state(migration_state, job_manager)
+
+    drawn = _shown()
     ui.label("Live status").classes("text-sm font-semibold")  # type: ignore[attr-defined]
 
     # --- Live "Stream lag" chart -------------------------------------------------
@@ -1463,8 +1470,8 @@ def _render_cdc_live_monitoring(
             # Mirror CDC transitions (started / drift / DLQ growing / sink stalled) into
             # the AI feed, once each, so the assistant is aware of silent-loss risks.
             _announce_cdc_events(migration_state, view, ai_post_event)
-            # Stop causes only for the connectors wired NOW: the status view is not cleared
-            # on Stop CDC, and a cause kept for the Start card must not resurface here.
+            # Stop causes only for the connectors wired NOW: a cause kept for the Start card
+            # must not resurface here.
             _wired = set(getattr(migration_state, "cdc_connector_names", None) or [])
             _stack = getattr(migration_state, "cdc_stack_name", None)
             _render_cdc_pipeline_health(
@@ -1477,6 +1484,7 @@ def _render_cdc_live_monitoring(
                     if n in _wired
                 },
                 log_group=f"/msk-connect/{_stack}-cdc" if _stack else None,
+                unread=cdc_unread_tasks(migration_state),
             )
             # PostgreSQL CDC: warn about source WAL pressure (the logical slot pinning
             # WAL) before the source disk fills. No-op for a MySQL source (no slot).
@@ -1568,10 +1576,10 @@ def _render_cdc_live_monitoring(
         # header show the state they were drawn with. Redraw the page once, and not on every
         # poll: a redraw loses a click that lands during it. The connectors are read again
         # first: which of them exist is not part of this poll's read.
-        if refresh is not None and cdc_card_state(migration_state) != drawn_card:
+        if refresh is not None and _shown() != drawn:
             migration_state._cdc_discovery_monotonic = None  # read now, not from the cache
             await run.io_bound(_ensure_cdc_controller, migration_state, session)
-            if cdc_card_state(migration_state) != drawn_card:
+            if _shown() != drawn:
                 refresh()
                 return
         # PostgreSQL re-keyed tables: start the throttled REPLICA IDENTITY re-read (at most
@@ -1644,6 +1652,7 @@ def _render_cdc_pipeline_health(
     *,
     diagnoses: "Optional[Mapping[str, object]]" = None,
     log_group: Optional[str] = None,
+    unread: "Sequence[str]" = (),
 ) -> None:
     """Render the combined "Pipeline health" card: connector health + change flow.
 
@@ -1657,8 +1666,9 @@ def _render_cdc_pipeline_health(
     ``diagnoses`` (connector name -> ``ConnectorLogDiagnosis``, matched by the poll from
     the worker log) names a stopped connector's cause on its row, and its runbook in an
     error notice under the connectors: the row's detail is one truncated line, and a
-    stopped connector blocks progress. ``log_group`` is where the full error is. Reads
-    only what the poll already stored (no AWS call on render).
+    stopped connector blocks progress. ``log_group`` is where the full error is.
+    ``unread``: the connectors whose task health is not known yet. Reads only what the
+    poll already stored (no AWS call on render).
     """
     held = dict(diagnoses or {})
     rows = connector_health_rows(
@@ -1668,6 +1678,7 @@ def _render_cdc_pipeline_health(
             name: getattr(d, "headline", "") for name, d in held.items()
             if getattr(d, "headline", "")
         },
+        unread=unread,
     )
     if not rows:
         return

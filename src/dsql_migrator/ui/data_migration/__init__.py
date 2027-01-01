@@ -2861,6 +2861,9 @@ def build_data_migration_screen(
                         # second press. On a revisit discovery usually finds the same
                         # stack and connectors, so the rebuild bought nothing.
                         _before = cdc_discovery_fingerprint(migration_state)
+                        # What the screens say of CDC, too: the read can settle that without
+                        # finding anything new, as after a Start that was refused.
+                        _said = cdc_shown_state(migration_state, job_manager)
                         try:
                             await _disc_run.io_bound(
                                 _ensure_cdc_controller, migration_state, session
@@ -2916,6 +2919,7 @@ def build_data_migration_screen(
                         # duplicate-MSK adopt guard shows up as soon as it is known.
                         if _adopted or _vpc_derived or _tables_adopted or (
                             cdc_discovery_fingerprint(migration_state) != _before
+                            or cdc_shown_state(migration_state, job_manager) is not _said
                         ):
                             refresh()
 
@@ -5896,6 +5900,7 @@ from dsql_migrator.ui.data_migration._cdc_state import (  # noqa: E402
     cdc_live_running_names,
     cdc_pipeline_live,
     cdc_infra_deploy_in_flight,
+    cdc_shown_state,
     cdc_streaming_started,
     classify_cdc_card_phase,
 )

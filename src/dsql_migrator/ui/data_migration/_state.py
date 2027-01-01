@@ -532,6 +532,9 @@ class DataMigrationState:
         # Whether the two lists above come from the account, read since the last Start, Stop
         # or Delete -- and not from a restored session or from before that operation.
         self.cdc_connectors_read = False
+        # The connectors whose task health was read since then. MSK reports a connector as
+        # RUNNING also when its task has stopped, so without this nothing says that it streams.
+        self.cdc_tasks_read: frozenset[str] = frozenset()
         # Table set reconciled from the live cdc-stack's ``TableIncludeList`` param
         # (the source connector's table.include.list = each table's ``.name``). This
         # lets an ADOPTED / out-of-band pipeline -- one this session did not itself
@@ -1384,6 +1387,11 @@ class DataMigrationState:
         with self._lock:
             self.cdc_status_view = view
 
+    def note_cdc_tasks_read(self, names: "Iterable[str]") -> None:
+        """Record that the task health of these connectors was read."""
+        with self._lock:
+            self.cdc_tasks_read = self.cdc_tasks_read | frozenset(names)
+
     def set_cdc_activity(self, activity: Optional["CdcActivitySummary"]) -> None:
         """Record the latest CDC throughput summary (rebuilt by the poller)."""
         with self._lock:
@@ -1416,7 +1424,8 @@ class DataMigrationState:
         stack out of the finished-teardown notice (see
         :meth:`_drop_redeployed_teardown_done_locked`). A Start, Stop or Delete ends the
         connectors the throughput summary describes, and with them a sink stall it holds;
-        which connectors run must be read again after it.
+        which connectors run, and whether their tasks do, must be read again after it (the
+        next connectors have the same names), at the next draw of the page.
         """
         source = self._connected_source()
         with self._lock:
@@ -1424,7 +1433,10 @@ class DataMigrationState:
             self.cdc_action_kind = kind if job_id is not None else None
             if job_id is not None and kind in ("start", "stop", "delete"):
                 self.cdc_activity = None
+                self.cdc_status_view = None
                 self.cdc_connectors_read = False
+                self.cdc_tasks_read = frozenset()
+                self._cdc_discovery_monotonic = None
             if job_id is not None and kind in ("infra", "start") and self.cdc_stack_name:
                 self._cdc_redeployed_stacks.add(self.cdc_stack_name)
                 self._drop_redeployed_teardown_done_locked()
@@ -2931,6 +2943,8 @@ class DataMigrationState:
                 self.cdc_activity = None  # the other connectors' rates and stall
             self.cdc_connector_running_names = new
             self.cdc_connectors_read = True
+            # One that went away and came back is a new connector with a new task.
+            self.cdc_tasks_read = self.cdc_tasks_read.intersection(new)
 
     def set_row_counts(
         self,
