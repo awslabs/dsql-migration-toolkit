@@ -162,8 +162,8 @@ def _default_cluster_name_fetcher(
 
 
 
-# A connection URL or a connection string, entered where a host name belongs. It can hold a
-# password, and the host is logged and saved with the session.
+# A connection URL or a connection string, entered where a host name or a region belongs. It
+# can hold a password, and those fields are shown, logged and saved with the session.
 _NOT_A_HOST = re.compile(r"://|[@=\s]")
 
 
@@ -227,8 +227,8 @@ def build_target_config(
     username: str = "admin",
 ) -> TargetConnectionConfig:
     """Build and validate a :class:`TargetConnectionConfig` from form input."""
-    if _NOT_A_HOST.search(cluster_endpoint):
-        raise ValueError("a connection URL is not a host name")
+    if any(map(_NOT_A_HOST.search, (cluster_endpoint, region))) or "://" in username:
+        raise ValueError("a connection URL is not a host name, a region or a user name")
     return TargetConnectionConfig(
         cluster_endpoint=cluster_endpoint,
         region=region,
@@ -881,8 +881,11 @@ def build_connect_page(
                         # snapshot's profile and would silently revert this switch (the
                         # same lost-change hazard the AI toggle has below).
                         refresh_ai_status()  # the switch just invalidated any verdict
-                        # A test failed with the other identity.
-                        state.source_failure = state.target_failure = None
+                        # Those tests failed with the other identity. A source that logs in
+                        # with a password does not use it.
+                        state.target_failure = None
+                        if source_auth_method.value == AUTH_METHOD_SECRET:
+                            state.source_failure = None
                         update_next_state()
                         if on_state_change is not None:
                             on_state_change()
@@ -1437,8 +1440,9 @@ def build_connect_page(
                         ConnectionResult(
                             success=False,
                             header="Check the target fields",
-                            body="Enter the host name of the cluster as the Cluster endpoint, "
-                            "without https://, and its AWS region.",
+                            body="Enter each part in its own field: the host name of the "
+                            "cluster as the Cluster endpoint, without https://, its AWS region, "
+                            "and the database role as the Username.",
                         ),
                     )
                     update_next_state()

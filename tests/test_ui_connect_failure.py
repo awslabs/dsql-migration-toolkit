@@ -130,6 +130,22 @@ def test_another_aws_profile_takes_the_failure_away() -> None:
     assert page.ui.failure("target") is None and page.badge("target") == "Not verified"
 
 
+@pytest.mark.parametrize("secret", [None, "my-db"])
+def test_another_aws_profile_keeps_the_failure_of_a_password_login(secret) -> None:
+    """Only a source that logs in with a secret uses the AWS profile."""
+    def failed(state: SessionConnectionState) -> None:
+        state.set_source(
+            SourceConnectionConfig(host="db.example", port=3306, username="app"),
+            SecretValue("s3cret"), secret_id=secret, password_typed=secret is None,
+        )
+        state.set_source_verified(False, _REFUSED)
+
+    page = _Connect(profiles=("dev",), setup=failed)
+    page.ui.profile_select().set_value("dev")
+    assert (page.ui.failure("source") is None) is (secret is not None)
+    assert page.badge("source") == ("Failed" if secret is None else "Not verified")
+
+
 def test_the_failure_is_still_there_when_the_step_is_opened_again() -> None:
     def failed(state: SessionConnectionState) -> None:
         state.set_source_verified(False, _REFUSED)
@@ -175,6 +191,27 @@ def test_a_connection_url_entered_as_the_host_goes_nowhere(monkeypatch, host: st
     assert failure.header == "Check the target fields" and "without https://" in failure.body
     assert page.during == [] and page.state.target_config.cluster_endpoint == _ENDPOINT
     assert "hunter2" not in " ".join(page.labels())
+
+
+@pytest.mark.parametrize(
+    "label, value",
+    [
+        ("AWS region", "postgresql://app:hunter2@db.example/shop"),
+        ("AWS region", "app:hunter2@db.example"),
+        ("Username", "postgresql://app:hunter2@db.example/shop"),
+    ],
+)
+def test_a_connection_url_in_another_target_field_goes_nowhere(monkeypatch, label, value) -> None:
+    logged: list = []
+    monkeypatch.setattr(connect_mod, "log_activity", lambda *a, **k: logged.append((a, k)))
+    page = _Connect()
+    before = page.state.target_config
+    [el for el in page.ui.els if el.kind == "input" and el.text == label][-1].set_value(value)
+    page.test("target")
+    failure = page.ui.failure("target")
+    assert failure.header == "Check the target fields" and "Username" in failure.body
+    assert page.during == [] and logged == [] and page.state.target_config == before
+    assert "hunter2" not in " ".join([failure.body, *page.labels()])
 
 
 def test_a_connection_url_entered_as_the_host_is_not_shown_by_the_secret_check() -> None:
