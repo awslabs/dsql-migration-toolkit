@@ -28,7 +28,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import combinations, product
 from pathlib import Path
 from typing import Any, NamedTuple, Optional, Protocol
@@ -2719,14 +2719,116 @@ def _wait_for_the_host(job: _Deploy, sleep: Callable[[float], None]) -> bool:
     return said == "ready"
 
 
+def _host_lines(aws: Aws, name: str, profile: Optional[str], now: datetime) -> list[str]:
+    """Whether the app runs on the host. Nothing for a host that never said: the template it
+    was made from did not have it say anything."""
+    row = _resources_by_type(aws, name).get("AWS::EC2::Instance", {})
+    host = str(row.get("PhysicalResourceId") or "")
+    if not host:
+        return []
+    try:
+        (found,) = aws.call(
+            "ec2", "describe_instances", "read the host", InstanceIds=[host]
+        )["Reservations"]
+        power = str(found["Instances"][0]["State"]["Name"])
+    except (DeployError, LookupError, ValueError):
+        power = "running"  # not known: what the console says still helps
+    if power in ("stopping", "stopped"):  # its console still holds what it said before
+        return [
+            f"App: NOT running. The host {host} is {power}. To start it: aws ec2 start-instances "
+            f"--instance-ids {host} {_aws_options(aws.region, profile)}"
+        ]
+    said = _read_host(aws, host)
+    if said == "ready":
+        return ["App: ready. It answered after the host's last start."]
+    if said == "restarted":
+        return ["App: starting. The host restarted, and the app has not answered since."]
+    if said:
+        return [
+            f"App: NOT installed. The host stopped at the step: {said.removeprefix(_HOST_FAILED)}.",
+            _why_the_install_failed(aws, host, profile),
+            "A host installs the app at its first boot only: fix the cause, then deploy a new "
+            "stack.",
+        ]
+    made = row.get("LastUpdatedTimestamp")
+    if row.get("ResourceStatus") in ("CREATE_IN_PROGRESS", "CREATE_COMPLETE") and (
+        isinstance(made, datetime) and now - made < timedelta(minutes=_HOST_MINUTES)
+    ):
+        return ["App: the host is still installing it. That takes about 4 minutes."]
+    return []
+
+
 # --- status ----------------------------------------------------------------------------------
+
+
+def _service_lines(aws: Aws, name: str, profile: Optional[str]) -> list[str]:
+    """Whether the app's task runs and the load balancer sees it healthy; else why not."""
+    rows = _resources_by_type(aws, name)
+    service = _resource_id(rows, "AWS::ECS::Service")
+    if service.count("/") != 2:  # not made yet, or gone with a failed create
+        return []
+    found = aws.call(
+        "ecs", "describe_services", "read the app's service",
+        cluster=service.split("/")[1], services=[service],
+    ).get("services")
+    if not found:
+        return []
+    running, desired = int(found[0].get("runningCount", 0)), int(found[0].get("desiredCount", 0))
+    count = f"{running} of {desired} task{'' if desired == 1 else 's'}"
+    health = ""
+    if not running:
+        lines = [f"App: NOT running ({count})."]
+    else:
+        health = _target_health(aws, _resource_id(rows, "AWS::ElasticLoadBalancingV2::TargetGroup"))
+        lines = [
+            f"App: running ({count}), and the load balancer sees it healthy."
+            if health == "healthy"
+            else f"App: running ({count}). {health}"
+        ]
+    try:
+        stops = _why_tasks_stopped(aws, service)
+    except DeployError:
+        stops = []
+        if not running:
+            lines.append("  Why its last task stopped could not be read from ECS.")
+    if stops and (health != "healthy" or len(stops) > 1):
+        often = f" ({len(stops)} stopped in about the last hour)" if len(stops) > 1 else ""
+        lines.append(f"  Its last task that failed{often}: {stops[-1].why}")
+    group = _resource_id(rows, "AWS::Logs::LogGroup")
+    if group:
+        lines.append(f"Log: {_tail_log(aws, group, '1h', profile)}")
+    return lines
+
+
+def _target_health(aws: Aws, group: str) -> str:
+    """``healthy``, or a sentence on what the load balancer sees."""
+    try:
+        rows = aws.call(
+            "elbv2", "describe_target_health", "read the load balancer's health checks",
+            TargetGroupArn=group,
+        ).get("TargetHealthDescriptions") or []
+    except DeployError:
+        return "Whether the load balancer sees it healthy could not be read."
+    seen = [row.get("TargetHealth") or {} for row in rows]
+    if any(health.get("State") == "healthy" for health in seen):
+        return "healthy"
+    # A task that is being replaced leaves the load balancer as "draining".
+    seen = [health for health in seen if health.get("State") != "draining"]
+    if not seen:
+        return "The load balancer has no task to send requests to yet."
+    why = seen[0].get("Description") or seen[0].get("Reason")
+    return (
+        f"The load balancer does not see it healthy: {seen[0].get('State')}"
+        f"{f' ({why})' if why else ''}."
+    )
 
 
 def status(
     *, session: Any, ask: Operator, stack_name: Optional[str], region: Optional[str],
     profile: Optional[str] = None,
+    now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
 ) -> None:
-    """The app stack's state, version and address."""
+    """The app stack's state, whether the app runs, its version and its address."""
     aws = Aws(session, session_region(region, session))
     name = stack_name or APP_STACKS[FARGATE].default_name
     stack = describe_stack(aws, name)
@@ -2757,6 +2859,14 @@ def status(
             f"App source: {parameters.get('SourceRepoUrl')} {parameters.get('SourceRepoRef')} "
             "(as of the host's first boot)"
         )
+    try:
+        for line in (
+            _service_lines(aws, name, profile) if app.target == FARGATE
+            else _host_lines(aws, name, profile, now())
+        ):
+            ask.say(line)
+    except DeployError as exc:  # the stack's own state is known
+        ask.say(f"App: whether it runs is not known. {exc}")
     step = next_step(state, name, aws.region, profile)
     if step:
         ask.say(step)

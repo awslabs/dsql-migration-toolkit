@@ -2224,10 +2224,21 @@ def test_an_ec2_host_in_a_default_vpc_needs_an_automatic_public_ip(aws: FakeAws)
 # --- status and destroy ----------------------------------------------------------------------
 
 
-def _status(aws: FakeAws, name: Optional[str] = None) -> str:
+def _status(
+    aws: FakeAws, name: Optional[str] = None, profile: Optional[str] = None,
+    now: datetime = NOW + timedelta(days=1),
+) -> str:
     ask = _nobody()
-    app_deploy.status(session=aws, ask=ask, stack_name=name, region=None)
+    app_deploy.status(
+        session=aws, ask=ask, stack_name=name, region=None, profile=profile, now=lambda: now)
     return ask.text
+
+
+def _app(text: str) -> list[str]:
+    """What ``status`` says of the app, between the version and how to open it."""
+    lines = text.splitlines()
+    version = next(i for i, line in enumerate(lines) if line.startswith(("Image", "App source")))
+    return [line for line in lines[version + 1:] if "URL" not in line and "internal" not in line]
 
 
 def test_status(aws: FakeAws) -> None:
@@ -2240,7 +2251,7 @@ def test_status(aws: FakeAws) -> None:
     assert FORWARD in text and "https://example.test/x.git main" in text
     aws.stacks[NAME]["StackStatus"] = "ROLLBACK_COMPLETE"
     assert "destroy --stack-name" in _status(aws)
-    assert set(aws.names()) == {"describe_stacks"}
+    assert {name.split("_")[0] for name in aws.names()} == {"describe", "list", "get"}
 
 
 def test_status_of_a_wrong_name(aws: FakeAws) -> None:
@@ -2249,6 +2260,112 @@ def test_status_of_a_wrong_name(aws: FakeAws) -> None:
     aws.add_stack(NAME, "CREATE_COMPLETE", {})
     with pytest.raises(DeployError, match="not an app stack"):
         _status(aws)
+
+
+def test_status_of_a_healthy_app_is_one_line_and_its_log(aws: FakeAws) -> None:
+    _deployed(aws)
+    aws.stopped = [_task(1, 1, "Scaling activity initiated by (deployment x)"),
+                   _task(2, 2, "Task failed ELB health checks")]
+    log = f"Log: aws logs tail {LOGS} --since 1h --region {REGION}"
+    assert _app(_status(aws)) == [
+        "App: running (1 of 1 task), and the load balancer sees it healthy.", log]
+    assert f"{log} --profile work" in _status(aws, profile="work").splitlines()
+
+
+@pytest.mark.parametrize(("tasks", "targets", "stopped", "lines"), [
+    ((0, 1), [], 1, ["App: NOT running (0 of 1 task).", "  Its last task that failed: boom 1"]),
+    ((0, 1), [], 0, ["App: NOT running (0 of 1 task)."]),
+    ((1, 1), [{"State": "draining"}, {"State": "unhealthy", "Description": "codes: [502]"}], 1,
+     ["App: running (1 of 1 task). The load balancer does not see it healthy: unhealthy "
+      "(codes: [502]).", "  Its last task that failed: boom 1"]),
+    ((1, 1), [], 0,
+     ["App: running (1 of 1 task). The load balancer has no task to send requests to yet."]),
+    # Healthy at this moment, but its tasks keep stopping.
+    ((1, 1), [{"State": "healthy"}], 2,
+     ["App: running (1 of 1 task), and the load balancer sees it healthy.",
+      "  Its last task that failed (2 stopped in about the last hour): boom 2"]),
+])
+def test_status_says_why_the_app_does_not_run(
+    aws: FakeAws, tasks: tuple, targets: list, stopped: int, lines: list
+) -> None:
+    _deployed(aws)
+    aws.tasks, aws.targets = tasks, targets
+    aws.stopped = [_task(n, n, f"boom {n}") for n in range(1, stopped + 1)]
+    assert _app(_status(aws))[:-1] == lines
+
+
+def test_status_during_a_deploy_shows_the_task_and_how_to_stop(aws: FakeAws) -> None:
+    _deployed(aws, status="CREATE_IN_PROGRESS")
+    aws.tasks, aws.stopped = (0, 1), [_task(1, 1, "boom")]
+    text = _status(aws)
+    assert "App: NOT running" in text and "that failed: boom" in text
+    assert "aws cloudformation delete-stack" in text
+    # The service is not made yet: its row has no physical ID.
+    aws.stacks[NAME]["_resources"] = [
+        {"LogicalResourceId": "Service", "ResourceType": "AWS::ECS::Service"}]
+    assert "App:" not in _status(aws)
+
+
+@pytest.mark.parametrize(("service", "operation", "text"), [
+    ("cloudformation", "list_stack_resources", "App: whether it runs is not known."),
+    ("ecs", "describe_services", "App: whether it runs is not known."),
+    ("elbv2", "describe_target_health", "Whether the load balancer sees it healthy could not"),
+    ("ecs", "list_tasks", "Why its last task stopped could not be read"),
+])
+def test_status_goes_on_without_what_it_may_not_read(
+    aws: FakeAws, service: str, operation: str, text: str
+) -> None:
+    _deployed(aws)
+    aws.errors[service, operation] = _error("AccessDeniedException")
+    aws.tasks = (0, 1) if operation == "list_tasks" else (1, 1)
+    said = _status(aws)
+    assert text in said and "App URL: https://" in said
+
+
+@pytest.mark.parametrize(("console", "first"), [
+    (BOOT + READY, "App: ready. It answered after the host's last start."),
+    (BOOT + READY + BOOT, "App: starting. The host restarted, and the app has not answered since."),
+    (BOOT + READY + BOOT + READY, "App: ready. It answered after the host's last start."),
+    (BOOT + FAILED, f"App: NOT installed. The host stopped at the step: {STOPPED_AT}."),
+    # It installs at the first boot only: a restart does not help.
+    (BOOT + FAILED + BOOT, f"App: NOT installed. The host stopped at the step: {STOPPED_AT}."),
+])
+def test_status_of_a_host_is_what_it_says_on_its_console(
+    aws: FakeAws, console: str, first: str
+) -> None:
+    _host(aws)
+    aws.console = console
+    text = _status(aws, HOST, profile="work")
+    assert _app(text)[0] == first and FORWARD in text
+    shell = f"aws ssm start-session --target i-1 --region {REGION} --profile work"
+    assert (shell in text and "sudo tail -n 40 /var/log/dsql-migrator-userdata.log" in text) is (
+        "NOT installed" in first)
+
+
+@pytest.mark.parametrize("console", ["", BOOT, None])
+def test_status_of_a_host_that_says_nothing(aws: FakeAws, console: Any) -> None:
+    _host(aws)
+    aws.console = console
+    installing = "App: the host is still installing it. That takes about 4 minutes."
+    assert installing in _status(aws, HOST, now=NOW + timedelta(minutes=3))
+    # An older template's host never says anything, also not after an update of its stack.
+    assert "App:" not in _status(aws, HOST, now=NOW + timedelta(minutes=30))
+    updated = {**APP_RESOURCES["ec2"][0], "ResourceStatus": "UPDATE_COMPLETE"}
+    aws.stacks[HOST]["_resources"] = [updated]
+    assert "App:" not in _status(aws, HOST, now=NOW + timedelta(minutes=3))
+
+
+def test_status_of_a_stopped_host_does_not_say_it_is_ready(aws: FakeAws) -> None:
+    _host(aws)
+    aws.power = "stopped"
+    assert ("App: NOT running. The host i-1 is stopped. To start it: aws ec2 start-instances "
+            f"--instance-ids i-1 --region {REGION}") in _status(aws, HOST)
+    aws.errors["ec2", "describe_instances"] = _error("UnauthorizedOperation")
+    assert "App: ready. It answered after the host's last start." in _status(aws, HOST)
+    aws.errors["ec2", "get_console_output"] = _error("UnauthorizedOperation")
+    text = _status(aws, HOST)
+    assert "App: whether it runs is not known." in text and "ec2:GetConsoleOutput" in text
+    assert FORWARD in text
 
 
 # --- Finding the stack -----------------------------------------------------------------------
