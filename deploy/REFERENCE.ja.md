@@ -96,7 +96,8 @@ id を入力する代わりに**ご自身のアカウントから選択**しま�
 | `SourceDbSecurityGroupId`（または `SourceDbCidr`） | いずれか一方 — タスクのソース DB への egress の範囲を指定します。セキュリティグループ id を優先し、ない場合のみ CIDR を使用してください。 |
 
 **オプション:** 既存のソースシークレットを再利用する場合を除き `SourceSecretArn` は空のまま
-にします — デプロイ後に UI でソースのホスト/ユーザー名/パスワードを入力します。
+にします — デプロイ後に UI でソースのユーザー名/パスワードを入力します。`SourceDbEngine` と `SourceDbHost` を
+指定していなければ、ホストも入力します。
 
 > [!TIP]
 > **ACM 証明書がまだありませんか。** 自己署名の**テスト**証明書を 1 行で生成し、
@@ -336,6 +337,8 @@ aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
 | `SourceDbSecurityGroupId` | no* | `""` | ソース DB の SG。生の CIDR よりも**推奨される（望ましい）egress ターゲット**。*これ / `SourceDbCidr` のいずれか一方が必須。 |
 | `SourceDbCidr` | no* | `""` | ソース DB の CIDR（SG id がない場合に使用）。*これ / `SourceDbSecurityGroupId` のいずれか一方が必須。 |
 | `SourceDbPort` | no | `3306` | ソース DB ポート — **`3306` は MySQL、`5432` は PostgreSQL**（PostgreSQL ソースは既定値を上書き）。 |
+| `SourceDbHost` | no | `""` | ソースの writer のエンドポイント。Connect に、この値とエンジン、`SourceDbPort` が入力済みで表示されます。両方を指定するか、両方とも空にします。 |
+| `SourceDbEngine` | no | `""` | `mysql` または `postgres`。`SourceDbHost` のエンジンです。`deploy --source` は両方を自動で設定します。 |
 | `HttpsEgressCidr` | no | `0.0.0.0/0` | タスクのアウトバウンド 443（AWS API: DSQL トークン、Secrets Manager、ECR、CloudWatch、Bedrock。ソースのパスワードが Secrets Manager にある場合は RDS も）および 5432（DSQL）の宛先 CIDR。**推奨: デフォルトの `0.0.0.0/0` のまま**にする — タスクは NAT/IGW 経由でパブリックな AWS エンドポイントに到達します。絞り込み（例: ご自身の VPC CIDR へ）は、それらのサービス*すべて*をインターフェース VPC エンドポイント（PrivateLink）でフロントする場合にのみ行ってください。エンドポイントなしで絞り込むとイメージの取得 / DSQL がブロックされ、タスクは起動に失敗します。 |
 | `EnableCognitoAuth` | no | `false` | ALB が Cognito (OIDC) で認証します。デフォルトは `false`: internal ALB（またはご自身の CIDR に絞り込んだ ALB）がアクセスゲートであり、運用者はすでに IAM/DB の権限を保持しているため、ログインは不要です。**`AllowedIngressCidr=0.0.0.0/0` の場合にのみ必須（強制されます）。** `true` の場合は `CognitoDomainPrefix` と `CognitoAdminEmail` の **両方**が必要です。 |
 | `AppDomainName` | no | `""` | ALB をフロントする DNS 名（証明書と一致する必要があります）。**空のままにすると** ALB 自身の DNS 名を Cognito のコールバックホストとして使用します — カスタムドメインや Route 53 レコードは不要です。 |
@@ -785,10 +788,13 @@ aws cloudformation delete-stack --stack-name mysql-dsql-migrator-build --region 
 | パラメータ | 必須 | デフォルト | 内容 |
 | --- | --- | --- | --- |
 | `VpcId` | はい | — | ソース DB の VPC（DSQL と同一リージョン）。 |
-| `HostSubnetId` | はい | — | `VpcId` の **NAT-egress プライベートサブネット**。 |
+| `HostSubnetId` | はい | — | インターネットへ出られる `VpcId` のサブネット。NAT ゲートウェイのあるプライベートサブネットが最適です。 |
+| `AssignPublicIp` | いいえ | `DISABLED` | `ENABLED` にするとホストにパブリック IP を付けます。自動ではパブリック IP を割り当てないパブリックサブネットで使います。外部からホストには接続できません。新しいスタックでだけ指定してください。後から変えると、ホストが置き換わります。 |
 | `DsqlClusterArn` | はい | — | ターゲット DSQL クラスター（`dsql:DbConnect` のスコープ）。 |
 | `SourceDbSecurityGroupId` / `SourceDbCidr` | いずれか必須 | `""` | ソース DB へのホスト egress を開放（生の CIDR より SG を推奨）。 |
+| `SourceDbEngine` / `SourceDbHost` | いいえ | `""` | `mysql` または `postgres` と、writer のエンドポイント。Connect に、この値と `SourceDbPort` が入力済みで表示されます。両方を指定するか、両方とも空にします。`deploy --source` は自動で設定します。 |
 | `SourceMode` | いいえ | `git` | `git`（公開 HTTPS で `SourceRepoUrl@SourceRepoRef` をクローン）または `s3`（`SourceS3Uri` の tarball）。 |
+| `SourceRepoRef` | いいえ | このテンプレートのリリース | ホストがクローンするブランチまたはタグ。 |
 | `SourceS3Uri` | `s3` の場合必須 | `""` | リポジトリルートの `s3://…/source.tar.gz` — 一時的な「ローカルコピーを実行」パス。バケットはこのアカウントのものである必要があります: ホストのダウンロードがそれを確認します。`SourceMode=s3` は、このオブジェクト 1 つに対する `s3:GetObject` の許可をホストロールに追加します。 |
 | `InstanceType` | いいえ | `t3.large` | コントロールプレーンホストのサイズ。 |
 | `StateVolumeSizeGiB` | いいえ | `20` | 保存されたセッション、ジョブの状態、アクティビティログを置く保持型 EBS ボリューム。テーブルのデータは保存しないため、テーブルの大きさに関係なくデフォルト値で十分です。 |
@@ -822,7 +828,8 @@ aws cloudformation delete-stack --stack-name mysql-dsql-migrator-build --region 
 export AWS_REGION=us-east-1
 export ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
 export VPC_ID=vpc-0a1b2c3d4e5f6a7b8
-# HostSubnetId: VPC_ID 内の NAT-egress プライベートサブネット
+# HostSubnetId: VPC_ID 内の、NAT ゲートウェイから出るプライベートサブネット。パブリック IP を割り当てない
+# パブリックサブネットの場合は、下で AssignPublicIp=ENABLED も指定します。
 export HOST_SUBNET_ID=subnet-0123456789abcdef0
 export DSQL_CLUSTER_ARN=arn:aws:dsql:us-east-1:123456789012:cluster/f0a1b2c3d4e5f6a7b8c9d0e1f2
 export SOURCE_DB_SG=sg-0a1b2c3d4e5f6a7b8
@@ -853,7 +860,7 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
     HostSubnetId="$HOST_SUBNET_ID" \
     DsqlClusterArn="$DSQL_CLUSTER_ARN" \
     SourceDbSecurityGroupId="$SOURCE_DB_SG"
-    # デフォルトの SourceMode=git は公開リポジトリをクローンします（認証情報不要）。ホストが
+    # デフォルトの SourceMode=git は、公開リポジトリからこのテンプレートのリリースをクローンします（認証情報不要）。ホストが
     # リポジトリに到達できない場合は追加:  SourceMode=s3 SourceS3Uri=s3://$TEMPLATE_BUCKET/dsql-src.tar.gz
     # （ホストはこのアカウントが所有するバケットからのみダウンロードします）
 ```
@@ -872,9 +879,12 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 > アプリは初回起動時の設定とコードのまま戻る一方、スタックの IAM ポリシーと出力は新しい値に従います。
 >
 > - `AppPort`、`EnableActivityLogCloudWatch`、`BedrockModelId`、`BedrockRegion`、
->   `SourceSecretArn`、`DsqlClusterArn` はこのファイルの行です（`DSQL_MIGRATOR_APP_PORT`、
+>   `SourceSecretArn`、`DsqlClusterArn`、`SourceDbEngine`、`SourceDbHost`、`SourceDbPort` は
+>   このファイルの行です（`DSQL_MIGRATOR_APP_PORT`、
 >   `DSQL_MIGRATOR_ACTIVITY_LOG_STDOUT`、`BEDROCK_MODEL_ID`、`BEDROCK_REGION`、
->   `DSQL_MIGRATOR_SOURCE_SECRET_ARN`、`DSQL_MIGRATOR_DSQL_CLUSTER_ARN`）。
+>   `DSQL_MIGRATOR_SOURCE_SECRET_ARN`、`DSQL_MIGRATOR_DSQL_CLUSTER_ARN`、
+>   `DSQL_MIGRATOR_SOURCE_DB_ENGINE`、`DSQL_MIGRATOR_SOURCE_DB_HOST`、
+>   `DSQL_MIGRATOR_SOURCE_DB_PORT`）。
 >   スタック更新の後、ホストへの SSM セッションを開き、ファイルを開かずにその行を置き換えてください。
 >   このファイルにはアプリのクッキー署名シークレットも入っているため、エディタや `cat` で開くと
 >   シークレットが画面に表示され、Session Manager がセッションログを残していればログにも残ります。

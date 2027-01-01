@@ -69,7 +69,8 @@ Open `http://127.0.0.1:8080` and start from **Connect**
 ([§1.2](docs/manual/en/01-setup.md#12-run-the-tool-locally) has the options).
 
 To deploy it in your AWS account instead (v0.1.603 or later), pick where it runs. Either command
-finds the VPC, subnets and ports, shows what it will create, and asks first.
+finds the VPC, subnets and ports, shows what it will create, and asks first. Leave out `--dsql` or
+`--source` to choose from a list of what the region has.
 
 **ECS Fargate** (the default, recommended for real migrations). The app opens only from inside
 the VPC or over a VPN, unless you
@@ -86,8 +87,8 @@ The app opens on `localhost` over an SSM port-forward:
 uv run dsql-migration-toolkit deploy --target ec2 --dsql "<cluster ARN>" --source "<RDS identifier>"
 ```
 
-The source's security group must accept the app:
-[how to add the rule](deploy/DEPLOYMENT.md#let-the-source-accept-the-app).
+The source's security group must accept the app. The command checks that, and prints the
+[commands that add the rules](deploy/DEPLOYMENT.md#let-the-source-accept-the-app) when they are missing.
 
 ## Prerequisites
 

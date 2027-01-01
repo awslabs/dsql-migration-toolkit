@@ -148,8 +148,9 @@ cd dsql-migration-toolkit
 uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" --source "<RDS identifier>"
 ```
 
-From those two it finds everything else, prints each value and where it came from, lists what
-it will create, and asks before it creates anything. A deploy takes a few minutes and ends with
+Leave out `--dsql` or `--source` to choose from a list of what the region has. From those two it
+finds everything else, prints each value and where it came from, lists what it will create, and
+asks before it creates anything. A deploy takes a few minutes and ends with
 the app's URL. There is no image to build: the published one is pulled from **ECR Public**.
 Add `--dry-run` to see all of that first and create nothing but the tool's own S3 bucket.
 
@@ -165,24 +166,19 @@ Add `--dry-run` to see all of that first and create nothing but the tool's own S
 - **An Aurora DSQL cluster** in the source's region
   ([create one](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/getting-started.html)).
 - **A VPC this account owns** that reaches the source, with outbound internet access from
-  subnets in two Availability Zones. The source's own VPC is used unless you say otherwise.
-
-To find the cluster's ARN and the source's identifier:
-
-```bash
-export AWS_REGION=us-east-1
-aws dsql list-clusters --region "$AWS_REGION" --query 'clusters[].arn' --output text
-aws rds describe-db-clusters --region "$AWS_REGION" --query 'DBClusters[].DBClusterIdentifier' --output text
-aws rds describe-db-instances --region "$AWS_REGION" --query 'DBInstances[].DBInstanceIdentifier' --output text
-```
+  subnets in two Availability Zones ([a single EC2 host](#run-on-a-single-ec2-host-from-source)
+  needs only one subnet). The source's own VPC is used unless you say otherwise.
+- **A source inside a VPC.** An Aurora PostgreSQL cluster made with express configuration is in
+  none: move it into a VPC first, or restore a snapshot of it into one.
 
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
 ### 2. Deploy the app-stack
 
 `--dsql` takes the cluster's ARN, endpoint or identifier. `--source` takes the identifier or
-endpoint of an RDS or Aurora instance or cluster. For a source that is not in RDS, say where it
-is instead:
+endpoint of an RDS or Aurora instance or cluster. Without them, the command lists the clusters and
+databases of the region (`--region`, else `AWS_REGION`, else your profile's region), and you choose
+by number. For a source that is not in RDS, say where it is instead:
 
 ```bash
 uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" \
@@ -195,11 +191,14 @@ uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" \
 | --- | --- | --- |
 | Region | The cluster's ARN or endpoint | `--region`, for a bare cluster identifier (else `AWS_REGION`, else your profile's region) |
 | VPC, source security group and port | The source database | `--vpc-id`, `--source-cidr`, `--source-port` instead of `--source` |
+| Source engine and writer host, which Connect starts with | The source database. An Aurora reader or instance gives its cluster's writer | `--set SourceDbEngine`, `--set SourceDbHost` |
 | Subnets, in two Availability Zones | The VPC's route tables: private ones with an outbound route, else public ones with a public IP address for the task. It asks first when private ones exist but do not fit, such as full ones | `--subnets`, `--alb-subnets` |
 | Who can open the app | An `internal` ALB, open to the VPC's own address range, with no sign-in | `--allow-cidr`, `--public` |
 
 **What it asks**
 
+- **The Aurora DSQL cluster and the source database**, if you left them out. If there is only one,
+  it uses that one and says so.
 - **The HTTPS certificate**, unless you name an ACM certificate with `--certificate` or say
   `--self-signed`. It offers a self-signed **test** certificate, which browsers warn about, and
   reuses the one it made before.
@@ -220,10 +219,14 @@ uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" \
 
 #### Let the source accept the app
 
-**`deploy` does not change the source's security group.** Unless it already accepts the app's
-subnets, Connect cannot reach the source. Whoever manages that group adds one inbound rule per
-subnet of the app. `deploy` prints the group (`SourceDbSecurityGroupId`), the port
-(`SourceDbPort`) and the subnets (`ServiceSubnetIds`, or `HostSubnetId` on EC2):
+**`deploy` does not change the source's security group.** It reads the group's inbound rules, and
+says whether the source already accepts the app. If not, it prints the commands that add the missing
+rules, before it asks you to confirm and again at the end. Whoever manages that group can run them
+while the stack is being created.
+
+For a source given with `--source-cidr`, or when you deploy by hand, add one inbound rule per subnet
+of the app yourself. The port is `SourceDbPort`, and the subnets are `ServiceSubnetIds`, or
+`HostSubnetId` on EC2:
 
 ```bash
 # The address range of each subnet:
@@ -245,17 +248,12 @@ the app's group.
 Open the printed URL from inside the VPC, or over a VPN or Direct Connect into it, with an address
 in the allowed range: the VPC's own, or the one you gave with `--allow-cidr`. With a self-signed certificate the browser warns first; continue past it.
 
-The tool opens at **Connect**. Have these ready:
+The tool opens at **Connect**, with these filled in:
 
-- **Source:** host, port, user name and password, and for PostgreSQL the database name.
-- **Target:** the Aurora DSQL cluster endpoint and region. There is no password: the app signs
+- **Source:** the engine, host and port, if you deployed with `--source`. Have the user name and
+  password ready, and for PostgreSQL the database name.
+- **Target:** the Aurora DSQL cluster's endpoint and region. There is no password: the app signs
   in with its own IAM role.
-
-This prints the endpoint (the identifier is the last part of the cluster's ARN):
-
-```bash
-aws dsql get-cluster --region "<region>" --identifier "<cluster identifier>" --query endpoint --output text
-```
 
 From there, follow the [**User Manual**](../docs/manual/en/README.md), starting at
 [Connect to your source and target](../docs/manual/en/01-setup.md#15-connect-to-your-source-and-target).
@@ -301,7 +299,11 @@ ContainerMemory = 8192
 uv run dsql-migration-toolkit deploy --config deploy.toml
 ```
 
-The file is read only when you name it, and an option on the command line wins over it.
+An option on the command line wins over the file. `status`, `destroy` and a later `deploy` in the
+same folder take the stack's name, region and profile from `./deploy.toml` by themselves, and say
+so. They do not when you give `--stack-name` or `--region`, or when `AWS_REGION` names another
+region, and neither does `destroy --yes`. `deploy --yes` stops if the file names another stack than
+the default one. The other values are read only with `--config`.
 
 #### From a script or an AI agent
 
@@ -321,10 +323,11 @@ uv run dsql-migration-toolkit deploy
 uv run dsql-migration-toolkit destroy
 ```
 
-`status` shows the stack's state, image and URL. `deploy` again
-[updates](#update-to-a-new-image-version) it, and `destroy` [deletes](#teardown) it. They use
-the default stack name, and the region in `AWS_REGION` or else your profile's, unless you give
-`--stack-name` and `--region`.
+`status` shows the stack's state, image and URL, whether the app runs, why its last task failed, and
+the command that shows its log. `deploy` again [updates](#update-to-a-new-image-version) it, and
+`destroy` [deletes](#teardown) it. Without `./deploy.toml`, they use the default stack name, and the
+region in `AWS_REGION` or else your profile's. If that stack does not exist, they list this tool's
+app stacks in the region.
 
 To deploy the same template yourself from the Console or the AWS CLI, see
 [Deploy by hand](REFERENCE.md#deploy-by-hand-console-or-aws-cli).
@@ -339,9 +342,13 @@ To deploy the same template yourself from the Console or the AWS CLI, see
   the AWS command that `status` prints: `aws cloudformation delete-stack` for a first deploy,
   `aws cloudformation cancel-update-stack` for an update. On a single EC2 host the state volume can
   stay after a first deploy: delete it, because it bills.
-- **A first deploy fails:** the command prints what failed. Run the `destroy` command it prints,
-  fix the cause, and `deploy` again. On a single EC2 host `destroy` can also name a state volume
-  that stays: delete it, because it bills.
+- **A first deploy fails:** the command prints what failed. Fix the cause and run the same command
+  again: it offers to delete the failed stack, and goes on. With `--yes` it does not ask, so run the
+  `destroy` command it prints first. On a single EC2 host a state volume can stay: the command names
+  it. Delete it, because it bills.
+- **A single EC2 host cannot install the app:** the command names the step that failed and how to
+  read the log. The stack itself exists, so fix the cause, run the `destroy` command it prints, and
+  `deploy` again.
 - **An update fails:** CloudFormation puts the stack back as it was. Fix the cause and run the same
   command again. If the stack is in another state, the command prints what to run.
 
@@ -439,7 +446,7 @@ Remove things in this order, so that nothing is left running and billing:
 | --- | --- |
 | The URL times out from your laptop | The app is `internal`: your address must reach the VPC and be in the allowed range. Over a VPN, run `deploy --allow-cidr <VPN range>` again. With no VPN, see [how you will open the app](#first-how-will-you-open-the-app). |
 | Connect cannot reach the source DB | Its security group does not accept the app's subnets: [add the rules](#let-the-source-accept-the-app). Then check that `SourceDbPort` and `SourceDbSecurityGroupId` (or `SourceDbCidr`) name the right database. |
-| Service never reaches `runningCount=1` | Usually the task cannot pull its image. The service's events and stopped tasks in the ECS console say why. After a few failed starts ECS gives up: a first deploy fails, and an update goes back to the version before. To stop sooner, see [If the deploy fails or you stop it](#if-the-deploy-fails-or-you-stop-it). If you update by hand and change only the image of an older stack, ECS keeps trying for hours: [update the template too](REFERENCE.md#update-by-hand-what-survives-and-rolling-back). |
+| Service never reaches `runningCount=1` | Usually the task cannot pull its image. `deploy` prints the reason as soon as a task stops, and `status` shows it later. After two failed starts ECS gives up: a first deploy fails, and an update goes back to the version before. To stop sooner, see [If the deploy fails or you stop it](#if-the-deploy-fails-or-you-stop-it). If you update by hand and change only the image of an older stack, ECS keeps trying for hours: [update the template too](REFERENCE.md#update-by-hand-what-survives-and-rolling-back). |
 | Task stuck pulling image / no egress (private subnets, no NAT) | The default image is on ECR Public, and VPC endpoints do not carry its image pulls. Add a NAT gateway, or name public subnets with `--subnets`. With VPC endpoints only, [build your own image](REFERENCE.md#appendix--build-your-own-image-ecs-fargate-restricted-network-only) into ECR and give both `--set ContainerImageUri=<image URI>` and `--subnets`; the task also needs endpoints for ecr.api, ecr.dkr, S3 (gateway), logs, secretsmanager, sts and your Aurora DSQL cluster, and for rds if the source's password is in Secrets Manager. |
 | Target group unhealthy / 502 | App not listening on `0.0.0.0:AppPort`, or health check path `/` failing — check container logs. |
 | 504 / timeout from ALB | Task SG does not allow inbound from the ALB SG, or task is in a subnet without egress. |
@@ -503,8 +510,7 @@ Template: **`deploy/cloudformation-ec2.yaml`**.
   `ssm:StartSession` (on the instance and the `AWS-StartPortForwardingSession` document) and
   `ssmmessages:OpenDataChannel` (on your own sessions).
 - **An Aurora DSQL cluster** in the source's region. The
-  [ECS Fargate prerequisites](#1-prerequisites) link to how to create one, and have the commands
-  that set `AWS_REGION` and find the cluster's ARN and the source's identifier.
+  [ECS Fargate prerequisites](#1-prerequisites) link to how to create one.
 - **A subnet with internet egress**, in the source's VPC. At **first boot the host pulls `uv`,
   CPython and Python wheels and clones the repo from the public internet** (astral.sh · PyPI ·
   GitHub), so VPC endpoints alone are not enough. A private subnet behind a NAT gateway is best.
@@ -531,16 +537,21 @@ It works as [on ECS Fargate](#2-deploy-the-app-stack): it finds the region, VPC,
 and port, shows the values and the changes, and asks before it creates anything. The
 differences:
 
-- It picks one subnet: a private one with an outbound route, else a public one that gives the
-  host a public IP address. `--subnets` names another.
+- It picks one subnet: a private one with an outbound route, else a public one. In a public subnet
+  the host gets a public IP address, its only way out to the internet, which AWS bills by the hour.
+  Nothing can connect to it from outside: its security group has no inbound rule. `--subnets` names
+  another subnet.
+- The host installs the release that your checkout belongs to. `--set SourceRepoRef=<branch or tag>`
+  names another one.
 - There is no load balancer, so there is no certificate, `--public` or `--allow-cidr`.
-- The default stack name is `dsql-migration-toolkit-ec2`. Give it to `status` and `destroy`
-  with `--stack-name`, also [if the deploy fails or you stop it](#if-the-deploy-fails-or-you-stop-it).
+- The default stack name is `dsql-migration-toolkit-ec2`. Outside the folder with this deploy's
+  `deploy.toml`, give it to `status` and `destroy` with `--stack-name`, also
+  [if the deploy fails or you stop it](#if-the-deploy-fails-or-you-stop-it).
 - `--set SourceMode=s3 --set SourceS3Uri=s3://<bucket>/<key>` runs your own tarball.
 
-It ends with the port-forward command that [opens the UI](#3-reach-the-ui-ssm-port-forward).
-**Wait about 4 minutes before you run it:** the command returns while the host is still on its
-first boot. The host installs Python 3.12 + wheels over 443, then starts the service. Progress is in
+It waits until the host has installed the app, usually a few minutes, and ends with the
+port-forward command that [opens the UI](#3-reach-the-ui-ssm-port-forward). Ctrl-C stops only the
+waiting. The host installs Python 3.12 and wheels over 443, then starts the service. Its log is
 `/var/log/dsql-migrator-userdata.log` (readable by root only, so use `sudo`) on the host.
 
 **Then [let the source accept the host's subnet](#let-the-source-accept-the-app)**, as on ECS
@@ -568,7 +579,7 @@ aws ssm start-session --target "$INSTANCE_ID" \
 ```
 
 Open `http://localhost:8080` → the tool UI loads (the same guided workflow). If the page does not
-load yet, the host is still installing: wait and try again. If port 8080 is taken on your machine,
+load, `status --stack-name dsql-migration-toolkit-ec2` says whether the app is ready. If port 8080 is taken on your machine,
 such as by the tool running locally, change `localPortNumber` and open that port. Check the
 service health over SSM Run Command with `systemctl is-active dsql-migrator.service` and
 `journalctl -u dsql-migrator`.

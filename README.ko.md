@@ -69,7 +69,8 @@ uv run dsql-migration-toolkit ui
 [§1.2](docs/manual/ko/01-setup.md#12-로컬에서-실행)).
 
 내 AWS 계정에 배포하려면(v0.1.603 이상) 실행할 곳을 고르세요. 두 명령 모두 VPC, 서브넷, 포트를 찾아
-만들 것을 보여 준 다음 확인을 받습니다.
+만들 것을 보여 준 다음 확인을 받습니다. `--dsql`이나 `--source`를 빼면 리전에 있는 것의 목록에서 고를 수
+있습니다.
 
 **ECS Fargate** (기본값, 실제 마이그레이션에 권장). 앱은 VPC 안에서 또는 VPN으로만 열립니다. 보유한
 도메인이 있으면 [공개](deploy/DEPLOYMENT.ko.md#cognito-로그인으로-공개하기)할 수도 있습니다.
@@ -85,8 +86,8 @@ uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" --source "<RDS 
 uv run dsql-migration-toolkit deploy --target ec2 --dsql "<클러스터 ARN>" --source "<RDS 식별자>"
 ```
 
-소스의 보안 그룹이 앱의 접속을 허용해야 합니다
-([규칙을 추가하는 방법](deploy/DEPLOYMENT.ko.md#소스가-앱의-접속을-받게-하기)).
+소스의 보안 그룹이 앱의 접속을 허용해야 합니다. 명령이 이를 확인하고, 규칙이 없으면
+[규칙을 추가하는 명령](deploy/DEPLOYMENT.ko.md#소스가-앱의-접속을-받게-하기)을 출력합니다.
 
 ## 사전 요구사항
 

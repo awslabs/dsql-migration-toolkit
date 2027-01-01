@@ -98,7 +98,8 @@ your account** instead of typing ids.
 | `SourceDbSecurityGroupId` (or `SourceDbCidr`) | One of the two — scopes the task's egress to the source DB. Prefer the security-group id; use the CIDR only if you have none. |
 
 **Optional:** leave `SourceSecretArn` empty unless reusing an existing source
-secret — you'll enter the source host/username/password in the UI after deploy.
+secret — you'll enter the source username/password in the UI after deploy, and the host too unless
+you fill `SourceDbEngine` and `SourceDbHost`.
 
 > [!TIP]
 > **No ACM certificate yet?** Generate a self-signed **test** cert in one line, then
@@ -337,6 +338,8 @@ Key outputs: `LoadBalancerDns`, `AppUrl`, `ClusterName`, `ServiceName`,
 | `SourceDbSecurityGroupId` | no* | `""` | Source DB SG; **preferred (recommended) egress target** over a raw CIDR. *One of this / `SourceDbCidr` is required. |
 | `SourceDbCidr` | no* | `""` | Source DB CIDR (use if no SG id). *One of this / `SourceDbSecurityGroupId` is required. |
 | `SourceDbPort` | no | `3306` | Source DB port — **`3306` for MySQL, `5432` for PostgreSQL** (override the default for a PostgreSQL source). |
+| `SourceDbHost` | no | `""` | The source's writer endpoint. Connect starts with it, the engine and `SourceDbPort` filled in. Give both, or neither. |
+| `SourceDbEngine` | no | `""` | `mysql` or `postgres`: the engine of `SourceDbHost`. `deploy --source` sets both. |
 | `HttpsEgressCidr` | no | `0.0.0.0/0` | Destination CIDR for the task's outbound 443 (AWS APIs: DSQL token, Secrets Manager, ECR, CloudWatch, Bedrock, and RDS if the source's password is in Secrets Manager) and 5432 (DSQL). **Recommended: leave the `0.0.0.0/0` default** — the task reaches public AWS endpoints via NAT/IGW. Only tighten (e.g. to your VPC CIDR) when you front *all* those services with interface VPC endpoints (PrivateLink); tightening without them blocks image pull / DSQL and the task fails to start. |
 | `EnableCognitoAuth` | no | `false` | ALB authenticates via Cognito (OIDC). Defaults to `false`: an internal ALB (or one scoped to your CIDR) is the access gate and the operator already holds the IAM/DB permissions, so no login is needed. **Required (enforced) only when `AllowedIngressCidr=0.0.0.0/0`.** Needs **both** `CognitoDomainPrefix` and `CognitoAdminEmail` when `true`. |
 | `AppDomainName` | no | `""` | DNS name fronting the ALB (must match the cert). Leave **empty** to use the ALB's own DNS name as the Cognito callback host — then no custom domain or Route 53 record is needed. |
@@ -789,10 +792,13 @@ not own these, so deleting it leaves them behind:
 | Parameter | Required | Default | What it is |
 | --- | --- | --- | --- |
 | `VpcId` | yes | — | VPC of the source DB (same region as DSQL). |
-| `HostSubnetId` | yes | — | A **NAT-egress private subnet** of `VpcId`. |
+| `HostSubnetId` | yes | — | A subnet of `VpcId` with outbound internet access: best a private one behind a NAT gateway. |
+| `AssignPublicIp` | no | `DISABLED` | `ENABLED` gives the host a public IP address, for a public subnet that assigns none itself. Nothing can connect to it from outside. Set it only for a new stack: a later change would replace the host. |
 | `DsqlClusterArn` | yes | — | Target DSQL cluster (scopes `dsql:DbConnect`). |
 | `SourceDbSecurityGroupId` / `SourceDbCidr` | one required | `""` | Opens host egress to the source DB (SG preferred over a raw CIDR). |
+| `SourceDbEngine` / `SourceDbHost` | no | `""` | `mysql` or `postgres`, and the writer endpoint. Connect starts with them and `SourceDbPort` filled in. Give both, or neither. `deploy --source` sets them. |
 | `SourceMode` | no | `git` | `git` (clone `SourceRepoUrl@SourceRepoRef` over public HTTPS) or `s3` (tarball from `SourceS3Uri`). |
+| `SourceRepoRef` | no | the release of this template | The branch or tag that the host clones. |
 | `SourceS3Uri` | if `s3` | `""` | `s3://…/source.tar.gz` of the repo root — the temporary "run my local copy" path. The bucket must be this account's: the host's download asserts it. `SourceMode=s3` adds to the host role a grant of `s3:GetObject` on this one object. |
 | `InstanceType` | no | `t3.large` | Control-plane host size. |
 | `StateVolumeSizeGiB` | no | `20` | Retained EBS volume for the saved sessions, job state and activity log. It does not hold table data, so the default is enough whatever the size of the tables. |
@@ -827,7 +833,8 @@ the parameters above, and name the stack `dsql-migration-toolkit-ec2`.
 export AWS_REGION=us-east-1
 export ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
 export VPC_ID=vpc-0a1b2c3d4e5f6a7b8
-# HostSubnetId: a NAT-egress private subnet in VPC_ID
+# HostSubnetId: a private subnet in VPC_ID with a route to a NAT gateway. For a public
+# subnet that assigns no public IP address, also pass AssignPublicIp=ENABLED below.
 export HOST_SUBNET_ID=subnet-0123456789abcdef0
 export DSQL_CLUSTER_ARN=arn:aws:dsql:us-east-1:123456789012:cluster/f0a1b2c3d4e5f6a7b8c9d0e1f2
 export SOURCE_DB_SG=sg-0a1b2c3d4e5f6a7b8
@@ -858,7 +865,8 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
     HostSubnetId="$HOST_SUBNET_ID" \
     DsqlClusterArn="$DSQL_CLUSTER_ARN" \
     SourceDbSecurityGroupId="$SOURCE_DB_SG"
-    # Default SourceMode=git clones the public repo (no credentials). If the host
+    # Default SourceMode=git clones this template's release from the public repo (no
+    # credentials). If the host
     # cannot reach it, add:  SourceMode=s3 SourceS3Uri=s3://$TEMPLATE_BUCKET/dsql-src.tar.gz
     # (the host downloads it only from a bucket this account owns)
 ```
@@ -879,9 +887,11 @@ The stack does not change the source's security group:
 > policies and outputs follow the new values.
 >
 > - `AppPort`, `EnableActivityLogCloudWatch`, `BedrockModelId`, `BedrockRegion`,
->   `SourceSecretArn` and `DsqlClusterArn` are lines of that file
->   (`DSQL_MIGRATOR_APP_PORT`, `DSQL_MIGRATOR_ACTIVITY_LOG_STDOUT`, `BEDROCK_MODEL_ID`,
->   `BEDROCK_REGION`, `DSQL_MIGRATOR_SOURCE_SECRET_ARN`, `DSQL_MIGRATOR_DSQL_CLUSTER_ARN`).
+>   `SourceSecretArn`, `DsqlClusterArn`, `SourceDbEngine`, `SourceDbHost` and `SourceDbPort` are
+>   lines of that file (`DSQL_MIGRATOR_APP_PORT`, `DSQL_MIGRATOR_ACTIVITY_LOG_STDOUT`,
+>   `BEDROCK_MODEL_ID`, `BEDROCK_REGION`, `DSQL_MIGRATOR_SOURCE_SECRET_ARN`,
+>   `DSQL_MIGRATOR_DSQL_CLUSTER_ARN`, `DSQL_MIGRATOR_SOURCE_DB_ENGINE`,
+>   `DSQL_MIGRATOR_SOURCE_DB_HOST`, `DSQL_MIGRATOR_SOURCE_DB_PORT`).
 >   After the stack update, open an SSM session to the host and replace the line without
 >   opening the file, which also holds the app's cookie-signing secret: an editor or `cat`
 >   would show the secret on screen, and so in the session log if Session Manager keeps

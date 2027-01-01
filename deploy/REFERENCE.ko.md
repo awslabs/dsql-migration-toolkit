@@ -94,7 +94,7 @@ template**에서 **Upload a template file** → **Choose file** → 이 저장�
 | `SourceDbSecurityGroupId`(또는 `SourceDbCidr`) | 둘 중 하나 — 태스크의 소스 DB egress 범위를 지정. 보안 그룹 id를 우선하고, 없을 때만 CIDR 사용. |
 
 **선택:** `SourceSecretArn`은 기존 소스 시크릿을 재사용할 때만 입력 — 보통은 비워두고 배포 후
-UI에서 소스 host/id/password를 입력합니다.
+UI에서 소스 id/password를 입력합니다. `SourceDbEngine`과 `SourceDbHost`를 채우지 않았다면 host도 입력합니다.
 
 > [!TIP]
 > **ACM 인증서가 아직 없나요?** 한 줄로 self-signed **테스트** 인증서를 만들고, 출력된 ARN을
@@ -317,6 +317,8 @@ aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
 | `SourceDbSecurityGroupId` | no* | `""` | 소스 DB SG; raw CIDR보다 **선호(권장) egress 타깃**. *이것/`SourceDbCidr` 중 하나 필수. |
 | `SourceDbCidr` | no* | `""` | 소스 DB CIDR(SG id 없을 때 사용). *이것/`SourceDbSecurityGroupId` 중 하나 필수. |
 | `SourceDbPort` | no | `3306` | 소스 DB 포트 — **`3306`은 MySQL, `5432`는 PostgreSQL** (PostgreSQL 소스는 기본값을 재정의). |
+| `SourceDbHost` | no | `""` | 소스의 writer 엔드포인트. Connect에 이 값과 엔진, `SourceDbPort`가 미리 채워집니다. 둘 다 넣거나 둘 다 비워 두세요. |
+| `SourceDbEngine` | no | `""` | `mysql` 또는 `postgres`. `SourceDbHost`의 엔진입니다. `deploy --source`는 둘 다 스스로 채웁니다. |
 | `HttpsEgressCidr` | no | `0.0.0.0/0` | 태스크 아웃바운드 443(AWS API: DSQL 토큰·Secrets Manager·ECR·CloudWatch·Bedrock, 소스 비밀번호가 Secrets Manager에 있으면 RDS도) + 5432(DSQL)의 **대상** CIDR. **권장: 기본값 `0.0.0.0/0` 그대로** — 태스크가 NAT/IGW로 퍼블릭 AWS 엔드포인트에 도달. 좁히기(예: 내 VPC CIDR)는 위 서비스들을 *전부* 인터페이스 VPC 엔드포인트(PrivateLink)로 둘 때만; 엔드포인트 없이 좁히면 이미지 pull/DSQL이 막혀 태스크가 기동 실패합니다. |
 | `EnableCognitoAuth` | no | `false` | ALB가 Cognito(OIDC)로 인증. 기본 `false`: internal ALB(또는 내 CIDR로 범위 제한한 ALB)가 접근 게이트이고 운영자가 이미 IAM/DB 권한을 보유하므로 로그인 불필요. **`AllowedIngressCidr=0.0.0.0/0`일 때만 필수(강제됨).** `true`면 `CognitoDomainPrefix`와 `CognitoAdminEmail` **둘 다** 필요. |
 | `AppDomainName` | no | `""` | ALB 앞단 DNS 이름(인증서와 일치해야 함). **비워 두면** ALB 자체 DNS 이름을 Cognito 콜백 호스트로 사용 — 커스텀 도메인이나 Route 53 레코드가 필요 없습니다. |
@@ -725,10 +727,13 @@ CDC 인프라를 배포한 앱이 이미 없을 때만 이 절차를 쓰세요. 
 | 파라미터 | 필수 | 기본값 | 무엇인가 |
 | --- | --- | --- | --- |
 | `VpcId` | 예 | — | 소스 DB의 VPC(DSQL과 동일 리전). |
-| `HostSubnetId` | 예 | — | `VpcId`의 **NAT-egress 프라이빗 서브넷**. |
+| `HostSubnetId` | 예 | — | 인터넷으로 나갈 수 있는 `VpcId`의 서브넷. NAT 게이트웨이가 있는 프라이빗 서브넷이 가장 좋습니다. |
+| `AssignPublicIp` | 아니오 | `DISABLED` | `ENABLED`면 호스트에 공인 IP를 붙입니다. 스스로 공인 IP를 주지 않는 퍼블릭 서브넷에서 쓰세요. 외부에서 호스트로 접속할 수는 없습니다. 새 스택에서만 정하세요. 나중에 바꾸면 호스트가 교체됩니다. |
 | `DsqlClusterArn` | 예 | — | 타깃 DSQL 클러스터(`dsql:DbConnect` 범위). |
 | `SourceDbSecurityGroupId` / `SourceDbCidr` | 하나 필수 | `""` | 소스 DB로의 호스트 egress를 개방(원시 CIDR보다 SG 선호). |
+| `SourceDbEngine` / `SourceDbHost` | 아니오 | `""` | `mysql` 또는 `postgres`, 그리고 writer 엔드포인트. Connect에 이 값과 `SourceDbPort`가 미리 채워집니다. 둘 다 넣거나 둘 다 비워 두세요. `deploy --source`는 이 값을 스스로 채웁니다. |
 | `SourceMode` | 아니오 | `git` | `git`(공개 HTTPS로 `SourceRepoUrl@SourceRepoRef` 클론) 또는 `s3`(`SourceS3Uri` tarball). |
+| `SourceRepoRef` | 아니오 | 이 템플릿의 릴리스 | 호스트가 클론할 브랜치나 태그. |
 | `SourceS3Uri` | `s3`면 필수 | `""` | 저장소 루트의 `s3://…/source.tar.gz` — 임시 "내 로컬 복사본 실행" 경로. 버킷은 이 계정의 것이어야 합니다: 호스트의 다운로드가 그것을 확인합니다. `SourceMode=s3`는 호스트 역할에 이 객체 하나에 대한 `s3:GetObject` 권한을 추가합니다. |
 | `InstanceType` | 아니오 | `t3.large` | 컨트롤 플레인 호스트 크기. |
 | `StateVolumeSizeGiB` | 아니오 | `20` | 저장된 세션, 작업 상태, 활동 로그를 두는 보존형 EBS 볼륨. 테이블 데이터는 저장하지 않으므로 테이블 크기와 관계없이 기본값이면 충분합니다. |
@@ -762,7 +767,8 @@ Console이 템플릿을 대신 스테이징하므로 S3 버킷 불필요). 절�
 export AWS_REGION=us-east-1
 export ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
 export VPC_ID=vpc-0a1b2c3d4e5f6a7b8
-# HostSubnetId: VPC_ID 안의 NAT-egress 프라이빗 서브넷
+# HostSubnetId: VPC_ID 안에서 NAT 게이트웨이로 나가는 프라이빗 서브넷. 공인 IP를 주지 않는
+# 퍼블릭 서브넷이라면 아래에 AssignPublicIp=ENABLED도 넣으세요.
 export HOST_SUBNET_ID=subnet-0123456789abcdef0
 export DSQL_CLUSTER_ARN=arn:aws:dsql:us-east-1:123456789012:cluster/f0a1b2c3d4e5f6a7b8c9d0e1f2
 export SOURCE_DB_SG=sg-0a1b2c3d4e5f6a7b8
@@ -793,7 +799,7 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
     HostSubnetId="$HOST_SUBNET_ID" \
     DsqlClusterArn="$DSQL_CLUSTER_ARN" \
     SourceDbSecurityGroupId="$SOURCE_DB_SG"
-    # 기본 SourceMode=git은 공개 저장소를 클론합니다(자격증명 불필요). 호스트가 저장소에
+    # 기본 SourceMode=git은 공개 저장소에서 이 템플릿의 릴리스를 클론합니다(자격증명 불필요). 호스트가 저장소에
     # 닿지 못하면 추가:  SourceMode=s3 SourceS3Uri=s3://$TEMPLATE_BUCKET/dsql-src.tar.gz
     # (호스트는 이 계정이 소유한 버킷에서만 내려받습니다)
 ```
@@ -812,9 +818,11 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 > 코드로 다시 올라오는 반면, 스택의 IAM 정책과 출력은 새 값을 따릅니다.
 >
 > - `AppPort`, `EnableActivityLogCloudWatch`, `BedrockModelId`, `BedrockRegion`,
->   `SourceSecretArn`, `DsqlClusterArn`은 그 파일의 줄입니다(`DSQL_MIGRATOR_APP_PORT`,
->   `DSQL_MIGRATOR_ACTIVITY_LOG_STDOUT`, `BEDROCK_MODEL_ID`, `BEDROCK_REGION`,
->   `DSQL_MIGRATOR_SOURCE_SECRET_ARN`, `DSQL_MIGRATOR_DSQL_CLUSTER_ARN`). 스택 업데이트 후
+>   `SourceSecretArn`, `DsqlClusterArn`, `SourceDbEngine`, `SourceDbHost`, `SourceDbPort`는 그 파일의
+>   줄입니다(`DSQL_MIGRATOR_APP_PORT`, `DSQL_MIGRATOR_ACTIVITY_LOG_STDOUT`, `BEDROCK_MODEL_ID`,
+>   `BEDROCK_REGION`, `DSQL_MIGRATOR_SOURCE_SECRET_ARN`, `DSQL_MIGRATOR_DSQL_CLUSTER_ARN`,
+>   `DSQL_MIGRATOR_SOURCE_DB_ENGINE`, `DSQL_MIGRATOR_SOURCE_DB_HOST`,
+>   `DSQL_MIGRATOR_SOURCE_DB_PORT`). 스택 업데이트 후
 >   호스트에 SSM 세션을 열어 파일을 열지 말고 그 줄을 바꾸세요. 이 파일에는 앱의 쿠키 서명 시크릿도
 >   들어 있어서, 편집기나 `cat`으로 열면 시크릿이 화면에 나오고, Session Manager가 세션 로그를
 >   남긴다면 로그에도 남습니다. 그런 다음 앱을 재시작하세요. 예를 들어

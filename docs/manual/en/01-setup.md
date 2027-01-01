@@ -170,7 +170,7 @@ option, updates and removal.
    ```
 
    The command finds the Region, VPC, subnets, security group and port. It shows every value
-   and change.
+   and change. Leave out `--dsql` or `--source` to choose from a list of what the Region has.
 
 2. Choose the HTTPS certificate when the command asks. Without an ACM certificate, it offers
    a self-signed test certificate, which browsers warn about. To name your own, add
@@ -180,12 +180,13 @@ option, updates and removal.
    prints the app's address.
 
 4. [Let the source accept the app](../../../deploy/DEPLOYMENT.md#let-the-source-accept-the-app).
-   The command does not change the source's security group.
+   The command says whether it already does, and prints the commands that add the missing rules. It
+   does not change the source's security group.
 
 5. Open the address, and go to [§1.5](#15-connect-to-your-source-and-target).
 
-To update the app, update your clone and run `deploy` again. `status` shows the app's state
-and address, and `destroy` deletes it.
+To update the app, update your clone and run `deploy` again. `status` shows the app's address and
+whether it runs, and `destroy` deletes it.
 
 ### Control who can open the app
 
@@ -230,12 +231,13 @@ The host's subnet needs outbound internet access.
    uv run dsql-migration-toolkit deploy --target ec2 --dsql "<cluster ARN>" --source "<RDS identifier>"
    ```
 
-2. Confirm the changes. The command ends by printing a port-forward command.
+2. Confirm the changes. The command waits a few minutes while the host installs the app, and then
+   prints a port-forward command.
 
-3. [Let the source accept the host's subnet](../../../deploy/DEPLOYMENT.md#let-the-source-accept-the-app).
+3. [Let the source accept the host's subnet](../../../deploy/DEPLOYMENT.md#let-the-source-accept-the-app),
+   if the command says that it does not yet.
 
-4. Wait about 4 minutes while the host installs the app. Then run the port-forward command,
-   and keep it running while you use the app.
+4. Run the port-forward command, and keep it running while you use the app.
 
 5. Open `http://localhost:8080`, and go to [§1.5](#15-connect-to-your-source-and-target).
 
@@ -249,7 +251,8 @@ connection.
 
 **To connect**
 
-1. Under **Source engine**, choose **MySQL** or **PostgreSQL**.
+1. Under **Source engine**, choose **MySQL** or **PostgreSQL**. A tool deployed on AWS with
+   `--source` starts with that source's engine, host and port filled in.
 2. Under **Source (RDS / Aurora)**, fill in the fields. See
    [Source fields](#source-fields).
 3. Optional: under **AWS profile (optional)**, choose the AWS identity to use for Aurora DSQL,
@@ -274,10 +277,10 @@ If you plan to use Full load + CDC, also prepare the source
 | **Port** | The default is `3306` for MySQL and `5432` for PostgreSQL. |
 | **Require TLS** | **On:** the tool connects only over TLS. **Off** (default): it uses TLS when the source offers it, and otherwise connects unencrypted. The server certificate is not verified. CDC uses the setting from the next Start CDC. |
 | **Database** | **MySQL:** leave it empty to assess every database, or name one. **PostgreSQL:** the one database to migrate, not a schema name. Empty means the user's default database. |
-| **Authentication** | **Username & password**, or **AWS Secrets Manager**. IAM authentication is not supported for a source. |
+| **Authentication** | **Username & password**, or **AWS Secrets Manager**, which a tool deployed with a source secret starts with. IAM authentication is not supported for a source. |
 
 With **AWS Secrets Manager**, enter the ARN or name of a secret that holds `username` and
-`password`. You still enter the host and port yourself. The host must be the endpoint of an RDS or
+`password`. The host and port do not come from the secret. The host must be the endpoint of an RDS or
 Aurora DB instance or cluster in the AWS account that the tool uses, or `localhost` for a tunnel:
 the tool sends the password of a secret nowhere else. For any other source, such as one in another
 AWS account or behind RDS Proxy, type the user name and password instead. A tool deployed on AWS

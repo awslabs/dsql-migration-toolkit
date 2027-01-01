@@ -140,7 +140,7 @@ cd dsql-migration-toolkit
 uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" --source "<RDS 식별자>"
 ```
 
-나머지는 이 두 값에서 찾아냅니다. 각 값과 그 출처, 만들 리소스를 먼저 보여 주고, 무엇이든 만들기
+`--dsql`이나 `--source`를 빼면 리전에 있는 것의 목록에서 고를 수 있습니다. 나머지는 이 두 값에서 찾아냅니다. 각 값과 그 출처, 만들 리소스를 먼저 보여 주고, 무엇이든 만들기
 전에 확인을 받습니다. 배포는 몇 분 걸리며, 끝나면 앱의 URL을 출력합니다. 이미지는 **ECR Public**에
 게시된 것을 가져오므로 빌드할 필요가 없습니다. `--dry-run`을 붙이면 이 내용을 먼저 확인할 수 있고, 도구의
 S3 버킷 말고는 아무것도 만들지 않습니다.
@@ -157,24 +157,19 @@ S3 버킷 말고는 아무것도 만들지 않습니다.
 - **소스와 같은 리전의 Aurora DSQL 클러스터**
   ([만드는 방법](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/getting-started.html)).
 - **이 계정이 소유한 VPC** — 소스에 닿을 수 있고, 두 가용 영역의 서브넷에서 인터넷으로 나갈 수
-  있어야 합니다. 따로 지정하지 않으면 소스의 VPC를 씁니다.
-
-클러스터의 ARN과 소스의 식별자는 이렇게 찾습니다.
-
-```bash
-export AWS_REGION=us-east-1
-aws dsql list-clusters --region "$AWS_REGION" --query 'clusters[].arn' --output text
-aws rds describe-db-clusters --region "$AWS_REGION" --query 'DBClusters[].DBClusterIdentifier' --output text
-aws rds describe-db-instances --region "$AWS_REGION" --query 'DBInstances[].DBInstanceIdentifier' --output text
-```
+  있어야 합니다([단일 EC2 호스트](#단일-ec2-호스트에서-실행-소스에서)는 서브넷 하나면 됩니다). 따로 지정하지
+  않으면 소스의 VPC를 씁니다.
+- **VPC 안에 있는 소스** — express configuration으로 만든 Aurora PostgreSQL 클러스터는 VPC에 속하지
+  않습니다. 먼저 VPC로 옮기거나, 스냅샷을 VPC 안에 복원하세요.
 
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">
 
 ### 2. app-stack 배포
 
 `--dsql`에는 클러스터의 ARN, 엔드포인트, 식별자 중 하나를, `--source`에는 RDS 또는 Aurora
-인스턴스나 클러스터의 식별자 또는 엔드포인트를 넣습니다. 소스가 RDS에 없으면 위치를 직접 알려
-주세요.
+인스턴스나 클러스터의 식별자 또는 엔드포인트를 넣습니다. 둘을 빼면 리전(`--region`, 없으면 `AWS_REGION`,
+그것도 없으면 프로파일의 리전)의 클러스터와 데이터베이스를 보여 주고 번호로 고르게 합니다. 소스가 RDS에 없으면
+위치를 직접 알려 주세요.
 
 ```bash
 uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" \
@@ -187,11 +182,14 @@ uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" \
 | --- | --- | --- |
 | 리전 | 클러스터의 ARN 또는 엔드포인트 | 클러스터 식별자만 줄 때 `--region`(없으면 `AWS_REGION`, 그것도 없으면 프로파일의 리전) |
 | VPC, 소스의 보안 그룹과 포트 | 소스 데이터베이스 | `--source` 대신 `--vpc-id`, `--source-cidr`, `--source-port` |
+| Connect에 미리 채울 소스의 엔진과 writer 호스트 | 소스 데이터베이스. Aurora의 reader나 인스턴스를 주면 그 클러스터의 writer를 씁니다 | `--set SourceDbEngine`, `--set SourceDbHost` |
 | 두 가용 영역의 서브넷 | VPC의 라우트 테이블. 외부로 나갈 수 있는 프라이빗 서브넷을 쓰고, 없으면 퍼블릭 서브넷을 쓰면서 태스크에 공인 IP를 붙입니다. 프라이빗 서브넷이 있지만 주소가 부족한 경우처럼 쓸 수 없으면 먼저 묻습니다 | `--subnets`, `--alb-subnets` |
 | 앱을 열 수 있는 범위 | `internal` ALB, VPC 자체의 주소 범위에만 개방, 로그인 없음 | `--allow-cidr`, `--public` |
 
 **물어보는 것**
 
+- **Aurora DSQL 클러스터와 소스 데이터베이스.** 지정하지 않았을 때만 묻습니다. 하나뿐이면 그것을 쓰고 알려
+  줍니다.
 - **HTTPS 인증서.** `--certificate`로 ACM 인증서를 지정하거나 `--self-signed`를 주면 묻지 않습니다.
   둘 다 없으면 브라우저가 경고하는 self-signed **테스트** 인증서를 제안하며, 전에 만든 것이 있으면
   다시 씁니다.
@@ -212,10 +210,12 @@ uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" \
 
 #### 소스가 앱의 접속을 받게 하기
 
-**`deploy`는 소스의 보안 그룹을 바꾸지 않습니다.** 소스가 앱의 서브넷에서 오는 접속을 이미 받고 있지
-않다면 Connect에서 소스에 연결할 수 없습니다. 그 보안 그룹을 관리하는 사람이 앱의 서브넷마다 인바운드
-규칙을 하나씩 추가해야 합니다. 보안 그룹(`SourceDbSecurityGroupId`), 포트(`SourceDbPort`),
-서브넷(`ServiceSubnetIds`, EC2에서는 `HostSubnetId`)은 `deploy`가 출력합니다.
+**`deploy`는 소스의 보안 그룹을 바꾸지 않습니다.** 그룹의 인바운드 규칙을 읽고, 소스가 앱의 접속을 이미 받는지
+알려 줍니다. 받지 않으면 빠진 규칙을 추가하는 명령을 확인을 받기 전에 한 번, 끝날 때 다시 한 번 출력합니다.
+그 보안 그룹을 관리하는 사람이 스택이 만들어지는 동안 실행하면 됩니다.
+
+`--source-cidr`로 지정한 소스이거나 직접 배포한다면, 앱의 서브넷마다 인바운드 규칙을 하나씩 직접 추가하세요.
+포트는 `SourceDbPort`, 서브넷은 `ServiceSubnetIds`(EC2에서는 `HostSubnetId`)입니다.
 
 ```bash
 # 각 서브넷의 주소 범위:
@@ -237,17 +237,12 @@ aws ec2 authorize-security-group-ingress --region "<region>" --group-id "<소스
 있어야 합니다. 허용된 범위는 VPC 자체의 범위이거나 `--allow-cidr`에 넣은 범위입니다. self-signed 인증서를
 쓰면 브라우저가 먼저 경고하는데, 무시하고 계속 진행하세요.
 
-도구는 **Connect** 화면에서 시작합니다. 다음을 준비하세요.
+도구는 **Connect** 화면에서 시작하고, 다음은 미리 채워져 있습니다.
 
-- **소스:** 호스트, 포트, 사용자 이름, 비밀번호. PostgreSQL은 데이터베이스 이름도 필요합니다.
+- **소스:** `--source`로 배포했다면 엔진, 호스트, 포트. 사용자 이름과 비밀번호를 준비하세요. PostgreSQL은
+  데이터베이스 이름도 필요합니다.
 - **타깃:** Aurora DSQL 클러스터의 엔드포인트와 리전. 비밀번호는 없습니다. 앱이 자신의 IAM 역할로
   로그인합니다.
-
-엔드포인트는 다음 명령으로 확인합니다(식별자는 클러스터 ARN의 마지막 부분입니다).
-
-```bash
-aws dsql get-cluster --region "<region>" --identifier "<클러스터 식별자>" --query endpoint --output text
-```
 
 그다음은 [**사용자 매뉴얼**](../docs/manual/ko/README.md)을
 [소스와 타깃 연결](../docs/manual/ko/01-setup.md#15-소스와-타깃-연결)부터 따라가세요.
@@ -292,7 +287,10 @@ ContainerMemory = 8192
 uv run dsql-migration-toolkit deploy --config deploy.toml
 ```
 
-파일은 이름을 지정할 때만 읽으며, 명령줄에 준 옵션이 파일보다 우선합니다.
+명령줄에 준 옵션이 파일보다 우선합니다. 같은 폴더에서 실행하는 `status`, `destroy`, 그다음 `deploy`는 스택의
+이름, 리전, 프로파일을 `./deploy.toml`에서 스스로 읽고 그렇다고 알려 줍니다. `--stack-name`이나 `--region`을 주거나
+`AWS_REGION`이 다른 리전이면 읽지 않으며, `destroy --yes`도 읽지 않습니다. 파일의 스택이 기본 스택이 아니면
+`deploy --yes`는 멈춥니다. 나머지 값은 `--config`를 줄 때만 읽습니다.
 
 #### 스크립트나 AI 에이전트로 실행하기
 
@@ -311,9 +309,10 @@ uv run dsql-migration-toolkit deploy
 uv run dsql-migration-toolkit destroy
 ```
 
-`status`는 스택의 상태, 이미지, URL을 보여 줍니다. `deploy`를 다시 실행하면
-[업데이트](#새-이미지-버전으로-업데이트)하고, `destroy`는 스택을 [삭제](#teardown)합니다. `--stack-name`과
-`--region`을 주지 않으면 기본 스택 이름과 `AWS_REGION`의 리전(없으면 프로파일의 리전)을 씁니다.
+`status`는 스택의 상태, 이미지, URL과 함께 앱이 실행 중인지, 마지막 태스크가 왜 실패했는지, 로그를 보는 명령을
+보여 줍니다. `deploy`를 다시 실행하면 [업데이트](#새-이미지-버전으로-업데이트)하고, `destroy`는 스택을
+[삭제](#teardown)합니다. `./deploy.toml`이 없으면 기본 스택 이름과 `AWS_REGION`의 리전(없으면 프로파일의 리전)을
+씁니다. 그 스택이 없으면 그 리전에 있는 이 도구의 앱 스택을 알려 줍니다.
 
 같은 템플릿을 Console이나 AWS CLI로 직접 배포하려면 [직접 배포하기](REFERENCE.ko.md#직접-배포하기-console-또는-aws-cli)를 보세요.
 
@@ -327,9 +326,11 @@ uv run dsql-migration-toolkit destroy
   `status`가 출력하는 AWS 명령을 실행하세요. 첫 배포는 `aws cloudformation delete-stack`, 업데이트는
   `aws cloudformation cancel-update-stack`입니다. 단일 EC2 호스트의 첫 배포를 멈추면 상태 볼륨이 남을 수
   있습니다. 과금되므로 삭제하세요.
-- **첫 배포가 실패한 경우:** 무엇이 실패했는지 출력합니다. 출력된 `destroy` 명령을 실행하고, 원인을 고친 뒤
-  다시 `deploy`하세요. 단일 EC2 호스트에서는 `destroy`가 남아 있는 상태 볼륨을 알려 줄 수도 있습니다.
-  과금되므로 삭제하세요.
+- **첫 배포가 실패한 경우:** 무엇이 실패했는지 출력합니다. 원인을 고치고 같은 명령을 다시 실행하면, 실패한 스택을
+  삭제할지 묻고 이어서 배포합니다. `--yes`를 주면 묻지 않으니, 출력된 `destroy` 명령을 먼저 실행하세요. 단일 EC2
+  호스트에서는 상태 볼륨이 남을 수 있으며, 명령이 알려 줍니다. 과금되므로 삭제하세요.
+- **단일 EC2 호스트가 앱을 설치하지 못한 경우:** 실패한 단계와 로그를 보는 방법을 출력합니다. 스택은 만들어진
+  상태이므로, 원인을 고치고 출력된 `destroy` 명령을 실행한 뒤 다시 `deploy`하세요.
 - **업데이트가 실패한 경우:** CloudFormation이 스택을 이전 상태로 되돌립니다. 원인을 고치고 같은 명령을 다시
   실행하세요. 스택이 다른 상태이면 무엇을 실행할지 명령이 알려 줍니다.
 
@@ -424,7 +425,7 @@ AI 어시스트는 내 AWS 자격증명으로 Amazon Bedrock에서만 동작합�
 | --- | --- |
 | 노트북에서 URL이 타임아웃됨 | 앱이 `internal`입니다. 내 주소가 VPC에 닿을 수 있고 허용된 범위 안에 있어야 합니다. VPN을 쓴다면 `deploy --allow-cidr <VPN 범위>`를 다시 실행하세요. VPN이 없으면 [앱을 어떻게 열지](#먼저-앱을-어떻게-열지-정하기)를 보세요. |
 | Connect에서 소스 DB에 연결 못 함 | 소스의 보안 그룹이 앱의 서브넷을 허용하지 않습니다. [규칙을 추가](#소스가-앱의-접속을-받게-하기)하세요. 그다음 `SourceDbPort`와 `SourceDbSecurityGroupId`(또는 `SourceDbCidr`)가 맞는 데이터베이스를 가리키는지 확인하세요. |
-| 서비스가 `runningCount=1`에 도달 못 함 | 대개 태스크가 이미지를 가져오지 못한 것입니다. 원인은 ECS 콘솔에서 서비스의 이벤트와 중지된 태스크에 나옵니다. 시작이 몇 번 실패하면 ECS가 포기합니다. 첫 배포는 실패로 끝나고, 업데이트는 이전 버전으로 돌아갑니다. 더 빨리 멈추려면 [배포가 실패하거나 중단했을 때](#배포가-실패하거나-중단했을-때)를 보세요. 예전 스택을 직접 업데이트하면서 이미지만 바꾸면 ECS가 몇 시간 동안 계속 시도합니다. [템플릿도 함께 업데이트](REFERENCE.ko.md#직접-업데이트하기-유지되는-것-롤백)하세요. |
+| 서비스가 `runningCount=1`에 도달 못 함 | 대개 태스크가 이미지를 가져오지 못한 것입니다. 태스크가 중지되면 `deploy`가 바로 원인을 출력하고, 나중에는 `status`가 보여 줍니다. 시작이 두 번 실패하면 ECS가 포기합니다. 첫 배포는 실패로 끝나고, 업데이트는 이전 버전으로 돌아갑니다. 더 빨리 멈추려면 [배포가 실패하거나 중단했을 때](#배포가-실패하거나-중단했을-때)를 보세요. 예전 스택을 직접 업데이트하면서 이미지만 바꾸면 ECS가 몇 시간 동안 계속 시도합니다. [템플릿도 함께 업데이트](REFERENCE.ko.md#직접-업데이트하기-유지되는-것-롤백)하세요. |
 | 이미지 pull에서 멈춤 / egress 없음(프라이빗 서브넷, NAT 없음) | 기본 이미지는 ECR Public에 있고, VPC 엔드포인트로는 ECR Public의 이미지를 가져올 수 없습니다. NAT 게이트웨이를 추가하거나 `--subnets`로 퍼블릭 서브넷을 지정하세요. VPC 엔드포인트만 쓸 수 있다면 ECR에 [자체 이미지를 빌드](REFERENCE.ko.md#부록--자체-이미지-빌드-ecs-fargate-전용-제한된-네트워크만)하고 `--set ContainerImageUri=<이미지 URI>`와 `--subnets`를 함께 주세요. 이때 태스크에는 ecr.api, ecr.dkr, S3(gateway), logs, secretsmanager, sts와 Aurora DSQL 클러스터의 엔드포인트도 필요합니다. 소스 비밀번호가 Secrets Manager에 있으면 rds의 엔드포인트도 필요합니다. |
 | 타깃 그룹 unhealthy / 502 | 앱이 `0.0.0.0:AppPort`에서 수신 안 함, 또는 헬스 체크 경로 `/` 실패 — 컨테이너 로그 확인. |
 | ALB에서 504 / 타임아웃 | 태스크 SG가 ALB SG 인바운드를 허용 안 함, 또는 태스크가 egress 없는 서브넷에 있음. |
@@ -486,8 +487,8 @@ ALB도 없습니다. UI에는 **SSM 포트포워드**로 접속합니다(호스�
   버킷을 만들고, RDS, VPC, Aurora DSQL 리소스를 읽을 수 있어야 합니다. UI를 열려면
   `ssm:StartSession`(인스턴스와 `AWS-StartPortForwardingSession` 문서)과
   `ssmmessages:OpenDataChannel`(자신의 세션)도 필요합니다.
-- **소스와 같은 리전의 Aurora DSQL 클러스터** — 만드는 방법과, `AWS_REGION`을 정하고 클러스터의 ARN과
-  소스의 식별자를 찾는 명령은 [ECS Fargate의 사전 요구사항](#1-사전-요구사항)에 있습니다.
+- **소스와 같은 리전의 Aurora DSQL 클러스터** — 만드는 방법은
+  [ECS Fargate의 사전 요구사항](#1-사전-요구사항)에 있습니다.
 - **인터넷으로 나갈 수 있는 서브넷** — 소스와 같은 VPC에 있어야 합니다. 호스트는 **첫 부팅 때
   `uv`, CPython, Python 휠을 받고 저장소를 클론하는 일을 모두 공개 인터넷**(astral.sh · PyPI · GitHub)에서 하므로 VPC 엔드포인트만으로는 부족합니다. NAT 게이트웨이가
   있는 프라이빗 서브넷이 가장 좋습니다.
@@ -512,17 +513,21 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<클러스터 ARN>" --
 [ECS Fargate 배포](#2-app-stack-배포)와 똑같이 동작합니다. 리전, VPC, 보안 그룹, 포트를 찾고, 값과
 변경 내용을 보여 준 다음, 무엇이든 만들기 전에 확인을 받습니다. 다른 점은 다음과 같습니다.
 
-- 서브넷을 하나만 고릅니다. 외부로 나갈 수 있는 프라이빗 서브넷을 쓰고, 없으면 호스트에 공인 IP를
-  주는 퍼블릭 서브넷을 씁니다. 다른 서브넷은 `--subnets`로 지정하세요.
+- 서브넷을 하나만 고릅니다. 외부로 나갈 수 있는 프라이빗 서브넷을 쓰고, 없으면 퍼블릭 서브넷을 씁니다. 퍼블릭
+  서브넷에서는 호스트에 공인 IP를 붙입니다. 인터넷으로 나가는 유일한 길이며, AWS가 시간 단위로 과금합니다.
+  보안 그룹에 인바운드 규칙이 없으므로 외부에서 호스트로 접속할 수는 없습니다. 다른 서브넷은 `--subnets`로
+  지정하세요.
+- 호스트는 체크아웃이 속한 릴리스를 설치합니다. 다른 것은 `--set SourceRepoRef=<브랜치나 태그>`로 지정하세요.
 - 로드 밸런서가 없으므로 인증서, `--public`, `--allow-cidr`도 없습니다.
-- 기본 스택 이름은 `dsql-migration-toolkit-ec2`입니다. `status`와 `destroy`에는 `--stack-name`으로 이
-  이름을 주세요. [배포가 실패하거나 중단했을 때](#배포가-실패하거나-중단했을-때)도 마찬가지입니다.
+- 기본 스택 이름은 `dsql-migration-toolkit-ec2`입니다. 이 배포의 `deploy.toml`이 있는 폴더가 아니라면 `status`와
+  `destroy`에 `--stack-name`으로 이 이름을 주세요.
+  [배포가 실패하거나 중단했을 때](#배포가-실패하거나-중단했을-때)도 마찬가지입니다.
 - 직접 만든 tarball을 실행하려면 `--set SourceMode=s3 --set SourceS3Uri=s3://<bucket>/<key>`를 쓰세요.
 
-끝나면 [UI를 여는](#3-ui-접속-ssm-포트포워드) 포트포워드 명령을 출력합니다. **이 명령은
-약 4분 기다린 뒤에 실행하세요.** `deploy`가 끝난 시점에 호스트는 아직 첫 부팅 중입니다. 호스트는
-443으로 Python 3.12와 휠을 설치한 뒤 서비스를 시작합니다. 진행 상황은 호스트의
-`/var/log/dsql-migrator-userdata.log`에 있습니다(root만 읽을 수 있으니 `sudo`로 보세요).
+호스트가 앱을 설치할 때까지(보통 몇 분) 기다린 다음, [UI를 여는](#3-ui-접속-ssm-포트포워드) 포트포워드 명령을
+출력하고 끝납니다. Ctrl-C를 누르면 기다리는 것만 멈춥니다. 호스트는 443으로 Python 3.12와 휠을 설치한 뒤
+서비스를 시작합니다. 로그는 호스트의 `/var/log/dsql-migrator-userdata.log`에 있습니다(root만 읽을 수 있으니
+`sudo`로 보세요).
 
 **그다음** ECS Fargate와 마찬가지로
 [소스가 호스트의 서브넷에서 오는 접속을 받게 하세요](#소스가-앱의-접속을-받게-하기).
@@ -547,8 +552,8 @@ aws ssm start-session --target "$INSTANCE_ID" \
   --region "$AWS_REGION"
 ```
 
-`http://localhost:8080`을 열면 도구 UI가 뜹니다(같은 가이드 워크플로우). 아직 페이지가 열리지 않으면
-호스트가 설치 중인 것이니 잠시 뒤 다시 시도하세요. 로컬에서 실행 중인 도구 등이 내 컴퓨터의 8080 포트를
+`http://localhost:8080`을 열면 도구 UI가 뜹니다(같은 가이드 워크플로우). 페이지가 열리지 않으면
+`status --stack-name dsql-migration-toolkit-ec2`로 앱이 준비됐는지 확인하세요. 로컬에서 실행 중인 도구 등이 내 컴퓨터의 8080 포트를
 이미 쓰고 있으면 `localPortNumber`를 바꾸고 그 포트로 여세요. 서비스 상태는 SSM Run Command로
 `systemctl is-active dsql-migrator.service`와 `journalctl -u dsql-migrator`를 실행해 확인합니다.
 
