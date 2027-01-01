@@ -12773,7 +12773,7 @@ def _render_deploy_stages(
             # "Auto-refreshing…" text was just visual clutter).
             ui.space()  # type: ignore[attr-defined]
             ui.button(on_click=on_refresh).props(  # type: ignore[attr-defined]
-                "flat dense round size=sm icon=refresh"
+                'flat dense round size=sm icon=refresh aria-label="Refresh now"'
             ).tooltip("Refresh now")
     for chunk in job.chunks:
         # When the job itself has ended (FAILED/DONE), any stage still marked

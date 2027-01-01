@@ -1175,7 +1175,7 @@ def _render_footer_tools(activity_log_path: str) -> None:
         with ui.row().classes("items-center gap-2 w-full no-wrap"):
             section_header(ui, icon="settings", title="Settings")
             ui.button(icon="close", on_click=dialog.close).props(
-                "flat dense round size=sm color=grey-7"
+                "flat dense round size=sm color=grey-7 aria-label=Close"
             ).tooltip("Close")
         # Tabs, not stacked sections: the categories are unrelated -- you come here to
         # change ONE of them -- so stacking made the reader scroll past the others, and
@@ -1353,7 +1353,9 @@ def _render_tuning_group_controls(group: str) -> None:
                         list(knob.allowed),
                         value=current[knob.field],
                         on_change=lambda e, k=knob: _on_change(e, k),
-                    ).props("dense outlined options-dense").classes("w-24 text-sm")
+                    ).props(
+                        f'dense outlined options-dense aria-label="{knob.short_label}"'
+                    ).classes("w-24 text-sm")
                 else:
                     ui.number(
                         value=current[knob.field],
@@ -1362,7 +1364,9 @@ def _render_tuning_group_controls(group: str) -> None:
                         step=1,
                         format="%d",
                         on_change=lambda e, k=knob: _on_change(e, k),
-                    ).props("dense outlined").classes("w-24 text-sm")
+                    ).props(
+                        f'dense outlined aria-label="{knob.short_label}"'
+                    ).classes("w-24 text-sm")
 
 
 class _MirrorText(NamedTuple):
@@ -1560,7 +1564,7 @@ def _render_activity_log_controls(activity_log_path: str) -> None:
             ),
         ):
             ui.select(levels, value=current, on_change=_on_level).props(
-                "dense outlined options-dense"
+                'dense outlined options-dense aria-label="Log level"'
             ).classes("w-24 text-sm")
         # Destination-first name: "Mirror to stdout" told the operator the mechanism,
         # not what it is FOR. The label names where this process's stdout actually goes
@@ -1569,7 +1573,7 @@ def _render_activity_log_controls(activity_log_path: str) -> None:
         with form_field(ui, label=mirror.label, description=mirror.description):
             ui.switch(
                 value=activity_stdout_enabled(), on_change=_on_toggle
-            ).props("dense")
+            ).props(f'dense aria-label="{mirror.label}"')
 
         # Download is an ACTION, not a form field -- so it does NOT use form_field (that
         # would wedge the button into the right-hand control slot, sized for a number

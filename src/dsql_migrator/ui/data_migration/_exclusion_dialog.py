@@ -576,7 +576,8 @@ def _build_edit_dialog(ui, ctx: ExclusionDialogContext, *, insert_lines=(), hint
             _help_icon(ui)
             ui.space()
             ui.button(on_click=_close).props(
-                "flat dense round size=sm icon=close color=grey-7"
+                "flat dense round size=sm icon=close color=grey-7 "
+                'aria-label="Close without saving"'
             ).tooltip("Close without saving")
         ui.label(HELP_TEXT).classes("text-xs text-gray-600")
         _render_hint(ui, hint, lambda n: _go_to_line(n))
@@ -849,8 +850,10 @@ def _render_review_all(ui, resolution, view: dict, rerun) -> None:
                       on_change=_set_filter).props("dense outlined").classes("w-40")
             ui.space()
             ui.label(f"page {page} of {pages}").classes("text-xs text-gray-500")
-            ui.button(on_click=lambda: _go(-1)).props("flat dense round size=sm icon=chevron_left")
-            ui.button(on_click=lambda: _go(1)).props("flat dense round size=sm icon=chevron_right")
+            ui.button(on_click=lambda: _go(-1)).props(
+                'flat dense round size=sm icon=chevron_left aria-label="Previous page"')
+            ui.button(on_click=lambda: _go(1)).props(
+                'flat dense round size=sm icon=chevron_right aria-label="Next page"')
         ui.table(
             columns=[
                 {"name": "item", "label": "Item", "field": "item", "align": "left"},
@@ -1049,8 +1052,10 @@ def _render_lob_section(ui, ctx, inventory, inputs, resolution, view, add_rules,
             with ui.row().classes("items-center gap-2 w-full"):
                 ui.space()
                 ui.label(f"page {page} of {pages}").classes("text-xs text-gray-500")
-                ui.button(on_click=lambda: _go(-1)).props("flat dense round size=sm icon=chevron_left")
-                ui.button(on_click=lambda: _go(1)).props("flat dense round size=sm icon=chevron_right")
+                ui.button(on_click=lambda: _go(-1)).props(
+                    'flat dense round size=sm icon=chevron_left aria-label="Previous page"')
+                ui.button(on_click=lambda: _go(1)).props(
+                    'flat dense round size=sm icon=chevron_right aria-label="Next page"')
         for row in page_rows:
             with ui.row().classes("items-center gap-2 w-full no-wrap"):
                 arrow = f"  {row['source']} -> {row['target']}" if row["target"] else f"  {row['source']}"
@@ -1330,7 +1335,7 @@ def _build_read_only_dialog(ui, ctx: ExclusionDialogContext, lock, *, hint=None,
             ui.label(f"{TITLE} (read only)").classes("text-base font-semibold")
             ui.space()
             ui.button(on_click=dialog.close).props(
-                "flat dense round size=sm icon=close color=grey-7"
+                "flat dense round size=sm icon=close color=grey-7 aria-label=Close"
             ).tooltip("Close")
         render_notice(ui, tone="info", header=_LOCK_HEADERS.get(lock.tier, "Locked"),
                       body=lock.reason or "")
@@ -1634,7 +1639,8 @@ def _build_reload_dialog(ui, ctx: ExclusionDialogContext, *, insert_lines=(), hi
             ui.label("Change exclusions & reload").classes("text-base font-semibold")
             ui.space()
             ui.button(on_click=_close).props(
-                "flat dense round size=sm icon=close color=grey-7"
+                "flat dense round size=sm icon=close color=grey-7 "
+                'aria-label="Close without saving"'
             ).tooltip("Close without saving")
         ui.label(_reload_dialog_label(ctx)).classes("text-xs text-gray-600")
         _render_hint(ui, hint, lambda n: _go_to_line(n))

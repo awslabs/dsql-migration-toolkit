@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """What is around the steps: the main button of the step header, the way back from Connect after
-a restart, and the newer version in the sidebar."""
+a restart, the newer version in the sidebar, and controls that the keyboard and a screen reader
+can use."""
 
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ from dsql_migrator.ui.session_persistence import (
     capture_session_snapshot,
 )
 from dsql_migrator.ui.data_migration import DataMigrationState
+from dsql_migrator.ui.validation import ValidationState, _render_mode_tiles
 from dsql_migrator.ui.workflow import StepAction, StepView, WorkflowStep, with_status
 from tests.test_s3_bucket_owner import _NoPanel
 from tests.test_ui_connect_ai_status import _io_bound, _render, _Ui
@@ -193,3 +195,119 @@ def test_the_sidebar_names_a_newer_version_found_while_the_page_is_open(monkeypa
          or el.text == "Start migration").click()  # any redraw
     (link,) = [el for el in ui.els if el.kind == "link"]
     assert link.text == "Version 0.1.700 is available" and link.props_str == "rel=noopener"
+
+
+# --- keyboard and names ----------------------------------------------------------------------
+
+
+class _Card:
+    """One card: its props, and its handlers by event."""
+
+    def __init__(self, client) -> None:
+        self.client, self.seen, self.handlers = client, "", {}
+
+    def props(self, text: str) -> "_Card":
+        self.seen += f" {text}"
+        return self
+
+    def on(self, event, handler) -> "_Card":
+        self.handlers[event] = handler
+        return self
+
+
+def test_a_card_is_a_radio_for_the_keyboard_and_keeps_the_focus() -> None:
+    from dsql_migrator.ui.design import radio_card
+
+    scripts: list = []
+    client = SimpleNamespace(run_javascript=scripts.append)
+    card, picked = _Card(client), []
+    radio_card(card, group="Migration type", checked=True, on_pick=lambda: picked.append(1))
+    assert card.seen == " role=radio aria-checked=true tabindex=0"
+    # "prevent": Space would scroll the page.
+    assert set(card.handlers) == {"click", "keydown.enter", "keydown.space.prevent"}
+    for handler in card.handlers.values():
+        handler(None)
+    assert picked == [1, 1, 1] and len(scripts) == 3
+    assert 'aria-label=\\"Migration type\\"' in scripts[0] and "focus(" in scripts[0]
+
+    locked = _Card(client)
+    radio_card(locked, group="g", checked=False, on_pick=lambda: picked.append(2), locked=True)
+    assert locked.seen == " role=radio aria-checked=false aria-disabled=true"
+    assert locked.handlers == {}
+
+
+def _radios(ui) -> tuple:
+    els = list(ui.context.client.elements.values())
+    (group,) = [el for el in els if el.props.get("role") == "radiogroup"]
+    return group.props["aria-label"], [el for el in els if el.props.get("role") == "radio"]
+
+
+@pytest.fixture()
+def page():
+    """A page of the real NiceGUI to build elements in (no server, no browser)."""
+    from nicegui import Client, ui
+
+    client = Client(ui.page("/test-around-the-steps"), request=None)
+    try:
+        with client:
+            yield ui
+    finally:
+        client.delete()
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_the_comparison_mode_and_the_migration_type_are_radio_groups(page, locked) -> None:
+    from dsql_migrator.ui.data_migration import _render_migration_type_selector
+
+    with page.column():
+        _render_mode_tiles(page, ValidationState(), disabled=locked)
+    name, cards = _radios(page)
+    assert name == "Comparison mode" and [c.props["aria-checked"] for c in cards] == [
+        "true", "false"]
+    assert all(("tabindex" in c.props) != locked for c in cards)
+    assert all((c.props.get("aria-disabled") == "true") == locked for c in cards)
+    page.context.client.elements.clear()
+    state = DataMigrationState()
+    state.bind_session(SessionConnectionState())
+    with page.column():
+        _render_migration_type_selector(
+            page, state, status=StepStatus.NOT_STARTED, refresh=lambda: None, locked=locked)
+    name, cards = _radios(page)
+    assert name == "Migration type" and len(cards) == 3
+    assert all(("tabindex" in c.props) != locked for c in cards)
+
+
+def test_the_settings_fields_have_their_names(page) -> None:
+    from dsql_migrator.ui.app import _render_footer_tools
+
+    _render_footer_tools("/nonexistent/activity.log")
+    fields = [
+        el for el in page.context.client.elements.values()
+        if type(el).__name__ in ("Number", "Select", "Switch")
+    ]
+    assert len(fields) > 5 and all(el.props.get("aria-label") for el in fields)
+
+
+def test_every_icon_only_button_has_a_name() -> None:
+    """A button that shows an icon and no text says nothing to a screen reader."""
+    import ast
+    from pathlib import Path
+
+    root = Path(wf.__file__).parent
+    nameless = []
+    for path in sorted(root.rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        for node in ast.walk(ast.parse(text)):
+            if not (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "button"
+                and getattr(node.func.value, "id", "") == "ui"
+                and not node.args
+            ):
+                continue
+            # Its props follow it, in the same statement or in the next one.
+            if "aria" not in "\n".join(lines[node.lineno - 1:node.end_lineno + 5]):
+                nameless.append(f"{path.name}:{node.lineno}")
+    assert nameless == []

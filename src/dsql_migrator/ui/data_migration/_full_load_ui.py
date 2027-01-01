@@ -43,6 +43,7 @@ from dsql_migrator.core.target_introspector import (
     target_triggers,
 )
 from dsql_migrator.ui.design import (
+    aria_label,
     inline_hint,
     render_code,
     render_notice,
@@ -1113,7 +1114,7 @@ def _open_confirm_dialog_now(
                         with ui.row().classes("items-start gap-2 no-wrap w-full"):
                             ui.checkbox(
                                 value=bool(preselect), on_change=_toggle
-                            ).props("dense")
+                            ).props(f"dense {aria_label(name)}")
                             with ui.column().classes("gap-0 min-w-0"):
                                 ui.label(name).classes(
                                     "text-sm font-medium text-gray-900"

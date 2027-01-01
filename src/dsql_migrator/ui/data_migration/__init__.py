@@ -138,6 +138,8 @@ from dsql_migrator.core.cdc_postgres import pg_snapshot_mode
 from dsql_migrator.ui.design import (
     NOTICE_STYLE,
     inline_hint,
+    radio_card,
+    radio_group_props,
     render_notice,
     render_state,
 )
@@ -5516,7 +5518,9 @@ def _render_migration_type_selector(
         ui.label(lock_reason).classes(  # type: ignore[attr-defined]
             "text-xs text-amber-700 mb-1"
         )
-    with ui.row().classes("w-full gap-3 items-stretch no-wrap"):  # type: ignore[attr-defined]
+    with ui.row().classes("w-full gap-3 items-stretch no-wrap").props(  # type: ignore[attr-defined]
+        radio_group_props("Migration type")
+    ):
         for mt in MigrationType:
             meta = _MIGRATION_TYPE_META[mt]
             is_selected = mt is selected
@@ -5542,9 +5546,13 @@ def _render_migration_type_selector(
                 f"flex-1 p-3 rounded-lg border {border} {bg} {interactivity} "
                 "transition-colors gap-1"
             )
-            # _select refuses gated/running clicks, so attaching it unconditionally is
-            # safe and keeps the disabled tile inert rather than silently missing.
-            tile.on("click", lambda _e=None, _mt=mt: _select(_mt))
+            radio_card(
+                tile,
+                group="Migration type",
+                checked=is_selected,
+                on_pick=lambda _mt=mt: _select(_mt),
+                locked=disabled,
+            )
             with tile:
                 with ui.row().classes("items-center gap-2 no-wrap"):  # type: ignore[attr-defined]
                     ui.icon(  # type: ignore[attr-defined]

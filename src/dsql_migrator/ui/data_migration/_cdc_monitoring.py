@@ -2813,7 +2813,8 @@ def _render_cdc_dlq_panel(
                 )
             if on_refresh is not None:
                 ui.button(on_click=on_refresh).props(  # type: ignore[attr-defined]
-                    "flat dense round size=sm icon=refresh"
+                    "flat dense round size=sm icon=refresh "
+                    'aria-label="Refresh dead-letter records"'
                 ).tooltip("Refresh dead-letter records from CloudWatch")
         ui.label(health.message).classes("text-xs text-gray-700")  # type: ignore[attr-defined]
         if _bound:

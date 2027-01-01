@@ -40,7 +40,12 @@ from dsql_migrator.core.models import (
     TargetInventory,
 )
 from dsql_migrator.core.pg_names import pg_stored_name
-from dsql_migrator.ui.design import inline_hint, render_notice
+from dsql_migrator.ui.design import (
+    TREE_CHECKBOX_LABEL,
+    TREE_LABEL_SLOT,
+    inline_hint,
+    render_notice,
+)
 from dsql_migrator.ui.schema_conversion import TABLE_PREFIX, selected_object_names
 from dsql_migrator.ui.data_migration._models import keep_unlisted_covered
 from dsql_migrator.ui.data_migration._table_set_lock import LOCK_TIP_RULE, LOCK_TIP_SPLIT
@@ -298,7 +303,9 @@ def _header_table_slot_with_locks() -> str:
     so the whole slot stays a client-side template (no per-node Python work)."""
     return (
         r"""
-            <div class="row items-center no-wrap">
+            <div class="row items-center no-wrap" """
+        + TREE_CHECKBOX_LABEL
+        + r""">
               <span class="text-body2">{{ props.node.label }}</span>
               <q-icon v-if="props.node.has_pk" name="check_circle"
                       color="green-6" size="16px" class="q-ml-xs">
@@ -400,7 +407,8 @@ def _render_table_selection(
         # or the connector + partition plan CDC was deployed with).
         if on_refresh is not None and not locked:
             ui.button(on_click=on_refresh).props(
-                "flat dense round size=sm icon=refresh"
+                "flat dense round size=sm icon=refresh "
+                'aria-label="Refresh source/target objects"'
             ).tooltip("Refresh source/target objects")
         if locked:
             # The lock icon's tooltip carries the reason + how to change it, so no
@@ -717,7 +725,9 @@ def _render_table_selection(
         tree.add_slot(
             "header-table",
             r"""
-            <div class="row items-center no-wrap">
+            <div class="row items-center no-wrap" """
+            + TREE_CHECKBOX_LABEL
+            + r""">
               <span class="text-body2">{{ props.node.label }}</span>
               <q-icon v-if="props.node.has_pk" name="check_circle"
                       color="green-6" size="16px" class="q-ml-xs">
@@ -731,6 +741,7 @@ def _render_table_selection(
             if render_lock is None
             else _header_table_slot_with_locks(),
         )
+        tree.add_slot("default-header", TREE_LABEL_SLOT)
         # Load fully expanded so every schema's tables are visible without manual
         # drilling (the migratable-only tree keeps this bounded).
         tree.expand()

@@ -3382,7 +3382,9 @@ def _render_item_ai_action(
     """
     if ai_enabled and on_ai is not None:
         btn = ui.button(icon="auto_awesome")  # type: ignore[attr-defined]
-        btn.props("flat round dense size=sm color=indigo-6")
+        btn.props(
+            'flat round dense size=sm color=indigo-6 aria-label="Ask AI about this finding"'
+        )
         # `.stop` so the click never toggles an enclosing expansion.
         btn.on(  # type: ignore[attr-defined]
             "click.stop", lambda _e=None, it=item, cc=concern: on_ai(it, cc)
@@ -3390,7 +3392,9 @@ def _render_item_ai_action(
         btn.tooltip("Ask AI about this finding")  # type: ignore[attr-defined]
     else:
         disabled = ui.button(icon="auto_awesome")  # type: ignore[attr-defined]
-        disabled.props("flat round dense size=sm color=grey-5")
+        disabled.props(
+            'flat round dense size=sm color=grey-5 aria-label="Ask AI about this finding"'
+        )
         disabled.disable()  # type: ignore[attr-defined]
         disabled.tooltip(  # type: ignore[attr-defined]
             "AI DBA is not available: turn AI Assist on in the Connect screen (set the "

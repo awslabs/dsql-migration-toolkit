@@ -369,7 +369,9 @@ def build_ai_panel(
                 # header button) bring it back. An X read as "end/discard this".
                 ui.button(
                     icon="chevron_right", on_click=lambda: _set_visible(False)
-                ).props("flat dense round").tooltip("Hide AI DBA")  # type: ignore[attr-defined]
+                ).props(
+                    'flat dense round aria-label="Hide AI DBA"'
+                ).tooltip("Hide AI DBA")  # type: ignore[attr-defined]
             # Context chip: what the assistant is grounded on right now.
             chip_label = ui.label("").classes(  # type: ignore[attr-defined]
                 f"text-xs {AI_ACCENT_TEXT} {AI_ACCENT_BG} border-b border-{AI_ACCENT_BORDER} "
@@ -411,12 +413,12 @@ def build_ai_panel(
                         .classes("col")
                     )
                     send_btn = ui.button(icon="send").props(  # type: ignore[attr-defined]
-                        f"round dense color={AI_ACCENT_COLOR}"
+                        f"round dense color={AI_ACCENT_COLOR} aria-label=Send"
                     ).tooltip("Send  (Shift+Enter for a new line)")
                     # Shown only WHILE a reply is streaming (see _apply_composer_state):
                     # stops the turn, keeping whatever text arrived so far.
                     stop_btn = ui.button(icon="stop").props(  # type: ignore[attr-defined]
-                        "round dense color=grey-7"
+                        'round dense color=grey-7 aria-label="Stop generating"'
                     ).tooltip("Stop generating")
                     stop_btn.set_visibility(False)  # type: ignore[attr-defined]
                 with ui.row().classes(  # type: ignore[attr-defined]

@@ -49,6 +49,7 @@ from dsql_migrator.ui.ai_panel import AiPanelHandle, build_ai_panel
 from dsql_migrator.ui.design import (
     CODE_TEXT_CLASSES,
     STATE_TONES,
+    aria_label,
     inline_hint,
     notice_container,
     render_notice,
@@ -859,7 +860,8 @@ def _render_copyable_value(ui: object, *, label: str, value: str) -> None:
                 "truncate flex-1 min-w-0"
             ).tooltip(value)  # type: ignore[attr-defined]
             ui.button(on_click=_copy).props(  # type: ignore[attr-defined]
-                "flat dense round size=sm icon=content_copy color=grey-6"
+                "flat dense round size=sm icon=content_copy color=grey-6 "
+                + aria_label(f"Copy {label.lower()}")
             ).tooltip(f"Copy {label.lower()}")  # type: ignore[attr-defined]
 
 
@@ -1736,7 +1738,7 @@ def build_workflow_sidebar(
     with ui.header().classes("items-center justify-between"):
         with ui.row().classes("items-center gap-2"):
             ui.button(icon="menu", on_click=lambda: drawer.toggle()).props(
-                "flat round dense color=white"
+                'flat round dense color=white aria-label="Open or close the menu"'
             )
             ui.label(app_title).classes("text-lg font-bold")
         with ui.row().classes("items-center gap-3"):

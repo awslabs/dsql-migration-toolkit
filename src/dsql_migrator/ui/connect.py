@@ -1008,6 +1008,7 @@ def build_connect_page(
                         ("postgres", "storage", "PostgreSQL",
                          "Migrate from RDS / Aurora PostgreSQL."),
                     ],
+                    label="Source engine",
                     selected=_engine["type"].value,
                     on_select=on_engine_change,
                 )
