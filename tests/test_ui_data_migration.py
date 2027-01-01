@@ -14630,7 +14630,7 @@ def test_status_cell_slot_renders_the_dropped_rows_from_row_data() -> None:
     dm._render_full_load_progress(ui, job, dm.build_full_load_table_rows(job))
 
     template = ui.slots["body-cell-state"]
-    media, orders = ui.rows
+    orders, media = ui.rows  # the failed table first
     for key, field in re.findall(r"props\.row\.(\w+)(?:\.(\w+))?", template):
         value = media[key]
         assert not field or value[field], f"slot reads props.row.{key}.{field}"

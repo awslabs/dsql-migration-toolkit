@@ -95,7 +95,9 @@ from dsql_migrator.ui.data_migration._models import (
     index_pending_tables,
     is_quarantine_message,
     mysql_reads_may_split,
+    overall_rows_pct,
     parse_quarantine_message,
+    problems_first,
     quarantine_blocked_columns,
     quarantine_candidates,
     quarantined_rows_by_table,
@@ -3440,15 +3442,21 @@ def _render_full_load_progress(
     """Render the overall progress, a status distribution, and a live per-table
     table with colored status badges and per-row progress bars."""
     total = len(rows)
-    settled = sum(1 for row in rows if row.state in ("DONE", "FAILED"))
-    pct = job.progress_pct or 0.0
+    rows_pct = overall_rows_pct(rows)
+    if rows_pct is None:
+        settled = sum(1 for row in rows if row.state in ("DONE", "FAILED"))
+        pct = job.progress_pct or 0.0
+        overall = f"{pct:.1f}% complete, {settled}/{total} tables settled"
+    else:
+        done = sum(1 for row in rows if row.state == "DONE")
+        pct = rows_pct
+        share = "100%" if pct == 100 else f"about {pct}% of rows"
+        overall = f"{share} - {done} of {total} tables done"
     if total:
         ui.linear_progress(value=pct / 100.0, show_value=False).props(
             "instant-feedback"
         ).classes("w-full")
-    ui.label(
-        f"Overall — {pct:.1f}% complete, {settled}/{total} tables settled"
-    ).classes("text-sm text-gray-600")
+    ui.label(f"Overall: {overall}").classes("text-sm text-gray-600")
 
     # At-a-glance status distribution (scales to any table count).
     _render_table_state_summary(ui, rows)
@@ -3507,7 +3515,7 @@ def _render_full_load_progress(
             "time": format_table_timing(row, now),
             "attempts": _format_attempts_cell(row),
         }
-        for row in rows
+        for row in problems_first(rows)
     ]
     # `wrap-cells` lets long cells (headers like "Time (ETA / total)") wrap to a
     # second line instead of forcing the row wider than the card, and `dense`

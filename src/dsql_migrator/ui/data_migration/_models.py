@@ -355,6 +355,45 @@ def build_full_load_table_rows(
     ]
 
 
+def overall_rows_pct(rows: "Sequence[FullLoadTableRow]") -> Optional[int]:
+    """How much of the source's estimated rows is on the target, as a whole percent. ``None``
+    when that cannot be said -- a table has no estimate, or all estimates are 0 -- and the
+    caller counts tables instead.
+
+    For display only: ``MigrationJob.progress_pct`` counts tables and stands still while a big
+    one loads. A loaded table counts as its full estimate, and no table as more than that, so
+    an estimate that is too low or too high distorts its own share only. 100 is kept for a
+    run with every table loaded.
+    """
+    if any(row.expected_rows is None for row in rows):
+        return None
+    total = sum(row.expected_rows for row in rows)
+    if total <= 0:
+        return None
+    if all(row.state == "DONE" for row in rows):
+        return 100
+    present = sum(
+        row.expected_rows
+        if row.state == "DONE"
+        else min(row.rows_present, row.expected_rows)
+        for row in rows
+    )
+    return min(99, present * 100 // total)
+
+
+def problems_first(rows: "Sequence[FullLoadTableRow]") -> "list[FullLoadTableRow]":
+    """``rows`` with what to look at on the first page of the progress table: the failed
+    tables, the loaded ones that have a problem (dropped rows, a missing index), then those
+    that load now, that wait, and that are done. Each group keeps its order."""
+
+    def rank(row: "FullLoadTableRow") -> int:
+        if row.state == "DONE":
+            return 1 if row.rows_quarantined or row.error_message else 4
+        return {"FAILED": 0, "IN_PROGRESS": 2}.get(row.state, 3)
+
+    return sorted(rows, key=rank)
+
+
 def quarantined_rows_by_table(job: Optional[MigrationJob]) -> dict[str, int]:
     """Return ``{table: rows permanently dropped}`` for a Full Load job, dropping zeros.
 
