@@ -427,38 +427,8 @@ def test_under_cdc_the_dialog_forces_nothing_and_describes_no_append(monkeypatch
 
 # ---------------------------------------------------------------------------
 # Decision 2: the page-header Run goes through the Start dialog when the overlay is in play
-# (v0.1.597: always, when the migration type has a Full Load step; CDC only refuses instead)
+# (v0.1.597: always)
 # ---------------------------------------------------------------------------
-
-
-def test_the_header_run_asks_for_the_dialog_with_a_full_load_step_and_cdc_only_refuses():
-    import inspect
-
-    from dsql_migrator.core.models import SourceInventory
-
-    src = " ".join(inspect.getsource(dm.build_data_migration_screen).split())
-    assert "return content, header_runner" in src
-    # DELIBERATE v0.1.597 UPDATES: a type with a Full Load step always opens the dialog, first
-    # run included (tests/test_v597_header_opens_start_dialog.py). CDC only renders no Full Load
-    # step, so it never asks for the dialog: with the overlay in play (or a table read in parts)
-    # it refuses with a toast, else it runs directly.
-    assert "if \"full_load\" in substeps_for_type(migration_state.migration_type): " \
-           "migration_state.set_active_substep(\"full_load\") " \
-           "migration_state.pending_full_load_confirm = True return" in src
-    assert "else cdc_only_header_refusal(migration_state, job_manager, _inventory()) ) " \
-           "if refusal is not None: ui.notify(refusal, type=\"warning\", position=\"top\", " \
-           "multi_line=True) return" in src
-    assert "migration_state.clear_exclusion_forced_replace() runner() return content, header_runner" in src
-    inventory = SourceInventory(tables=[TableDef(name=PAGES, primary_key=["id"], columns=[
-        ColumnDef(name="id", mysql_type="int", nullable=False), ColumnDef(name="summary", mysql_type="text")])])
-    state = DataMigrationState()
-    assert dm.overlay_in_play(state, inventory) is False  # no exclusions, never used: direct run
-    state.set_lob_exclusion(PAGES, "summary", True)
-    assert dm.overlay_in_play(state, inventory) is True
-    state.set_lob_exclusion(PAGES, "summary", False)
-    assert dm.overlay_in_play(state, inventory) is False  # a tick alone leaves nothing behind
-    state.mark_overlay_ledger_in_use()  # a run overlaid (or a ledger read found a record)
-    assert dm.overlay_in_play(state, inventory) is True
 
 
 def test_a_pending_confirm_opens_the_start_dialog_once(monkeypatch):

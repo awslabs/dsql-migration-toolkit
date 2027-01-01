@@ -183,15 +183,12 @@ def test_the_header_opens_the_dialog_and_no_earlier_drop_carries_over(monkeypatc
     runs = _header._record_new_start_point_runs(monkeypatch)
     s.header_run()
     assert s.state.pending_full_load_confirm is True and runs == []
-    # A Drop & reload picked in that dialog, which is then cancelled, drops nothing later:
-    # here CDC only's header run, which still runs with no dialog.
+    # A Drop & reload picked in that dialog, which is then cancelled, drops nothing later.
     ui = _header._open_header_dialog(monkeypatch, s, rows=(_header.A,))
     assert ui.opened == 1
     ui.radios[0].pick("drop")
     ui.dialogs[-1].close()
-    s.state.migration_type = MigrationType.CDC_ONLY
-    s.header_run()
-    assert s.state.pending_full_load_confirm is False
+    _header._step_callbacks(monkeypatch, s)["start_full_load"]()
     assert [tables for tables, _kw in runs] == [_header.NAMES]
     assert _header._replace_tables(runs) == frozenset()
 
@@ -209,35 +206,6 @@ def test_a_drop_and_reload_counts_for_the_run_its_dialog_confirmed_and_only_that
     assert state.take_run_choice()[0] == frozenset()
 
 
-def test_in_cdc_only_the_header_refuses_over_exclusions_or_a_table_read_in_parts(
-    monkeypatch,
-) -> None:
-    # The facts: test_a_cdc_only_header_click_refuses_a_run_over_a_table_read_in_parts and
-    # test_a_cdc_only_header_click_with_column_exclusions_in_play_refuses (v0.1.596 ran over
-    # the first and did nothing for the second).
-    from dsql_migrator.core.models import StepStatus
-    from dsql_migrator.ui.data_migration import (
-        CDC_ONLY_HEADER_OVERLAY_REFUSAL,
-        cdc_only_header_split_refusal,
-    )
-
-    from tests.test_g12_table_set_after_load import _loaded
-    from tests.test_g137_mysql_reader_shards import _split_record
-
-    for record, refusal in (
-        (_split_record(_header.NAMES, split=_header.B), cdc_only_header_split_refusal([_header.B])),
-        (_loaded(), CDC_ONLY_HEADER_OVERLAY_REFUSAL),
-    ):
-        s = _header._screen_of(monkeypatch, MigrationType.CDC_ONLY, job=record,
-                               status=StepStatus.DONE)
-        if refusal == CDC_ONLY_HEADER_OVERLAY_REFUSAL:
-            s.state.mark_overlay_ledger_in_use()  # an earlier run excluded a column
-        runs = _header._record_new_start_point_runs(monkeypatch)
-        s.header_run()
-        assert runs == [] and s.jobs.submitted == []
-        assert [text for text, _kw in s.ui.notified] == [refusal]
-
-
 _HEADER_REFUSAL = {
     "en": ("over column exclusions", "a table read in parts awaiting CDC's replay"),
     "ko": ("컬럼 제외가 관련되어", "나누어 읽은 테이블이 아직 CDC의 재생을 기다리는"),
@@ -252,9 +220,9 @@ _HEADER_CANCELLED = {"en": "even a cancelled one", "ko": "취소한 것이라도
 
 @pytest.mark.parametrize("language", LANGUAGES)
 def test_the_header_bullet(language: str) -> None:
-    # The facts: test_the_header_opens_the_dialog_and_no_earlier_drop_carries_over (so a Drop &
-    # reload is chosen in that dialog each time; no Upgrade note repeats it) and
-    # test_a_cdc_only_header_click_runs_directly_and_never_asks_for_the_dialog.
+    # The fact: test_the_header_opens_the_dialog_and_no_earlier_drop_carries_over (so a Drop &
+    # reload is chosen in that dialog each time; no Upgrade note repeats it). What the bullet
+    # says of CDC only was true of that version.
     bullet = _bullet(_section(language, _CHANGED), "Re-run migration")
     for marker in ("Start migration", "Full Load", "Drop & reload", "CDC only",
                    _HEADER_CANCELLED[language], *_HEADER_REFUSAL[language]):

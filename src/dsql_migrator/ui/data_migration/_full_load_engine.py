@@ -6766,11 +6766,9 @@ def _log_full_load_triggers(
     one on the tables it drops and recreates, which the DROP TABLE takes with nothing to
     re-create it -- and on the views it drops and re-creates with them (the migrator's
     ``_dependent_view_ddls_for_replace``), which the DROP VIEW takes. Every run logs it, a
-    run confirmed in the Start dialog after the dialog showed them (the page header's Start
-    migration / Re-run migration opens that dialog on a type with a Full Load step), and a
-    retry (:func:`run_full_load_retry`: Retry unfinished tables, Reload, Change & reload)
-    over the tables it reloads; for a CDC only header run, which opens none, it is the only
-    warning.
+    run confirmed in the Start dialog after the dialog showed them, and a retry
+    (:func:`run_full_load_retry`: Retry unfinished tables, Reload, Change & reload) over the
+    tables it reloads.
 
     Which tables are dropped (``replaces``) is read from the inputs the migrator is bound
     to, so a table the ledger step took out of ``replace_tables`` counts as appended to. A
@@ -7418,9 +7416,9 @@ def run_full_load(
         # overlay tables out of replace_tables, so nothing of theirs is dropped.
         _open_run_ledger_view(migrator, tables, handle=handle)
         # Only a run that passed its gate and its watermark writes rows, so only it names
-        # the enabled target triggers those rows fire and the ones its drops take (a CDC
-        # only header run opens no dialog). Read here, after the ledger step settled what is
-        # replaced and before the pre-drops below drop a dependent view (and its triggers).
+        # the enabled target triggers those rows fire and the ones its drops take. Read here,
+        # after the ledger step settled what is replaced and before the pre-drops below drop a
+        # dependent view (and its triggers).
         _log_full_load_triggers(inputs, migrator, table_names)
 
         # On a "drop & reload" run, drop views that depend on the replaced tables

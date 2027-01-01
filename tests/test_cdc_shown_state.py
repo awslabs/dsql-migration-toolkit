@@ -291,7 +291,6 @@ def test_without_a_full_load_only_a_started_cdc_is_said() -> None:
 
 
 def test_cdc_only_says_the_same_without_the_full_load() -> None:
-    # A Full Load of this session that ended before the type was changed is not CDC's state.
     view = _view(_state(phase="absent"), mtype=CDC_ONLY)
     assert (view.label, view.tone, view.action) == ("CDC not started", "neutral", None)
     assert _view(_streaming(), mtype=CDC_ONLY).label == "CDC is streaming"

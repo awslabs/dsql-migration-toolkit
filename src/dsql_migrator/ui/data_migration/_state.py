@@ -245,6 +245,9 @@ class DataMigrationState:
         # What the Full Load section last offered as Retry unfinished tables: the header shows
         # the same button, so it also shows the same reason when that is disabled.
         self.retry_offer: "Optional[RetryOffer]" = None
+        # Whether the page last let the operator go on from Prerequisites. In CDC only the
+        # header shows the same "Continue to CDC".
+        self.prereqs_passed: bool = False
         # When the header's dialog began to read the target (``time.monotonic``), or None.
         self.load_dialog_opening_since: Optional[float] = None
         # Oversized-LOB columns the user opted to EXCLUDE from the migration (H13),

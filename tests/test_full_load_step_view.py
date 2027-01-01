@@ -146,9 +146,7 @@ def test_dropped_rows_alone_do_not_ask_for_a_retry_before_cdc(monkeypatch) -> No
     assert not any(t.startswith(accept) for t in s.ui.texts)
 
 
-def test_cdc_only_and_a_session_without_a_load_say_nothing_about_a_load(monkeypatch) -> None:
-    s = _page(monkeypatch, _failed_b(), DONE, mtype=MigrationType.CDC_ONLY)
-    assert _shown(s) == ("CDC not started", "neutral")
+def test_a_session_without_a_load_says_nothing_about_a_load(monkeypatch) -> None:
     s = _page(monkeypatch, None, StepStatus.NOT_STARTED)
     s.state.job_id = None
     assert _view(s) is None
