@@ -1163,8 +1163,9 @@ def _render_journey_header(
                 else status_view(get_status(state.workflow, st))
             )
             is_current = st is current_step
-            # The current step: a filled chip, its state is next to the title. The others:
-            # the icon and color of what they show (a green check only when all is well).
+            # The current step: a filled chip, blue and bold as the sidebar marks it; its
+            # state is next to the title. The others: the icon and color of what they show
+            # (a green check only when all is well).
             icon_name, icon_color, text_class = STATE_TONES[shown.tone]
             if is_current:
                 icon_name, icon_color = "adjust", "primary"
@@ -1215,7 +1216,7 @@ def _render_journey_header(
                     "text-xs text-gray-500 shrink-0"
                 )
                 ui.label(label).classes(  # type: ignore[attr-defined]
-                    "text-sm font-semibold text-blue-800 whitespace-nowrap"
+                    "text-sm font-semibold text-gray-900 whitespace-nowrap"
                 )
             if blurb:
                 # Full description, wrapped (not truncated) so nothing is cut off.

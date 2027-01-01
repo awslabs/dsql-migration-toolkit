@@ -67,10 +67,10 @@ from dsql_migrator.core.query_playground import (
 from dsql_migrator.core.target_connection import DsqlConnector
 from dsql_migrator.ui.ai_assist import AI_OFF, ai_availability, ai_is_usable
 from dsql_migrator.ui.design import (
-    badge_classes,
     fenced_code,
     render_code,
     render_notice,
+    render_tag,
     section_header,
 )
 from dsql_migrator.ui.session import SessionStore
@@ -86,27 +86,23 @@ _CLASSIFICATION_TONE: dict[Classification, tuple[str, str]] = {
     Classification.UNSUPPORTED: ("error", "Unsupported"),
 }
 
-# StatementKind -> (chip tone, label, what test-run does) for the kind banner.
-_KIND_META: dict[StatementKind, tuple[str, str, str]] = {
+# StatementKind -> (label, what test-run does) for the kind banner.
+_KIND_META: dict[StatementKind, tuple[str, str]] = {
     StatementKind.SELECT: (
-        "active",
         "SELECT",
         "Testable read-only with EXPLAIN (plans the query; returns no data).",
     ),
     StatementKind.DDL: (
-        "active",
         "DDL",
         "Testable as a dry run (executed inside a transaction that is rolled back; "
         "nothing is persisted).",
     ),
     StatementKind.DML: (
-        "neutral",
         "DML",
         "Not test-run: the playground never executes INSERT/UPDATE/DELETE against "
         "the target.",
     ),
     StatementKind.OTHER: (
-        "neutral",
         "Other",
         "Not test-run: only SELECT (EXPLAIN) and DDL (dry run) are probed.",
     ),
@@ -180,8 +176,8 @@ def classification_tone(classification: Classification) -> tuple[str, str]:
     return _CLASSIFICATION_TONE.get(classification, ("info", classification.value))
 
 
-def kind_meta(kind: StatementKind) -> tuple[str, str, str]:
-    """Return the ``(badge_tone, label, test_run_explanation)`` for a statement kind."""
+def kind_meta(kind: StatementKind) -> tuple[str, str]:
+    """Return the ``(label, test_run_explanation)`` for a statement kind."""
     return _KIND_META.get(kind, _KIND_META[StatementKind.OTHER])
 
 
@@ -1077,7 +1073,7 @@ def build_query_playground_screen(
                                 status="info",
                             )
                         else:
-                            kind_label = kind_meta(converted.statement_kind)[1]
+                            kind_label = kind_meta(converted.statement_kind)[0]
                             class_label = classification_tone(
                                 converted.classification
                             )[1]
@@ -1745,7 +1741,7 @@ def _render_conversion(
     ``source_word`` names the source engine on the original statement's card ("MySQL",
     "PostgreSQL": :func:`source_engine_word`)."""
     tone, label = classification_tone(result.classification)
-    badge_tone, kind_label, kind_help = kind_meta(result.statement_kind)
+    kind_label, kind_help = kind_meta(result.statement_kind)
     if result.converted_sql is None:
         kind_help = (
             _AS_WRITTEN_KIND_HELP[result.statement_kind]
@@ -1756,10 +1752,7 @@ def _render_conversion(
     # Statement kind + what testing it does.
     with ui.row().classes("items-center gap-2 flex-wrap"):  # type: ignore[attr-defined]
         ui.label("Statement type:").classes("text-sm text-gray-500")  # type: ignore[attr-defined]
-        ui.label(kind_label).classes(  # type: ignore[attr-defined]
-            "text-xs leading-tight border rounded px-2 py-0.5 "
-            + badge_classes(badge_tone)
-        )
+        render_tag(ui, kind_label)
         ui.label(kind_help).classes("text-xs text-gray-500")  # type: ignore[attr-defined]
 
     # For a data-changing statement, reinforce the guarantee as a full notice

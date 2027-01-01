@@ -489,11 +489,11 @@ def test_classification_tone_maps_severity() -> None:
 
 
 def test_kind_meta_labels_each_kind() -> None:
-    assert kind_meta(StatementKind.SELECT)[1] == "SELECT"
-    assert kind_meta(StatementKind.DDL)[1] == "DDL"
-    assert kind_meta(StatementKind.DML)[1] == "DML"
+    assert kind_meta(StatementKind.SELECT)[0] == "SELECT"
+    assert kind_meta(StatementKind.DDL)[0] == "DDL"
+    assert kind_meta(StatementKind.DML)[0] == "DML"
     # DML is described as not test-run.
-    assert "never executes" in kind_meta(StatementKind.DML)[2]
+    assert "never executes" in kind_meta(StatementKind.DML)[1]
 
 
 def test_probe_outcome_tone() -> None:

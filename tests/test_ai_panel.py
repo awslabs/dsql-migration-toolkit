@@ -913,6 +913,22 @@ def test_post_event_records_and_renders_when_enabled() -> None:
     assert any(el.text == "Started Full Load for orders" for el in ui.labels)
 
 
+def test_the_assessment_event_uses_the_words_of_the_evaluation_page() -> None:
+    from dsql_migrator.ui.evaluation import classification_label
+
+    ui = _Ui()
+    panel = build_ai_panel(ui, state=_enabled_state())
+    panel.post_event(
+        text="Assessment complete", status="success", kind="assessment",
+        data={"total": 6, "auto": 3, "manual": 2, "unsupported": 1, "conflicts": 0},
+    )
+    _drain_events(ui)
+    labels = [el.text for el in ui.labels]
+    counts = dict(zip(labels[1:], labels))
+    for value, count in (("AUTO", "3"), ("MANUAL", "2"), ("UNSUPPORTED", "1")):
+        assert counts.get(classification_label(value)) == count, labels
+
+
 def test_conversion_activity_event_reads_as_preview_not_applied() -> None:
     # The Generate-DDL visual event must read as a PREVIEW (DDL generated to review),
     # NOT an apply/migration ("N objects converted" overstated it), and name the
