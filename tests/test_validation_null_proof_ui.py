@@ -517,13 +517,16 @@ def test_the_chip_column_appears_only_with_proof_data():
     assert "excluded" not in [c["name"] for c in captured[-1][0]]
     _summary_, proof = _summary(_item("a", counts={"c": 2}, block=True), _item("b", counts={"c": 0}),
                                 _item("n", state="not_determined", reason="query_error"),
-                                _item("l", counts={}, legacy={"old": 1}))
+                                _item("l", counts={}, legacy={"old": 1}),
+                                _item("w", counts={"c": 4}))
     uiv._render_tables(_TableUi(), proof)
     columns, rows = captured[-1]
     assert "excluded" in [c["name"] for c in columns]
     cells = {r["table"]: r["excluded"] for r in rows}
-    assert cells["a"]["text"] == "2 non-NULL" and cells["a"]["color"] == "red-6"
-    assert cells["b"]["text"] == "NULL" and cells["n"]["text"] == "not determined"
+    assert cells["a"]["text"] == "2 non-NULL" and cells["a"]["color"] == "negative"
+    # Values from before CDC only warn, as the notice about them does.
+    assert cells["w"]["text"] == "4 non-NULL" and cells["w"]["color"] == "warning"
+    assert cells["b"]["text"] == "NULL" and cells["n"]["text"] == "Not determined"
     assert cells["l"]["text"] == "DEFAULT (legacy)"
 
 

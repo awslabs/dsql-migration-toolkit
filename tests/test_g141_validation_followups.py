@@ -620,8 +620,8 @@ def test_readiness_says_the_orphan_check_could_not_run_not_that_data_mismatched(
     ui = _render(_failed_orphan_report(missing_row=False))
     status, detail = _check_status(ui, "Data identical")
     assert status == "Passed"
-    assert detail.startswith("1/2 tables matched (mode: CHECKSUM). The comparison of 1 more "
-                             "table matched too: it is not matched only because the orphan "
+    assert detail.startswith("1/2 tables matched (mode: Row count + checksum). The comparison "
+                             "of 1 more table matched too: it is not matched only because the orphan "
                              "check could not run (below).")
     assert "mismatched" not in detail
     status, detail = _check_status(ui, "Orphan check ran")
@@ -663,10 +663,10 @@ def test_no_orphan_check_row_when_every_check_ran() -> None:
 def test_the_result_badge_says_the_orphan_check_could_not_run() -> None:
     from dsql_migrator.ui.validation import _table_row
 
-    row = _table_row(_item())
-    assert row["result"] == {"text": "orphan check could not run", "color": "red-6"}
-    assert row["result_sort"] == 0  # still among the failures, first
-    assert _table_row(_item(checksum_match=False))["result"]["text"] == "mismatch"
+    row, match = _table_row(_item()), _table_row(_item(orphan_check_error=None, matched=True))
+    assert row["result"]["text"] == "Orphan check could not run"
+    assert row["result_sort"] < match["result_sort"]  # it still holds the cut over
+    assert _table_row(_item(checksum_match=False))["result"]["text"] == "Differs"
 
 
 def test_the_text_report_does_not_call_it_a_mismatch() -> None:

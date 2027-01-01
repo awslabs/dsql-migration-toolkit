@@ -25,7 +25,6 @@ from dsql_migrator.ui.design import (
     AI_ACCENT_COLOR,
     AI_ACCENT_TEXT,
     BADGE_TONES,
-    CHIP_GROUP_TEXT,
     INLINE_HINT_TEXT,
     NOTICE_STYLE,
     STATE_TONES,
@@ -33,7 +32,6 @@ from dsql_migrator.ui.design import (
     EXPANSION_PANEL_CLASSES,
     badge_classes,
     button_spinner,
-    chip_group_text_class,
     fenced_code,
     inline_hint,
     install_theme,
@@ -733,17 +731,6 @@ def test_definition_row_returns_container_for_rich_description() -> None:
     with desc:
         ui.badge("consistent")
     assert "consistent" in ui.texts
-
-
-# ---------------------------------------------------------------------------
-# The heading of a group of tables, colored by the group (schema)
-# ---------------------------------------------------------------------------
-
-
-def test_a_group_keeps_its_color() -> None:
-    # Python's own hash is salted per process; this one must not change after a restart.
-    assert chip_group_text_class("customers_sample_new") == CHIP_GROUP_TEXT[5]
-    assert chip_group_text_class("schema_a") != chip_group_text_class("schema_b")
 
 
 # ---------------------------------------------------------------------------

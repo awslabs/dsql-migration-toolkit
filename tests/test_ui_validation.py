@@ -3366,6 +3366,9 @@ class _RecheckUi(_CutoverUi):
     def input(self, *_a, **_k):
         return _TableEl()
 
+    def add_css(self, *_a, **_k) -> None:
+        pass
+
 
 def _failing_report_for_render() -> ValidationReport:
     return ValidationReport.build(
@@ -6029,78 +6032,72 @@ def test_recovery_unexplained_gap_keeps_the_full_load_reload_runbook() -> None:
     assert "exceeds a permanent Aurora DSQL limit" not in body
 
 
-def test_table_row_result_payload_carries_a_badge_and_a_sort_key() -> None:
-    """The row dict must expose BOTH the Result badge payload and its int sort key.
+def _table_result(**fields) -> TableValidationResult:
+    return TableValidationResult(**{
+        "table": "orders", "source_row_count": 15, "target_row_count": 12,
+        "row_count_match": False, "matched": False, **fields,
+    })
 
-    The Result column sorts on ``result_sort`` (int, failures-first) but the badge is
-    rendered from the ``result`` payload -- the bug was the column pointing the badge at
-    the sort key. Guard the payload here (pytest can run it); the slot wiring is guarded
-    separately below.
-    """
-    from dsql_migrator.core.models import TableValidationResult
+
+@pytest.mark.parametrize("fields, word, tone, place", [
+    ({}, "Differs", "bad", 0),
+    # Neither a comparison that did not finish nor rows that the load already reported as
+    # dropped are a new difference: the verdict above the table is amber for them too.
+    ({"error": "statement timeout"}, "Could not be compared", "warning", 1),
+    ({"rows_quarantined": 3},
+     "Missing rows explained", "warning", 1),
+    ({"target_row_count": 15, "row_count_match": True, "orphan_check_error": "denied"},
+     "Orphan check could not run", "warning", 1),
+    ({"target_row_count": 15, "row_count_match": True, "matched": True}, "Match", "ok", 2),
+])
+def test_the_result_of_a_table_is_a_state_with_its_weight(fields, word, tone, place) -> None:
+    from dsql_migrator.ui.design import STATE_TONES
     from dsql_migrator.ui.validation import _table_row
 
-    match = _table_row(
-        TableValidationResult(
-            table="ok", source_row_count=10, target_row_count=10,
-            row_count_match=True, matched=True,
-        )
+    row = _table_row(_table_result(**fields))
+    icon, color, text_class = STATE_TONES[tone]
+    assert row["result"] == {
+        "text": word, "icon": icon, "color": color, "text_class": text_class,
+    }
+    assert row["result_sort"] == place
+
+
+def test_a_comparison_that_did_not_run_says_so() -> None:
+    from dsql_migrator.ui.validation import _table_row
+
+    by_count = _table_row(_table_result())
+    assert by_count["row_count"]["text"] == "Differs"
+    assert by_count["checksum"]["text"] == "Not compared"
+    failed = _table_row(_table_result(error="statement timeout"))
+    assert failed["row_count"]["text"] == failed["checksum"]["text"] == "Not compared"
+
+
+def test_the_result_table_lists_what_differs_first_and_shows_each_state() -> None:
+    """The order is that of the rows: Quasar's table has no prop that names a first sort."""
+    from unittest.mock import MagicMock
+
+    from dsql_migrator.ui.validation import _render_tables
+
+    ui = MagicMock()
+    matched = {"target_row_count": 15, "row_count_match": True, "matched": True}
+    _render_tables(ui, ValidationReport.build(mode=ValidationMode.ROW_COUNT, items=[
+        _table_result(table="same", **matched),
+        _table_result(table="failed", error="statement timeout"),
+        _table_result(table="short"),
+        _table_result(table="equal", **matched),
+    ]))
+    shown = ui.table.call_args.kwargs
+    assert [row["table"] for row in shown["rows"]] == ["short", "failed", "same", "equal"]
+    columns = {column["name"]: column for column in shown["columns"]}
+    slots = dict(
+        call.args for call in ui.table.return_value.classes.return_value.add_slot.call_args_list
+        if len(call.args) == 2
     )
-    assert match["result"]["text"] == "match"
-    assert match["result"]["color"].startswith("green")  # a green (ok) badge
-    assert match["result_sort"] == 1
-
-    mismatch = _table_row(
-        TableValidationResult(
-            table="product_media", source_row_count=15, target_row_count=12,
-            row_count_match=False, matched=False,
-        )
-    )
-    assert mismatch["result"]["text"] == "mismatch"
-    assert mismatch["result"]["color"].startswith("red")
-    assert mismatch["result_sort"] == 0  # failures sort first
-
-    errored = _table_row(
-        TableValidationResult(
-            table="broken", source_row_count=0, target_row_count=0,
-            row_count_match=False, matched=False,
-            error='relation "broken" does not exist',
-        )
-    )
-    assert errored["result"]["text"] == "ERROR"
-    assert errored["result"]["color"].startswith("red")
-    assert errored["result_sort"] == 0
-
-
-def test_result_badge_slot_reads_the_payload_not_the_sort_key() -> None:
-    """The Result badge slot must read props.row.result, and the column keep result_sort.
-
-    The bug: the shared badge slot reads ``props.value`` (the column's field value), but
-    the Result column's field is ``result_sort`` (an int) so ``props.value.text`` was
-    always undefined and the badge fell through to "—" for every row. Result now has its
-    own slot reading the ``result`` payload off ``props.row``; row_count/checksum keep the
-    shared props.value slot; and the column still sorts on result_sort. A Vue template in
-    a string can't be run by pytest, so this is asserted at the source level.
-    """
-    import inspect
-
-    from dsql_migrator.ui import validation as v
-
-    src = inspect.getsource(v._render_tables)
-
-    # The Result column still sorts on the int key (failures-first ordering intact).
-    assert '"name": "result", "label": "Result", "field": "result_sort"' in src
-    assert "sort-by=result_sort" in src
-
-    # The result slot reads the PAYLOAD off the row, not the (int) column value.
-    assert "body-cell-result" in src
-    assert "props.row.result && props.row.result.text" in src
-    assert 'props.row.result.color' in src
-
-    # Regression guard: row_count/checksum still use the shared props.value slot, and
-    # the result slot is no longer part of that props.value loop.
-    assert 'for col in ("row_count", "checksum"):' in src
-    assert 'for col in ("row_count", "checksum", "result"):' not in src
+    for name in ("row_count", "checksum", "result"):
+        # The cell is drawn from the row; the field is the word, for the filter box.
+        assert "props.row[props.col.name].text" in slots[f"body-cell-{name}"]
+        assert columns[name][":field"] == f"row => (row.{name} || {{}}).text"
+    assert "rowA.result_sort - rowB.result_sort" in columns["result"][":sort"]
 
 
 def test_the_validation_job_reports_liveness_per_table_and_per_page(monkeypatch) -> None:
