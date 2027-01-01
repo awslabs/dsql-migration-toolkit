@@ -114,4 +114,6 @@ the jar):
 
 | Component | Version | License | Upstream |
 |---|---|---|---|
-| Open Sans, copyright The Open Sans Project Authors | 3.000 | OFL-1.1 (https://openfontlicense.org) | https://github.com/googlefonts/opensans |
+| Open Sans, copyright 2020 The Open Sans Project Authors | 3.000 | OFL-1.1 (https://openfontlicense.org) | https://github.com/googlefonts/opensans |
+
+The full licence text is shipped next to the fonts: `src/dsql_migrator/ui/static/OFL.txt`.
