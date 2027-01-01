@@ -678,7 +678,7 @@ def test_the_runner_and_every_retry_check_the_reverse_gate_before_submitting():
         fn = fns[0]
         calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call)]
         gate = min(c.lineno for c in calls if getattr(c.func, "id", None) == "cutover_restore_block_reason")
-        submits = [c.lineno for c in calls if getattr(c.func, "attr", None) == "submit"]
+        submits = [c.lineno for c in calls if getattr(c.func, "id", None) == "_submit_load"]
         assert submits and gate < min(submits), name
         (guard,) = [n for n in ast.walk(fn) if isinstance(n, ast.If) and ast.unparse(n.test) == "_restore_block"]
         assert any(isinstance(b, ast.Return) for b in guard.body), name
@@ -699,7 +699,7 @@ def test_a_retry_clears_the_previous_runs_error_after_its_last_refusal():
     calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call)]
     clears = [c.lineno for c in calls if getattr(c.func, "attr", None) == "clear_outputs"]
     refusals = [c.lineno for c in calls if getattr(c.func, "attr", None) == "set_error"]
-    submits = [c.lineno for c in calls if getattr(c.func, "attr", None) == "submit"]
+    submits = [c.lineno for c in calls if getattr(c.func, "id", None) == "_submit_load"]
     assert clears and submits and refusals
     assert max(refusals) < min(clears) < min(submits)
 

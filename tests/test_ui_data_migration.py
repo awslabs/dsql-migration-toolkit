@@ -22797,8 +22797,8 @@ def test_the_fk_action_never_writes_the_full_load_job_slot() -> None:
 
 def test_outstanding_foreign_keys_read_as_a_next_step_not_a_failure() -> None:
     # This notice sits directly under a GREEN "Full Load complete". A red card there reads as
-    # "my load failed" -- a workshop participant read it exactly that way. The load DID
-    # succeed; foreign keys are the next required step, which is what `warning` means here.
+    # "my load failed" -- a workshop participant read it exactly that way. The tables ARE
+    # loaded; foreign keys are the next required step, which is what `warning` means here.
     import inspect
 
     from dsql_migrator.ui.data_migration import _full_load_ui as ui_mod
@@ -22810,7 +22810,7 @@ def test_outstanding_foreign_keys_read_as_a_next_step_not_a_failure() -> None:
         "that reads as a failed load"
     )
     assert 'tone="warning"' in outstanding
-    assert "The load itself succeeded" in src
+    assert "Every table is loaded." in src
 
 
 def test_a_running_fk_apply_shows_progress_and_a_way_to_stop() -> None:

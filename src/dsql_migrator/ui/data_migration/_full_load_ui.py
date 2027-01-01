@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Callable, Mapping, Optional, Sequence
 
@@ -125,8 +126,13 @@ from dsql_migrator.ui.data_migration._index_builds import (
     index_failure_record,
     render_index_builds,
 )
+from dsql_migrator.ui.data_migration._state import RetryOffer
 
 _LOGGER = logging.getLogger(__name__)
+
+# What a button shows while its dialog is being prepared: reading the target takes seconds
+# over a long distance, and a button that does not change is clicked again.
+CHECKING_TARGET = "Checking target…"
 
 # How often the live Full Load progress region polls the background job (seconds). Each
 # tick rebuilds the live per-table progress table (one row per migrating table, with
@@ -1456,6 +1462,8 @@ def _render_full_load_step(
     # None where there is nothing to deploy or its form is not filled in.
     open_cdc_deploy: Optional[Callable[[], "Optional[Callable[[], object]]"]] = None,
     inventory: Optional[SourceInventory] = None,
+    # The failure text that the page shows above this section: not repeated here.
+    shown_error: str = "",
     # Full load + CDC before any load: one CDC pipeline cannot capture every selected table, or
     # may not (pre_load_table_list_warning: its header and body). A warning above Start Full
     # Load, never a hold.
@@ -1649,7 +1657,7 @@ def _render_full_load_step(
         if btn is not None:
             try:
                 btn.disable()
-                btn.set_text("Checking target…")
+                btn.set_text(CHECKING_TARGET)
                 btn.props("icon=hourglass_top")
                 btn.update()
             except Exception:  # noqa: BLE001 - cue is best-effort
@@ -1918,16 +1926,35 @@ def _render_full_load_step(
                 except Exception:  # noqa: BLE001
                     pass
 
-    # The page header's Start migration / Re-run migration asked for the Start dialog (it
-    # does on every type with a Full Load step; CDC only never asks): open it once.
-    if getattr(migration_state, "pending_full_load_confirm", False):
-        migration_state.pending_full_load_confirm = False
+    def _open_for_header(open_dialog: "Callable[[], object]") -> None:
+        """Open a dialog that the button in the page header asked for. That button is not the
+        sender of a click here, so the step's view shows :data:`CHECKING_TARGET` on it until
+        the dialog opens (``_step_view.load_step_view``)."""
+
+        async def _open() -> None:
+            try:
+                await open_dialog()  # type: ignore[misc]
+            finally:
+                migration_state.load_dialog_opening_since = None
+                refresh()
+
+        migration_state.load_dialog_opening_since = time.monotonic()
         # Created in the CLIENT context, not this content slot: a refresh of the content
         # while the probe runs must not delete the timer and cancel the open.
         from nicegui import context as _pending_ctx
 
         with _pending_ctx.client:  # type: ignore[attr-defined]
-            ui.timer(0.1, _open_full_load_confirm, once=True)
+            ui.timer(0.1, _open, once=True)
+
+    # The page header's Start migration / Re-run migration asked for the Start dialog (it
+    # does on every type with a Full Load step; CDC only never asks): open it once.
+    if getattr(migration_state, "pending_full_load_confirm", False):
+        migration_state.pending_full_load_confirm = False
+        _open_for_header(_open_full_load_confirm)
+    # ...or its Retry unfinished tables: opened below, where this page decides whether that
+    # button is enabled.
+    _retry_asked = bool(getattr(migration_state, "pending_retry_confirm", False))
+    migration_state.pending_retry_confirm = False
 
     async def _open_reload_confirm(table_name: str, event: object = None) -> None:
         """Per-table Reload -> the same probe + Drop-vs-Append confirm dialog.
@@ -2089,6 +2116,7 @@ def _render_full_load_step(
             cancel_foreign_keys=cancel_foreign_keys,
             scope_changed=bool(getattr(migration_state, "fk_result_scope_changed", False)),
             validation=_fk_view,
+            unfinished=len(unsettled_table_names(current)),
         )
         if _fk_view is not None:
             from dsql_migrator.ui.data_migration._fk_validation import render_fk_validation
@@ -2449,6 +2477,7 @@ def _render_full_load_step(
             )
             if (
                 job_error
+                and job_error not in shown_error
                 and not _quarantine_only_error
                 and not _scope_clears_error
                 and not _indexes_only_error
@@ -2635,34 +2664,20 @@ def _render_full_load_step(
                         on_click=_confirm_retry_failed,
                         icon="replay",
                     ).props("color=primary")
-                    # Every unfinished table selected after the load: with a run guard the
-                    # click is CERTAIN to be refused (the same guard runs at the click), so
-                    # the button is disabled with it, as Re-run all tables is. The same for
-                    # Full load + CDC tables a guarded Retry cannot add (G17): only Re-run
-                    # all tables (a fresh start point) loads them.
-                    _only_added = bool(_added) and set(failed) <= set(_added)
-                    if connections_missing:
+                    _refusal = _retry_refusal(
+                        migration_state,
+                        job,
+                        failed,
+                        reconnect=reconnect_tip if connections_missing else None,
+                        hold=_retry_hold[0] if _retry_hold is not None else None,
+                        added=_added,
+                        not_addable=_not_addable,
+                        guard_reason=guard_reason,
+                    )
+                    migration_state.retry_offer = RetryOffer(job.job_id, len(failed), _refusal)
+                    if _refusal:
                         retry_btn.disable()
-                        retry_btn.tooltip(reconnect_tip)
-                    elif job.watermark is None and (
-                        getattr(migration_state, "migration_type", None)
-                        is MigrationType.FULL_LOAD_AND_CDC
-                    ):
-                        # G147: no start point to load under (the engine refuses it too).
-                        retry_btn.disable()
-                        retry_btn.tooltip(NO_START_POINT_RETRY_REFUSAL)
-                    elif _retry_hold is not None:
-                        # G129: a retry while the sink streams would write back the rows it
-                        # deletes during the copy; the hint below the row names the route
-                        # (G132: or the wait for the CDC operation in progress).
-                        retry_btn.disable()
-                        retry_btn.tooltip(_retry_hold[0])
-                    elif _not_addable and set(failed) <= set(_not_addable):
-                        retry_btn.disable()
-                        retry_btn.tooltip(cdc_not_addable_refusal(_not_addable))
-                    elif _only_added and guard_reason:
-                        retry_btn.disable()
-                        retry_btn.tooltip(guard_reason)
+                        retry_btn.tooltip(_refusal)
                     elif _added and guard_reason:
                         # Mixed: the click refuses the newly selected tables (with this
                         # reason); unticking them in the checklist retries the others.
@@ -2695,6 +2710,8 @@ def _render_full_load_step(
                             "succeeded table(s) are kept as-is (no re-load, no new "
                             "snapshot)."
                         )
+                    if _retry_asked and not _refusal:
+                        _open_for_header(_confirm_retry_failed)
                 if _retry_hold is not None and _retry_hold[1] is None:
                     inline_hint(ui, _CDC_LIVE_RETRY_HINT, tone="warning")
                 elif _retry_hold is not None:
@@ -2796,6 +2813,43 @@ def _render_full_load_step(
                                 "re-applying one table's schema, which recreates it "
                                 "empty). Other tables are not touched."
                             )
+
+
+def _retry_refusal(
+    migration_state,
+    job,
+    unfinished: "Sequence[str]",
+    *,
+    reconnect: Optional[str],
+    hold: Optional[str],
+    added: "Sequence[str]",
+    not_addable: "Sequence[str]",
+    guard_reason: Optional[str],
+) -> Optional[str]:
+    """Why Retry unfinished tables is disabled, or ``None``: one answer for the button of the
+    Full Load section and for the one in the page header. Pure.
+
+    ``reconnect`` names a connection that was not tested in this session. ``hold`` is CDC's:
+    a retry while the sink streams would write back the rows it deletes during the copy.
+    """
+    if reconnect:
+        return reconnect
+    if job.watermark is None and (
+        getattr(migration_state, "migration_type", None) is MigrationType.FULL_LOAD_AND_CDC
+    ):
+        # No start point to load under (the engine refuses it too).
+        return NO_START_POINT_RETRY_REFUSAL
+    if hold:
+        return hold
+    # A table selected after the load that a retry cannot add to CDC: only Re-run all tables
+    # (a fresh start point) loads it.
+    if not_addable and set(unfinished) <= set(not_addable):
+        return cdc_not_addable_refusal(not_addable)
+    # Every unfinished table was selected after the load: the run guard is certain to refuse
+    # the click.
+    if guard_reason and added and set(unfinished) <= set(added):
+        return guard_reason
+    return None
 
 
 # Quasar color names for each per-table Full Load state badge.
@@ -4036,8 +4090,12 @@ def _render_foreign_key_action(
     cancel_foreign_keys=None,
     scope_changed: bool = False,
     validation: object = None,
+    unfinished: int = 0,
 ) -> None:
     """Render the explicit "Apply foreign keys" action, and its outstanding state.
+
+    ``unfinished`` is how many selected tables are not loaded. A key refuses a new child row
+    without its parent, so the keys wait for those tables: no button until then.
 
     ``scope_changed`` (``fk_result_scope_changed``): the previous result was voided by a
     table-set change (Full load only, G12), so the outstanding notice says to apply again
@@ -4063,7 +4121,7 @@ def _render_foreign_key_action(
 
     WARNING, not error: this sits directly under a GREEN "Full Load complete", and a red card
     there reads as "my load failed" -- a workshop participant read it exactly that way. The
-    load DID succeed; foreign keys are the next required step, which is what `warning` means
+    tables ARE loaded; foreign keys are the next required step, which is what `warning` means
     in this design system (a real but non-blocking issue), while `error` means the step
     itself failed.
     """
@@ -4157,6 +4215,16 @@ def _render_foreign_key_action(
         # the operator who clicked Stop with no way back other than Start over.
     elif not (terminal and pending and apply_foreign_keys is not None):
         return
+    elif unfinished:
+        one = pending == 1
+        render_notice(
+            ui, tone="info",
+            header=(
+                f"{pending} foreign key{'' if one else 's'}: apply {'it' if one else 'them'} "
+                "after the unfinished tables are loaded."
+            ),
+        )
+        return
     if applied is None and scope_changed:
         # The result was voided by a table-set change (Full load only, G12): the keys it
         # applied still exist, so the never-applied copy below would misstate the target.
@@ -4174,7 +4242,7 @@ def _render_foreign_key_action(
             ui, tone="warning",
             header=f"{pending} foreign key(s) not yet applied",
             body=(
-                "The load itself succeeded. Referential integrity is the next required step "
+                "Every table is loaded. Referential integrity is the next required step "
                 "and is NOT in place until you apply them. Each key is added at once "
                 "(seconds) and enforces every new write from then on; Aurora DSQL then "
                 "validates the rows already loaded in the background."

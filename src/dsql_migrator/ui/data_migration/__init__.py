@@ -1132,6 +1132,8 @@ def build_data_migration_screen(
             )
 
     def content(refresh: Callable[[], None]) -> None:
+        # Offered again by the Full Load section, when this page draws it.
+        migration_state.retry_offer = None
         if migration_state.job_id is None:
             render_running_load(ui, lambda: running_load_text(job_manager, session))
         if render_conversion_wait(
@@ -1776,6 +1778,7 @@ def build_data_migration_screen(
                     "tables on Aurora DSQL are as they were.",
                 )
             error = migration_state.error
+            shown_error = ""
             if error and status is not StepStatus.IN_PROGRESS:
                 # An error recorded under a DIFFERENT migration type is carried-over
                 # context, not a live failure of the current selection: it stays (the
@@ -1791,8 +1794,8 @@ def build_data_migration_screen(
                     quarantine_accepted=migration_state.accept_quarantined_rows,
                 )
                 if notice is not None:
-                    _tone, _header, _body = notice
-                    render_notice(ui, tone=_tone, header=_header, body=_body)
+                    _tone, _header, shown_error = notice
+                    render_notice(ui, tone=_tone, header=_header, body=shown_error)
 
             async def refresh_browser() -> None:
                 """Re-introspect this session's source + target for the picker.
@@ -3213,6 +3216,7 @@ def build_data_migration_screen(
                             start_full_load=start_full_load,
                             open_cdc_deploy=open_cdc_deploy,
                             inventory=inventory,
+                            shown_error=shown_error,
                             retry_failed_load=retry_failed_load,
                             retry_tables=retry_tables,
                             reload_table=reload_table,
