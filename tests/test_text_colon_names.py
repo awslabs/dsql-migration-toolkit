@@ -258,15 +258,19 @@ def _quoted(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+_STRICT_SQLITE = hasattr(sqlite3.Connection, "setconfig")  # Python 3.12
+
+
 def _sqlite_source(table: TableDef, rows: "list[dict]") -> Any:
     """``table`` holding ``rows`` on SQLite, its schema an attached database, behind the
     tool's read-only guard. A double-quoted name no table has is an error, as on
-    PostgreSQL (SQLite would read it as a string literal)."""
+    PostgreSQL (SQLite would read it as a string literal); see ``_STRICT_SQLITE``."""
     engine = create_engine("sqlite://", poolclass=StaticPool)
-    event.listen(
-        engine, "connect",
-        lambda dbapi, _record: dbapi.setconfig(sqlite3.SQLITE_DBCONFIG_DQS_DML, False),
-    )
+    if _STRICT_SQLITE:
+        event.listen(
+            engine, "connect",
+            lambda dbapi, _record: dbapi.setconfig(sqlite3.SQLITE_DBCONFIG_DQS_DML, False),
+        )
     schema, _, bare = table.name.partition(".")
     target = f"{_quoted(schema)}.{_quoted(bare)}"
     columns = ", ".join(
@@ -361,7 +365,9 @@ def test_the_harnesses_fail_a_name_written_into_text_as_before(mysql_source, pg_
     source = _WireMySqlSource(mysql_source, _Table("app.t", (":last",), [{":last": 1}]))
     with pytest.raises(_SqlState, match="`7` does not exist"):
         source.execute(text("SELECT COUNT(*) FROM `app`.`t` WHERE `:last` > :last"), {"last": 7})
-    # ... and so does SQLite.
+    # ... and so does SQLite, where it can be asked to.
+    if not _STRICT_SQLITE:
+        return
     table = TableDef(name="s.t", columns=[ColumnDef(name="a\\:b", mysql_type="int")],
                      primary_key=["a\\:b"])
     engine = _sqlite_source(table, [{"a\\:b": 1}])
