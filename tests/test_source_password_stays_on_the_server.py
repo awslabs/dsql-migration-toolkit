@@ -115,7 +115,10 @@ class _Page:
         asyncio.run(self.ui.find_button("Test source connection").click())
 
     def said(self) -> str:
-        return self.ui.toasts[-1][0]
+        """The explanation in the source card. No toast repeats it."""
+        assert self.ui.toasts == []
+        failure = self.ui.failure("source")
+        return f"{failure.header}. {failure.body}"
 
 
 def _typed(state: SessionConnectionState) -> None:
@@ -387,7 +390,8 @@ def test_connect_refuses_another_host_before_it_reads_the_secret(account, host, 
     page.use_secret()
     page.test()
     assert page.resolved == [] and page.tested == []
-    assert page.said().startswith(SECRET_HOST_REFUSED) and said in page.said()
+    refused = f"The source secret could not be used. {SECRET_HOST_REFUSED}"
+    assert page.said().startswith(refused) and said in page.said()
     assert page.said().endswith(_ANOTHER_HOST)
     assert page.state.source_config is None and page.state.source_password is None
 

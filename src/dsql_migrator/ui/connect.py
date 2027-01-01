@@ -30,6 +30,7 @@ from typing import Callable, Optional, Sequence
 from sqlalchemy.engine import Engine
 
 from dsql_migrator.config import ConnectDefaults, SecretValue
+from dsql_migrator.core.connection_errors import redact_credentials
 from dsql_migrator.core.introspector import SourceIntrospector, build_source_engine
 from dsql_migrator.core.source_dialect import dialect_for
 from dsql_migrator.core.activity_log import (
@@ -60,6 +61,7 @@ from dsql_migrator.ui.design import (
     INLINE_HINT_TEXT,
     inline_hint,
     radio_tiles,
+    render_code,
     render_notice,
     section_header,
 )
@@ -160,6 +162,11 @@ def _default_cluster_name_fetcher(
 
 
 
+# A connection URL or a connection string, entered where a host name belongs. It can hold a
+# password, and the host is logged and saved with the session.
+_NOT_A_HOST = re.compile(r"://|[@=\s]")
+
+
 def build_source_config(
     *,
     host: str,
@@ -179,6 +186,8 @@ def build_source_config(
     ``source_type`` (default MySQL) records the source engine and drives the
     source-reading dialect; the engine-type selector supplies it.
     """
+    if _NOT_A_HOST.search(host) or "://" in f"{database} {username}":
+        raise ValueError("a connection URL is not a host name")
     return SourceConnectionConfig(
         host=host,
         port=port,
@@ -218,6 +227,8 @@ def build_target_config(
     username: str = "admin",
 ) -> TargetConnectionConfig:
     """Build and validate a :class:`TargetConnectionConfig` from form input."""
+    if _NOT_A_HOST.search(cluster_endpoint):
+        raise ValueError("a connection URL is not a host name")
     return TargetConnectionConfig(
         cluster_endpoint=cluster_endpoint,
         region=region,
@@ -289,16 +300,19 @@ def normalize_profile_selection(value: Optional[str]) -> Optional[str]:
     return value
 
 
-def connection_status_badge(verified: bool) -> tuple[str, str]:
+def connection_status_badge(verified: bool, failed: bool = False) -> tuple[str, str]:
     """Return the ``(label, Quasar color)`` for a connection's verified state.
 
     Drives the per-connection status badge on the Connect screen so the verdict
     is scannable at the card level and -- unlike the transient status label and
-    notification -- survives a page rebuild (it is derived from the persisted
-    session ``*_verified`` flag, not from a one-off text label).
+    notification -- survives a page rebuild (it is derived from the session's
+    ``*_verified`` flag and ``*_failure``, not from a one-off text label).
+    ``failed``: the last test failed, and nothing was changed since.
     """
     if verified:
         return "Verified", "positive"
+    if failed:
+        return "Failed", "negative"
     return "Not verified", "grey"
 
 
@@ -678,6 +692,10 @@ def build_connect_page(
     # the verified verdict survives a page rebuild (unlike the status label).
     source_badge = None
     target_badge = None
+    # Per card: where its last failed test is explained, and the "Ask AI" row for it. What is
+    # drawn there is kept, so that typing in a field does not draw it again.
+    failure_boxes: dict = {}
+    drawn_failures: dict = {}
     # Track readiness so on_connection_change fires only on an actual change.
     last_ready = {"value": state.connection_ready()}
 
@@ -713,18 +731,43 @@ def build_connect_page(
                 else:
                     button.set_enabled(bool(enabled_after()))  # type: ignore[attr-defined]
 
+    def show_failure(side: str, failure: Optional[ConnectionResult]) -> None:
+        """Explain the last failed test of a card; nothing once there is none."""
+        if side not in failure_boxes or drawn_failures.get(side) is failure:
+            return
+        box, ai_help = failure_boxes[side]
+        if box.is_deleted:
+            return
+        drawn_failures[side] = failure
+        box.clear()
+        box.set_visibility(failure is not None)
+        if failure is None:
+            ai_help.clear()
+            return
+        with box:
+            render_notice(
+                ui,
+                tone="error",
+                header=failure.header or "The connection failed",
+                body=failure.body or failure.detail,
+            )
+            if failure.driver_text:
+                with ui.expansion("Details").classes("w-full text-sm").props("dense"):
+                    render_code(ui, failure.driver_text, language="text")
+
     def update_next_state() -> None:
         """Enable Next only when both connections are verified; else lock it."""
         ready = state.connection_ready()
-        # Refresh the per-connection status badges from the persisted flags.
-        if source_badge is not None:
-            label, color = connection_status_badge(state.source_verified)
-            source_badge.set_text(label)
-            source_badge.props(f"color={color}")
-        if target_badge is not None:
-            label, color = connection_status_badge(state.target_verified)
-            target_badge.set_text(label)
-            target_badge.props(f"color={color}")
+        # Refresh each card's status badge, and why its last test failed, from the session.
+        for side, badge, verified, failure in (
+            ("source", source_badge, state.source_verified, state.source_failure),
+            ("target", target_badge, state.target_verified, state.target_failure),
+        ):
+            if badge is not None:
+                label, color = connection_status_badge(verified, failure is not None)
+                badge.set_text(label)
+                badge.props(f"color={color}")
+            show_failure(side, failure)
         if next_button is not None and next_hint is not None:
             next_button.set_enabled(ready)
             next_hint.set_text(
@@ -838,6 +881,9 @@ def build_connect_page(
                         # snapshot's profile and would silently revert this switch (the
                         # same lost-change hazard the AI toggle has below).
                         refresh_ai_status()  # the switch just invalidated any verdict
+                        # A test failed with the other identity.
+                        state.source_failure = state.target_failure = None
+                        update_next_state()
                         if on_state_change is not None:
                             on_state_change()
 
@@ -930,7 +976,9 @@ def build_connect_page(
             source_badge = _section_header(
                 "storage",
                 "Source (RDS / Aurora)",
-                connection_status_badge(state.source_verified),
+                connection_status_badge(
+                    state.source_verified, state.source_failure is not None
+                ),
             )
             with ui.row().classes("w-full gap-4 no-wrap items-start"):
                 source_host = ui.input("Host", value=src_host or "").classes("grow")
@@ -1056,6 +1104,8 @@ def build_connect_page(
                     ui.label(_secret_note).classes("text-xs text-sky-700")
 
             source_status = ui.label().classes("text-sm")
+            source_failure_box = ui.column().classes("w-full gap-1")
+            source_failure_box.set_visibility(False)
 
             def on_auth_method_change(_event: object = None) -> None:
                 # Show only the inputs for the chosen method, and re-lock Next so
@@ -1087,18 +1137,18 @@ def build_connect_page(
             ):
                 _source_input.on_value_change(invalidate_source)
 
-            def fail_source(message: str) -> None:
-                """Show a failure message and re-lock the Next gate."""
+            def fail_source(header: str, body: str) -> None:
+                """Show why the test could not run, and re-lock the Next gate."""
                 if not source_status.is_deleted:
-                    source_status.set_text(message)
-                    source_status.classes(
-                        replace=f"text-sm {INLINE_HINT_TEXT['error']}"
-                    )
-                    ui.notify(message, type="negative")
-                state.set_source_verified(False)
+                    source_status.set_text("")
+                state.set_source_verified(
+                    False, ConnectionResult(success=False, header=header, body=body)
+                )
                 update_next_state()
 
             async def on_test_source() -> None:
+                state.source_failure = None
+                update_next_state()
                 use_secret = source_auth_method.value == AUTH_METHOD_SECRET
                 secret_id = ""
                 # Read once: the host checked below must be the host that gets the password,
@@ -1127,13 +1177,17 @@ def build_connect_page(
                     try:
                         username_value, password = await run.io_bound(_read_secret)
                     except SecretResolutionError as exc:
-                        fail_source(str(exc))
+                        # It can name the host as it was entered.
+                        fail_source(
+                            "The source secret could not be used", redact_credentials(str(exc))
+                        )
                         return
                     except Exception:  # noqa: BLE001  # pylint: disable=broad-except
                         # Unexpected failure: degrade gracefully in the UI.
                         fail_source(
-                            "Could not resolve the source secret. Check the "
-                            "secret ARN/name, region, and AWS permissions."
+                            "The source secret could not be used",
+                            "Check the ARN or name of the secret, its region and the AWS "
+                            "permissions of this app.",
                         )
                         return
                 else:
@@ -1154,7 +1208,11 @@ def build_connect_page(
                         require_tls=bool(source_require_tls.value),
                     )
                 except (ValueError, TypeError):
-                    fail_source("Please check the source connection fields.")
+                    fail_source(
+                        "Check the source fields",
+                        "Enter each part in its own field: only the host name as the Host, "
+                        "not a connection URL, and a port between 1 and 65535.",
+                    )
                     return
                 if not use_secret and password is None:
                     password = stored_source_password(
@@ -1167,8 +1225,9 @@ def build_connect_page(
                     )
                     if password is None and (state.source_password or d.source_password):
                         fail_source(
-                            "Enter the source password. A password that is already set is "
-                            "used only for the host, port and user name it was entered for."
+                            "Enter the source password",
+                            "A password that is already set is used only for the host, port "
+                            "and user name it was entered for.",
                         )
                         return
 
@@ -1203,7 +1262,9 @@ def build_connect_page(
                         )
                     return
                 # Record the verdict before any UI update (state is always safe).
-                state.set_source_verified(result.success)
+                state.set_source_verified(
+                    result.success, None if result.success else result
+                )
                 # Capture the source server version (e.g. Aurora MySQL version)
                 # for the overview diagram; None on failure.
                 state.set_source_version(
@@ -1226,15 +1287,11 @@ def build_connect_page(
                 # #3028). The rebuilt page reflects the persisted state.
                 if source_status.is_deleted:
                     return
-                source_status.set_text(result.detail)
-                source_status.classes(
-                    replace="text-sm "
-                    + INLINE_HINT_TEXT["success" if result.success else "error"]
-                )
-                ui.notify(
-                    result.detail,
-                    type="positive" if result.success else "negative",
-                )
+                # A failure is explained in the box below (update_next_state).
+                source_status.set_text(result.detail if result.success else "")
+                source_status.classes(replace=f"text-sm {INLINE_HINT_TEXT['success']}")
+                if result.success:
+                    ui.notify(result.detail, type="positive")
                 _reflect_conn_test(
                     source_ai_help,
                     side="source",
@@ -1255,6 +1312,7 @@ def build_connect_page(
             # Holder for the on-failure "Ask AI to help fix this" affordance (shown
             # only when a test fails and AI Assist is set up); populated per test.
             source_ai_help = ui.row().classes("w-full q-mt-xs")
+            failure_boxes["source"] = (source_failure_box, source_ai_help)
 
         # The optional global AWS-profile selector sits here -- directly above the
         # Target, where the AWS identity is actually used (DSQL token, and below it
@@ -1266,7 +1324,9 @@ def build_connect_page(
             target_badge = _section_header(
                 "cloud",
                 "Target (Aurora DSQL)",
-                connection_status_badge(state.target_verified),
+                connection_status_badge(
+                    state.target_verified, state.target_failure is not None
+                ),
             )
             # Before-you-connect prerequisite (action-required) -> a real alert box,
             # not faint gray text, so it is not missed: the cluster is NOT created
@@ -1346,6 +1406,8 @@ def build_connect_page(
                 "Username", value=tgt_username or "admin"
             ).classes("w-full")
             target_status = ui.label().classes("text-sm")
+            target_failure_box = ui.column().classes("w-full gap-1")
+            target_failure_box.set_visibility(False)
 
             def on_endpoint_change(event: object) -> None:
                 # Auto-fill the region by parsing the DSQL endpoint, so the user
@@ -1362,6 +1424,8 @@ def build_connect_page(
                 _target_input.on_value_change(invalidate_target)
 
             async def on_test_target() -> None:
+                state.target_failure = None
+                update_next_state()
                 try:
                     config = build_target_config(
                         cluster_endpoint=(target_endpoint.value or "").strip(),
@@ -1371,12 +1435,16 @@ def build_connect_page(
                         username=(target_username.value or "").strip() or "admin",
                     )
                 except (ValueError, TypeError):
-                    target_status.set_text("Please check the target connection fields.")
-                    target_status.classes(
-                        replace=f"text-sm {INLINE_HINT_TEXT['error']}"
+                    target_status.set_text("")
+                    state.set_target_verified(
+                        False,
+                        ConnectionResult(
+                            success=False,
+                            header="Check the target fields",
+                            body="Enter the host name of the cluster as the Cluster endpoint, "
+                            "without https://, and its AWS region.",
+                        ),
                     )
-                    ui.notify("Invalid target connection settings.", type="negative")
-                    state.set_target_verified(False)
                     update_next_state()
                     return
 
@@ -1387,7 +1455,9 @@ def build_connect_page(
                 # the same identity the rest of the workflow uses (see
                 # check_target_connection); a profile-less test misleads.
                 result = await run.io_bound(target_tester, config, state.aws_profile)
-                state.set_target_verified(result.success)
+                state.set_target_verified(
+                    result.success, None if result.success else result
+                )
                 log_activity(
                     ActivityCategory.CONNECTION,
                     "test target connection",
@@ -1408,15 +1478,11 @@ def build_connect_page(
                     state.set_target_cluster_name(cluster_name)
                 if target_status.is_deleted:
                     return
-                target_status.set_text(result.detail)
-                target_status.classes(
-                    replace="text-sm "
-                    + INLINE_HINT_TEXT["success" if result.success else "error"]
-                )
-                ui.notify(
-                    result.detail,
-                    type="positive" if result.success else "negative",
-                )
+                # A failure is explained in the box below (update_next_state).
+                target_status.set_text(result.detail if result.success else "")
+                target_status.classes(replace=f"text-sm {INLINE_HINT_TEXT['success']}")
+                if result.success:
+                    ui.notify(result.detail, type="positive")
                 _reflect_conn_test(
                     target_ai_help,
                     side="target",
@@ -1436,6 +1502,7 @@ def build_connect_page(
             )
             # Holder for the on-failure "Ask AI to help fix this" affordance.
             target_ai_help = ui.row().classes("w-full q-mt-xs")
+            failure_boxes["target"] = (target_failure_box, target_ai_help)
 
         # --- AI-assisted conversion (optional, augmenting) -----------------
         with ui.card().classes("w-full"):

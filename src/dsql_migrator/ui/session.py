@@ -26,6 +26,7 @@ from dsql_migrator.config import SecretValue, SourcePassword
 from dsql_migrator.core.models import (
     AiAssistConfig,
     AiConversation,
+    ConnectionResult,
     SourceConnectionConfig,
     SourceType,
     TargetConnectionConfig,
@@ -49,6 +50,8 @@ class SessionConnectionState:
         "_source_password",
         "source_verified",
         "target_verified",
+        "source_failure",
+        "target_failure",
         "source_server_version",
         "source_engine_version",
         "source_aurora_version",
@@ -84,6 +87,10 @@ class SessionConnectionState:
         # re-tested.
         self.source_verified: bool = False
         self.target_verified: bool = False
+        # Why the most recent test failed (redacted texts), until the next test or until a
+        # field changes. Not persisted: a restored session has tested nothing.
+        self.source_failure: Optional[ConnectionResult] = None
+        self.target_failure: Optional[ConnectionResult] = None
         # Source server version (e.g. Aurora MySQL version) captured read-only on
         # a successful source test; shown on the overview diagram. Non-secret.
         self.source_server_version: Optional[str] = None
@@ -243,9 +250,12 @@ class SessionConnectionState:
         """Record the target config (DSQL uses IAM tokens, so no password)."""
         self.target_config = config
 
-    def set_source_verified(self, verified: bool) -> None:
-        """Record whether the latest source connection test succeeded."""
+    def set_source_verified(
+        self, verified: bool, failure: Optional[ConnectionResult] = None
+    ) -> None:
+        """Record whether the latest source connection test succeeded, and why not."""
         self.source_verified = verified
+        self.source_failure = failure
         if not verified:
             # A failed test or an edited connection invalidates the captured
             # version so the diagram never shows stale source metadata.
@@ -255,9 +265,12 @@ class SessionConnectionState:
             self.source_instance_class = None
         self._refresh_workflow_unlock()
 
-    def set_target_verified(self, verified: bool) -> None:
-        """Record whether the latest target connection test succeeded."""
+    def set_target_verified(
+        self, verified: bool, failure: Optional[ConnectionResult] = None
+    ) -> None:
+        """Record whether the latest target connection test succeeded, and why not."""
         self.target_verified = verified
+        self.target_failure = failure
         if not verified:
             # Invalidate captured target metadata so the diagram never shows a
             # stale cluster name after an edit or a failed test.
@@ -468,6 +481,8 @@ class SessionConnectionState:
         self._source_password = None
         self.source_verified = False
         self.target_verified = False
+        self.source_failure = None
+        self.target_failure = None
         self.source_server_version = None
         self.source_engine_version = None
         self.source_aurora_version = None
