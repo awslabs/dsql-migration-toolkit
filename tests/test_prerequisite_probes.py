@@ -76,8 +76,8 @@ def test_session_target_probe_reads_value_required_columns_via_introspector() ->
     ]
     assert calls, "probe must call target_required_columns_without_default"
     call = calls[0]
-    # Table name forwarded positionally; connection_factory is the connector's connect.
-    assert call.args, "the qualified table name must be forwarded"
+    # Table names forwarded positionally; connection_factory is the connector's connect.
+    assert call.args, "the qualified table names must be forwarded"
     kwargs = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}
     assert kwargs.get("connection_factory") == "self._connector.connect"
 

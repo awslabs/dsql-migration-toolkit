@@ -21,7 +21,9 @@ import dataclasses
 import logging
 import time
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Callable, Mapping, NamedTuple, Optional, Sequence
+from typing import Callable, Mapping, Optional, Sequence
 
 from dsql_migrator.core.batched_import import is_unconfirmed_index_failure
 from dsql_migrator.core.error_log import ErrorLogStore
@@ -43,6 +45,7 @@ from dsql_migrator.core.target_introspector import (
     target_triggers,
 )
 from dsql_migrator.ui.design import (
+    EXPANSION_PANEL_CLASSES,
     inline_hint,
     render_code,
     render_notice,
@@ -95,7 +98,9 @@ from dsql_migrator.ui.data_migration._models import (
     index_pending_tables,
     is_quarantine_message,
     mysql_reads_may_split,
+    overall_rows_pct,
     parse_quarantine_message,
+    problems_first,
     quarantine_blocked_columns,
     quarantine_candidates,
     quarantined_rows_by_table,
@@ -142,6 +147,10 @@ _LOGGER = logging.getLogger(__name__)
 # What a button shows while its dialog is being prepared: reading the target takes seconds
 # over a long distance, and a button that does not change is clicked again.
 CHECKING_TARGET = "Checking target…"
+
+# More names than this are behind "Show the N tables": hundreds of them pushed the buttons and
+# the progress several screens down.
+_TABLE_TAGS_SHOWN = 20
 
 # How often the live Full Load progress region polls the background job (seconds). Each
 # tick rebuilds the live per-table progress table (one row per migrating table, with
@@ -472,6 +481,32 @@ def format_selected_workloads(names: Sequence[str]) -> str:
         return "No tables selected"
     noun = "table" if count == 1 else "tables"
     return f"{count} {noun} selected for Full Load"
+
+
+def _render_table_tags(ui, names: Sequence[str], *, open_state=None) -> None:
+    """The names of the tables an action is about, behind a closed "Show the N tables" when
+    there are many. ``open_state`` (the migration state) keeps it open over a redraw of the
+    page; a dialog is drawn once and needs none."""
+
+    def _tags() -> None:
+        with ui.row().classes("items-center gap-1 flex-wrap"):
+            for name in names:
+                render_tag(ui, name)
+
+    if len(names) <= _TABLE_TAGS_SHOWN:
+        _tags()
+        return
+
+    def _remember(event: object) -> None:
+        if open_state is not None:
+            open_state.load_tables_open = bool(getattr(event, "value", False))
+
+    with ui.expansion(
+        f"Show the {len(names)} tables",
+        value=bool(getattr(open_state, "load_tables_open", False)),
+        on_value_change=_remember,
+    ).props("dense").classes(f"w-full text-sm {EXPANSION_PANEL_CLASSES}"):
+        _tags()
 
 
 def full_load_confirm_summary(
@@ -957,7 +992,8 @@ def _open_confirm_dialog_now(
         # Wider than Quasar's 560px default: the overlay statements and the per-table
         # choices read on one line each.
         with ui.dialog() as confirm_dialog, ui.card().style(
-            "width: min(820px, 94vw); max-width: 94vw"
+            # The bottom padding is the button row's: content would show below the row in it.
+            "width: min(820px, 94vw); max-width: 94vw; padding-bottom: 0"
         ):
             def _on_close(e: object) -> None:
                 if not bool(getattr(e, "value", True)) and not confirmed["v"]:
@@ -1134,9 +1170,7 @@ def _open_confirm_dialog_now(
                                         "text-xs text-red-700 break-all"
                                     )
             elif action_tables:
-                with ui.row().classes("items-center gap-1 flex-wrap"):
-                    for name in action_tables:
-                        render_tag(ui, name)
+                _render_table_tags(ui, action_tables)
             # Disclose the empty targets whose schema will be recreated to deliver
             # the primary key chosen in Schema Conversion. No choice is offered --
             # the table is empty, so there is nothing to lose and nothing to decide,
@@ -1190,9 +1224,7 @@ def _open_confirm_dialog_now(
                     # A tick-to-choose dialog names its tables in the checklist above;
                     # the names of every loaded table here would contradict the ticks.
                     if not selectable:
-                        with ui.row().classes("items-center gap-1 flex-wrap"):
-                            for name in radio_tables:
-                                render_tag(ui, name)
+                        _render_table_tags(ui, radio_tables)
                     reload_choice = ui.radio(
                         {
                             "append": "Append — keep existing rows, load only "
@@ -1308,7 +1340,10 @@ def _open_confirm_dialog_now(
                 and not cdc_live_now
                 else None
             )
-            with ui.row().classes("justify-end w-full gap-2"):
+            # The card scrolls; its buttons stay in view at its bottom edge.
+            with ui.row().classes(
+                "justify-end w-full gap-2 sticky bottom-0 z-10 bg-white pt-3 pb-5"
+            ):
                 ui.button("Cancel", on_click=confirm_dialog.close).props("flat")
                 def _label_and_color(mode: str) -> "tuple[str, str]":
                     drop_chosen = mode == "drop"
@@ -1567,9 +1602,7 @@ def _render_full_load_step(
         "text-sm text-gray-600"
     )
     if selected_names:
-        with ui.row().classes("items-center gap-1 flex-wrap"):
-            for name in selected_names:
-                render_tag(ui, name)
+        _render_table_tags(ui, selected_names, open_state=migration_state)
     # No explanatory caption here. Its three claims are each already stated somewhere the
     # reader is better served:
     #   * "ticked in the object browser above" -- the picker's own caption says where the
@@ -1673,9 +1706,7 @@ def _render_full_load_step(
         original_text = getattr(btn, "text", None) if btn is not None else None
         # Preserve the button's own icon (play_arrow for Start, restart_alt for the
         # terminal Re-run, replay for Reload) so restore does not swap it wrongly.
-        original_icon = None
-        if btn is not None:
-            original_icon = getattr(btn, "_props", {}).get("icon")
+        original_icon = getattr(btn, "icon", None) if btn is not None else None
         if btn is not None:
             try:
                 btn.disable()
@@ -1689,6 +1720,25 @@ def _render_full_load_step(
         # changes and the user sees no feedback until the await below returns.
         import asyncio
         await asyncio.sleep(0)
+        # The target is asked about one table at a time: with hundreds of them, show how far
+        # that is -- on the clicked button, or beside the page header's, which nothing here
+        # can write to.
+        checks_done = 0
+        counting = note = None
+
+        def _one_check_more() -> None:
+            nonlocal checks_done
+            checks_done += 1
+
+        async def _show_checks(total: int) -> None:
+            while True:
+                await asyncio.sleep(0.5)
+                text = f"{CHECKING_TARGET} {min(99, checks_done * 100 // total)}%"
+                if note is not None:
+                    note.message = text
+                elif not getattr(btn, "is_deleted", False):
+                    btn.set_text(text)
+
         try:
             # Beside the target probe below, not after it: the pipelines that write to these
             # tables now, whichever session started them. Not while this session's own CDC
@@ -1774,7 +1824,10 @@ def _render_full_load_step(
                     )
                     names = list(load_tables)
                     found = frozenset(
-                        tables_with_rows(names, connection_factory=connector.connect)
+                        tables_with_rows(
+                            names, connection_factory=connector.connect,
+                            on_table=_one_check_more,
+                        )
                     )
                     # Read every target's REAL primary key on the same trip, over a
                     # SINGLE connection (target_primary_keys, not a per-table
@@ -1786,14 +1839,18 @@ def _render_full_load_step(
                     # applied key (the state right after "Apply all to target"), and
                     # doing it here keeps the render path I/O-free.
                     keys = target_primary_keys(
-                        names, connection_factory=connector.connect
+                        names, connection_factory=connector.connect,
+                        on_table=_one_check_more,
                     )
                     # Which of the selected tables EXIST on the target -- distinct from
                     # `found` (rows), so the dialog can warn when a table is genuinely
                     # missing (deleted, or Schema Conversion not applied) and an append
                     # would fail it. See tables_present.
                     present = frozenset(
-                        tables_present(names, connection_factory=connector.connect)
+                        tables_present(
+                            names, connection_factory=connector.connect,
+                            on_table=_one_check_more,
+                        )
                     )
                     # The overlay facts, ONE read over the overlay columns and every
                     # recorded set column -- only when an action table needs them.
@@ -1828,6 +1885,13 @@ def _render_full_load_step(
                         found_triggers = None
                     return found, keys, present, overlay_facts, found_triggers
 
+                if len(load_tables) > _TABLE_TAGS_SHOWN:
+                    if btn is None:
+                        note = ui.notification(
+                            CHECKING_TARGET, position="top", spinner=True, timeout=None
+                        )
+                    # Its rows, its key and whether it exists: three checks a table.
+                    counting = asyncio.ensure_future(_show_checks(3 * len(load_tables)))
                 try:
                     found, keys, present, facts, triggers = await run.io_bound(_probe)
                     migration_state.set_tables_with_data(found)
@@ -1942,6 +2006,10 @@ def _render_full_load_step(
             )
         finally:
             _confirm_busy["value"] = False
+            if counting is not None:
+                counting.cancel()
+            if note is not None:
+                note.dismiss()
             if btn is not None and not getattr(btn, "is_deleted", False):
                 try:
                     if original_icon:
@@ -1951,6 +2019,11 @@ def _render_full_load_step(
                     btn.enable()
                 except Exception:  # noqa: BLE001
                     pass
+
+    def _clicked(button: object) -> object:
+        """The click event of ``button``. NiceGUI hands it only to a handler whose argument has
+        no default, and the page header opens the same dialogs without one."""
+        return SimpleNamespace(sender=button)
 
     def _open_for_header(open_dialog: "Callable[[], object]") -> None:
         """Open a dialog that the button in the page header asked for. That button is not the
@@ -2425,7 +2498,9 @@ def _render_full_load_step(
         if not terminal_with_failures:
             start_label = "Re-run Full Load" if job is not None else "Start Full Load"
             start_btn = ui.button(
-                start_label, on_click=_open_full_load_confirm, icon="play_arrow"
+                start_label,
+                on_click=lambda: _open_full_load_confirm(_clicked(start_btn)),
+                icon="play_arrow",
             ).props("color=primary")
             _start_hold = cdc_load_hold(migration_state, job_manager, keeps_watermark=False)
             if not selected_names:
@@ -2581,7 +2656,7 @@ def _render_full_load_step(
                 with ui.row().classes("items-center gap-2 w-full"):
                     rerun_btn = ui.button(
                         "Re-run all tables",
-                        on_click=_open_full_load_confirm,
+                        on_click=lambda: _open_full_load_confirm(_clicked(rerun_btn)),
                         icon="restart_alt",
                     ).props("color=primary outline")
                     if connections_missing:
@@ -2696,7 +2771,7 @@ def _render_full_load_step(
 
                     retry_btn = ui.button(
                         f"Retry unfinished tables ({len(failed)})",
-                        on_click=_confirm_retry_failed,
+                        on_click=lambda: _confirm_retry_failed(_clicked(retry_btn)),
                         icon="replay",
                     ).props("color=primary")
                     _refusal = _retry_refusal(
@@ -2816,7 +2891,7 @@ def _render_full_load_step(
                     with ui.row().classes("items-center gap-2 w-full"):
                         _reload_btn = ui.button(
                             "Reload specific tables…",
-                            on_click=_confirm_scoped_reload,
+                            on_click=lambda: _confirm_scoped_reload(_clicked(_reload_btn)),
                             icon="replay",
                         ).props("color=primary outline")
                         if _offer.refusal is not None:
@@ -3484,15 +3559,21 @@ def _render_full_load_progress(
     """Render the overall progress, a status distribution, and a live per-table
     table with colored status badges and per-row progress bars."""
     total = len(rows)
-    settled = sum(1 for row in rows if row.state in ("DONE", "FAILED"))
-    pct = job.progress_pct or 0.0
+    rows_pct = overall_rows_pct(rows)
+    if rows_pct is None:
+        settled = sum(1 for row in rows if row.state in ("DONE", "FAILED"))
+        pct = job.progress_pct or 0.0
+        overall = f"{pct:.1f}% complete, {settled}/{total} tables settled"
+    else:
+        done = sum(1 for row in rows if row.state == "DONE")
+        pct = rows_pct
+        share = "100%" if pct == 100 else f"about {pct}% of rows"
+        overall = f"{share} - {done} of {total} tables done"
     if total:
         ui.linear_progress(value=pct / 100.0, show_value=False).props(
             "instant-feedback"
         ).classes("w-full")
-    ui.label(
-        f"Overall — {pct:.1f}% complete, {settled}/{total} tables settled"
-    ).classes("text-sm text-gray-600")
+    ui.label(f"Overall: {overall}").classes("text-sm text-gray-600")
 
     # At-a-glance status distribution (scales to any table count).
     _render_table_state_summary(ui, rows)
@@ -3551,7 +3632,7 @@ def _render_full_load_progress(
             "time": format_table_timing(row, now),
             "attempts": _format_attempts_cell(row),
         }
-        for row in rows
+        for row in problems_first(rows)
     ]
     # `wrap-cells` lets long cells (headers like "Time (ETA / total)") wrap to a
     # second line instead of forcing the row wider than the card, and `dense`

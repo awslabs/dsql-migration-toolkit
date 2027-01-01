@@ -508,17 +508,21 @@ class SessionTargetProbe:
         return self._introspector.object_exists(qualified_name)
 
     def required_columns_without_default(
-        self, qualified_name: str
-    ) -> Optional[Sequence[str]]:
-        """Return the target's NOT NULL / no-default / non-identity columns.
+        self, qualified_names: Sequence[str]
+    ) -> Mapping[str, Sequence[str]]:
+        """Return each table's NOT NULL / no-default / non-identity columns on the target.
 
         Read live from the DSQL catalog (not the browsed inventory, which does not
-        carry column defaults). ``None`` on any error or a missing table, so the
-        columns check defers to TARGET_SCHEMA_READY instead of false-failing.
+        carry column defaults), in one catalog query. ``{}`` on any error and no entry for a
+        missing table, so the columns check defers to TARGET_SCHEMA_READY instead of
+        false-failing.
         """
-        return target_required_columns_without_default(
-            qualified_name, connection_factory=self._connector.connect
-        )
+        try:
+            return target_required_columns_without_default(
+                qualified_names, connection_factory=self._connector.connect
+            )
+        except Exception:  # noqa: BLE001 - "not read", which the check says
+            return {}
 
     def column_types(
         self, columns: Mapping[str, Sequence[str]]

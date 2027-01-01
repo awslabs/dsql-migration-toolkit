@@ -95,6 +95,7 @@ class _FakeTarget:
         # Per-table value-required columns (NOT NULL, no default, non-identity).
         # Default empty so existing tests see a clean columns check.
         self._required_without_default = required_without_default or {}
+        self.required_reads: list[list[str]] = []
 
     def reachable(self) -> bool:
         return self._reachable
@@ -105,8 +106,9 @@ class _FakeTarget:
     def relation_exists(self, qualified_name: str) -> bool:
         return qualified_name in self._existing
 
-    def required_columns_without_default(self, qualified_name: str):
-        return self._required_without_default.get(qualified_name, [])
+    def required_columns_without_default(self, qualified_names):
+        self.required_reads.append(list(qualified_names))
+        return {name: self._required_without_default.get(name, []) for name in qualified_names}
 
 
 class _FakeMsk:
@@ -742,7 +744,7 @@ def test_an_unreadable_target_is_not_reported_as_a_missing_table() -> None:
     probe._introspector.browse = _timeout
     probe.reachable = lambda: True
     probe.iam_auth = lambda: ConnectionResult(success=True)
-    probe.required_columns_without_default = lambda _name: pytest.fail("not readable")
+    probe.required_columns_without_default = lambda _names: pytest.fail("not readable")
     report = PrerequisiteChecker(source_probe=_FakeSource(), target_probe=probe).check(
         PrerequisiteCheckRequest(mode=MigrationMode.FULL_LOAD, tables=["app.orders"]),
         tables=[_table("app.orders")],
@@ -752,6 +754,54 @@ def test_an_unreadable_target_is_not_reported_as_a_missing_table() -> None:
     assert "Could not read the list of tables" in row.detail
     assert "does not exist" not in row.detail and "Apply converted DDL" not in row.remediation
     assert "Run the checks again" in row.remediation
+
+
+def test_the_target_columns_of_all_tables_are_read_at_once() -> None:
+    # One connection per table took minutes with hundreds of tables.
+    names = [f"app.t{i:03d}" for i in range(30)]
+    target = _FakeTarget(
+        existing=set(names[1:]), required_without_default={names[2]: ["id", "added_notnull"]}
+    )
+    report = PrerequisiteChecker(source_probe=_FakeSource(), target_probe=target).check(
+        PrerequisiteCheckRequest(mode=MigrationMode.FULL_LOAD, tables=names),
+        tables=[_table_with_columns(name, ["id"]) for name in names],
+    )
+    assert target.required_reads == [names[1:]]  # not of the one that is not there
+    failed = [
+        r.target for r in report.results
+        if r.check_id is PrerequisiteCheckId.TARGET_COLUMNS_LOADABLE
+        and r.status is PrerequisiteStatus.FAIL
+    ]
+    assert failed == [names[2]]
+    missing = _result(report, PrerequisiteCheckId.TARGET_COLUMNS_LOADABLE, target=names[0])
+    assert "not checked" in missing.detail
+
+
+def test_target_columns_that_could_not_be_read_are_not_checked() -> None:
+    from dsql_migrator.core.models import TargetConnectionConfig
+    from dsql_migrator.ui.prerequisite_probes import SessionTargetProbe
+
+    probe = SessionTargetProbe(
+        TargetConnectionConfig(
+            cluster_endpoint="abc.dsql.us-east-1.on.aws", region="us-east-1", username="admin"
+        )
+    )
+
+    def _denied():
+        raise ConnectionError("access denied")
+
+    probe._connector.connect = _denied
+    probe.reachable = lambda: True
+    probe.iam_auth = lambda: ConnectionResult(success=True)
+    probe.relation_exists = lambda _name: True
+    report = PrerequisiteChecker(source_probe=_FakeSource(), target_probe=probe).check(
+        PrerequisiteCheckRequest(mode=MigrationMode.FULL_LOAD, tables=["app.orders"]),
+        tables=[_table("app.orders")],
+    )
+    columns = _result(report, PrerequisiteCheckId.TARGET_COLUMNS_LOADABLE, target="app.orders")
+    assert columns.detail == "Target columns not checked (target schema not readable yet)."
+    exists = _result(report, PrerequisiteCheckId.TARGET_SCHEMA_READY, target="app.orders")
+    assert exists.status is PrerequisiteStatus.PASS
 
 
 def test_the_target_catalog_is_read_with_the_sessions_aws_profile(monkeypatch) -> None:

@@ -894,8 +894,8 @@ class _Target:
     def relation_exists(self, qualified_name: str) -> bool:
         return True
 
-    def required_columns_without_default(self, qualified_name: str):  # noqa: ANN201
-        return []
+    def required_columns_without_default(self, qualified_names):  # noqa: ANN001, ANN201
+        return {name: [] for name in qualified_names}
 
 
 def _run_checks(source: _Source, source_type: SourceType, mode=MigrationMode.FULL_LOAD):

@@ -12329,7 +12329,7 @@ class _SyncSpy:
         self.calls: list = []
         self._result = result or {}
 
-    def __call__(self, table_names, *, connection_factory):
+    def __call__(self, table_names, *, connection_factory, heartbeat=None):
         self.calls.append(list(table_names))
         return dict(self._result)
 
@@ -14630,7 +14630,7 @@ def test_status_cell_slot_renders_the_dropped_rows_from_row_data() -> None:
     dm._render_full_load_progress(ui, job, dm.build_full_load_table_rows(job))
 
     template = ui.slots["body-cell-state"]
-    media, orders = ui.rows
+    orders, media = ui.rows  # the failed table first
     for key, field in re.findall(r"props\.row\.(\w+)(?:\.(\w+))?", template):
         value = media[key]
         assert not field or value[field], f"slot reads props.row.{key}.{field}"
@@ -30600,8 +30600,8 @@ class _HealthyTarget:
     def relation_exists(self, _name):
         return True
 
-    def required_columns_without_default(self, _name):
-        return []
+    def required_columns_without_default(self, names):
+        return {name: [] for name in names}
 
 
 class _NoMsk:
