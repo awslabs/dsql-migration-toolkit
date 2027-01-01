@@ -927,7 +927,8 @@ def test_screen_is_named_query_converter_not_query_validation() -> None:
         assert 'subtitle="Query validation' not in src, module.__name__
 
     app_src = inspect.getsource(app)
-    assert 'label="Query Converter"' in app_src
+    assert app._QUERY_PLAYGROUND_LABEL == "Query Converter"
+    assert "label=_QUERY_PLAYGROUND_LABEL" in app_src
     # The caption still advertises the optional test, so the narrower title hides nothing.
     assert 'caption="Optional · Convert & test app queries"' in app_src
 

@@ -480,6 +480,7 @@ def build_connect_page(
     instance_info_fetcher: InstanceInfoFetcher = _default_instance_info_fetcher,
     cluster_name_fetcher: ClusterNameFetcher = _default_cluster_name_fetcher,
     on_next: Optional[Callable[[], None]] = None,
+    back_to: Optional[str] = None,
     on_connection_change: Optional[Callable[[], None]] = None,
     defaults: Optional[ConnectDefaults] = None,
     open_ai_scope: Optional[Callable[..., object]] = None,
@@ -499,7 +500,9 @@ def build_connect_page(
     BOTH connection tests have succeeded; a failed test (or editing a verified
     connection) re-locks it. ``on_next`` is invoked when the user clicks Next;
     when ``None`` the button still gates on connection readiness but performs no
-    navigation (e.g. in tests). ``on_connection_change`` is invoked whenever the
+    navigation (e.g. in tests). ``back_to`` is the title of the screen it opens in a
+    restored session, where Evaluation is not what comes next.
+    ``on_connection_change`` is invoked whenever the
     verified state flips, so the caller (the sidebar) can refresh the
     workflow-step lock state live. ``defaults`` optionally prefills the form
     fields (dev convenience, e.g. from a local ``.env``); prefilled values are
@@ -1005,6 +1008,7 @@ def build_connect_page(
                         ("postgres", "storage", "PostgreSQL",
                          "Migrate from RDS / Aurora PostgreSQL."),
                     ],
+                    label="Source engine",
                     selected=_engine["type"].value,
                     on_select=on_engine_change,
                 )
@@ -1983,7 +1987,10 @@ def build_connect_page(
                 on_next()
 
         with ui.row().classes("w-full justify-end"):
-            next_button = ui.button("Next: Evaluation", on_click=on_next_click)
+            next_button = ui.button(
+                f"Back to {back_to}" if back_to else "Next: Evaluation",
+                on_click=on_next_click,
+            )
         update_next_state()
         if running_load is not None:
             from dsql_migrator.ui.data_migration._live_loads import render_running_load

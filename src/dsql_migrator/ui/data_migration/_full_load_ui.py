@@ -23,7 +23,6 @@ import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Callable, Mapping, NamedTuple, Optional, Sequence
-from typing import Callable, Mapping, Optional, Sequence
 
 from dsql_migrator.core.batched_import import is_unconfirmed_index_failure
 from dsql_migrator.core.error_log import ErrorLogStore
@@ -46,6 +45,7 @@ from dsql_migrator.core.target_introspector import (
 )
 from dsql_migrator.ui.design import (
     EXPANSION_PANEL_CLASSES,
+    aria_label,
     inline_hint,
     render_code,
     render_notice,
@@ -1160,7 +1160,7 @@ def _open_confirm_dialog_now(
                         with ui.row().classes("items-start gap-2 no-wrap w-full"):
                             ui.checkbox(
                                 value=name in checked, on_change=_toggle
-                            ).props("dense")
+                            ).props(f"dense {aria_label(name)}")
                             with ui.column().classes("gap-0 min-w-0"):
                                 ui.label(name).classes(
                                     "text-sm font-medium text-gray-900"

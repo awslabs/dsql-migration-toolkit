@@ -43,6 +43,8 @@ Design rules:
 
 from __future__ import annotations
 
+import inspect
+import json
 import re
 from contextlib import contextmanager
 from pathlib import Path
@@ -592,10 +594,75 @@ CODE_TEXT_CLASSES = "font-mono text-xs leading-relaxed text-slate-800"
 # ---------------------------------------------------------------------------
 
 
+def aria_label(text: str) -> str:
+    """The prop that names a control which shows no text of its own, for a screen reader."""
+    return f"aria-label={json.dumps(text, ensure_ascii=False)}"
+
+
+def radio_group_props(label: str) -> str:
+    """The props of the row that holds the cards of one choice (see :func:`radio_card`)."""
+    return f"role=radiogroup {aria_label(label)}"
+
+
+def radio_card(card, *, group: str, checked: bool, on_pick, locked: bool = False) -> None:
+    """Make ``card`` one radio of the :func:`radio_group_props` row named ``group``.
+
+    Tab reaches it, Space and Enter choose it as a click does, and a screen reader says what
+    it is. ``on_pick`` takes no argument and may be asynchronous. Choosing redraws the cards,
+    which drops the keyboard focus to the page: it is put back on the chosen card.
+    """
+    card.props(f"role=radio aria-checked={str(checked).lower()}")
+    if locked:
+        card.props("aria-disabled=true")
+        return
+    # Of the page, not of the card: the card is gone after the redraw.
+    client = getattr(card, "client", None)
+    refocus = (
+        "if (document.activeElement === document.body) document.querySelector("
+        + json.dumps(
+            f"[role=radiogroup][aria-label={json.dumps(group, ensure_ascii=False)}] "
+            "[role=radio][aria-checked=true]"
+        )
+        + ")?.focus({preventScroll: true})"
+    )
+
+    def _refocus() -> None:
+        if client is not None:
+            client.run_javascript(refocus)
+
+    def _pick(_e=None):
+        picked = on_pick()
+        if not inspect.isawaitable(picked):
+            _refocus()
+            return picked
+
+        async def _wait() -> None:
+            await picked
+            _refocus()
+
+        return _wait()
+
+    card.props("tabindex=0")
+    card.on("click", _pick)
+    card.on("keydown.enter", _pick)
+    card.on("keydown.space.prevent", _pick)  # prevent: Space scrolls the page
+
+
+# QTree does not name its checkboxes. Put on the element a node's header slot draws, this
+# names the node's checkbox with the node's label once it is in the page.
+TREE_CHECKBOX_LABEL = (
+    "@vue:mounted=\"v => v.el.closest('.q-tree__node-header')"
+    "?.querySelector('.q-checkbox')?.setAttribute('aria-label', props.node.label)\""
+)
+# The slot ("default-header") of the nodes that draw nothing but their label.
+TREE_LABEL_SLOT = f"<div {TREE_CHECKBOX_LABEL}>{{{{ props.node.label }}}}</div>"
+
+
 def radio_tiles(
     ui,
     options,
     *,
+    label: str,
     selected,
     on_select,
     locked: bool = False,
@@ -609,7 +676,8 @@ def radio_tiles(
     a bordered card per option, primary border + tint on the selected one, a
     radio glyph, an optional leading icon, a bold label, and an optional description.
 
-    ``options`` is a sequence of ``(value, icon, label, description)`` tuples;
+    ``label`` names the group for a screen reader. ``options`` is a sequence of
+    ``(value, icon, label, description)`` tuples;
     ``icon`` and ``description`` may be empty. ``selected`` is the currently chosen
     value (compared by equality). ``on_select`` is called with the clicked value --
     including when it is already selected, so a caller can treat re-selecting as
@@ -617,8 +685,10 @@ def radio_tiles(
     readable) and drops the handlers.
     ``compact`` drops the min-height and tightens padding for a small inline group.
     """
-    with ui.row().classes("w-full gap-3 items-stretch no-wrap").props("role=radiogroup"):
-        for value, icon, label, description in options:
+    with ui.row().classes("w-full gap-3 items-stretch no-wrap").props(
+        radio_group_props(label)
+    ):
+        for value, icon, title, description in options:
             is_selected = value == selected
             border = "border-blue-500" if is_selected else "border-gray-300"
             bg = "bg-blue-50" if is_selected else "bg-white"
@@ -632,18 +702,13 @@ def radio_tiles(
                 f"flex-1 {padding} rounded-lg border {border} {bg} {interactivity} "
                 "transition-colors gap-1"
             )
-            tile.props(f"role=radio aria-checked={str(is_selected).lower()}")
-            if locked:
-                tile.props("aria-disabled=true")
-            else:
-                # Returns what the handler returns: an asynchronous one is awaited.
-                def _pick(_e=None, _v=value):
-                    return on_select(_v)
-
-                # A radio of a form is reached with Tab and chosen with Space or Enter.
-                tile.props("tabindex=0")
-                tile.on("click", _pick).on("keydown.enter", _pick)
-                tile.on("keydown.space.prevent", _pick)
+            radio_card(
+                tile,
+                group=label,
+                checked=is_selected,
+                on_pick=lambda _v=value: on_select(_v),
+                locked=locked,
+            )
             with tile:
                 with ui.row().classes("items-center gap-2 no-wrap"):
                     ui.icon(
@@ -656,7 +721,7 @@ def radio_tiles(
                         ui.icon(
                             icon, color="primary" if is_selected else "grey-7"
                         ).classes("text-lg")
-                    ui.label(label).classes("text-sm font-semibold")
+                    ui.label(title).classes("text-sm font-semibold")
                 if description:
                     ui.label(description).classes("text-xs text-gray-600")
 
@@ -880,6 +945,12 @@ __all__ = [
     "WRAP_CELLS_PROP",
     "FILTER_SELECT_PROPS",
     "FILTER_SELECT_CLASSES",
+    "aria_label",
+    "radio_group_props",
+    "radio_card",
+    "radio_tiles",
+    "TREE_CHECKBOX_LABEL",
+    "TREE_LABEL_SLOT",
     "filter_bar",
     "filter_select",
     "definition_row",

@@ -47,6 +47,7 @@ from dsql_migrator.core.assessment_strategist import (
 )
 from dsql_migrator.core.job_manager import JobManager, job_is_live
 from dsql_migrator.core.models import MigrationContext, SourceType
+from dsql_migrator.core.update_check import newer_version, start_update_check
 from dsql_migrator.ui.ai_assist import ai_is_usable
 from dsql_migrator.ui.connect import build_connect_page
 from dsql_migrator.ui.conversion_memo import (
@@ -97,6 +98,7 @@ from dsql_migrator.ui.workflow import (
     OptionalTool,
     WorkflowStep,
     build_workflow_sidebar,
+    resume_title,
 )
 
 if TYPE_CHECKING:
@@ -104,6 +106,7 @@ if TYPE_CHECKING:
 
 # Stable view key for the Query Playground optional tool (persisted active_view).
 _QUERY_PLAYGROUND_VIEW = "query_playground"
+_QUERY_PLAYGROUND_LABEL = "Query Converter"
 
 # In-memory, per-session connection state. A plain process-memory store keeps
 # credentials out of any persisted storage (Property 7).
@@ -1020,11 +1023,16 @@ def build_page(
         session_id,
         app_title="Aurora DSQL Migration Toolkit",
         version=__version__,
+        new_version_getter=lambda: newer_version(__version__),
         connect_builder=lambda go_to_first_step, on_connection_change: (
             build_connect_page(
                 SESSION_STORE,
                 session_id,
                 on_next=go_to_first_step,
+                back_to=resume_title(
+                    SESSION_STORE.get_or_create(session_id),
+                    {_QUERY_PLAYGROUND_VIEW: _QUERY_PLAYGROUND_LABEL},
+                ),
                 on_connection_change=on_connection_change,
                 defaults=connect_defaults,
                 open_ai_scope=_open_ai_scope,
@@ -1112,7 +1120,7 @@ def build_page(
                 # are optional extras on top -- and it pairs with Step 2's "Schema
                 # Conversion" (schemas there, queries here). The caption still names
                 # the test, so nothing is hidden by the narrower title.
-                label="Query Converter",
+                label=_QUERY_PLAYGROUND_LABEL,
                 caption="Optional · Convert & test app queries",
                 icon="science",
                 content=query_playground_content,
@@ -1180,7 +1188,7 @@ def _render_footer_tools(activity_log_path: str) -> None:
         with ui.row().classes("items-center gap-2 w-full no-wrap"):
             section_header(ui, icon="settings", title="Settings")
             ui.button(icon="close", on_click=dialog.close).props(
-                "flat dense round size=sm color=grey-7"
+                "flat dense round size=sm color=grey-7 aria-label=Close"
             ).tooltip("Close")
         # Tabs, not stacked sections: the categories are unrelated -- you come here to
         # change ONE of them -- so stacking made the reader scroll past the others, and
@@ -1358,7 +1366,9 @@ def _render_tuning_group_controls(group: str) -> None:
                         list(knob.allowed),
                         value=current[knob.field],
                         on_change=lambda e, k=knob: _on_change(e, k),
-                    ).props("dense outlined options-dense").classes("w-24 text-sm")
+                    ).props(
+                        f'dense outlined options-dense aria-label="{knob.short_label}"'
+                    ).classes("w-24 text-sm")
                 else:
                     ui.number(
                         value=current[knob.field],
@@ -1367,7 +1377,9 @@ def _render_tuning_group_controls(group: str) -> None:
                         step=1,
                         format="%d",
                         on_change=lambda e, k=knob: _on_change(e, k),
-                    ).props("dense outlined").classes("w-24 text-sm")
+                    ).props(
+                        f'dense outlined aria-label="{knob.short_label}"'
+                    ).classes("w-24 text-sm")
 
 
 class _MirrorText(NamedTuple):
@@ -1565,7 +1577,7 @@ def _render_activity_log_controls(activity_log_path: str) -> None:
             ),
         ):
             ui.select(levels, value=current, on_change=_on_level).props(
-                "dense outlined options-dense"
+                'dense outlined options-dense aria-label="Log level"'
             ).classes("w-24 text-sm")
         # Destination-first name: "Mirror to stdout" told the operator the mechanism,
         # not what it is FOR. The label names where this process's stdout actually goes
@@ -1574,7 +1586,7 @@ def _render_activity_log_controls(activity_log_path: str) -> None:
         with form_field(ui, label=mirror.label, description=mirror.description):
             ui.switch(
                 value=activity_stdout_enabled(), on_change=_on_toggle
-            ).props("dense")
+            ).props(f'dense aria-label="{mirror.label}"')
 
         # Download is an ACTION, not a form field -- so it does NOT use form_field (that
         # would wedge the button into the right-hand control slot, sized for a number
@@ -1877,6 +1889,9 @@ def main() -> None:
                 build_page(config, session_id, connect_defaults, saved)
 
         await build_when_connected(client, _build)
+
+    if config.update_check:
+        start_update_check()
 
     restrict_allowed_hosts(app, config)
     # Around the whole app, not with add_middleware: the 500 page is sent outside every

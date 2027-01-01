@@ -167,6 +167,8 @@ from dsql_migrator.ui.design import (
     badge_classes,
     fit_table_css,
     inline_hint,
+    radio_card,
+    radio_group_props,
     render_notice,
     section_header,
 )
@@ -5959,7 +5961,9 @@ def _render_mode_tiles(
 
     with ui.column().classes("gap-1 w-full"):  # type: ignore[attr-defined]
         _kv_label(ui, "Comparison mode")
-        with ui.row().classes("w-full gap-3 items-stretch no-wrap"):  # type: ignore[attr-defined]
+        with ui.row().classes("w-full gap-3 items-stretch no-wrap").props(  # type: ignore[attr-defined]
+            radio_group_props("Comparison mode")
+        ):
             for mode, icon, title, desc in _MODE_TILES:
                 is_selected = mode is selected
                 border = "border-blue-500" if is_selected else "border-gray-300"
@@ -5973,7 +5977,13 @@ def _render_mode_tiles(
                     f"flex-1 p-3 rounded-lg border {border} {bg} {interactivity} "
                     "transition-colors gap-1"
                 )
-                tile.on("click", _select(mode))  # type: ignore[attr-defined]
+                radio_card(
+                    tile,
+                    group="Comparison mode",
+                    checked=is_selected,
+                    on_pick=_select(mode),
+                    locked=disabled,
+                )
                 with tile:
                     with ui.row().classes("items-center gap-2 no-wrap"):  # type: ignore[attr-defined]
                         ui.icon(  # type: ignore[attr-defined]

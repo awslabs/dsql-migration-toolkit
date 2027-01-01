@@ -687,6 +687,8 @@ def apply_session_snapshot(
     # redirect for the retired standalone "cdc" view afterwards).
     if snapshot.active_view and hasattr(session, "set_active_view"):
         session.set_active_view(snapshot.active_view)  # type: ignore[attr-defined]
+        if snapshot.active_view != "connect":
+            session.resume_view = snapshot.active_view  # type: ignore[attr-defined]
 
     # Restore the AI transcript so it survives an app restart / crash (a browser
     # refresh already kept it via the in-memory session). Deep-copied so the session

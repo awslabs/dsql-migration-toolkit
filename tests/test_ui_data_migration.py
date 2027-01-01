@@ -7809,7 +7809,8 @@ def test_type_selector_records_a_choice_even_for_the_current_value() -> None:
 
     def _card(*a, **k):
         el = orig_card(*a, **k)
-        el.on = lambda _evt, handler, *_a, **_k: (clicks.append(handler), el)[1]
+        el.on = lambda evt, handler, *_a, **_k: (
+            clicks.append(handler) if evt == "click" else None, el)[1]
         return el
 
     ui.card = _card
@@ -7849,7 +7850,8 @@ def _selector_click_handlers(state, *, source_type):
 
     def _card(*a, **k):
         el = orig_card(*a, **k)
-        el.on = lambda _evt, handler, *_a, **_k: (clicks.append(handler), el)[1]
+        el.on = lambda evt, handler, *_a, **_k: (
+            clicks.append(handler) if evt == "click" else None, el)[1]
         return el
 
     ui.card = _card

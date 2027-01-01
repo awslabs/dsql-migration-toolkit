@@ -55,6 +55,7 @@ def test_the_app_stops_in_time_while_a_page_polls(tmp_path: Path) -> None:
             f"{ENV_PREFIX}SESSION_STATE_BUCKET": "",
             f"{ENV_PREFIX}JOB_STATE_PATH": str(tmp_path / "job.sqlite"),
             f"{ENV_PREFIX}SESSION_STATE_PATH": str(tmp_path / "session.sqlite"),
+            f"{ENV_PREFIX}UPDATE_CHECK": "false",
             f"{ENV_PREFIX}ACTIVITY_LOG_PATH": str(tmp_path / "activity.log"),
         }
     )

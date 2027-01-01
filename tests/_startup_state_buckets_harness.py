@@ -31,6 +31,7 @@ os.environ.update(
         "DSQL_MIGRATOR_SESSION_STATE_BUCKET": _BUCKET,
         "DSQL_MIGRATOR_JOB_STATE_PATH": f"{WORK}/job_state.sqlite",
         "DSQL_MIGRATOR_SESSION_STATE_PATH": f"{WORK}/session_state.sqlite",
+        "DSQL_MIGRATOR_UPDATE_CHECK": "false",
         "DSQL_MIGRATOR_ACTIVITY_LOG_PATH": f"{WORK}/activity.log",
         "DSQL_MIGRATOR_STORAGE_SECRET": "startup-test-secret",
         "DB_PASSWORD": "",

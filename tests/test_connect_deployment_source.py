@@ -49,7 +49,7 @@ def page(monkeypatch):  # noqa: ANN001, ANN201
     tiles: list = []
     monkeypatch.setattr(
         connect, "radio_tiles",
-        lambda ui, options, *, selected, on_select: tiles.append((selected, on_select)),
+        lambda ui, options, *, label, selected, on_select: tiles.append((selected, on_select)),
     )
 
     def build(setup=lambda state: None, **kwargs):  # noqa: ANN001, ANN202, ANN003

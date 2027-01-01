@@ -76,7 +76,7 @@ class _Ui(_DialogUi):
 
     def card(self, *_a, **_k):
         el = self._El(self)
-        el.on = lambda _event, handler: self.tiles.append(handler)
+        el.on = lambda event, handler: self.tiles.append(handler) if event == "click" else None
         return el
 
     def checkbox(self, text="", *, value=False, on_change=None, **_k):

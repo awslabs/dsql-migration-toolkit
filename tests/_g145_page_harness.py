@@ -41,6 +41,7 @@ os.environ.update(
         "DSQL_MIGRATOR_SESSION_STATE_PATH": f"{WORK}/session_state.sqlite",
         "DSQL_MIGRATOR_ACTIVITY_LOG_PATH": f"{WORK}/activity.log",
         "DSQL_MIGRATOR_STORAGE_SECRET": "g145-test-secret",
+        "DSQL_MIGRATOR_UPDATE_CHECK": "false",
         "DB_PASSWORD": "Dummy-Env-Password",
         "AWS_EC2_METADATA_DISABLED": "true",
     }

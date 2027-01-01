@@ -1453,7 +1453,8 @@ def test_the_type_selector_refuses_the_switch_and_marks_the_tile() -> None:
 
         def card(self, *a, **k):
             el = super().card(*a, **k)
-            el.on = lambda _evt, handler, *_a, **_k: (self.clicks.append(handler), el)[1]
+            el.on = lambda evt, handler, *_a, **_k: (
+                self.clicks.append(handler) if evt == "click" else None, el)[1]
             return el
 
     state = _fc_state()
@@ -2560,7 +2561,8 @@ def test_a_locked_type_selector_shows_no_route_on_the_full_load_only_tile(monkey
 
         def card(self, *a, **k):
             el = super().card(*a, **k)
-            el.on = lambda _evt, handler, *_a, **_k: (self.clicks.append(handler), el)[1]
+            el.on = lambda evt, handler, *_a, **_k: (
+                self.clicks.append(handler) if evt == "click" else None, el)[1]
             return el
 
     state = _fc_state()
@@ -2571,8 +2573,7 @@ def test_a_locked_type_selector_shows_no_route_on_the_full_load_only_tile(monkey
         "the type.", type_refusals={FLO: "Refused: read in parts."})
     assert line not in ui.texts and "Refused: read in parts." not in ui.tooltips
     assert not any("text-red-700" in c for c in ui.classes_applied)
-    ui.clicks[0]()
-    assert ui.notes == [] and state.migration_type is FLC
+    assert ui.clicks == [] and ui.notes == [] and state.migration_type is FLC
     # The real screen while a split load runs: the selector's lock reason, no route.
     from dsql_migrator.ui.workflow import WorkflowStep, with_status
 

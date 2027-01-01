@@ -750,7 +750,7 @@ def test_radio_tiles_render_label_description_and_radio_glyph() -> None:
 
     ui = _RecordingUi()
     radio_tiles(
-        ui, _tile_options(), selected="KEEP", on_select=lambda _v: None
+        ui, _tile_options(), label="Key", selected="KEEP", on_select=lambda _v: None
     )
     # Both options' labels + descriptions are emitted.
     assert "Keep source PK" in ui.texts
@@ -774,7 +774,7 @@ def test_radio_tiles_report_the_clicked_value_including_the_current_one() -> Non
     ui = _RecordingUi()
     picked: list[str] = []
     radio_tiles(
-        ui, _tile_options(), selected="KEEP", on_select=picked.append
+        ui, _tile_options(), label="Key", selected="KEEP", on_select=picked.append
     )
     assert len(ui.clicks) == 2  # one handler per tile, in render order
     ui.clicks[0]()
@@ -788,7 +788,7 @@ def test_radio_tiles_locked_group_wires_no_handlers() -> None:
 
     ui = _RecordingUi()
     radio_tiles(
-        ui, _tile_options(), selected="KEEP", on_select=lambda _v: None, locked=True
+        ui, _tile_options(), label="Key", selected="KEEP", on_select=lambda _v: None, locked=True
     )
     assert ui.clicks == []
     blob = " ".join(ui.classes)
@@ -803,11 +803,13 @@ def test_radio_tiles_are_reached_and_chosen_with_the_keyboard(page) -> None:
     from dsql_migrator.ui.design import radio_tiles
 
     picked: list[str] = []
+    focused: list[int] = []  # how many were picked when the focus was put back
+    page.context.client.run_javascript = lambda _code: focused.append(len(picked))
 
     async def choose(value: str) -> None:
         picked.append(value)
 
-    radio_tiles(page, _tile_options(), selected="KEEP", on_select=choose)
+    radio_tiles(page, _tile_options(), label="Key", selected="KEEP", on_select=choose)
     tiles = [
         element
         for element in page.context.client.elements.values()
@@ -820,7 +822,7 @@ def test_radio_tiles_are_reached_and_chosen_with_the_keyboard(page) -> None:
     assert any(listener.type.startswith("keydown.space") for listener in listeners)
     for listener in listeners:
         asyncio.run(listener.handler(None))  # a page that does slow work gets its turn
-    assert picked == ["COMPOSITE"] * 3
+    assert picked == ["COMPOSITE"] * 3 and focused == [1, 2, 3]
 
 
 def test_radio_tiles_tolerate_missing_icon_and_description() -> None:
@@ -828,7 +830,7 @@ def test_radio_tiles_tolerate_missing_icon_and_description() -> None:
 
     ui = _RecordingUi()
     radio_tiles(
-        ui, (("A", "", "Only a label", ""),), selected="A", on_select=lambda _v: None
+        ui, (("A", "", "Only a label", ""),), label="Key", selected="A", on_select=lambda _v: None
     )
     assert "Only a label" in ui.texts
     # No leading icon beyond the radio glyph, and no description label.

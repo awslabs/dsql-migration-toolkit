@@ -449,6 +449,14 @@ class AppConfig(BaseModel):
             "Off by default. Config key: DSQL_MIGRATOR_ACTIVITY_LOG_STDOUT."
         ),
     )
+    update_check: bool = Field(
+        default=True,
+        description=(
+            "When true, the app reads the tool's latest release from api.github.com once "
+            "a day, without sending anything about the deployment, and the sidebar says "
+            "when a newer version is available. Config key: DSQL_MIGRATOR_UPDATE_CHECK."
+        ),
+    )
 
 
 def _read(env: Mapping[str, str], name: str) -> Optional[str]:
@@ -547,6 +555,8 @@ def load_config(env: Optional[Mapping[str, str]] = None) -> AppConfig:
             "yes",
             "on",
         )
+    if (update_check := _read(source, "UPDATE_CHECK")) is not None:
+        values["update_check"] = env_flag(update_check)
 
     return AppConfig(**values)
 

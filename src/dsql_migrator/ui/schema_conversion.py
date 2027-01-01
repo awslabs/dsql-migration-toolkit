@@ -138,6 +138,9 @@ from dsql_migrator.ui.design import (
     CODE_SURFACE_CLASSES,
     CODE_THEME,
     CODE_TEXT_CLASSES,
+    TREE_CHECKBOX_LABEL,
+    TREE_LABEL_SLOT,
+    aria_label,
     button_spinner,
     filter_bar,
     filter_input,
@@ -4734,7 +4737,8 @@ def _render_browser_and_preview(
                             )
                     if on_refresh_source is not None:
                         refresh_btn = ui.button(on_click=on_refresh_source).props(  # type: ignore[attr-defined]
-                            "flat dense round size=sm icon=refresh"
+                            "flat dense round size=sm icon=refresh "
+                            'aria-label="Refresh source objects"'
                         )
                         if apply_in_progress:
                             refresh_btn.props("disable")
@@ -4789,7 +4793,9 @@ def _render_browser_and_preview(
                 tree.add_slot(  # type: ignore[attr-defined]
                     "header-table",
                     r"""
-                    <div class="row items-center no-wrap">
+                    <div class="row items-center no-wrap" """
+                    + TREE_CHECKBOX_LABEL
+                    + r""">
                       <span class="text-body2">{{ props.node.label }}</span>
                       <q-icon v-if="props.node.has_pk" name="check_circle"
                               color="green-6" size="16px" class="q-ml-xs">
@@ -4801,6 +4807,7 @@ def _render_browser_and_preview(
                     </div>
                     """,
                 )
+                tree.add_slot("default-header", TREE_LABEL_SLOT)  # type: ignore[attr-defined]
                 # Start collapsed so a schema expands to reveal its tables; keep
                 # the ticked set across refreshes (the tree is rebuilt on Generate).
                 if conv_state.ticked_node_ids:
@@ -4854,7 +4861,8 @@ def _render_browser_and_preview(
                 )
                 if on_refresh_target is not None:
                     ui.button(on_click=on_refresh_target).props(  # type: ignore[attr-defined]
-                        "flat dense round size=sm icon=refresh"
+                        "flat dense round size=sm icon=refresh "
+                        'aria-label="Refresh target catalog"'
                     ).tooltip("Refresh target catalog")
             if target_nodes:
                 tgt_filter = (
@@ -6119,6 +6127,7 @@ def _render_pk_strategy_picker(
         radio_tiles(
             ui,
             tuple(tiles),
+            label=f"Primary key of {table.name}",
             selected=selected,
             on_select=_select_strategy,
             # Only the Keep tile applies -- no alternative strategy fits this table --
@@ -6805,7 +6814,10 @@ def _render_conversion_note_ai_icon(
     """
     if on_ai_chat is not None and object_name:
         btn = ui.button(icon="auto_awesome")  # type: ignore[attr-defined]
-        btn.props("flat round dense size=sm color=indigo-6")
+        btn.props(
+            "flat round dense size=sm color=indigo-6 "
+            'aria-label="Ask AI DBA about this conversion"'
+        )
         btn.on(  # type: ignore[attr-defined]
             "click.stop",
             # Pass THIS note so the chat is seeded with its specific issue, not the
@@ -6820,7 +6832,10 @@ def _render_conversion_note_ai_icon(
         )
     else:
         disabled = ui.button(icon="auto_awesome")  # type: ignore[attr-defined]
-        disabled.props("flat round dense size=sm color=grey-5")
+        disabled.props(
+            "flat round dense size=sm color=grey-5 "
+            'aria-label="Ask AI DBA about this conversion"'
+        )
         disabled.disable()  # type: ignore[attr-defined]
         disabled.tooltip(  # type: ignore[attr-defined]
             "Enable AI Assist on the Connect screen to get conversion guidance."
@@ -6939,7 +6954,8 @@ def _render_copy_ddl_button(ui: object, text, *, label: str) -> None:
             )
 
     btn = ui.button(on_click=_copy).props(  # type: ignore[attr-defined]
-        "flat dense round size=sm icon=content_copy color=grey-7"
+        "flat dense round size=sm icon=content_copy color=grey-7 "
+        + aria_label(f"Copy {label}")
     )
     btn.tooltip(f"Copy {label}")  # type: ignore[attr-defined]
 
@@ -7049,7 +7065,7 @@ def _render_expand_ddl_button(
                 ui.space()  # type: ignore[attr-defined]
                 _render_copy_ddl_button(ui, ddl, label=title)
                 ui.button(on_click=dialog.close).props(  # type: ignore[attr-defined]
-                    "flat dense round size=sm icon=close color=grey-7"
+                    "flat dense round size=sm icon=close color=grey-7 aria-label=Close"
                 ).tooltip("Close")
             # ``ddl-expanded`` (not ``ddl-pane``) so this editor fills the dialog instead
             # of inheriting the pane's 26rem cap -- the cap is the very thing being escaped.
@@ -7062,7 +7078,8 @@ def _render_expand_ddl_button(
         dialog.open()
 
     btn = ui.button(on_click=_open).props(  # type: ignore[attr-defined]
-        "flat dense round size=sm icon=open_in_full color=grey-7"
+        "flat dense round size=sm icon=open_in_full color=grey-7 "
+        + aria_label(f"Expand {title}")
     )
     btn.tooltip(f"Expand {title}")  # type: ignore[attr-defined]
 
@@ -7459,7 +7476,10 @@ def _render_generate_suggestion(
     """
     if on_ai_chat is None:
         disabled = ui.button(icon="auto_awesome")  # type: ignore[attr-defined]
-        disabled.props("flat round dense size=sm color=grey-5")
+        disabled.props(
+            "flat round dense size=sm color=grey-5 "
+            'aria-label="Ask AI DBA about converting this object"'
+        )
         disabled.disable()
         disabled.tooltip(  # type: ignore[attr-defined]
             "Enable AI-assisted conversion on the Connect screen (toggle it on, "
@@ -7471,7 +7491,10 @@ def _render_generate_suggestion(
     ui.button(  # type: ignore[attr-defined]
         icon="auto_awesome",
         on_click=lambda: on_ai_chat(object_name, source_ddl, deterministic),
-    ).props("flat round dense size=sm color=indigo-6").tooltip(
+    ).props(
+        "flat round dense size=sm color=indigo-6 "
+        'aria-label="Ask AI DBA about converting this object"'
+    ).tooltip(
         "Ask AI DBA about converting this object"
     )
 

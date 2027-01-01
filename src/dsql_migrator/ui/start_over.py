@@ -19,7 +19,7 @@ from typing import Callable, Mapping, Optional, Sequence
 
 from dsql_migrator.core.activity_log import ActivityCategory, ActivityStatus, log_activity
 from dsql_migrator.core.cdc import CDC_DEPLOY_TIME, cdc_teardown_estimate
-from dsql_migrator.ui.design import render_notice
+from dsql_migrator.ui.design import radio_card, radio_group_props, render_notice
 
 def _start_over_cdc_warning(
     state: "object",
@@ -387,9 +387,11 @@ def _open_start_over_dialog(
                             f"w-full p-3 rounded-lg border {border} cursor-pointer "
                             "hover:border-blue-400 transition-colors gap-1"
                         )
-                        card.on(
-                            "click",
-                            lambda _e=None, v=value: (
+                        radio_card(
+                            card,
+                            group=_CDC_CHOICE_LABEL,
+                            checked=selected,
+                            on_pick=lambda v=value: (
                                 cdc_choice.__setitem__("mode", v),
                                 _cdc_tiles.refresh(),
                             ),
@@ -409,7 +411,9 @@ def _open_start_over_dialog(
                                 "text-xs text-gray-600 leading-snug"
                             )
 
-                with ui.column().classes("w-full gap-2 mt-1"):  # type: ignore[attr-defined]
+                with ui.column().classes("w-full gap-2 mt-1").props(  # type: ignore[attr-defined]
+                    radio_group_props(_CDC_CHOICE_LABEL)
+                ):
                     _cdc_tiles()
             if others:
                 also_delete = _render_other_cdc_stacks(ui, others, ours=bool(ours))
@@ -520,6 +524,8 @@ def _open_start_over_dialog(
 
 
 _TEARDOWN_BANNER_POLL_SECONDS = 10.0
+
+_CDC_CHOICE_LABEL = "What should happen to CDC"
 
 _DELETE_IT = (
     "To delete it, choose Delete CDC infrastructure on the CDC step again, or use Start over "
@@ -816,7 +822,7 @@ def _render_cdc_teardown_banner(
                         _refresh()
 
                     ui.button(icon="close", on_click=_close).props(  # type: ignore[attr-defined]
-                        "flat dense round size=sm color=grey-7"
+                        "flat dense round size=sm color=grey-7 aria-label=Dismiss"
                     ).tooltip("Dismiss")
             return
         # A running teardown/deploy is a LIVE operation that takes ~15-45 min, so mark
