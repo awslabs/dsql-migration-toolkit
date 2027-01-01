@@ -11,11 +11,13 @@ keeping them correct keeps the whole app's visual language consistent.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from pathlib import Path
 
 import pytest
 
+from dsql_migrator.ui import design
 from dsql_migrator.ui.design import (
     AI_ACCENT_BG,
     AI_ACCENT_BORDER,
@@ -23,19 +25,22 @@ from dsql_migrator.ui.design import (
     AI_ACCENT_COLOR,
     AI_ACCENT_TEXT,
     BADGE_TONES,
-    CHIP_GROUP_PALETTE,
+    CHIP_GROUP_TEXT,
     INLINE_HINT_TEXT,
     NOTICE_STYLE,
+    STATE_TONES,
+    STATUS_PILL_TONES,
     EXPANSION_PANEL_CLASSES,
     badge_classes,
     button_spinner,
-    chip_group_index,
     chip_group_text_class,
     fenced_code,
     inline_hint,
+    install_theme,
     render_code,
     render_notice,
-    schema_chip_classes,
+    render_state,
+    render_tag,
     section_header,
 )
 
@@ -202,36 +207,8 @@ def test_badge_tones_present_and_fallback() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Status dot (StatusIndicator)
+# Status pill, state and tag
 # ---------------------------------------------------------------------------
-
-
-def test_status_dot_tones_cover_badge_tones() -> None:
-    from dsql_migrator.ui.design import STATUS_DOT_TONES
-
-    assert set(STATUS_DOT_TONES) >= {"ok", "bad", "active", "neutral", "reconnect"}
-
-
-def test_render_status_dot_emits_dot_and_text() -> None:
-    from dsql_migrator.ui.design import STATUS_DOT_TONES, render_status_dot
-
-    ui = _RecordingUi()
-    render_status_dot(ui, "Connected", tone="ok")
-    assert "Connected" in ui.texts
-    blob = " ".join(ui.classes)
-    dot_bg, text_color = STATUS_DOT_TONES["ok"]
-    assert dot_bg in blob
-    assert text_color in blob
-
-
-def test_render_status_dot_unknown_tone_falls_back() -> None:
-    from dsql_migrator.ui.design import STATUS_DOT_TONES, render_status_dot
-
-    ui = _RecordingUi()
-    render_status_dot(ui, "Unknown", tone="does-not-exist")
-    blob = " ".join(ui.classes)
-    dot_bg, _text_color = STATUS_DOT_TONES["neutral"]
-    assert dot_bg in blob
 
 
 def test_status_pill_tones_cover_badge_tones() -> None:
@@ -262,6 +239,32 @@ def test_render_status_pill_unknown_tone_falls_back() -> None:
     blob = " ".join(ui.classes)
     _dot_bg, _text_color, pill_bg = STATUS_PILL_TONES["neutral"]
     assert pill_bg in blob
+
+
+@pytest.mark.parametrize("tone", sorted(STATE_TONES))
+def test_a_state_is_told_by_an_icon_and_by_words(tone: str) -> None:
+    ui = _RecordingUi()
+    render_state(ui, "In progress", tone=tone)
+    assert ui.icons == [STATE_TONES[tone][0]] and ui.texts == ["In progress"]
+    assert "text-[13px]" in " ".join(ui.classes)
+
+
+def test_only_a_link_or_a_button_has_blue_text() -> None:
+    # A running state in the blue of a link invites a click that does nothing.
+    blue = re.compile(r"text-(blue|sky)-")
+    words = [tone[2] for tone in STATE_TONES.values()]
+    words += [tone[1] for tone in STATUS_PILL_TONES.values()]
+    words += BADGE_TONES.values()
+    assert not [classes for classes in words if blue.search(classes)]
+
+
+def test_a_tag_is_grey_and_a_long_name_wraps_inside_it() -> None:
+    ui = _RecordingUi()
+    render_tag(ui, "id=7", classes="font-mono")
+    (classes,) = ui.classes
+    assert ui.icons == [] and "bg-gray-100" in classes and "text-gray-700" in classes
+    assert "max-w-full" in classes and "[overflow-wrap:anywhere]" in classes
+    assert classes.endswith(" font-mono")
 
 
 # ---------------------------------------------------------------------------
@@ -733,49 +736,14 @@ def test_definition_row_returns_container_for_rich_description() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Selectable object chips, colored by group (schema)
+# The heading of a group of tables, colored by the group (schema)
 # ---------------------------------------------------------------------------
 
 
-def test_chip_group_index_is_stable_and_in_range() -> None:
-    # Deterministic across calls (not Python's salted hash) and within the palette.
-    a = chip_group_index("customers_sample_new")
-    assert a == chip_group_index("customers_sample_new")
-    assert 0 <= a < len(CHIP_GROUP_PALETTE)
-
-
-def test_chip_group_colors_differ_by_schema() -> None:
-    # Different schema names should generally land on different palette entries.
+def test_a_group_keeps_its_color() -> None:
+    # Python's own hash is salted per process; this one must not change after a restart.
+    assert chip_group_text_class("customers_sample_new") == CHIP_GROUP_TEXT[5]
     assert chip_group_text_class("schema_a") != chip_group_text_class("schema_b")
-
-
-def test_schema_chip_classes_selected_vs_unselected() -> None:
-    sel = schema_chip_classes("s1", selected=True)
-    off = schema_chip_classes("s1", selected=False)
-    # Always clickable.
-    assert "cursor-pointer" in sel and "cursor-pointer" in off
-    # Selected carries the group fill + a solid colored border; unselected is a
-    # quiet gray outline.
-    assert "bg-" in sel and "font-medium" in sel
-    assert "border-gray-300" in off and "bg-white" in off
-
-
-def test_chip_group_quasar_color_is_stable_and_aligned() -> None:
-    from dsql_migrator.ui.design import (
-        CHIP_GROUP_PALETTE,
-        CHIP_GROUP_QUASAR_COLOR,
-        chip_group_quasar_color,
-        chip_group_index,
-    )
-
-    # One Quasar color per palette entry, same order (so a clickable q-btn chip
-    # and a static label chip of the same schema read as the same color family).
-    assert len(CHIP_GROUP_QUASAR_COLOR) == len(CHIP_GROUP_PALETTE)
-    # Deterministic and index-aligned.
-    assert chip_group_quasar_color("orders") == (
-        CHIP_GROUP_QUASAR_COLOR[chip_group_index("orders")]
-    )
-    assert chip_group_quasar_color("x") == chip_group_quasar_color("x")
 
 
 # ---------------------------------------------------------------------------
@@ -837,8 +805,35 @@ def test_radio_tiles_locked_group_wires_no_handlers() -> None:
     )
     assert ui.clicks == []
     blob = " ".join(ui.classes)
-    assert "cursor-not-allowed" in blob and "opacity-60" in blob
+    # Greyed by the stylesheet; opacity would grey the text too and make it hard to read.
+    assert "cursor-not-allowed" in blob and "opacity" not in blob
     assert "cursor-pointer" not in blob
+    props = " ".join(ui.props)
+    assert "aria-disabled=true" in props and "tabindex" not in props
+
+
+def test_radio_tiles_are_reached_and_chosen_with_the_keyboard(page) -> None:
+    from dsql_migrator.ui.design import radio_tiles
+
+    picked: list[str] = []
+
+    async def choose(value: str) -> None:
+        picked.append(value)
+
+    radio_tiles(page, _tile_options(), selected="KEEP", on_select=choose)
+    tiles = [
+        element
+        for element in page.context.client.elements.values()
+        if element.props.get("role") == "radio"
+    ]
+    assert [tile.props["aria-checked"] for tile in tiles] == ["true", "false"]
+    assert [tile.props["tabindex"] for tile in tiles] == ["0", "0"]
+    listeners = list(tiles[1]._event_listeners.values())
+    assert {listener.type for listener in listeners} >= {"click", "keydown.enter"}
+    assert any(listener.type.startswith("keydown.space") for listener in listeners)
+    for listener in listeners:
+        asyncio.run(listener.handler(None))  # a page that does slow work gets its turn
+    assert picked == ["COMPOSITE"] * 3
 
 
 def test_radio_tiles_tolerate_missing_icon_and_description() -> None:
@@ -1496,35 +1491,6 @@ def test_settings_footer_warns_that_values_do_not_persist() -> None:
     assert "changes apply to the next run" not in literals
 
 
-def test_fit_table_css_lets_both_the_headers_and_the_name_column_wrap() -> None:
-    """Both rules are load-bearing, and the second one is the easy thing to get wrong.
-
-    Quasar sets ``white-space: nowrap`` on every ``th``/``td``. Allowing the headers to
-    wrap reclaims most of the width, but ``word-break`` on the name column does NOTHING
-    while ``nowrap`` is still in force -- a break opportunity cannot be taken if wrapping
-    is forbidden. Measured in a real browser on the 11-column Per-table migration status
-    table: with only the header rule the name column stayed pinned at its full width and
-    the scrollbar survived at every container width tested; with both, a 1068px card went
-    from 36px of overflow to 0.
-    """
-    from dsql_migrator.ui.design import FIT_TABLE_CLASS, FIT_TABLE_CSS
-
-    css = " ".join(FIT_TABLE_CSS.split())  # normalize whitespace for matching
-    assert FIT_TABLE_CLASS == "dsql-fit-table"
-    # Scoped to the opt-in class: this must never restyle every table in the app.
-    assert f".{FIT_TABLE_CLASS} " in FIT_TABLE_CSS
-    assert css.count("white-space: normal") == 2  # headers AND the first column
-    # The header rule.
-    assert f".{FIT_TABLE_CLASS} thead th {{ white-space: normal;" in css
-    # The first-column rule, with BOTH properties -- word-break alone is inert.
-    first_col = css[css.index("thead th:first-child") :]
-    assert "white-space: normal" in first_col and "word-break: break-all" in first_col
-    # Only the FIRST column may break mid-word: the rest hold thousands-separated
-    # figures, which have no break opportunity and read badly split.
-    assert "td:first-child" in css
-    assert "break-all" not in css[: css.index("thead th:first-child")]
-
-
 def test_fit_table_css_is_installed_once_per_call_site() -> None:
     from types import SimpleNamespace
 
@@ -1712,8 +1678,6 @@ def test_every_screen_uses_the_code_box_and_no_screen_replaces_the_browsers_filt
 def test_the_theme_is_installed_once_and_needs_no_internet() -> None:
     from unittest.mock import MagicMock
 
-    from dsql_migrator.ui.design import install_theme
-
     app, ui = MagicMock(), MagicMock()
     install_theme(app, ui)
     app.colors.assert_called_once()
@@ -1723,3 +1687,310 @@ def test_the_theme_is_installed_once_and_needs_no_internet() -> None:
     fonts = re.findall(r'url\("_static/([^"]+)"\)', css)
     assert len(fonts) == 2 and all((folder / name).is_file() for name in fonts)
     assert css.count("{") == css.count("}")
+
+
+# ---------------------------------------------------------------------------
+# The stylesheet
+# ---------------------------------------------------------------------------
+
+_STATIC = Path(design.__file__).parent / "static"
+
+
+def _stylesheet() -> str:
+    """console.css without its comments."""
+    return re.sub(r"/\*.*?\*/", "", (_STATIC / "console.css").read_text("utf-8"), flags=re.S)
+
+
+def test_every_color_is_written_once_and_quasar_has_the_same_ones() -> None:
+    from unittest.mock import MagicMock
+
+    css = _stylesheet()
+    names = dict(re.findall(r"(--c-[\w-]+): (#[0-9a-f]{6});", css))
+    assert sorted(re.findall(r"#[0-9a-fA-F]{3,8}\b", css)) == sorted(set(names.values()))
+    assert set(re.findall(r"var\((--c-[\w-]+)\)", css)) == set(names)  # and every one is used
+
+    app = MagicMock()
+    install_theme(app, MagicMock())
+    quasar = app.colors.call_args.kwargs
+    assert quasar["primary"] == quasar["info"] == names["--c-blue"]
+    assert quasar["positive"] == names["--c-green"]
+    assert quasar["warning"] == names["--c-amber"]
+    assert quasar["negative"] == names["--c-red"]
+    source = Path(design.__file__).read_text("utf-8")
+    assert source.count(names["--c-blue"]) == 1
+
+
+def test_the_look_of_a_badge_does_not_guess_what_its_color_means() -> None:
+    # "blue-grey" became a blue link and a primary key in amber a warning, because the rules
+    # looked for a color's name inside the class. Only the four named colors tint a badge.
+    css = _stylesheet()
+    rules = [rule for rule in re.findall(r"([^{}]+)\{", css) if ".q-badge" in rule]
+    assert rules and not [rule for rule in rules if "[class*=" in rule or "::before" in rule]
+    tinted = set(re.findall(r"\.(?:bg|text)-([\w-]+)", " ".join(rules)))
+    assert tinted == {"positive", "warning", "negative", "primary"}
+
+
+def test_important_is_only_used_where_quasar_forces_it() -> None:
+    # Outside an earlier layer it loses to Quasar's own !important, so there it does nothing:
+    # the dark blue of a button under the mouse was such a rule.
+    css = _stylesheet()
+    layer = re.compile(r"@layer theme \{((?:[^{}]*\{[^{}]*\})*[^{}]*)\}")
+    assert layer.search(css)
+    rest = re.findall(r"([^{}]+)\{[^{}]*!important", layer.sub("", css))
+    assert [rule.strip() for rule in rest] == ['.q-btn[style*="font-size: 10px"]']  # inline style
+
+
+def test_the_font_is_shipped_with_its_licence() -> None:
+    licence = (_STATIC / "OFL.txt").read_text("utf-8")
+    assert licence.startswith("Copyright 2020 The Open Sans Project Authors")
+    assert "SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007" in licence
+    assert licence.rstrip().endswith("OTHER DEALINGS IN THE FONT SOFTWARE.")
+    notices = Path(__file__).resolve().parents[1] / "THIRD-PARTY-NOTICES.md"
+    assert "src/dsql_migrator/ui/static/OFL.txt" in notices.read_text("utf-8")
+
+
+def test_the_full_load_list_is_the_dense_table_with_a_frame(page) -> None:
+    """console.css knows that list by these props: compact rows, and a figure such as
+    "2,000 / 2,000" on one line although its cells may wrap."""
+    from dsql_migrator.core.models import MigrationJob
+    from dsql_migrator.ui.data_migration._full_load_ui import _render_full_load_progress
+    from dsql_migrator.ui.data_migration._models import FullLoadTableRow
+
+    row = FullLoadTableRow("shop.orders", "DONE", 2000, 2000, attempts=1, errors=0)
+    _render_full_load_progress(page, MigrationJob(job_id="j", status="DONE"), [row])
+    (table,) = [
+        element
+        for element in page.context.client.elements.values()
+        if isinstance(element, page.table)
+    ]
+    assert {"dense", "wrap-cells"} <= set(table.props) and "flat" not in table.props
+    assert ".q-table--dense:not(.q-table--flat) td:not(:first-child)" in _stylesheet()
+
+
+_LONG = "shop." + "customer_subscription_renewal_notification_delivery_history_v26"
+
+
+def _table(props: str, heads: list, rows: list) -> str:
+    """The HTML of a Quasar table, with Quasar's own classes."""
+    def line(tag: str, cells: list) -> str:
+        return "<tr>" + "".join(f"<{tag} class='{c}'>{t}</{tag}>" for c, t in cells) + "</tr>"
+
+    head = line("th", heads)
+    body = "".join(line("td", [(c, t) for (c, _), t in zip(heads, row)]) for row in rows)
+    return (
+        f"<div class='q-table__container q-table__card q-table--horizontal-separator {props}'>"
+        f"<div class='q-table__middle'><table class='q-table'><thead>{head}</thead>"
+        f"<tbody>{body}</tbody></table></div></div>"
+    )
+
+
+@pytest.fixture(scope="module")
+def look():
+    """Opens HTML with Quasar's and the app's stylesheets in a browser, in the layers of a
+    NiceGUI page. ``look(html, width)`` returns the browser page."""
+    sync_api = pytest.importorskip("playwright.sync_api")
+    import nicegui
+
+    static = Path(nicegui.__file__).parent / "static"
+    styles = (
+        "@layer theme, base, quasar, nicegui, components, utilities, overrides, "
+        "quasar_importants;"
+    )
+    for name, layer in (
+        ("quasar.unimportant.css", "quasar"),
+        ("quasar.important.css", "quasar_importants"),
+        ("nicegui.css", "nicegui"),
+    ):
+        styles += f"@layer {layer} {{ {(static / name).read_text('utf-8')} }}"
+    # The few of Tailwind's classes the HTML below uses.
+    styles += (
+        "@layer utilities { .bg-white { background: white } .border { border-width: 1px }"
+        " .text-gray-500 { color: var(--color-gray-500) }"
+        " .text-amber-700 { color: var(--color-amber-700) } .opacity-60 { opacity: .6 } }"
+    )
+    styles += "*, ::before, ::after { box-sizing: border-box }"
+    css = (_STATIC / "console.css").read_text("utf-8") + design.FIT_TABLE_CSS
+    colors = (
+        ":root { --q-primary: #006ce0; --q-positive: #00802f; --q-negative: #db0000;"
+        " --q-warning: #855900 }"
+    )
+    with sync_api.sync_playwright() as playwright:
+        browser = playwright.chromium.launch()
+
+        def show(html: str, width: int = 1048):
+            tab = browser.new_page(viewport={"width": 1440, "height": 900})
+            tab.set_content(
+                f"<html dir='ltr'><style>{styles}{colors}{css}</style>"
+                f"<body class='desktop'><div style='width:{width}px'>{html}</div>"
+            )
+            return tab
+
+        yield show
+        browser.close()
+
+
+def _style(tab, selector: str, name: str, pseudo: str = "") -> str:
+    return tab.evaluate(
+        "([s, n, p]) => getComputedStyle(document.querySelector(s), p || null)[n]",
+        [selector, name, pseudo],
+    )
+
+
+_LEFT, _RIGHT = "text-left", "text-right"
+_TABLES = {
+    # The columns of the app's tables: name, figures or states, and a text in the last one.
+    "full load": _table(
+        "q-table--dense",
+        [(_LEFT, "Table"), (_LEFT, "Status"), (_LEFT, "Rows (target / source est.)"),
+         (_LEFT, "Progress"), (_LEFT, "Time"), (_LEFT, "Attempts")],
+        [["shop.orders", "Done", "2,000 / 2,000", "100%", "5m 40s", "1"],
+         [_LONG, "<span class='q-badge'>Done</span>", "2,000 / 2,000",
+          "<div style='min-width:140px'>100%</div>", "~1m 1s left", "1"]],
+    ),
+    "validation": _table(
+        "q-table--no-wrap",
+        [(_LEFT, "Table")] + [(_RIGHT, t) for t in (
+            "Source rows", "Target rows", "Row count", "Checksum", "Missing", "Extra", "Result")],
+        [[_LONG, "850,124,456", "850,124,456", "<span class='q-badge'>mismatch</span>",
+          "<span class='q-badge'>mismatch</span>", "3", "0",
+          "<span class='q-badge'>mismatch</span>"]],
+    ),
+    "schema": _table(
+        "q-table--no-wrap",
+        [(_LEFT, "Object"), (_RIGHT, "Result"), (_LEFT, "Detail")],
+        [[_LONG, "FAILED", f'relation "{_LONG}" already exists on the target. ' * 3]],
+    ),
+    "cdc": _table(
+        "q-table--dense q-table--flat q-table--no-wrap dsql-fit-table",
+        [(_LEFT, "Table"), (_LEFT, "Full Load")] + [(_RIGHT, t) for t in (
+            "Full Load rows", "Inserts", "Updates", "Deletes", "Source rows (est.)",
+            "Target rows", "Stream lag", "Quarantined")] + [(_LEFT, "Consistency")],
+        [[_LONG, "<span class='q-badge'>Done</span>", "850,123,456", "12,345", "1,204", "88",
+          "850,124,456", "850,123,999", "caught up", "0",
+          "<span class='q-badge'>data quarantined</span>"]],
+    ),
+}
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("width", [1048, 888])  # a page of 1440 px and of 1280 px
+@pytest.mark.parametrize("name", sorted(_TABLES))
+def test_a_long_name_does_not_push_a_column_out_of_view(look, name: str, width: int) -> None:
+    tab = look(_TABLES[name], width)
+    assert tab.evaluate(
+        "() => { const e = document.querySelector('.q-table__middle');"
+        " return e.scrollWidth - e.clientWidth }"
+    ) == 0
+    # A figure never breaks: one line of text in every cell but the first and the last.
+    lines = tab.evaluate(
+        "() => [...document.querySelectorAll('td:not(:first-child, :last-child)')].map(e => {"
+        " const r = document.createRange(); r.selectNodeContents(e);"
+        " return new Set([...r.getClientRects()].map(x => Math.round(x.bottom / 9))).size })"
+    )
+    assert max(lines) <= 2  # a badge is a box and its text
+    assert _style(tab, "td", "fontSize") == "13px"
+
+
+@pytest.mark.e2e
+def test_the_rows_of_a_table_are_compact(look) -> None:
+    def height(name: str) -> float:
+        html = _TABLES[name].replace(_LONG, "shop.orders")
+        return look(html).locator("tbody tr").first.bounding_box()["height"]
+
+    assert 28 <= height("full load") <= 30 and 32 <= height("validation") <= 33
+
+
+def _field(classes: str) -> str:
+    return (
+        f"<label class='q-field {classes}'><div class='q-field__inner'>"
+        "<div class='q-field__control'><div class='q-field__control-container'>"
+        "<input class='q-field__native' value='postgres'></div></div>"
+        "<div class='q-field__bottom'><div class='q-field__messages'>A message</div></div>"
+        "</div></label>"
+    )
+
+
+_RED, _BLUE = "rgb(219, 0, 0)", "rgb(0, 108, 224)"
+
+
+@pytest.mark.e2e
+def test_a_field_shows_an_error_and_that_it_cannot_be_changed(look) -> None:
+    tab = look(_field("q-field--standard q-field--error"))
+    assert _style(tab, ".q-field__control", "borderTopColor") == _RED
+    assert _style(tab, ".q-field__bottom", "color") == _RED
+    for state in ("readonly", "disabled"):
+        for kind in ("standard", "outlined"):
+            tab = look(_field(f"q-field--{kind} q-field--{state}"))
+            assert _style(tab, ".q-field__control", "backgroundColor") == "rgb(235, 235, 240)"
+            assert _style(tab, "input", "color") == "rgb(66, 70, 80)"
+            assert _style(tab, ".q-field__control-container", "opacity") == "1"
+    tab = look(_field("q-field--standard"))
+    assert _style(tab, ".q-field__control", "backgroundColor") == "rgb(255, 255, 255)"
+
+
+@pytest.mark.e2e
+@pytest.mark.parametrize("element", [
+    "<button class='q-btn q-btn--flat no-outline'>Run</button>",
+    "<div class='q-card' tabindex='0'>A tile</div>",
+    "<div class='q-tab q-focusable' tabindex='0'>A tab</div>",
+    "<div class='q-item q-focusable' tabindex='0'>A step</div>",
+    _field("q-field--standard q-field--readonly"),
+])
+def test_the_keyboard_position_has_a_blue_ring(look, element: str) -> None:
+    tab = look(element)
+    tab.keyboard.press("Tab")
+    ring = tab.evaluate(
+        "() => { const e = document.activeElement, f = e.closest('.q-field__control');"
+        " const s = getComputedStyle(f || e);"
+        " return f ? [s.borderTopColor, s.boxShadow] : [s.outlineColor, s.outlineWidth] }"
+    )
+    assert ring == [_BLUE, f"{_BLUE} 0px 0px 0px 1px" if "q-field" in element else "2px"]
+
+
+@pytest.mark.e2e
+def test_what_cannot_be_used_now_is_grey_and_readable(look) -> None:
+    tab = look(
+        "<button class='q-btn q-btn--flat text-primary disabled'>Off</button>"
+        "<div class='q-card bg-white opacity-60 cursor-not-allowed'>"
+        "<span class='text-gray-500'>Needs Amazon MSK</span>"
+        "<b class='text-amber-700'>A cost</b></div>"
+    )
+    assert _style(tab, ".q-btn", "color") == "rgb(140, 140, 148)"
+    assert _style(tab, ".q-btn", "opacity") == "1"
+    assert _style(tab, ".q-card", "opacity") == "1"  # so the contrast is that of the colors
+    back = _style(tab, ".q-card", "backgroundColor")
+    assert back == "rgb(235, 235, 240)"
+    for text in (".text-gray-500", ".text-amber-700"):
+        assert _contrast(_style(tab, text, "color"), back) >= 4.5
+
+
+def _contrast(one: str, other: str) -> float:
+    """The contrast ratio of WCAG 2 between two ``rgb(r, g, b)`` colors."""
+    def light(color: str) -> float:
+        parts = [int(part) / 255 for part in re.findall(r"\d+", color)]
+        linear = [p / 12.92 if p <= 0.03928 else ((p + 0.055) / 1.055) ** 2.4 for p in parts]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    high, low = sorted((light(one), light(other)), reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
+@pytest.mark.e2e
+def test_a_badge_is_a_readable_word_without_an_icon(look) -> None:
+    colors = ("positive", "warning", "negative", "primary", "red-7", "blue-grey-6")
+    tab = look(
+        "".join(
+            f"<div class='q-badge bg-{c} text-white' id='{c}'>x</div>"
+            f"<div class='q-badge q-badge--outline text-{c}' id='{c}-outline'>x</div>"
+            for c in colors
+        )
+        + "<div class='q-tooltip q-tooltip--style'>A hint</div>"
+    )
+    for name in colors:
+        for badge in (f"#{name}", f"#{name}-outline"):
+            text, back = _style(tab, badge, "color"), _style(tab, badge, "backgroundColor")
+            assert _contrast(text, back) >= 4.5, badge
+            assert _style(tab, badge, "content", "::before") == "none"
+            grey = name in ("red-7", "blue-grey-6")
+            assert (back == "rgb(235, 235, 240)") is grey, badge
+    assert _style(tab, ".q-tooltip", "fontSize") == "12px"

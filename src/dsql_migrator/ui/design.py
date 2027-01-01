@@ -25,6 +25,9 @@ Design rules:
 - **One palette.** Backgrounds use the Tailwind ``*-50`` shades, borders ``*-200``,
   icons ``*-600``. Do not mix Quasar numeric shades (``bg-blue-1``) with Tailwind
   shades, and prefer ``amber`` over ``orange`` for the warning tone.
+- **A state has an icon and words, a name or a count is grey.** :func:`render_state` and
+  :func:`render_tag`. Never tell a state by a badge's color alone, and keep blue text for
+  links and buttons.
 - **Tone meanings** mirror Cloudscape: ``info`` = neutral FYI (blue/sky),
   ``success`` = completed OK (green), ``warning`` = be aware / non-blocking issue
   (amber), ``error`` = action required / blocking (red).
@@ -51,6 +54,9 @@ from typing import Optional, Tuple
 
 _STATIC_DIR = Path(__file__).parent / "static"
 
+# The blue of links, buttons and the current place: ``--c-blue`` of ``static/console.css``.
+_BLUE = "#006ce0"
+
 # The CodeMirror theme of every code pane (dark text on white).
 CODE_THEME = "vscodeLight"
 
@@ -63,13 +69,13 @@ def install_theme(app, ui) -> None:
     so the look is the same in a network without internet access.
     """
     app.colors(
-        primary="#006ce0",
+        primary=_BLUE,
         secondary="#424650",
         accent="#7300e5",
         positive="#00802f",
         negative="#db0000",
         warning="#855900",
-        info="#006ce0",
+        info=_BLUE,
     )
     app.add_static_files("/_static", _STATIC_DIR)
     ui.add_css(_STATIC_DIR / "console.css", shared=True)
@@ -438,7 +444,7 @@ def inline_hint(ui, text: str, *, tone: str = "neutral", classes: str = "text-xs
 BADGE_TONES: dict[str, str] = {
     "ok": "border-green-500 text-green-700",
     "bad": "border-red-400 text-red-600",
-    "active": "border-blue-500 text-blue-700",
+    "active": "border-blue-500 text-gray-700",
     "neutral": "border-gray-300 text-gray-500",
     "reconnect": "border-amber-400 text-amber-700 bg-amber-50",
 }
@@ -454,12 +460,13 @@ def badge_classes(tone: str) -> str:
 # ---------------------------------------------------------------------------
 
 # tone -> (Material icon, Quasar color, text class). A state is told by its icon and its
-# words; the color only repeats it. ``neutral`` is "nothing happened yet".
+# words; the color only repeats it. ``neutral`` is "nothing happened yet". The words of
+# ``active`` are not blue: blue text is a link or a button.
 STATE_TONES: dict[str, Tuple[str, str, str]] = {
     "ok": ("check_circle", "positive", "text-green-700"),
     "warning": ("warning", "warning", "text-amber-700"),
     "bad": ("error", "negative", "text-red-600"),
-    "active": ("autorenew", "primary", "text-blue-700"),
+    "active": ("autorenew", "primary", "text-gray-700"),
     "neutral": ("radio_button_unchecked", "grey", "text-gray-500"),
 }
 
@@ -473,58 +480,30 @@ def render_state(ui, text: str, *, tone: str = "neutral", classes: str = ""):
     icon, color, text_class = STATE_TONES.get(tone, STATE_TONES["neutral"])
     with ui.row().classes(f"items-center gap-1 no-wrap {classes}".rstrip()):
         ui.icon(icon, color=color).classes("text-base shrink-0")
-        return ui.label(text).classes(f"text-xs {text_class}")
+        return ui.label(text).classes(f"text-[13px] {text_class}")
 
 
 def render_tag(ui, text: str, *, classes: str = ""):
     """A name, a count or a category: a small grey label that never looks like a state or a
-    link. Returns the label."""
+    link. A long table name wraps inside it. Returns the label."""
     return ui.label(text).classes(
-        f"text-xs text-gray-700 bg-gray-100 rounded px-2 py-0.5 {classes}".rstrip()
+        "text-xs text-gray-700 bg-gray-100 rounded px-2 py-0.5 max-w-full "
+        f"[overflow-wrap:anywhere] {classes}".rstrip()
     )
 
 
 # ---------------------------------------------------------------------------
-# Status indicator dot (Cloudscape "StatusIndicator" — dot + text)
+# Status pill (Cloudscape "StatusIndicator" in a Container header)
 # ---------------------------------------------------------------------------
 
-# A lightweight status treatment for tight spaces: a small filled circle + colored
-# text, no border or background fill. Reads faster than a bordered chip and uses
-# less visual weight. Keyed by the same semantic tones as BADGE_TONES so the two
-# can coexist when migrating progressively.
-STATUS_DOT_TONES: dict[str, Tuple[str, str]] = {
-    "ok": ("bg-green-500", "text-green-700"),
-    "bad": ("bg-red-500", "text-red-600"),
-    "active": ("bg-blue-500", "text-blue-700"),
-    "neutral": ("bg-gray-400", "text-gray-500"),
-    "reconnect": ("bg-amber-500", "text-amber-700"),
-}
-
-
-def render_status_dot(ui, text: str, *, tone: str = "neutral") -> None:
-    """Render a Cloudscape-style StatusIndicator: colored dot + colored text.
-
-    Lighter than the bordered badge chips — uses only a small filled circle
-    (``h-2 w-2 rounded-full``) and colored text. For tight inline contexts
-    where a bordered pill would be too heavy (e.g. the migration overview
-    diagram segments). ``tone`` selects from :data:`STATUS_DOT_TONES`;
-    unknown tones fall back to ``neutral``.
-    """
-    dot_bg, text_color = STATUS_DOT_TONES.get(tone, STATUS_DOT_TONES["neutral"])
-    with ui.row().classes("items-center gap-1.5 no-wrap"):
-        ui.element("div").classes(f"h-2 w-2 rounded-full shrink-0 {dot_bg}")
-        ui.label(text).classes(f"text-[11px] leading-tight {text_color}")
-
-
-# tone -> (dot bg, text color, pill bg). Same tone family as STATUS_DOT_TONES but
-# with a subtle tinted CONTAINER, so the dot+text reads as a self-contained status
-# pill (the "• Connected" chip AWS pins to a Container header) rather than loose
-# colored text. ``neutral`` uses a slightly stronger gray fill so an inactive pill
-# still reads as a chip on a white card.
+# tone -> (dot bg, text color, pill bg), keyed like BADGE_TONES. A dot and its text in a
+# subtle tinted CONTAINER read as one self-contained status pill (the "• Connected" chip
+# AWS pins to a Container header) rather than loose colored text. ``neutral`` uses a
+# slightly stronger gray fill so an inactive pill still reads as a chip on a white card.
 STATUS_PILL_TONES: dict[str, Tuple[str, str, str]] = {
     "ok": ("bg-green-500", "text-green-700", "bg-green-50"),
     "bad": ("bg-red-500", "text-red-600", "bg-red-50"),
-    "active": ("bg-blue-500", "text-blue-700", "bg-blue-50"),
+    "active": ("bg-blue-500", "text-gray-700", "bg-blue-50"),
     "neutral": ("bg-gray-400", "text-gray-500", "bg-gray-100"),
     "reconnect": ("bg-amber-500", "text-amber-700", "bg-amber-50"),
 }
@@ -535,8 +514,7 @@ def render_status_pill(ui, text: str, *, tone: str = "neutral") -> None:
 
     A rounded, tone-tinted chip with a leading colored dot and matching text -- the
     "• Connected" / "• Provisioned" badge AWS pins to the right of a Container header.
-    Heavier than :func:`render_status_dot` (which is bare dot + text for tight inline
-    use), lighter than a full :func:`render_notice`. ``tone`` selects from
+    Lighter than a full :func:`render_notice`. ``tone`` selects from
     :data:`STATUS_PILL_TONES`; unknown tones fall back to ``neutral``.
     """
     dot_bg, text_color, pill_bg = STATUS_PILL_TONES.get(
@@ -550,154 +528,62 @@ def render_status_pill(ui, text: str, *, tone: str = "neutral") -> None:
 
 
 # ---------------------------------------------------------------------------
-# Selectable object chips, colored by group (e.g. schema)
+# The heading of a group of tables, colored by the group (e.g. schema)
 # ---------------------------------------------------------------------------
 
-# A small categorical palette for grouping selectable object chips by a key
-# (e.g. database schema). Each entry is the (border, text, light-fill) Tailwind
-# trio for the SELECTED state plus an accent the unselected state borrows for its
-# text, so chips from the same group read as one color family whether on or off.
-# AWS/Cloudscape stays in one palette family (no Quasar numeric shades); colors
-# are picked to be distinguishable and accessible on white. Assigned to a group
-# by stable hashing in :func:`schema_chip_classes` so the same schema always maps
-# to the same color across renders.
-CHIP_GROUP_PALETTE: tuple[tuple[str, str, str], ...] = (
-    ("border-sky-500", "text-sky-700", "bg-sky-50"),
-    ("border-violet-500", "text-violet-700", "bg-violet-50"),
-    ("border-teal-500", "text-teal-700", "bg-teal-50"),
-    ("border-amber-500", "text-amber-700", "bg-amber-50"),
-    ("border-rose-500", "text-rose-700", "bg-rose-50"),
-    ("border-indigo-500", "text-indigo-700", "bg-indigo-50"),
-    ("border-emerald-500", "text-emerald-700", "bg-emerald-50"),
-    ("border-fuchsia-500", "text-fuchsia-700", "bg-fuchsia-50"),
+# A group keeps its color between renders and restarts: it is picked by a stable hash of its
+# name. No Quasar numeric shades, and every one is readable on white.
+CHIP_GROUP_TEXT: tuple[str, ...] = (
+    "text-sky-700",
+    "text-violet-700",
+    "text-teal-700",
+    "text-amber-700",
+    "text-rose-700",
+    "text-indigo-700",
+    "text-emerald-700",
+    "text-fuchsia-700",
 )
 
 
-def chip_group_index(group: str) -> int:
-    """Return a stable palette index for ``group`` (deterministic across renders).
+def chip_group_text_class(group: str) -> str:
+    """The Tailwind text color of ``group``, the same one on every render.
 
-    Uses a simple stable string hash (Python's ``hash`` is salted per-process, so
-    it is NOT used) so a given schema name always maps to the same color in a
-    session and across restarts.
+    Python's own ``hash`` is salted per process, so it is not used.
     """
     total = 0
     for ch in group:
         total = (total * 31 + ord(ch)) & 0xFFFFFFFF
-    return total % len(CHIP_GROUP_PALETTE)
+    return CHIP_GROUP_TEXT[total % len(CHIP_GROUP_TEXT)]
 
 
-def chip_group_text_class(group: str) -> str:
-    """Return just the Tailwind TEXT-color class for ``group`` (for a heading)."""
-    _border, text, _fill = CHIP_GROUP_PALETTE[chip_group_index(group)]
-    return text
+# ---------------------------------------------------------------------------
+# Tables that fit their card
+# ---------------------------------------------------------------------------
 
-
-# Quasar (q-btn) ``color`` names aligned 1:1 with CHIP_GROUP_PALETTE, in the same
-# order. A Quasar button colors itself via its ``color`` prop (filled or
-# ``outline``); Tailwind bg/text utility classes do NOT reliably override q-btn's
-# own styling, so a CLICKABLE chip rendered as a button must take its color from
-# here, not from :func:`schema_chip_classes` (which is for static label chips).
-CHIP_GROUP_QUASAR_COLOR: tuple[str, ...] = (
-    "light-blue-7",  # sky
-    "deep-purple-6",  # violet
-    "teal-7",  # teal
-    "amber-8",  # amber
-    "pink-6",  # rose
-    "indigo-6",  # indigo
-    "green-7",  # emerald
-    "purple-6",  # fuchsia
-)
-
-
-def chip_group_quasar_color(group: str) -> str:
-    """Return the Quasar ``color`` name for ``group`` (for a clickable q-btn chip)."""
-    return CHIP_GROUP_QUASAR_COLOR[chip_group_index(group)]
-
-
-def schema_chip_classes(group: str, *, selected: bool) -> str:
-    """Tailwind classes for a selectable object chip colored by its ``group``.
-
-    Selected chips are filled in their group's light tint with a solid border and
-    colored text (a clear "on" state); unselected chips are a quiet gray outline
-    that only borrows the group's text accent, so the grouping is legible without
-    shouting. The chip is always clickable (the caller wires the toggle).
-    """
-    border, text, fill = CHIP_GROUP_PALETTE[chip_group_index(group)]
-    base = "cursor-pointer select-none transition-colors"
-    if selected:
-        return f"{base} {border} {text} {fill} font-medium"
-    return f"{base} border-gray-300 {text} bg-white hover:bg-gray-50"
-
-
-# Quasar's QTable puts ``q-table--no-wrap`` on its container unless the ``wrap-cells``
-# prop is set, and that class is what carries ``white-space: nowrap`` onto every
-# ``th``/``td`` (verified in a real browser: the rule matching the cell is
-# ``.q-table--no-wrap th, .q-table--no-wrap td``). So a table whose cells must wrap has
-# TWO mechanisms available, and they are not interchangeable:
+# How a table fits its card is in ``static/console.css``, for every ``ui.table``: the headers
+# wrap, and so do the first column (a name, also in the middle of a word, but not below
+# 120 px) and the text of the last one. A figure, a time or a state stays on one line.
 #
-# * :data:`WRAP_CELLS_PROP` -- the native prop, for a column of PROSE. Wrapping at word
-#   boundaries is all it needs, and no stylesheet is involved.
-# * :data:`FIT_TABLE_CLASS` (below) -- for a column whose long content is a single
-#   unbreakable token (``schema.very_long_table_name``). ``wrap-cells`` alone cannot help
-#   there: with no space to break at, the cell still pins the table open, so that column
-#   additionally needs ``word-break: break-all``.
-#
-# A many-column ``ui.table`` that must fit its card instead of growing a horizontal
-# scrollbar. A multi-word header ("Source rows (est.)") or a long ``schema.table`` name
-# pins the table wider than its container and ``.q-table__middle`` starts scrolling -- a
-# bottom scrollbar inside a card the rest of the page does not have.
-#
-# Two rules, and BOTH are needed: letting the headers wrap reclaims most of the width,
-# but ``word-break`` on the name column does nothing while ``nowrap`` is still set (a
-# break opportunity cannot be taken if wrapping is forbidden) -- that single omission left
-# the name column pinned at its full width and the scrollbar in place at every width
-# tested. Only the FIRST column is allowed to break mid-word: the rest hold
-# thousands-separated figures, which have no break opportunity anyway and read badly split.
-# Applied via ``ui.add_css`` (de-duplicated by content) plus this class on the table.
-#
-# Measured in a real browser against the columns/rows/slots the app ACTUALLY passes to
-# ``ui.table`` (captured out of ``_render_migration_table_status``, not a hand-copy --
-# the first hand-written probe understated the cell widths and so understated the
-# overflow). Card width -> horizontal overflow, before / after:
-#   1280px -> 0 / 0    1100px -> 59px / 0    1000px -> 159px / 0
-#    950px -> 209px / 0    900px -> 259px / 0    850px -> 309px / 0
-#    800px -> 359px / 14px
-# ZERO clipped cells at every width in both cases. So this is NOT a promise that a
-# scrollbar can never appear: below roughly an 820px card the ten numeric columns hit a
-# floor no wrapping can shrink, and a scrollbar there is the correct outcome rather than
-# hidden data.
+# A table with many columns of figures opts into narrower cells on top of that: this class on
+# the table plus :func:`fit_table_css`. Measured in Chromium on the 11-column "Per-table
+# migration status" table as the app draws it, with row counts of nine digits and a table name
+# of 63 letters: nothing is hidden in a card of 930 px (a 1280 px window) or wider. Narrower
+# than that the figures need more room than there is, and the table scrolls sideways: 23 px
+# at 900 px, 123 px at 800 px. That is right, a figure must not be cut.
 FIT_TABLE_CLASS = "dsql-fit-table"
 FIT_TABLE_CSS = """
-.dsql-fit-table thead th {
-  white-space: normal;
-  vertical-align: bottom;
-  line-height: 1.2;
-}
-.dsql-fit-table thead th:first-child,
-.dsql-fit-table tbody td:first-child {
-  white-space: normal;
-  word-break: break-all;
-}
+.dsql-fit-table .q-table :is(th, td) { padding: 4px 6px; }
 """
 
-# Quasar QTable prop that lets cell text WRAP instead of being held on one line and clipped
-# (it is what removes ``q-table--no-wrap``; see the note above). Use it on any table with a
-# prose column -- a remediation, a detail, an explanation -- because such a column is always
-# the widest, so it is the first thing pushed out of view and the last thing the operator can
-# read. Measured on the prerequisite results table with the real 801-character
-# detail+remediation of a failed PostgreSQL replication-objects check, in a 1304px-wide card:
-# without it the cell was 4656px on one line and ``.q-table__middle`` scrolled (scrollWidth
-# 5082); with it the cell wraps to 1092px, scrollWidth equals the viewport (no horizontal
-# scrollbar) and the row grows from 48px to 112px. Height is the correct trade: an
-# operator can scroll the page, and a hidden remediation is the whole cost of not doing it.
+# Quasar QTable prop that lets EVERY cell wrap. Without it only the first and the last column
+# do, so set it on a table with a column of text in between.
 WRAP_CELLS_PROP = "wrap-cells"
 
 
 def fit_table_css(ui) -> None:
-    """Install :data:`FIT_TABLE_CSS` once, so a wide table fits its card.
+    """Install :data:`FIT_TABLE_CSS` once, for a table that carries :data:`FIT_TABLE_CLASS`.
 
-    Call before building a table that carries :data:`FIT_TABLE_CLASS`. ``ui.add_css``
-    de-duplicates by content, so calling it per render (or per poll) is free.
+    ``ui.add_css`` de-duplicates by content, so calling it per render (or per poll) is free.
     """
     ui.add_css(FIT_TABLE_CSS)  # type: ignore[attr-defined]
 
@@ -756,16 +642,17 @@ def radio_tiles(
     ``icon`` and ``description`` may be empty. ``selected`` is the currently chosen
     value (compared by equality). ``on_select`` is called with the clicked value --
     including when it is already selected, so a caller can treat re-selecting as
-    confirming a default. ``locked`` mutes the group and drops the click handlers.
+    confirming a default. ``locked`` greys the group (the stylesheet does, its text stays
+    readable) and drops the handlers.
     ``compact`` drops the min-height and tightens padding for a small inline group.
     """
-    with ui.row().classes("w-full gap-3 items-stretch no-wrap"):
+    with ui.row().classes("w-full gap-3 items-stretch no-wrap").props("role=radiogroup"):
         for value, icon, label, description in options:
             is_selected = value == selected
             border = "border-blue-500" if is_selected else "border-gray-300"
             bg = "bg-blue-50" if is_selected else "bg-white"
             interactivity = (
-                "opacity-60 cursor-not-allowed"
+                "cursor-not-allowed"
                 if locked
                 else "cursor-pointer hover:border-blue-400"
             )
@@ -774,8 +661,18 @@ def radio_tiles(
                 f"flex-1 {padding} rounded-lg border {border} {bg} {interactivity} "
                 "transition-colors gap-1"
             )
-            if not locked:
-                tile.on("click", lambda _e=None, _v=value: on_select(_v))
+            tile.props(f"role=radio aria-checked={str(is_selected).lower()}")
+            if locked:
+                tile.props("aria-disabled=true")
+            else:
+                # Returns what the handler returns: an asynchronous one is awaited.
+                def _pick(_e=None, _v=value):
+                    return on_select(_v)
+
+                # A radio of a form is reached with Tab and chosen with Space or Enter.
+                tile.props("tabindex=0")
+                tile.on("click", _pick).on("keydown.enter", _pick)
+                tile.on("keydown.space.prevent", _pick)
             with tile:
                 with ui.row().classes("items-center gap-2 no-wrap"):
                     ui.icon(
@@ -895,11 +792,11 @@ def definition_row(ui, term, description: str = "", *, term_width: str = "min-w-
     ``term`` (e.g. a table column name) sits on the left at a fixed min-width so
     terms align into a column, and the description flows to its right. Returns the
     **description container** so the caller can append rich content — e.g. status
-    badges that match a table's cells — via ``with``::
+    states that match a table's cells — via ``with``::
 
         desc = definition_row(ui, "Consistency")
         with desc:
-            ui.badge("consistent").props("color=positive outline")
+            render_state(ui, "Consistent", tone="ok")
 
     When ``description`` text is given it is rendered as a plain label inside that
     container. Reusing this keeps every in-app legend visually identical.
@@ -1006,16 +903,10 @@ __all__ = [
     "STATE_TONES",
     "render_state",
     "render_tag",
-    "STATUS_DOT_TONES",
-    "render_status_dot",
     "STATUS_PILL_TONES",
     "render_status_pill",
-    "CHIP_GROUP_PALETTE",
-    "CHIP_GROUP_QUASAR_COLOR",
-    "chip_group_index",
+    "CHIP_GROUP_TEXT",
     "chip_group_text_class",
-    "chip_group_quasar_color",
-    "schema_chip_classes",
     "EXPANSION_PANEL_CLASSES",
     "WRAP_CELLS_PROP",
     "FILTER_SELECT_PROPS",
