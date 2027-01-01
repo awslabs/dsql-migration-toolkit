@@ -976,9 +976,7 @@ def build_connect_page(
             source_badge = _section_header(
                 "storage",
                 "Source (RDS / Aurora)",
-                connection_status_badge(
-                    state.source_verified, state.source_failure is not None
-                ),
+                connection_status_badge(state.source_verified),
             )
             with ui.row().classes("w-full gap-4 no-wrap items-start"):
                 source_host = ui.input("Host", value=src_host or "").classes("grow")
@@ -1324,9 +1322,7 @@ def build_connect_page(
             target_badge = _section_header(
                 "cloud",
                 "Target (Aurora DSQL)",
-                connection_status_badge(
-                    state.target_verified, state.target_failure is not None
-                ),
+                connection_status_badge(state.target_verified),
             )
             # Before-you-connect prerequisite (action-required) -> a real alert box,
             # not faint gray text, so it is not missed: the cluster is NOT created

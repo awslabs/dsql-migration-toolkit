@@ -19,8 +19,9 @@ import pytest
 from sqlalchemy.exc import OperationalError
 
 from dsql_migrator.config import SecretValue
-from dsql_migrator.core.models import MigrationMode, SourceConnectionConfig
+from dsql_migrator.core.models import MigrationMode, SourceConnectionConfig, WorkflowState
 from dsql_migrator.core.validator import _connect_cause, _safe_error_message
+from dsql_migrator.ui.evaluation import EvaluationState, _install_poll_timer
 from tests.test_g12_table_set_after_load import _loaded, _screen
 from tests.test_g81_refresh_review import _run_sc_refresh
 from tests.test_ui_evaluation import _empty_target, _screen_runner, _target_factory
@@ -86,6 +87,28 @@ def test_evaluation_explains_it(monkeypatch, rerun: bool) -> None:
     assert logged == (
         "OperationalError: MySQL error 2003: Can't connect to MySQL server on 'h' (timed out)"
     )
+
+
+def test_a_new_evaluation_forgets_why_the_last_one_failed() -> None:
+    """A run that the stall watchdog ends has no words of its own worker: the poll must show
+    the watchdog's message, not the error of the run before."""
+    state = EvaluationState()
+    state.begin_run()
+    state.run_failure = "The source cannot be reached."
+    state.job_token, state.job_id = state.begin_run(), "job"
+    polls: list = []
+    _install_poll_timer(
+        SimpleNamespace(timer=lambda _seconds, poll: polls.append(poll)),
+        SimpleNamespace(
+            get_status=lambda _job: SimpleNamespace(status="FAILED"),
+            get_error=lambda _job: "No progress for 600s",
+        ),
+        SimpleNamespace(workflow=WorkflowState(), set_workflow=lambda _workflow: None),
+        state,
+        lambda: None,
+    )
+    polls[0]()
+    assert state.error == "No progress for 600s"
 
 
 def test_evaluation_shows_and_logs_no_password(monkeypatch) -> None:
