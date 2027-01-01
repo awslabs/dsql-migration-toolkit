@@ -228,7 +228,7 @@ def build_cdc_teardown_hooks(
         # real, still-billing failure). This is the only self-poll-less banner, so the
         # extra read fires only while a failure would be shown.
         would_show_failed = state == "failed" or _stack_status_needs_cleanup(
-            getattr(migration_state, "cdc_stack_phase_status", None)
+            _tracked_stack_status(migration_state)
         )
         if would_show_failed and _cdc_teardown_stack_confirmed_gone(migration_state):
             _note_stack_gone(migration_state)
@@ -286,7 +286,7 @@ def build_cdc_teardown_hooks(
         # last probed stack status (cached -- no AWS call on this render path) and keep
         # an actionable failed banner when the stack is still in a failed/rolled-back
         # state.
-        _last_status = getattr(migration_state, "cdc_stack_phase_status", None)
+        _last_status = _tracked_stack_status(migration_state)
         _settled_state = _settled_teardown_banner_state(_last_status)
         if _settled_state is not None:
             # needs_cleanup is True for the *_IN_PROGRESS statuses too, so a stack still
@@ -393,9 +393,22 @@ def build_cdc_teardown_hooks(
             stack, migration_state.cdc_teardown_kind
         )
 
+    def _tracks_own_stack(migration_state) -> bool:
+        """Whether the marker tracks the stack that this session's cached state describes."""
+        return migration_state.cdc_teardown_stack == migration_state.cdc_stack_name
+
+    def _tracked_stack_status(migration_state) -> Optional[str]:
+        """The last read CloudFormation status of the tracked stack, when it was read: the
+        cached one is of this session's own stack and says nothing about another."""
+        if not _tracks_own_stack(migration_state):
+            return None
+        return getattr(migration_state, "cdc_stack_phase_status", None)
+
     def _note_stack_gone(migration_state) -> None:
-        """The tracked stack does not exist any more, whoever deleted it."""
-        migration_state.set_cdc_stack_phase("absent", status=None)
+        """The tracked stack does not exist any more, whoever deleted it. This session's own
+        stack can be another one, which Start over left as it is."""
+        if _tracks_own_stack(migration_state):
+            migration_state.set_cdc_stack_phase("absent", status=None)
         _note_delete_submitted(migration_state, migration_state.cdc_teardown_stack)
 
     def _note_delete_submitted(migration_state, stack: Optional[str]) -> None:

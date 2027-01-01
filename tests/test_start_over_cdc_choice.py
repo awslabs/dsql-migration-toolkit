@@ -18,10 +18,14 @@ from types import SimpleNamespace
 import pytest
 
 import dsql_migrator.core.cdc_deployer as dep
+import dsql_migrator.core.msk_connect_controller as msk_connect
+from dsql_migrator.core.cdc import cdc_expected_connector_names
 from dsql_migrator.core.cdc_stack_deployer import CdcStackDiscovery
-from dsql_migrator.ui.data_migration import _cdc_status
+from dsql_migrator.ui.data_migration import MigrationMode, _cdc_status
+from dsql_migrator.ui.data_migration._cdc_state import CdcShown, cdc_shown_state
 from dsql_migrator.ui.data_migration._cdc_status import ListedCdcStack, listed_cdc_stacks
 from dsql_migrator.ui.start_over import _cdc_teardown_banner_copy, _open_start_over_dialog
+from tests.test_cdc_shown_state import _card
 from tests.test_rr_a1_cdc_teardown_paths import PW, REGION, STACK, USER
 from tests.test_rr_as1_cdc_teardown_hooks import OTHER, SESSION, _hooks
 from tests.test_workflow import _DialogUi
@@ -275,7 +279,92 @@ def test_a_teardown_that_cannot_start_is_reported(rig) -> None:
     assert "could not delete CDC infrastructure" in text and OTHER in text
 
 
+def test_a_second_click_on_start_over_does_nothing(rig) -> None:
+    """A double click: the second one found the session reset and said that CDC could not be
+    stopped, while its stop ran."""
+    ui = _start_over(rig)
+    said = list(ui.notifications)
+    rig.session.target_config = None  # as the app's own reset leaves it
+    ui.reset_click()
+    assert ui.notifications == said and len(rig.jm.works) == 1
+
+
+def test_the_text_must_still_be_right_at_the_click(rig) -> None:
+    ui = _Ui()
+    _open_start_over_dialog(
+        ui, rig.session, lambda: None, lambda _v: None, lambda: None, object(),
+        cdc_deployed=False,
+    )
+    ui.reset_click()
+    assert "Type RESET" in ui.notifications[0]
+    ui.input_on_change(SimpleNamespace(value="RESET"))
+    ui.reset_click()  # a refused click does not use up the button
+    assert ui.notifications[-1].startswith("Session reset")
+
+
 # --- afterwards: retry, banner, restart -----------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["stop", "delete"])
+def test_what_start_over_does_is_said_after_a_reconnect(rig, kind) -> None:
+    """The session is new and has no job of its own. CloudFormation has not begun, so both
+    connectors still run."""
+    _start_over(rig, tile=kind)
+    (job,) = rig.jm.works
+    rig.jm.status[job] = "RUNNING"
+    state, both = rig.state, cdc_expected_connector_names(STACK)
+    state.set_cdc_stack_name(STACK)
+    state.set_cdc_stack_phase("running", status="UPDATE_COMPLETE")
+    state.set_cdc_controller(object())
+    state.set_cdc_connector_names(both)
+    state.set_cdc_connector_running_names(both)
+    state.note_cdc_tasks_read(both)
+    shown = {"stop": CdcShown.STOPPING, "delete": CdcShown.DELETING}[kind]
+    assert cdc_shown_state(state, rig.jm) is shown
+    assert _card(state, rig.jm)[1] == {"stop": "Stopping…", "delete": "Deleting…"}[kind]
+    state.set_cdc_stack_name(OTHER)  # another stack's teardown says nothing about this one
+    assert cdc_shown_state(state, rig.jm) is not shown
+
+
+@pytest.mark.parametrize("own_status", ["UPDATE_COMPLETE", "UPDATE_ROLLBACK_FAILED"])
+def test_the_end_of_another_stacks_delete_says_nothing_about_the_kept_one(
+    rig, monkeypatch, own_status
+) -> None:
+    kept = CdcStackDiscovery(
+        own_status,
+        {**_stack().current_parameters, "MskBootstrapServers": "", "DeploySink": "true"},
+        own_status == "UPDATE_COMPLETE",
+    )
+    rig.deployer.stacks = {STACK: kept, OTHER: _stack("xyz")}
+    _start_over(rig, tile="none", tick=(OTHER,))
+    # The operator connected again: the page read the stack, took its tables, checked them.
+    state = rig.state
+    state.set_cdc_stack_name(STACK)
+    monkeypatch.setattr(
+        msk_connect, "build_msk_connect_controller",
+        lambda *_a, **_k: SimpleNamespace(list_connectors_checked=lambda: (True, [])),
+    )
+    _cdc_status._discover_cdc_controller(state, rig.session)
+    state.adopt_stack_selection(STACK, ["app.t"])
+    state._prereq_reports[MigrationMode.CDC] = object()
+
+    def _known() -> tuple:
+        return (
+            state.cdc_stack_phase, state.cdc_stack_phase_status,
+            list(state.selection.selected_tables), list(state._prereq_reports),
+            cdc_shown_state(state, rig.jm),
+        )
+
+    before = _known()
+    assert before[2:4] == (["app.t"], [MigrationMode.CDC])
+    del rig.deployer.stacks[OTHER]  # it is gone; its job still works on what it left
+    rig.jm.status[state.cdc_teardown_job_id] = "RUNNING"
+    assert rig.hooks.cdc_teardown_banner()["stack"] == OTHER
+    assert _known() == before
+    _run_all(rig)
+    assert rig.hooks.cdc_teardown_banner() is None  # and not "failed", as the kept one is
+    assert rig.hooks.cdc_teardown_done() == {"kind": "delete", "stacks": [OTHER]}
+    assert _known() == before
 
 
 def test_a_retry_and_the_banner_touch_only_what_was_chosen(rig) -> None:

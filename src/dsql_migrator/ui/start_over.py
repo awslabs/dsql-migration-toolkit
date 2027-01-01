@@ -448,7 +448,13 @@ def _open_start_over_dialog(
                     return candidate.strip().upper()
             return ""
 
+        confirmed = {"value": False}
+
         def _go() -> None:
+            # A double click sends two clicks. The second one would act on the session that
+            # the first has reset, and report that CDC could not be stopped.
+            if confirmed["value"]:
+                return
             # Re-validate at CLICK time. The click is its own round-trip, so the value is
             # certainly synced by now -- and a button that was enabled and then edited back
             # to something else must not reset the session.
@@ -458,6 +464,7 @@ def _open_start_over_dialog(
                     type="warning",
                 )
                 return
+            confirmed["value"] = True
             dialog.close()
             # Tear down CDC per the user's choice BEFORE wiping the session, so the
             # teardown captures the (about-to-be-reset) stack/region config. "stop"
