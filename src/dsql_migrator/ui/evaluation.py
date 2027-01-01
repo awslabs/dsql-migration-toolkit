@@ -841,6 +841,70 @@ def sort_assessment_items(items: list) -> list:
     return importance_order(items)
 
 
+def _finding_rule_ids(item: AssessmentItem) -> list[str]:
+    """The rule ids of an object's findings; its own for a report saved before findings were
+    kept one by one."""
+    return [concern.rule_id for concern in (item.concerns or ())] + [item.rule_id]
+
+
+@dataclass(frozen=True)
+class AssessmentFinding:
+    """One finding across the schema: its rule id (the name the objects, the search and the
+    manual use), the most severe class it has, and how many objects have it ("6 tables")."""
+
+    rule_id: str
+    classification: str
+    objects: str
+
+
+def assessment_findings(items: list) -> list[AssessmentFinding]:
+    """The report's findings, the one most objects have first.
+
+    Advice ("Recommended") and notes on what converts by itself come after the findings to
+    decide on, as they do on one object: nearly every table has an advice, which would
+    otherwise fill the top of the list. An object that has a finding twice counts once.
+    """
+    order = ("UNSUPPORTED", "MANUAL", "RECOMMENDED", "AUTO")
+    kinds: dict[str, dict[str, int]] = {}
+    worst: dict[str, int] = {}
+    for item in items:
+        found: dict[str, int] = {}
+        for concern in item.concerns or ():
+            value = "RECOMMENDED" if concern.is_advisory else concern.classification.value
+            rank = order.index(value)
+            found[concern.rule_id] = min(rank, found.get(concern.rule_id, rank))
+        if not item.concerns and item.rule_id != "COMPATIBLE":
+            found[item.rule_id] = order.index(item.classification.value)
+        for rule_id, rank in found.items():
+            by_kind = kinds.setdefault(rule_id, {})
+            by_kind[item.kind] = by_kind.get(item.kind, 0) + 1
+            worst[rule_id] = min(rank, worst.get(rule_id, rank))
+    ranked = sorted(
+        kinds,
+        key=lambda rule_id: (
+            order[worst[rule_id]] in ("RECOMMENDED", "AUTO"),
+            -sum(kinds[rule_id].values()),
+            worst[rule_id],
+            rule_id,
+        ),
+    )
+    return [
+        AssessmentFinding(
+            rule_id=rule_id,
+            classification=order[worst[rule_id]],
+            objects=_kind_count(
+                next(iter(kinds[rule_id])) if len(kinds[rule_id]) == 1 else "",
+                sum(kinds[rule_id].values()),
+            ),
+        )
+        for rule_id in ranked
+    ]
+
+
+# Findings listed above the objects before "Show all".
+FINDINGS_SHOWN = 5
+
+
 def filter_assessment_items(
     items: list, *, classification: str = "ALL", effort: str = "ALL", name: str = ""
 ) -> list:
@@ -854,9 +918,10 @@ def filter_assessment_items(
     ``AUTO`` objects carry no effort, selecting a specific effort naturally
     excludes them. ``name`` keeps the objects whose name contains it, ignoring case and
     surrounding spaces -- the rule Schema Conversion's "Filter objects by name" box
-    applies to its tree -- or that carry a finding whose rule id is it, holds it with its
-    underscores, or has it as a word (BYTEA_KEY, bytea, collation): one fix often applies
-    across many tables. Order is preserved, so callers can sort first and filter after.
+    applies to its tree -- or that carry a finding whose rule id is it or, when no finding
+    has exactly that id, holds it with its underscores or has it as a word (BYTEA_KEY,
+    bytea, collation): one fix often applies across many tables. Order is preserved, so
+    callers can sort first and filter after.
     """
     from dsql_migrator.core.models import Classification, EffortLevel
 
@@ -871,6 +936,13 @@ def filter_assessment_items(
         "SIGNIFICANT": EffortLevel.SIGNIFICANT,
     }.get(effort)
     needle = (name or "").strip().lower()
+    # A whole rule id means that finding alone: AUTO_INCREMENT is not AUTO_INCREMENT_STEP,
+    # and the list of findings above the objects says how many have it.
+    whole_rule = "_" in needle and any(
+        (rule_id or "").lower() == needle
+        for item in items
+        for rule_id in _finding_rule_ids(item)
+    )
 
     def _rule_matches(rule_id: Optional[str]) -> bool:
         # A rule id is searched as one: whole (or a part with '_'), or one of its words --
@@ -879,6 +951,8 @@ def filter_assessment_items(
         rule = (rule_id or "").lower()
         if not rule or rule == "compatible":
             return False
+        if whole_rule:
+            return needle == rule
         return needle in rule if "_" in needle else needle in rule.split("_")
 
     def _keep(item) -> bool:
@@ -887,8 +961,8 @@ def filter_assessment_items(
         if effort_target is not None and item.effort != effort_target:
             return False
         if needle and needle not in item.object_name.lower() and not any(
-            _rule_matches(concern.rule_id) for concern in (item.concerns or ())
-        ) and not _rule_matches(item.rule_id):
+            _rule_matches(rule_id) for rule_id in _finding_rule_ids(item)
+        ):
             return False
         return True
 
@@ -1642,6 +1716,8 @@ class EvaluationState:
         # UI-thread only and never persisted, like the filters above).
         self.name_filter: str = ""
         self.list_pages: dict[str, int] = {}
+        # Whether the list of findings shows all of them or the first ones.
+        self.show_all_findings: bool = False
         self._result: Optional[EvaluationResult] = None
         self._error: Optional[str] = None
         # Coarse progress for the in-progress UI, updated by the background
@@ -2894,6 +2970,7 @@ def _render_assessment(
         if clearing:
             return
         _sync_controls()
+        _mark_finding()
         # A different set of objects, so every group starts again at its first page.
         view.list_pages.clear()
         object_list.refresh()  # type: ignore[attr-defined]
@@ -2912,6 +2989,49 @@ def _render_assessment(
         finally:
             clearing = False
         _list_changed()
+
+    # What was found, before the objects it was found on. Without the list's filter (no
+    # eval_state) there is nothing to choose a finding for.
+    findings = assessment_findings(report.assessed_items) if eval_state is not None else []
+    finding_buttons: dict[str, object] = {}
+
+    def _finding_chosen(rule_id: str) -> bool:
+        # The list's search text is the one place that says what it is filtered by.
+        return rule_id.lower() == view.name_filter.lower()
+
+    def _mark_finding() -> None:
+        # In place: a redraw would take the keyboard focus from the button just pressed.
+        for rule_id, button in finding_buttons.items():
+            chosen = _finding_chosen(rule_id)
+            button.props(  # type: ignore[attr-defined]
+                f"{'outline' if chosen else 'flat'} aria-pressed={'true' if chosen else 'false'}",
+                remove="flat" if chosen else "outline",
+            )
+
+    def on_finding(rule_id: str) -> None:
+        view.name_filter = "" if _finding_chosen(rule_id) else rule_id
+        _list_changed()
+
+    def on_show_all() -> None:
+        view.show_all_findings = not view.show_all_findings
+        finding_list.refresh()  # type: ignore[attr-defined]
+
+    @ui.refreshable  # type: ignore[attr-defined]
+    def finding_list() -> None:
+        finding_buttons.clear()
+        finding_buttons.update(
+            _render_findings(
+                ui,
+                findings,
+                show_all=view.show_all_findings,
+                on_finding=on_finding,
+                on_show_all=on_show_all,
+            )
+        )
+        _mark_finding()
+
+    if findings:
+        finding_list()
 
     if eval_state is not None:
         # A handler fires only when THIS control's value changed, so it always redraws:
@@ -2980,6 +3100,38 @@ def _render_assessment(
         )
 
     object_list()
+
+
+def _render_findings(
+    ui: object,
+    findings: "list[AssessmentFinding]",
+    *,
+    show_all: bool,
+    on_finding: Callable[[str], None],
+    on_show_all: Callable[[], None],
+) -> "dict[str, object]":
+    """The findings with how many objects have each, as buttons that filter the object list;
+    the buttons by rule id.
+
+    The first :data:`FINDINGS_SHOWN` of them, and "Show all" when there are more.
+    """
+    buttons: dict[str, object] = {}
+    ui.label("Findings").classes("text-sm font-semibold text-gray-700")  # type: ignore[attr-defined]
+    inline_hint(ui, "Choose a finding to list its objects. Choose it again to list them all.")
+    with ui.column().classes("gap-0 w-full"):  # type: ignore[attr-defined]
+        for finding in findings if show_all else findings[:FINDINGS_SHOWN]:
+            with ui.row().classes("items-center gap-2"):  # type: ignore[attr-defined]
+                buttons[finding.rule_id] = ui.button(  # type: ignore[attr-defined]
+                    f"{finding.rule_id} - {finding.objects}",
+                    on_click=lambda _event=None, rule_id=finding.rule_id: on_finding(rule_id),
+                ).props("dense no-caps size=sm color=primary")
+                render_classification(ui, finding.classification)
+        if len(findings) > FINDINGS_SHOWN:
+            ui.button(  # type: ignore[attr-defined]
+                "Show fewer" if show_all else f"Show all {len(findings):,} findings",
+                on_click=on_show_all,
+            ).props("dense no-caps size=sm flat color=grey-7")
+    return buttons
 
 
 def _render_object_list(

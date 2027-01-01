@@ -3208,3 +3208,99 @@ def test_the_verdict_counts_the_standalone_sequences_to_create() -> None:
     assert score.summary.endswith(
         " 1 sequence must be re-created by hand: the tool does not convert it."
     )
+
+
+# -- The list of findings above the objects ------------------------------------------------------
+
+
+def _with_findings(name: str, *rules: str, kind: str = "TABLE", advice: tuple = ()):
+    from dsql_migrator.core.models import (
+        AssessmentConcern,
+        AssessmentItem,
+        ConversionNoteKind,
+    )
+
+    concerns = [
+        AssessmentConcern(rule_id=rule, classification=Classification.MANUAL) for rule in rules
+    ] + [
+        AssessmentConcern(
+            rule_id=rule, classification=Classification.MANUAL,
+            note_kind=ConversionNoteKind.RECOMMENDATION,
+        )
+        for rule in advice
+    ]
+    return AssessmentItem(
+        object_name=name,
+        rule_id=concerns[0].rule_id if concerns else "COMPATIBLE",
+        classification=Classification.MANUAL if rules else Classification.AUTO,
+        kind=kind,
+        concerns=concerns,
+    )
+
+
+def test_the_findings_say_how_many_objects_have_each_most_first() -> None:
+    from dsql_migrator.ui.evaluation import assessment_findings
+
+    items = [
+        _with_findings("app.a", "CI_COLLATION", "ENUM_SET_TYPE", advice=("AUTO_INCREMENT",)),
+        _with_findings("app.b", "CI_COLLATION", "CI_COLLATION", advice=("AUTO_INCREMENT",)),
+        _with_findings("app.c", advice=("AUTO_INCREMENT",)),
+        _with_findings("app.v", "CI_COLLATION", kind="VIEW"),
+        _with_findings("UTC+9", "SOURCE_TIME_ZONE", kind="DATABASE"),
+        _with_findings("app.clean"),
+    ]
+    # Advice last: nearly every table has one, and nothing has to be decided for it.
+    assert [(f.rule_id, f.objects, f.classification) for f in assessment_findings(items)] == [
+        ("CI_COLLATION", "3 objects", "MANUAL"),
+        ("ENUM_SET_TYPE", "1 table", "MANUAL"),
+        ("SOURCE_TIME_ZONE", "1 database-level item", "MANUAL"),
+        ("AUTO_INCREMENT", "3 tables", "RECOMMENDED"),
+    ]
+
+
+def test_a_finding_filters_the_objects_and_a_second_click_lists_them_all() -> None:
+    from dsql_migrator.core.models import AssessmentReport
+    from dsql_migrator.ui.evaluation import _render_assessment
+
+    report = AssessmentReport.from_items(
+        [
+            _with_findings("app.a", "CI_COLLATION"),
+            _with_findings("app.b", "CI_COLLATION", advice=("AUTO_INCREMENT",)),
+            # Its id holds the one above: choosing that one must not list this.
+            _with_findings("step 2", "AUTO_INCREMENT_STEP", kind="DATABASE"),
+        ]
+    )
+    state = EvaluationState()
+    ui = _ItemUi()
+    _render_assessment(ui, report, eval_state=state)
+    (choose,) = ui.buttons["CI_COLLATION - 2 tables"]
+    choose()
+    assert state.name_filter == "CI_COLLATION" == ui.inputs[0][0].value
+    assert ui.texts[-1] != "" and "2 of 3 objects match" in ui.texts
+    choose()
+    assert state.name_filter == "" == ui.inputs[0][0].value
+    assert len(ui.inputs) == 1 and ui.refreshes == 2  # the object list alone, once a click
+    ui.buttons["AUTO_INCREMENT - 1 table"][-1]()
+    assert "1 of 3 objects match" in ui.texts
+
+
+def test_many_findings_show_the_first_ones_and_show_all_survives_a_redraw() -> None:
+    from dsql_migrator.core.models import AssessmentReport
+    from dsql_migrator.ui.evaluation import FINDINGS_SHOWN, _render_assessment
+
+    report = AssessmentReport.from_items(
+        [_with_findings(f"app.t{i}", *(f"RULE_{k}" for k in range(i, 8))) for i in range(8)]
+    )
+    state = EvaluationState()
+
+    def shown(ui) -> list:
+        return [text.split(" - ")[0] for text in ui.buttons if text.startswith("RULE_")]
+
+    ui = _ItemUi()
+    _render_assessment(ui, report, eval_state=state)
+    assert shown(ui) == ["RULE_7", "RULE_6", "RULE_5", "RULE_4", "RULE_3"]
+    assert len(shown(ui)) == FINDINGS_SHOWN
+    ui.buttons["Show all 8 findings"][-1]()
+    again = _ItemUi()
+    _render_assessment(again, report, eval_state=state)
+    assert len(shown(again)) == 8 and "Show fewer" in again.buttons
