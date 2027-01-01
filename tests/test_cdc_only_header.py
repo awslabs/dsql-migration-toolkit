@@ -115,8 +115,12 @@ def test_a_full_load_from_before_the_type_changed_is_shown(
     s = _page(monkeypatch, job=job, status=status)
     view = _view(s)
     assert (view.label, view.tone, view.can_run) == (label, tone, False)
-    # Only a complete load leaves CDC as the next thing to do.
-    assert (view.action is not None) is (status is DONE)
+    # CDC is next, as on the page: this type cannot load the tables that are left.
+    if status is StepStatus.IN_PROGRESS:
+        assert view.action is None
+    else:
+        assert "Continue to CDC" in s.ui.texts and view.action.label == "Continue to CDC"
+        assert view.action.disabled_reason is None
 
 
 def test_a_failed_load_does_not_hide_the_state_of_cdc(monkeypatch) -> None:

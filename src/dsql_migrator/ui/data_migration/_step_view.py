@@ -63,25 +63,30 @@ def cdc_step_view(session, migration_state, job_manager) -> Optional[StepView]:
     status = get_status(session.workflow, WorkflowStep.FULL_LOAD)
     loaded = full_load_phase_status(status, full_load_ran=full_load_ran) is StepStatus.DONE
     shown = cdc_shown_state(migration_state, job_manager)
+    action = (
+        None
+        if not shown.before_start
+        or shown is CdcShown.STARTS_BY_ITSELF
+        or (cdc_only and not migration_state.prereqs_passed)
+        else _continue_to_cdc(migration_state)
+    )
     if full_load_ran and not loaded:
         if not cdc_only or status is not StepStatus.FAILED:
             return None
-        # A load from before the type was changed. CDC can run without it, so say both.
+        # A load from before the type was changed. CDC can run without it, so say both; its
+        # Start dialog names the tables that are not loaded.
         load = load_step_view(session, migration_state, job_manager) or StepView(
             "Full Load failed", "bad"
         )
         return StepView(
-            f"{load.label} - {shown.label}", "bad" if shown.tone == "bad" else load.tone
+            f"{load.label} - {shown.label}",
+            "bad" if shown.tone == "bad" else load.tone,
+            action,
         )
     if not shown.before_start:
         return StepView(shown.label, shown.tone)
     if not loaded and not cdc_only:
         return None
-    action = (
-        None
-        if shown is CdcShown.STARTS_BY_ITSELF or (cdc_only and not migration_state.prereqs_passed)
-        else _continue_to_cdc(migration_state)
-    )
     if not loaded:
         return StepView(shown.label, shown.tone, action)
     # What the load left open stands where "Full Load done" would until CDC starts: dropped
