@@ -175,6 +175,14 @@ class _Status(NamedTuple):
     classes: str  # the line's classes, or the notice box's
 
 
+class _Failure(NamedTuple):
+    """How a card explains its last failed connection test."""
+
+    header: str
+    body: str
+    details: Optional[str]  # the driver's text in the closed "Details", if any
+
+
 class _Ui:
     """Records every element, timer and toast ``build_connect_page`` creates."""
 
@@ -262,6 +270,20 @@ class _Ui:
             el for el in self.els
             if el.kind == "switch" and el.text == "Enable AI Assist"
         )
+
+    def failure(self, side: str) -> Optional[_Failure]:
+        """What the card of ``side`` ("source" / "target") says about a failed test now."""
+        button = self._index("button", f"Test {side} connection")
+        box = [el for el in self.els[:button] if el.kind == "column"][-1]
+        if not box.children:
+            return None
+        notice, *rest = box.children
+        assert "border-red-200" in notice.classes_str
+        labels = [el.text for el in _walk(notice) if el.kind == "label"]
+        code = [el.text for other in rest for el in _walk(other) if el.kind == "code"]
+        for other in rest:
+            assert (other.kind, other.text, other.value) == ("expansion", "Details", None)
+        return _Failure(labels[0], labels[1], code[0] if code else None)
 
     def find_button(self, text: str) -> _El:
         """The most recently created button with this text (NOT the ``ui.button``

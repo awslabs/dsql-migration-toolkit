@@ -30,12 +30,8 @@ from dsql_migrator.core.cdc_postgres import (
     dispatch_cdc_stack_params,
     dispatch_source_config,
 )
-from dsql_migrator.core.introspector import (
-    PG_ROOT_CERT_REFUSED,
-    SOURCE_TLS_NOT_OFFERED,
-    SourceIntrospector,
-    build_source_engine,
-)
+from dsql_migrator.core.connection_errors import PG_ROOT_CERT_REFUSED, SOURCE_TLS_NOT_OFFERED
+from dsql_migrator.core.introspector import SourceIntrospector, build_source_engine
 from dsql_migrator.core.models import (
     ConnectionResult,
     SourceConnectionConfig,
@@ -137,7 +133,7 @@ def test_a_server_without_tls_is_refused_only_when_tls_is_required(
 
     result = check_source_connection(_config(source_type, require_tls=True, **where), _PW)
     assert result.success is False
-    assert result.detail == f"Connection failed: {SOURCE_TLS_NOT_OFFERED}"
+    assert result.body == SOURCE_TLS_NOT_OFFERED and SOURCE_TLS_NOT_OFFERED in result.detail
     assert not any(b"reader" in data for data in got)  # no login was sent
 
     monkeypatch.delenv("PGSSLMODE")
@@ -284,7 +280,7 @@ def test_a_certificate_libpq_refuses_is_explained(source_type, require_tls, name
         _config(source_type, require_tls=require_tls)
     )
     assert result.success is False
-    assert (result.detail == f"Connection failed: {PG_ROOT_CERT_REFUSED}") is named
+    assert (result.body == PG_ROOT_CERT_REFUSED) is named
 
 
 def test_turning_it_on_keeps_the_teardowns_source_identity() -> None:

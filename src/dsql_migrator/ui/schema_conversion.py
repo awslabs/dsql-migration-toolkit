@@ -88,6 +88,7 @@ from dsql_migrator.core.converter import (
 )
 from dsql_migrator.core.sql_text import sql_without_comments, terminated_sql_statement
 from dsql_migrator.core.assessor import kind_label
+from dsql_migrator.core.connection_errors import source_error_text
 from dsql_migrator.core.prerequisites import foreign_key_types_match
 from dsql_migrator.core.source_dialect import dialect_for
 from dsql_migrator.core.source_time_zone import SourceZone, resolve_source_zone
@@ -3565,7 +3566,9 @@ def build_schema_conversion_screen(
                     )
                 except Exception as exc:  # noqa: BLE001
                     ui.notify(  # type: ignore[attr-defined]
-                        f"Could not refresh source: {exc}", type="negative"
+                        "Could not refresh source: "
+                        + source_error_text(exc, source_conn, session.source_password),
+                        type="negative",
                     )
                     return
                 vanished = list(getattr(introspector, "last_vanished", None) or [])

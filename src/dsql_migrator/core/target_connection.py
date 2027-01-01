@@ -39,6 +39,7 @@ as a separate utility in a later subtask.
 from __future__ import annotations
 
 import os
+import re
 import socket
 import threading
 import time
@@ -49,6 +50,13 @@ import certifi
 
 from dsql_migrator.config import SecretValue
 from dsql_migrator.core.aws_session import build_session
+from dsql_migrator.core.connection_errors import (
+    HOST_NOT_FOUND,
+    UNREACHABLE,
+    driver_message,
+    failed_connection,
+    redact_credentials,
+)
 from dsql_migrator.core.models import ConnectionResult, TargetConnectionConfig
 
 # DSQL admin database role; selects the admin token-generation API.
@@ -625,12 +633,13 @@ class DsqlConnector:
                 _safe_close(cursor)
             return ConnectionResult(success=True, detail="Connection successful.")
         except Exception as exc:  # noqa: BLE001 - surfaced as a failure reason
-            reason = _sanitize_message(str(exc), self._cached) or exc.__class__.__name__
-            hint = _failure_hint(reason)
-            detail = f"Connection failed: {reason}"
-            if hint:
-                detail = f"{detail} — {hint}"
-            return ConnectionResult(success=False, detail=detail)
+            token = self._cached.secret if self._cached is not None else None
+            reason = driver_message(exc, token)
+            return failed_connection(
+                explain_target_error(reason, self._config),
+                reason,
+                otherwise="Could not connect to Aurora DSQL",
+            )
         finally:
             if connection is not None:
                 _safe_close(connection)
@@ -692,15 +701,6 @@ def _safe_close(closeable: Any) -> None:
         pass
 
 
-def _sanitize_message(message: str, cached: Optional[_CachedToken]) -> str:
-    """Redact the cached IAM token from an error message (Property 7)."""
-    if cached is not None:
-        token = cached.secret.reveal()
-        if token:
-            message = message.replace(token, "***")
-    return message
-
-
 # Set by the deploy templates to the app stack's ``DsqlClusterArn`` parameter -- the ONE
 # cluster whose dsql:DbConnect / dsql:DbConnectAdmin grant was generated for this
 # deployment. Absent entirely = not a managed deployment (laptop / hand-rolled host),
@@ -738,11 +738,12 @@ def granted_dsql_cluster_endpoint() -> Optional[str]:
     return f"{identifier}.dsql.{region}.on.aws"
 
 
-def _dsql_access_denied_hint() -> str:
-    """The IAM-failure hint, aware of what THIS deployment was actually granted.
+def _access_denied(config: TargetConnectionConfig) -> str:
+    """What to do when Aurora DSQL refused the identity, by what THIS deployment was
+    actually granted.
 
-    "Confirm your AWS identity has dsql:DbConnectAdmin on this cluster" is true and
-    useless on a managed deployment: the operator cannot edit the task role, because its
+    "The identity needs dsql:DbConnectAdmin on this cluster" is true and useless on a
+    managed deployment: the operator cannot edit the task role, because its
     ``dsql:DbConnect``/``DbConnectAdmin`` Resource is GENERATED from the app stack's
     ``DsqlClusterArn`` parameter -- ONE cluster ARN fixed at deploy time -- while the
     Connect screen accepts any endpoint they type. Typing a second cluster's endpoint
@@ -750,30 +751,32 @@ def _dsql_access_denied_hint() -> str:
     IAM error whose only actionable fix is a stack parameter, and the app could not say so
     because it cannot observe its own role.
     """
-    generic = (
-        "looks like an IAM/auth issue — confirm your AWS identity has "
-        "dsql:DbConnectAdmin on this cluster and the AWS profile/region are correct"
-    )
     granted = granted_dsql_cluster_arn()
-    if granted is None:
-        return generic
-    if not granted:
+    if granted == "":
         return (
-            "this deployment was not granted access to ANY Aurora DSQL cluster — its app "
-            "stack's DsqlClusterArn parameter is empty, so no dsql:DbConnect permission "
-            "was created. Update the stack with DsqlClusterArn set to this cluster"
+            "This deployment was not granted access to ANY Aurora DSQL cluster: its app "
+            "stack's DsqlClusterArn parameter is empty, so no dsql:DbConnect permission was "
+            "created. Update the stack with DsqlClusterArn set to this cluster."
         )
     endpoint = granted_dsql_cluster_endpoint()
-    if endpoint is None:
-        # A wildcard grant, so the cluster really should be reachable: this is a genuine
-        # IAM/region problem rather than the wrong-cluster case.
-        return generic
+    # The id only: a private endpoint of the same cluster has another name behind it.
+    if endpoint and endpoint.split(".")[0] != config.cluster_endpoint.lower().split(".")[0]:
+        return (
+            f"This deployment is granted exactly ONE Aurora DSQL cluster, {endpoint}, and the "
+            "endpoint entered is a different one. Connect to that cluster, or update the app "
+            "stack's DsqlClusterArn parameter to this one (the task role's permission is "
+            "generated from it, so it cannot be widened by hand)."
+        )
+    if config.username == "admin":
+        needs = "It needs the IAM permission dsql:DbConnectAdmin on this cluster."
+    else:
+        needs = (
+            "It needs the IAM permission dsql:DbConnect on this cluster, and the database role "
+            f'"{redact_credentials(config.username)}" must be linked to it with AWS IAM GRANT.'
+        )
     return (
-        "this deployment is granted exactly ONE Aurora DSQL cluster — "
-        f"{endpoint} — and the endpoint above is a different one. Either connect to "
-        "that cluster, or update the app stack's DsqlClusterArn parameter to this one "
-        "(the task role's dsql:DbConnect permission is generated from it, so it cannot "
-        "be widened by hand)"
+        f"The cluster refused the AWS identity of this app. {needs} Check that the AWS profile "
+        "or role in use is the one you expect."
     )
 
 
@@ -804,58 +807,78 @@ def _certificate_hint(reason: str) -> str:
     return ""
 
 
-def _failure_hint(reason: str) -> str:
-    """Classify a DSQL connection failure into one actionable next step.
+_EXPIRED = re.compile(
+    r"(?:token|credentials?|signature|session)\b.*\bexpired|expiredtoken"
+)
+_NO_CREDENTIALS = re.compile(
+    r"unable to locate credentials|partial credentials found|"
+    r"error when retrieving credentials|error loading sso token"
+)
 
-    A raw psycopg/network error tells a non-expert little about whether the fix
-    is IAM, networking, or the endpoint. This maps common signatures to a short,
-    specific hint so the UI says *what to fix*, not just *that it failed*. Returns
-    "" when the cause is unclear (the raw reason already shows).
-    """
-    # First: these messages can name the endpoint, whose id can hold any letters ("iam").
+
+def explain_target_error(
+    reason: str, config: TargetConnectionConfig
+) -> "Optional[tuple[str, str]]":
+    """What happened (a header) and what to do (a body) for a refused or failed connection
+    to Aurora DSQL, from the driver's text; ``None`` when the cause is unclear.
+
+    A raw psycopg or AWS error tells a non-expert little about whether the fix is IAM, the
+    network or the endpoint. psycopg gives a failed connect no SQLSTATE, so only the text
+    can tell."""
     if certificate := _certificate_hint(reason):
-        return certificate
-    low = reason.lower()
-    # IAM / auth: PostgreSQL auth failures + AWS authorization signatures.
-    if any(
-        s in low
-        for s in (
-            "password authentication failed",
-            "authentication failed",
-            "permission denied",
-            "accessdenied",
-            "not authorized",
-            "iam",
-            "token",
-            "28000",  # invalid authorization specification
-            "28p01",  # invalid password
-        )
-    ):
-        return _dsql_access_denied_hint()
-    # Network / reachability: cannot reach the endpoint at all.
-    if any(
-        s in low
-        for s in (
-            "timeout",
-            "timed out",
-            "could not connect",
-            "connection refused",
-            "no route to host",
-            "network is unreachable",
-            "name or service not known",
-            "could not translate host name",
-            "temporary failure in name resolution",
-        )
-    ):
         return (
-            "looks like a network/endpoint issue — check the cluster endpoint is "
-            "correct and reachable (VPC egress / security group / DNS) from where "
-            "this tool runs"
+            "The cluster's TLS certificate was refused",
+            f"{certificate[0].upper()}{certificate[1:]}.",
         )
-    # TLS: DSQL requires SSL.
-    if "ssl" in low or "tls" in low or "certificate" in low:
-        return "looks like a TLS issue — Aurora DSQL requires an encrypted (SSL) connection"
-    return ""
+    low = reason.lower()
+    # Before the denial: Aurora DSQL reports a token of another Region as an access denial.
+    if "valid region" in low or "provided region_name" in low:
+        return (
+            "The AWS region is wrong",
+            f'"{redact_credentials(config.region)}" is not the region of this cluster. Enter the '
+            "region that is part of the cluster endpoint: <cluster id>.dsql.<region>.on.aws.",
+        )
+    if _EXPIRED.search(low):
+        return (
+            "The AWS credentials have expired",
+            "Sign in to AWS again (for example with aws sso login), then test again. If the "
+            "credentials come from environment variables, set new ones and restart the tool.",
+        )
+    if _NO_CREDENTIALS.search(low):
+        return (
+            "No AWS credentials found",
+            "Aurora DSQL needs a token made with AWS credentials, and this app has none. On "
+            "ECS, give the task a task role; on EC2, give the instance an instance profile. "
+            "On your own computer, sign in with aws sso login or aws configure, and choose "
+            "that AWS profile on this step.",
+        )
+    if HOST_NOT_FOUND.search(low):
+        return (
+            "Cluster endpoint not found",
+            f'No address was found for "{redact_credentials(config.cluster_endpoint)}". Copy '
+            "the endpoint again from the Aurora DSQL console. If it is right, check the DNS "
+            "settings of the network this app runs in.",
+        )
+    # A profile's role that cannot be assumed was refused by AWS, not by the cluster.
+    if "assumerole" not in low and re.search(
+        r"access ?denied|not authorized|authentication failed", low
+    ):
+        return "Access denied by Aurora DSQL", _access_denied(config)
+    if UNREACHABLE.search(low):
+        return (
+            "The cluster cannot be reached",
+            f"No connection to {redact_credentials(config.cluster_endpoint)} on port 5432 could "
+            "be opened. Check the endpoint, and that the network this app runs in has a route "
+            "to it (in a VPC: a NAT gateway or PrivateLink) and allows outbound traffic to port "
+            "5432.",
+        )
+    if "does not support ssl" in low:
+        return (
+            "The server does not offer TLS",
+            "Aurora DSQL always does, so another server answered. Check the cluster endpoint, "
+            "and that DNS or a proxy on your network does not send it to another server.",
+        )
+    return None
 
 
 def target_error_hint(exc: BaseException) -> Optional[str]:

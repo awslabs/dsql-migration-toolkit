@@ -1514,6 +1514,7 @@ async def _open_add_column_dialog(
         read_source_table,
         read_target_columns,
     )
+    from dsql_migrator.core.connection_errors import source_error_text
     from dsql_migrator.core.exclusion_rules import rule_matched_columns
     from dsql_migrator.core.target_connection import DsqlConnector
     from dsql_migrator.ui.connect import make_source_engine_factory
@@ -1602,7 +1603,11 @@ async def _open_add_column_dialog(
     try:
         plan = await run.io_bound(_build_plan)
     except Exception as exc:  # noqa: BLE001 - surfaced, never crashes the monitor
-        ui.notify(f"Could not read the schemas: {exc}", type="negative")  # type: ignore[attr-defined]
+        ui.notify(  # type: ignore[attr-defined]
+            "Could not read the schemas: "
+            + source_error_text(exc, source_config, source_password),
+            type="negative",
+        )
         return
 
     if not plan.steps and not plan.skipped and not plan.held and plan.refusal is None:

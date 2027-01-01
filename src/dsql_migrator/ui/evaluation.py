@@ -63,6 +63,7 @@ from dsql_migrator.core.assessor import (
 )
 from dsql_migrator.core.assessor import export_report as export_assessment_report
 from dsql_migrator.core.assessor import render_html_report
+from dsql_migrator.core.connection_errors import driver_message, source_error_text
 from dsql_migrator.core.introspector import SourceIntrospector
 from dsql_migrator.core.job_manager import JobManager, JobNotFoundError
 from dsql_migrator.core.models import (
@@ -1601,6 +1602,9 @@ class EvaluationState:
         # (tone, header, body) about how the last run ended when a previous report was
         # kept (a failed or cancelled re-run), shown above it; or a cancelled first run.
         self.run_notice: Optional[tuple[str, str, str]] = None
+        # Why the worker of the current run failed, in the words to show: the job keeps only
+        # the exception's own text.
+        self.run_failure: Optional[str] = None
         # Filters for the "Objects by importance" list (UI-thread only), split
         # along the two color-coded categories the summary already shows so the
         # controls read as "narrow by Classification and/or Estimated manual
@@ -1630,6 +1634,7 @@ class EvaluationState:
             self._progress_pct = 0
             self._progress_message = ""
             self.run_notice = None
+            self.run_failure = None
             self.cancel_requested = False
             return self._run_token
 
@@ -1957,7 +1962,7 @@ def build_evaluation_screen(
                     ActivityCategory.ASSESSMENT,
                     "run assessment",
                     status=ActivityStatus.FAILURE,
-                    detail=f"{type(exc).__name__}: {exc}",
+                    detail=f"{type(exc).__name__}: {driver_message(exc, inputs.source_password)}",
                     exc=exc,
                 )
                 if ai_post_event is not None and eval_state.is_current(token):
@@ -1968,15 +1973,10 @@ def build_evaluation_screen(
                         text=f"Compatibility assessment failed ({type(exc).__name__})",
                         status="error",
                     )
-                _first = str(exc).strip().splitlines()
-                _settle_from_worker(
-                    cancelled=False,
-                    error=(
-                        f"{type(exc).__name__}: {_first[0].strip()[:300]}"
-                        if _first
-                        else type(exc).__name__
-                    ),
-                )
+                error = source_error_text(exc, inputs.source_config, inputs.source_password)
+                if eval_state.is_current(token):
+                    eval_state.run_failure = error
+                _settle_from_worker(cancelled=False, error=error)
                 raise
             if not eval_state.set_result(result, token=token):
                 # Superseded (Start over, or a cancelled/reaped run that came back late):
@@ -2345,7 +2345,9 @@ def _install_poll_timer(
             mapped = _settle_unfinished_run(
                 eval_state,
                 cancelled=job.status == "CANCELLED",
-                error=job_manager.get_error(job_id) or "Evaluation failed.",
+                error=eval_state.run_failure
+                or job_manager.get_error(job_id)
+                or "Evaluation failed.",
             )
         session.set_workflow(  # type: ignore[attr-defined]
             with_status(session.workflow, WorkflowStep.EVALUATION, mapped)  # type: ignore[attr-defined]

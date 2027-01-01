@@ -96,6 +96,7 @@ from dsql_migrator.core.cdc import (
     CdcPipelineOrchestrator,
     composite_key_columns_for_cdc,
 )
+from dsql_migrator.core.connection_errors import source_error_text
 from dsql_migrator.core.converter import relation_clash_names
 from dsql_migrator.core.error_log import ErrorLogStore
 from dsql_migrator.core.job_manager import (
@@ -1526,7 +1527,8 @@ def build_data_migration_screen(
                 migration_state.clear_prereq_running(mode)
                 migration_state.open_prereq_review()
                 migration_state.set_error(
-                    f"Prerequisite checks could not complete: {exc}"
+                    "Prerequisite checks could not complete: "
+                    + source_error_text(exc, source_config, session.source_password)
                 )
                 refresh()
                 return
@@ -1814,7 +1816,11 @@ def build_data_migration_screen(
                     browser = _default_target_browser_factory(session.aws_profile)
                     new_target = await _run.io_bound(browser.browse, target_config)
                 except Exception as exc:  # noqa: BLE001
-                    ui.notify(f"Could not refresh objects: {exc}", type="negative")
+                    ui.notify(
+                        "Could not refresh objects: "
+                        + source_error_text(exc, source_config, session.source_password),
+                        type="negative",
+                    )
                     return
                 # ``replace`` copies every field this rebuild does not change -- including
                 # ``source_type``, which it used to drop, titling a PostgreSQL migration's

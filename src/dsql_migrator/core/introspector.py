@@ -34,6 +34,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.engine.url import URL
 
 from dsql_migrator.config import SecretValue, SourcePassword
+from dsql_migrator.core.connection_errors import source_connection_failure
 from dsql_migrator.core.models import (
     CheckConstraintDef,
     ColumnDef,
@@ -520,15 +521,6 @@ def source_url(conn: SourceConnectionConfig, password: Optional[SecretValue]) ->
     )
 
 
-# How PyMySQL and libpq say that the server offers no TLS and TLS was required.
-_TLS_NOT_OFFERED = (
-    "ssl is required but the server doesn't support it",
-    "server does not support ssl, but ssl was required",
-)
-SOURCE_TLS_NOT_OFFERED = (
-    "the source server does not offer TLS, and Require TLS is on, so the tool did not log "
-    "in. Enable TLS on the source, or turn Require TLS off to connect without encryption."
-)
 SOURCE_CHANGED = (
     "the source connection was changed while this was starting, so the source was not read. "
     "Try again."
@@ -536,12 +528,6 @@ SOURCE_CHANGED = (
 _NOT_LATIN_1 = (
     "the password has a character that the MySQL driver cannot send. Use a password with "
     "Latin-1 characters only."
-)
-# libpq checks the certificate under sslmode=require when it finds a root CA file.
-PG_ROOT_CERT_REFUSED = (
-    "the source's TLS certificate was checked against the CA file on the machine that runs "
-    "this tool (~/.postgresql/root.crt, or the file PGSSLROOTCERT names) and refused. Add "
-    "the source's CA certificate to that file, or remove the file."
 )
 
 
@@ -602,13 +588,6 @@ def build_source_engine(
 # the Validator: a guarded engine that sends no password. A caller that has one passes an
 # engine factory that injects it (``ui.connect.make_source_engine_factory``).
 _default_engine_factory = build_source_engine
-
-
-def _sanitize_message(message: str, secret: Optional[str]) -> str:
-    """Redact a plaintext secret from an error message (Property 7)."""
-    if secret:
-        message = message.replace(secret, "***")
-    return message
 
 
 def _default_to_str(default: object) -> Optional[str]:
@@ -1476,22 +1455,7 @@ class SourceIntrospector:
                 aurora_version=versions.aurora_version,
             )
         except Exception as exc:  # noqa: BLE001 - surfaced as a failure reason
-            message = _sanitize_message(
-                str(exc), redact.reveal() if redact is not None else None
-            )
-            reason = message or exc.__class__.__name__
-            if conn.require_tls and any(t in reason.lower() for t in _TLS_NOT_OFFERED):
-                reason = SOURCE_TLS_NOT_OFFERED
-            elif (
-                conn.require_tls
-                and conn.source_type is SourceType.POSTGRES
-                and "certificate verify failed" in reason.lower()
-            ):
-                reason = PG_ROOT_CERT_REFUSED
-            return ConnectionResult(
-                success=False,
-                detail=f"Connection failed: {reason}",
-            )
+            return source_connection_failure(exc, conn, redact)
         finally:
             if engine is not None:
                 engine.dispose()
