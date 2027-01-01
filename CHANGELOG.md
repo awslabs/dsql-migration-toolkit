@@ -36,7 +36,7 @@ This release (2027-01-01) makes every screen say what really happened, explains 
 
 ### Upgrade notes
 
-- **Only the image changes if you come from v0.1.619.** From an earlier version, update the app stack as the v0.1.619 notes say.
+- **Update the app stack with `deploy` or the new template, not only the image.** The v0.1.619 notes give the details. That version has no image of its own: its changes are part of this one.
 - **CDC: the plugins stay at v66.** Running CDC infrastructure goes on as before.
 
 ## v0.1.619
