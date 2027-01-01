@@ -139,7 +139,7 @@ from dsql_migrator.ui.cdc_replica_identity_gate import (
     replica_identity_verdict_hold,
     schedule_replica_identity_probe,
 )
-from dsql_migrator.ui.conversion_memo import render_conversion_wait
+from dsql_migrator.ui.conversion_memo import conversion_pending, render_conversion_wait
 from dsql_migrator.ui.cutover_defaults import (
     CutoverDefaultsSnapshot,
     CutoverRestoreOutcome,
@@ -3661,6 +3661,7 @@ def build_validation_screen(
     ai_tool_execute: "Optional[Callable[[str, Mapping[str, object]], str]]" = None,
     overlay_facts_reader: "Optional[Callable[..., Mapping[str, Any]]]" = None,
     target_trigger_reader: "Optional[Callable[[Sequence[str]], Mapping[str, Any]]]" = None,
+    open_step: "Optional[Callable[[WorkflowStep], object]]" = None,
 ) -> tuple[Callable[[Callable[[], None]], None], Callable[[], None]]:
     """Build the Validation screen, returning ``(content_builder, runner)``.
 
@@ -3676,7 +3677,7 @@ def build_validation_screen(
     ``target_trigger_reader`` (``names -> {table: (TargetTrigger, ...)}``) replaces the
     read of the Aurora DSQL triggers on the tables whose CHECKSUM differs
     (:func:`~dsql_migrator.core.target_introspector.target_triggers` over the session's
-    target by default).
+    target by default). ``open_step`` opens another step of the journey.
     """
     from nicegui import ui
 
@@ -4668,6 +4669,27 @@ def build_validation_screen(
             return ""
         return history_options_hint(gate)
 
+    def _open_reload(refresh: Callable[[], None]) -> None:
+        """Data Migration with its Reload specific tables dialog for the tables that differ.
+        Asked again at the click: the page can be older than what the offer depends on."""
+        inv = _inventory()
+        offer = None
+        if inv is not None and not _running_job_alive(job_manager, validation_state):
+            offer = _reload_tables_offer(
+                session, validation_state, migration_state, job_manager, inv, conv_state
+            )
+        if offer is None or open_step is None:
+            ui.notify(  # type: ignore[attr-defined]
+                "These tables cannot be reloaded right now. Open Data Migration: its Full "
+                "Load section says why.",
+                type="warning",
+            )
+            refresh()
+            return
+        migration_state.set_active_substep("full_load")
+        migration_state.pending_reload_confirm = (offer.tables, offer.drop)
+        open_step(WorkflowStep.FULL_LOAD)
+
     def _schedule_dlq_check(refresh: Callable[[], None]) -> None:
         try:
             (gate,) = _cdc_gates(
@@ -5078,6 +5100,15 @@ def build_validation_screen(
                     cdc_running=bool(active),
                     migration_type=_mtype,
                     full_load_record=_full_load_record,
+                    reload_offer=(
+                        None
+                        if busy or syncing or open_step is None or inventory is None
+                        else _reload_tables_offer(
+                            session, validation_state, migration_state, job_manager,
+                            inventory, conv_state,
+                        )
+                    ),
+                    open_reload=lambda: _open_reload(refresh),
                     identity_sync=validation_state.identity_sync,
                     identity_sync_failed=validation_state.identity_sync_failed,
                     excluded_values_remedy=(
@@ -6175,6 +6206,8 @@ def _render_result(
     checksum_trigger_lines: "Optional[Mapping[str, str]]" = None,
     stale: StaleTables = StaleTables(),
     identity_open: str = "",
+    reload_offer: "Optional[ReloadTables]" = None,
+    open_reload: "Optional[Callable[[], None]]" = None,
     verdict_area: "Optional[object]" = None,
 ) -> None:
     """Render the cut-over readiness report: verdict, checks, then the details.
@@ -6279,6 +6312,8 @@ def _render_result(
             cdc_running=cdc_running,
             migration_type=migration_type,
             full_load_record=full_load_record,
+            reload_offer=reload_offer,
+            open_reload=open_reload,
         )
     _render_failing_tables(
         ui, report, summary, drift,
@@ -6986,6 +7021,83 @@ def _render_recheck_note(
 _FACTS_PK_SAMPLE = 5
 
 
+class ReloadTables(NamedTuple):
+    """What Validation asks Data Migration's Reload specific tables dialog to start with."""
+
+    tables: "tuple[str, ...]"  # ticked
+    drop: bool  # Drop & reload chosen
+
+
+def _reload_tables_offer(
+    session: object,
+    validation_state: "ValidationState",
+    migration_state: object,
+    job_manager: JobManager,
+    inventory: SourceInventory,
+    conv_state: object,
+) -> "Optional[ReloadTables]":
+    """The tables of the report that a reload repairs, when Data Migration offers Reload
+    specific tables for them now; else ``None``. Full load only: with CDC, differences are
+    first to be waited for, and the card says what else comes before a reload.
+
+    Whether it is offered is that section's own answer (``reload_specific_offer`` and its run
+    guard). Left out: a table that is short by exactly the rows the load dropped and
+    reported, one that could not be compared, and one that changed since its comparison (it
+    needs a re-check). A changed or an extra row is repaired by Drop & reload alone.
+
+    Called while the page is drawn: no I/O, and ``None`` while the guard would first have to
+    convert a large schema."""
+    from dsql_migrator.ui.data_migration import (
+        reload_specific_offer,
+        retry_added_tables_guard,
+        scoped_full_load_view,
+    )
+    from dsql_migrator.ui.data_migration._cdc_status import _current_job
+    from dsql_migrator.ui.data_migration._models import MigrationType
+
+    report = validation_state.result
+    if (
+        report is None
+        or getattr(session, "migration_type", None) is not MigrationType.FULL_LOAD_ONLY
+        or migration_state.migration_type is not MigrationType.FULL_LOAD_ONLY  # type: ignore[attr-defined]
+    ):
+        return None
+    job = _current_job(job_manager, migration_state.job_id)  # type: ignore[attr-defined]
+    if (
+        job is None
+        or job.status in ("PENDING", "RUNNING")
+        or conversion_pending(conv_state, inventory, session_source_type(session))
+    ):
+        return None
+    view = scoped_full_load_view(
+        migration_state, job_manager, migration_state.drawn_selection(), job=job  # type: ignore[attr-defined]
+    )
+    offer = reload_specific_offer(
+        migration_state, job_manager, session, view,
+        retry_added_tables_guard(migration_state, job_manager, session, inventory, []),
+    )
+    if offer is None or offer.refusal is not None:
+        return None
+    stale = validation_stale_tables(
+        validation_state, migration_state, job_manager,
+        session.workflow,  # type: ignore[attr-defined]
+    )
+    wanted = (
+        set(summarize_validation(report).differing_tables) & set(offer.loaded)
+    ) - {*stale.recreated, *stale.reloaded}
+    if not wanted:
+        return None
+    return ReloadTables(
+        tuple(sorted(wanted)),
+        drop=any(
+            item.checksum_match is False
+            or (item.reconcile is not None and item.reconcile.extra_on_target > 0)
+            for item in report.items
+            if item.table in wanted
+        ),
+    )
+
+
 def _render_recovery_section(
     ui: object, summary: ValidationSummary, drift: DriftDisplay, *,
     diagnose_provider=None,
@@ -6995,8 +7107,13 @@ def _render_recovery_section(
     cdc_running: bool = False,
     migration_type: "Optional[object]" = None,
     full_load_record: bool = True,
+    reload_offer: "Optional[ReloadTables]" = None,
+    open_reload: "Optional[Callable[[], None]]" = None,
 ) -> None:
     """Render the mismatch-recovery guidance as its OWN titled section card.
+
+    ``reload_offer`` (:func:`_reload_tables_offer`): on the two cards that tell a Full load
+    only migration to Drop & reload, a button that opens that dialog (``open_reload``).
 
     Grouping it in a Cloudscape "Container" (the same `_section` every other block
     uses) makes the recovery path a first-class, scannable unit rather than loose
@@ -7366,6 +7483,24 @@ def _render_recovery_section(
                 else "Steps to recover",
                 steps,
             )
+        if (
+            reload_offer is not None
+            and full_load_only
+            and not (nothing_to_backfill or fully_explained or rest_explained)
+            and (summary.has_extra_target_rows or summary.checksum_only_tables)
+        ):
+            count = len(reload_offer.tables)
+            with ui.row().classes("w-full justify-end items-center gap-3"):  # type: ignore[attr-defined]
+                inline_hint(
+                    ui,
+                    f"Opens the reload dialog on Data Migration with {_tables(count)} ticked"
+                    + (" and Drop & reload chosen" if reload_offer.drop else "")
+                    + ". Nothing is reloaded until you confirm it there.",
+                    tone="neutral",
+                )
+                ui.button(  # type: ignore[attr-defined]
+                    "Reload these tables…", icon="replay", on_click=open_reload
+                ).props("no-caps color=primary")
         # Last: a parent row still missing on the target leaves orphans too, so the other
         # tables come first.
         if summary.orphan_count:

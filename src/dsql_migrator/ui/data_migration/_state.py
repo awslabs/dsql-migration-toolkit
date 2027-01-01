@@ -245,6 +245,9 @@ class DataMigrationState:
         self.pending_full_load_confirm: bool = False
         # The same for Retry unfinished tables, asked for by the button in the page header.
         self.pending_retry_confirm: bool = False
+        # The same for Reload specific tables, asked for by Validation: the tables to tick and
+        # whether Drop & reload is chosen.
+        self.pending_reload_confirm: "Optional[tuple[tuple[str, ...], bool]]" = None
         # What the Full Load section last offered as Retry unfinished tables: the header shows
         # the same button, so it also shows the same reason when that is disabled.
         self.retry_offer: "Optional[RetryOffer]" = None

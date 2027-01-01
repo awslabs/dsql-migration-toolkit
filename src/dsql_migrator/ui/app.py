@@ -734,6 +734,7 @@ def build_page(
         conversion_store=SCHEMA_CONVERSION_STORE,
         open_ai_scope=_open_ai_scope,
         ai_post_event=_ai_post_event,
+        open_step=lambda step: _nav["select"](step),
         # The mismatch chat can root-cause a divergence against the real converted
         # DDL / target schema / live row counts via the shared read-only tools.
         ai_tool_execute=_ai_tool_execute,
