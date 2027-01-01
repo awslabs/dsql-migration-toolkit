@@ -101,6 +101,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
 from dsql_migrator.core.batched_import import _iter_batches
+from dsql_migrator.core.connection_errors import driver_message
 from dsql_migrator.core.exporter import ExportError
 from dsql_migrator.core.exporter_mysql import _float_function
 from dsql_migrator.core.introspector import (
@@ -1071,8 +1072,8 @@ _CONNECT_PREFIX = re.compile(
 def _connect_cause(exc: BaseException) -> str:
     """Why a connection was not opened: the first line of the driver's text, without what the
     sentence around it says (the driver's class, SQLAlchemy's name for it, the address)."""
-    lines = str(getattr(exc, "orig", None) or exc).strip().splitlines()
-    return (_CONNECT_PREFIX.sub("", lines[0]).rstrip(". ") if lines else "") or type(exc).__name__
+    line = driver_message(exc).splitlines()[0]
+    return _CONNECT_PREFIX.sub("", line).rstrip(". ") or type(exc).__name__
 
 
 _RECHECK_CONNECTION_HINT = (
@@ -3865,10 +3866,9 @@ def _safe_error_message(exc: BaseException) -> str:
     "connection reset") without leaking a multi-line driver dump or any row
     values / credentials into the report (Property 7).
     """
-    text_value = str(exc).strip().splitlines()
-    detail = text_value[0].strip() if text_value else ""
+    detail = driver_message(exc).splitlines()[0].strip()
     name = type(exc).__name__
-    return f"{name}: {detail}" if detail else name
+    return name if detail == name else f"{name}: {detail}"
 
 
 # ---------------------------------------------------------------------------

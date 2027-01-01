@@ -52,7 +52,9 @@ def _refused():
 
 def _words(error) -> str:
     """The driver's own words, without SQLAlchemy's name for its class."""
-    return str(getattr(error, "orig", None) or error).splitlines()[0]
+    if isinstance(error, OperationalError):
+        return "MySQL error {}: {}".format(*error.orig.args)
+    return str(error).splitlines()[0]
 
 
 class _Plan:
