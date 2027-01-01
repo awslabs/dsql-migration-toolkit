@@ -793,7 +793,14 @@ def build_page(
         conv_state = SCHEMA_CONVERSION_STORE.get_or_create(session_id)
         if not conv_state.ticked_node_ids:
             return "Select one or more objects in the Object browser first."
-        return _conversion_wait_reason(conv_state.edited_target_ddls)
+        waiting = _conversion_wait_reason(conv_state.edited_target_ddls)
+        if waiting is None and not (
+            conv_state.selection_touched or conv_state.generated_node_ids is not None
+        ):
+            # Everything is selected at first: without this, opening the page would be
+            # enough to apply DDL to the target that the user neither chose nor saw.
+            return 'Choose "Generate DDL for selected" in the step first.'
+        return waiting
 
     def validation_run_guard() -> str | None:
         # Disable "Re-run validation" while a per-table re-check owns the single

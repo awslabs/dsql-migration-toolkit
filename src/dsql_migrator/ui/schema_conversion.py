@@ -1441,6 +1441,10 @@ class SchemaConversionState:
         # node ids committed for DDL generation by the "Generate DDL" button.
         # Generation is gated: previews render only for ``generated_node_ids``.
         self.ticked_node_ids: list[str] = []
+        # Whether that selection is the user's: they ticked or unticked something, or it was
+        # restored. Until then the screen selects everything when it opens; from then on an
+        # empty selection is one they emptied, and it stays empty.
+        self.selection_touched: bool = False
         self.generated_node_ids: Optional[list[str]] = None
         # Why the last Generate produced nothing, or None. A selection of SCHEMAS only
         # yields no table/view preview, and that used to be committed as the generated
@@ -3961,6 +3965,7 @@ def build_schema_conversion_screen(
                     ai_post_event=ai_post_event,
                     source_type=_source_type(),
                     stale_target=_stale_target,
+                    select_all_at_first=status is StepStatus.NOT_STARTED,
                 )
 
             def apply_all() -> None:
@@ -4645,6 +4650,9 @@ def _render_browser_and_preview(
     stale_target: Optional[tuple] = None,
     # The migration type is CDC only: nothing loads a table again after a Replace.
     cdc_only: bool = False,
+    # Select every object while the user has not selected or unselected any. The caller says
+    # no once the step has run: what it applied (or skipped) is not this screen's to choose.
+    select_all_at_first: bool = False,
 ) -> None:
     """Render side-by-side source/target browsers and the selected DDL diff.
 
@@ -4667,11 +4675,19 @@ def _render_browser_and_preview(
         inventory, schema_label="source", existing_objects=existing
     )
     target_nodes = build_target_object_tree(target_inventory)
+    if (
+        select_all_at_first
+        and not conv_state.selection_touched
+        and conv_state.generated_node_ids is None
+        and conv_state.apply_results is None
+    ):
+        # Again on each redraw: "all" follows a refreshed source, or another one.
+        conv_state.ticked_node_ids = _tree_leaf_ids(source_nodes)
 
     ui.label("Object browser").classes("text-lg font-semibold")  # type: ignore[attr-defined]
     ui.label(  # type: ignore[attr-defined]
-        "Tick schemas or objects in the source browser, then click "
-        "\"Generate DDL for selected\" to produce the source and target DDL."
+        "All objects are selected at first. Untick the ones you do not want to convert, "
+        "then click \"Generate DDL for selected\" to produce the source and target DDL."
     ).classes("text-sm text-gray-500")
     with ui.row().classes("w-full gap-4 items-stretch no-wrap"):  # type: ignore[attr-defined]
         # --- Source browser (checkboxes; selection drives DDL generation) -
@@ -4683,10 +4699,12 @@ def _render_browser_and_preview(
             # sides read as one comparison instead of being visibly offset.
             def _sc_select_all() -> None:
                 leaf_ids = _tree_leaf_ids(source_nodes)
+                conv_state.selection_touched = True
                 conv_state.ticked_node_ids = leaf_ids
                 tree.tick(leaf_ids)
 
             def _sc_unselect_all() -> None:
+                conv_state.selection_touched = True
                 conv_state.ticked_node_ids = []
                 tree.untick()
 
@@ -4741,6 +4759,7 @@ def _render_browser_and_preview(
 
                 def on_tick(event: object) -> None:
                     value = getattr(event, "value", None)
+                    conv_state.selection_touched = True
                     conv_state.ticked_node_ids = list(value) if value else []
 
                 def on_expand(event: object) -> None:
@@ -5057,8 +5076,7 @@ def _render_browser_and_preview(
     # --- Generated DDL comparison (only after Generate) -------------------
     if conv_state.generated_node_ids is None:
         ui.label(  # type: ignore[attr-defined]
-            "No DDL generated yet. Tick objects above and click "
-            "\"Generate DDL for selected\"."
+            "No DDL generated yet. Click \"Generate DDL for selected\" above."
         ).classes("text-sm text-gray-500")
         return
 
@@ -7497,8 +7515,8 @@ def _render_apply_controls(
     noun = "object" if table_count == 1 else "objects"
     if not generated:
         ui.label(  # type: ignore[attr-defined]
-            "Generate the DDL first — tick objects above and click \"Generate DDL for "
-            "selected\". This applies the generated, reviewed DDL, so it stays disabled "
+            "Generate the DDL first — click \"Generate DDL for selected\" above. "
+            "This applies the generated, reviewed DDL, so it stays disabled "
             "until you generate."
         ).classes("text-sm text-gray-500")
     else:
