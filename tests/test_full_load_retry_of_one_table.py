@@ -172,6 +172,45 @@ def test_an_accepted_gap_still_covers_a_retry_beside_a_table_that_did_not_load(
     assert runs.ended()[0] == "run completed (quarantine accepted)"
 
 
+def test_a_retry_is_not_complete_while_a_table_it_left_alone_has_dropped_rows(
+    monkeypatch,
+) -> None:
+    # FAILS WITHOUT THE FIX: the retry ended DONE with "run completed", and an automatic
+    # start of CDC took that for a complete Full Load.
+    runs = _Runs(monkeypatch)
+    runs.load(docs=_failed_result("docs"), plain=_loaded_result("plain", dropped=2))
+    runs.outcomes["docs"] = _loaded_result("docs")
+    assert runs.retry([DOCS]) == "FAILED"
+    assert "quarantined" in runs.error and "'Accept quarantined rows & continue'" in runs.error
+    action, detail = runs.ended()
+    assert action == "run incomplete"
+    assert "1 of 2 table(s) did not fully load; 2 row(s) quarantined" in detail
+    assert "plain: " in detail and "docs:" not in detail  # which table holds the run
+    # A later retry keeps asking, and an accepted gap no longer holds it.
+    assert runs.retry([DOCS]) == "FAILED"
+    asked = runs.error
+    assert runs.retry([DOCS], accept_quarantined_rows=True,
+                      accepted_quarantine_rows=2) == "DONE"
+    assert runs.ended()[0] == "run completed (quarantine accepted)"
+    # It is the verdict of one run over both tables.
+    both = _Runs(monkeypatch)
+    both.load(docs=_loaded_result("docs"), plain=_loaded_result("plain", dropped=2))
+    assert both.error == asked
+
+
+def test_dropped_rows_of_a_table_no_longer_selected_do_not_hold_the_retry(
+    monkeypatch,
+) -> None:
+    runs = _Runs(monkeypatch)
+    runs.load(docs=_failed_result("docs"), plain=_loaded_result("plain", dropped=2))
+    runs.outcomes["docs"] = _loaded_result("docs")
+    assert runs.retry([DOCS], run_table_names=["docs"]) == "DONE"
+    # Nor do they count against the gap that was accepted for the selected tables.
+    runs.outcomes["docs"] = _loaded_result("docs", dropped=1)
+    assert runs.retry([DOCS], run_table_names=["docs"], accept_quarantined_rows=True,
+                      accepted_quarantine_rows=1) == "DONE"
+
+
 # ---------------------------------------------------------------------------
 # The step
 # ---------------------------------------------------------------------------

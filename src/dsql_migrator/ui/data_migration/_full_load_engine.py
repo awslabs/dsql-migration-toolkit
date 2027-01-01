@@ -6215,7 +6215,8 @@ def _finalize_run(
     gap_within_acceptance = (
         accepted_quarantine_rows is None or quarantined_rows <= accepted_quarantine_rows
     )
-    if accept_quarantined_rows and quarantine_only and gap_within_acceptance:
+    accepted = accept_quarantined_rows and gap_within_acceptance
+    if accepted and quarantine_only:
         if index_pending:
             # The accepted gap no longer blocks; the missing secondary indexes still do.
             _raise_indexes_pending(index_pending)
@@ -6273,8 +6274,10 @@ def _finalize_run(
         message = str(getattr(record, "message", "") or "").strip()
         if not message or table in reasons_by_table:
             continue  # first reason per table is the representative one
-        if table in left_alone and table not in failed_tables:
-            continue  # it loaded: not why this retry is incomplete
+        if table in left_alone and table not in failed_tables and (
+            accepted or not is_quarantine_message(message)
+        ):
+            continue  # it loaded, and no dropped row of it waits for an answer
         if table in failed_tables and is_quarantine_message(message):
             continue  # a row it refused: the table's failure is recorded after it
         reasons_by_table[table] = message[:300]
@@ -8210,15 +8213,6 @@ def run_full_load_retry(
             migrator=migrator, retry=True,
         )
         raise
-    if index_only:
-        # P4a: an index-only table that dropped rows is still a quarantine-incomplete table:
-        # its earlier load's verdict stands (accept it, or reload it), as if reloaded.
-        _gaps = sum(
-            1 for chunk in prior_chunks
-            if chunk.chunk_id in index_only and (getattr(chunk, "rows_quarantined", 0) or 0)
-        )
-        if _gaps:
-            counts = counts._replace(quarantined=counts.quarantined + _gaps)
     _recreate_dependent_views(migrator)
     # G17: the guarded additions that loaded completely join the watermark's coverage --
     # BEFORE _finalize_run, so the save carrying the run's terminal status carries it too.
@@ -8235,11 +8229,16 @@ def run_full_load_retry(
     else:
         # A retry table with no prior chunk (seeded above) belongs to the run as well.
         _run_tables += sorted(retry_names - set(_run_tables))
-    # The verdict covers the whole run too: a table this retry left alone that did not load
-    # keeps it incomplete, or Validation and CDC would open over its missing rows.
-    _not_loaded = {c.chunk_id for c in prior_chunks if c.status != "DONE"} - retry_names
+    # The verdict covers the whole run too: a table this retry did not reload -- left alone, or
+    # given only its secondary indexes -- that did not load keeps it incomplete, or Validation
+    # and CDC would open over its missing rows. So does one that loaded with dropped rows,
+    # until the operator accepts them.
+    _kept = [c for c in prior_chunks if c.chunk_id in set(_run_tables) - reload]
     counts = counts._replace(
-        real_failed=counts.real_failed + len(_not_loaded.intersection(_run_tables))
+        real_failed=counts.real_failed + sum(c.status != "DONE" for c in _kept),
+        quarantined=counts.quarantined + sum(
+            c.status == "DONE" and (getattr(c, "rows_quarantined", 0) or 0) > 0 for c in _kept
+        ),
     )
     # A selected table that no load ever ran is not part of what this run reports.
     _recorded = retry_names | {c.chunk_id for c in prior_chunks}
@@ -8260,7 +8259,9 @@ def run_full_load_retry(
         foreign_keys_pending=_fk_pending,
         accept_quarantined_rows=accept_quarantined_rows,
         accepted_quarantine_rows=accepted_quarantine_rows,
-        error_job_ids=error_job_ids,
+        # Not the dropped rows of a table no longer selected: they are no part of the gap
+        # that was accepted.
+        error_job_ids={t: owner for t, owner in error_job_ids.items() if t in _run_tables},
         inputs=inputs,
     )
 

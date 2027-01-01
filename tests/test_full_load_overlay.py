@@ -1181,8 +1181,9 @@ def test_the_start_and_retry_builders_pass_the_overlay_inputs_and_consume_the_fo
     assert "frozenset(taken_replace | set(recreated_unfinished(current))) & set(names)" in src
     assert "prior_recreated_tables=prior_recreated," in src
     # Marked just before each submit, not while the inputs are built.
-    assert src.count("_mark_overlay_use(migration_state, inputs.overlay_columns) migration_state.job_id = job_manager.submit(work)") == 1
-    assert src.count("_mark_overlay_use(migration_state, retry_inputs.overlay_columns) migration_state.job_id = job_manager.submit(work)") == 1
+    assert src.count("_mark_overlay_use(migration_state, overlay_columns) try: job_id = job_manager.submit(work") == 1
+    assert src.count("_submit_load( work, names, inputs.overlay_columns,") == 1
+    assert src.count("_submit_load( work, names, retry_inputs.overlay_columns,") == 1
     # dmshared-04: the FK action and its inputs builder are make_fk_actions' now.
     fk_src = _squash(inspect.getsource(dm.make_fk_actions))
     fk_builder = fk_src[fk_src.index("def _fk_apply_inputs"):
