@@ -1727,15 +1727,15 @@ def test_retry_is_disabled_when_its_only_tables_still_need_their_checks(monkeypa
     assert retry.disabled is True and retry.tips == [GUARD]
     assert made["Re-run all tables"].disabled is True, sorted(made)
     (tone, _header, body), = [n for n in notices if n[1].startswith("Table set changed")]
-    # The notice names the checks FIRST, and why the step reads Failed.
+    # The notice names the checks FIRST, and why the step is not complete.
     assert tone == "warning"
-    assert (f"1 newly selected table (c) is not loaded yet, so this step reads Failed until it "
+    assert (f"1 newly selected table (c) is not loaded yet, so this step is not complete until it "
             f"is loaded. First: {GUARD} Then Retry unfinished tables below loads it") in body
     # Without the guard: enabled, and the notice does not mention it.
     _ui, notices, made = _render_with_buttons(monkeypatch, job=job, selected=["a", "c"])
     assert made["Retry unfinished tables (1)"].disabled is False
     (_tone, _header, body), = [n for n in notices if n[1].startswith("Table set changed")]
-    assert "First:" not in body and "so this step reads Failed until it is loaded." in body
+    assert "First:" not in body and "so this step is not complete until it is loaded." in body
 
 
 def test_mixed_retry_stays_enabled_and_the_new_rows_carry_the_guard(monkeypatch) -> None:

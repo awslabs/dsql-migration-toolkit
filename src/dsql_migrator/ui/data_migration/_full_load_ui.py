@@ -1938,7 +1938,10 @@ def _render_full_load_step(
                 await open_dialog()  # type: ignore[misc]
             finally:
                 migration_state.load_dialog_opening_since = None
-                refresh()
+                # Only the page with that button: on another one, opened meanwhile, this
+                # would drop what the operator is typing.
+                if getattr(session, "active_view", None) == WorkflowStep.FULL_LOAD.value:
+                    refresh()
 
         migration_state.load_dialog_opening_since = time.monotonic()
         # Created in the CLIENT context, not this content slot: a refresh of the content

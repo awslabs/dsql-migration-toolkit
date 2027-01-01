@@ -218,13 +218,14 @@ def test_the_header_opens_the_dialog_of_the_pages_own_retry_button(monkeypatch) 
     assert retried == [["app.b"]]
 
 
-@pytest.mark.parametrize("ask, job, status, shown", [
-    ("retry", _failed_b(), FAILED, ("1 table not loaded", "bad")),
-    ("run", _loaded(), DONE, ("Success", "ok")),
-    ("run", None, StepStatus.NOT_STARTED, ("Not started", "neutral")),
+@pytest.mark.parametrize("ask, job, status, shown, opened_meanwhile", [
+    ("retry", _failed_b(), FAILED, ("1 table not loaded", "bad"), None),
+    ("run", _loaded(), DONE, ("Success", "ok"), None),
+    ("run", None, StepStatus.NOT_STARTED, ("Not started", "neutral"), None),
+    ("retry", _failed_b(), FAILED, ("1 table not loaded", "bad"), "connect"),
 ])
 def test_the_headers_button_says_that_its_dialog_is_coming(
-    monkeypatch, ask, job, status, shown
+    monkeypatch, ask, job, status, shown, opened_meanwhile
 ) -> None:
     from dsql_migrator.ui.data_migration import _full_load_ui as fl
 
@@ -234,6 +235,7 @@ def test_the_headers_button_says_that_its_dialog_is_coming(
     _draw(s)
     before = _view(s)
     (_view(s).action.on_click if ask == "retry" else s.header_run)()
+    s.session.set_active_view(opened_meanwhile or "full_load")
     during: list = []
     refreshed: list = []
     real_step, real_set = fl._render_full_load_step, s.state.set_tables_with_data
@@ -247,8 +249,10 @@ def test_the_headers_button_says_that_its_dialog_is_coming(
     checking = during[-1]
     assert (checking.label, checking.tone) == shown  # the load's state stays readable
     assert checking.action.label == CHECKING_TARGET and checking.action.disabled_reason
-    # Drawn again once, with the button as it was.
-    assert refreshed == [before]
+    # Drawn again once, with the button as it was. Not another page that was opened while the
+    # target was checked: that would drop what the operator types there.
+    assert refreshed == ([] if opened_meanwhile else [before])
+    assert _view(s) == before
 
 
 def test_a_dialog_that_never_opened_gives_the_button_back(monkeypatch) -> None:
