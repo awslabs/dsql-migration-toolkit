@@ -1,7 +1,8 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Which source database a CDC stack reads, against the one this session is connected to.
+"""Which source database a CDC stack reads and which Aurora DSQL cluster it writes to,
+against the ones this session is connected to.
 
 A cdc-stack's source (host, port, engine, PostgreSQL database) is fixed when its
 infrastructure is deployed, and Start CDC sends none of it. A session connected to another
@@ -12,6 +13,11 @@ AWS or database call (:func:`is_same_source` alone looks up host names).
 A different engine, port or PostgreSQL database is another source. A different host name
 alone may not be (writer and cluster endpoint, CNAME, IP address), so that one the operator
 can confirm. A value either side does not know never blocks.
+
+The default stack name is the same in every copy of the app, so the stack with this session's
+name can be another migration's. One that writes to another cluster is: it is not this
+session's CDC, and nothing here starts, stops, deletes or deploys over it. Start over can,
+because there the operator picks it out of a list that says whose it is.
 """
 
 from __future__ import annotations
@@ -25,6 +31,7 @@ from dsql_migrator.core.cdc import (
     CDC_STACK_NAME_PREFIX,
     build_cdc_stack_name,
 )
+from dsql_migrator.core.dsql_metadata import other_dsql_cluster, parse_dsql_cluster_id
 from dsql_migrator.core.models import SourceType
 from dsql_migrator.ui.data_migration._cdc_log import _log_cdc_event
 from dsql_migrator.ui.design import inline_hint, render_notice
@@ -244,12 +251,79 @@ def own_cdc_source_block(migration_state, session) -> Optional[CdcSourceBlock]:
 
 
 def attach_cdc_source_block(migration_state, session, name: str) -> Optional[CdcSourceBlock]:
-    """:func:`cdc_source_block` for the attach candidate ``name``, from the last probe."""
+    """Why the attach candidate ``name`` may not be attached, from the last probe: it writes to
+    another cluster, or :func:`cdc_source_block`."""
+    other = stack_of_another_cluster(migration_state, session, name)
+    if other is not None:
+        return CdcSourceBlock(
+            f"{name} belongs to another migration",
+            f"It writes to the Aurora DSQL cluster {other}, not to the one this session is "
+            "connected to, so it cannot be attached here.",
+            False,
+        )
     sources = getattr(migration_state, "cdc_other_stack_sources", None) or {}
     return cdc_source_block(
         migration_state, name, sources.get(name), getattr(session, "source_config", None),
         attach=True,
     )
+
+
+def _target_endpoint(migration_state, session) -> str:
+    session = session if session is not None else getattr(migration_state, "_session", None)
+    return getattr(getattr(session, "target_config", None), "cluster_endpoint", None) or ""
+
+
+def stack_of_another_cluster(
+    migration_state, session=None, name: Optional[str] = None
+) -> Optional[str]:
+    """The id of the Aurora DSQL cluster that the cdc-stack ``name`` (by default the one this
+    session targets) writes to, when that is certainly not the cluster this session is
+    connected to; else ``None``. By the last describe and the target as it is now. Pure."""
+    arns = getattr(migration_state, "cdc_stack_cluster_arns", None) or {}
+    name = name or getattr(migration_state, "cdc_stack_name", CDC_DEFAULT_STACK_NAME)
+    return other_dsql_cluster(arns.get(name), _target_endpoint(migration_state, session))
+
+
+def cdc_stack_unread(migration_state) -> bool:
+    """Whether the recorded phase "absent" is not about the stack that has this session's name
+    now: that stack was described while the session was connected to another cluster, or had
+    another stack name, and nothing was kept of it. Pure."""
+    arns = getattr(migration_state, "cdc_stack_cluster_arns", None) or {}
+    return (
+        getattr(migration_state, "cdc_stack_phase", None) == "absent"
+        and getattr(migration_state, "cdc_stack_name", None) in arns
+        and stack_of_another_cluster(migration_state) is None
+    )
+
+
+def another_cluster_block(
+    migration_state, session=None, *, other: Optional[str] = None
+) -> "Optional[tuple[str, str]]":
+    """``(header, body)`` while the stack this session targets is another migration's, else
+    ``None``. ``other``: the cluster a describe of this moment found."""
+    other = other or stack_of_another_cluster(migration_state, session)
+    if other is None:
+        return None
+    name = getattr(migration_state, "cdc_stack_name", CDC_DEFAULT_STACK_NAME)
+    connected = parse_dsql_cluster_id(_target_endpoint(migration_state, session))
+    return (
+        f"The CDC stack {name} belongs to another migration",
+        f"It writes to the Aurora DSQL cluster {other}. This session is connected to "
+        f"{connected}, so the app does not start, stop, change or delete that stack here. To "
+        "run CDC for this session, enter another CDC stack name on the CDC step, then deploy "
+        f"its infrastructure. To work with {name}, connect to its cluster on the Connect step.",
+    )
+
+
+def render_stack_of_another_cluster(ui, migration_state, session, refresh) -> bool:
+    """Say that this session's stack name is another migration's, with the field for another
+    name; whether it is."""
+    block = another_cluster_block(migration_state, session)
+    if block is None:
+        return False
+    render_notice(ui, tone="warning", header=block[0], body=block[1])
+    _render_other_stack_name(ui, migration_state, refresh)
+    return True
 
 
 def _render_confirm(ui, migration_state, session, refresh, name: str, stack: CdcSource) -> None:
@@ -273,8 +347,8 @@ def _render_confirm(ui, migration_state, session, refresh, name: str, stack: Cdc
 
 
 def _render_other_stack_name(ui, migration_state, refresh) -> None:
-    """The way out for a session whose stack name another source's pipeline already uses: the
-    deploy form, where the name is otherwise typed, does not render while that stack exists."""
+    """The way out for a session whose stack name another pipeline already uses: the deploy
+    form, where the name is otherwise typed, does not render while that stack exists."""
     with ui.row().classes("items-center gap-2 w-full"):
         field = ui.input(label="Another CDC stack name", placeholder="orders").props(
             f'prefix="{CDC_STACK_NAME_PREFIX}" dense'

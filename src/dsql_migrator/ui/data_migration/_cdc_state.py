@@ -19,6 +19,10 @@ from typing import NamedTuple, Optional
 
 from dsql_migrator.core.cdc import CDC_DEFAULT_STACK_NAME, cdc_expected_connector_names
 from dsql_migrator.ui.data_migration._cdc_auto_start import auto_start_of, held_of
+from dsql_migrator.ui.data_migration._cdc_source_check import (
+    cdc_stack_unread,
+    stack_of_another_cluster,
+)
 from dsql_migrator.ui.data_migration._cdc_status import (
     _CDC_UPDATE_IN_PROGRESS,
     _cdc_status_view,
@@ -62,6 +66,8 @@ def cdc_pipeline_live(migration_state) -> bool:
     Validation). Use :func:`cdc_streaming_started` instead for "the start point is
     committed, stop editing inputs", which must latch the moment Start is pressed.
     """
+    if stack_of_another_cluster(migration_state) is not None:
+        return False  # it streams for another migration
     controller = getattr(migration_state, "cdc_controller", None)
     names = getattr(migration_state, "cdc_connector_names", []) or []
     if controller is not None and names:
@@ -370,6 +376,8 @@ class CdcShown(Enum):
     """
 
     NOT_STARTED = ("CDC not started", "neutral")
+    # The stack with this session's name is another migration's.
+    NAME_IN_USE = ("CDC needs another stack name", "warning")
     STARTS_BY_ITSELF = ("CDC starts by itself", "active")
     DID_NOT_START_BY_ITSELF = ("CDC did not start by itself", "warning")
     STARTING = ("CDC is starting", "active")
@@ -397,6 +405,7 @@ class CdcShown(Enum):
         """CDC was never started, and nothing else happened to it."""
         return self in (
             CdcShown.NOT_STARTED,
+            CdcShown.NAME_IN_USE,
             CdcShown.STARTS_BY_ITSELF,
             CdcShown.DID_NOT_START_BY_ITSELF,
         )
@@ -465,9 +474,13 @@ def cdc_shown_state(migration_state, job_manager) -> CdcShown:
     }.get(_running_job_kind(migration_state, job_manager))
     if by_job is not None:
         return by_job
+    if stack_of_another_cluster(migration_state) is not None:
+        return CdcShown.NAME_IN_USE
     operation = _stack_operation(migration_state)
     if operation not in (None, CdcShown.STARTING):
         return operation
+    if cdc_stack_unread(migration_state):
+        return CdcShown.UNREAD
 
     phase = cdc_card_state(migration_state).phase
     read = getattr(migration_state, "cdc_connectors_read", False)

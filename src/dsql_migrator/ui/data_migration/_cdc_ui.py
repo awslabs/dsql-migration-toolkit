@@ -98,7 +98,7 @@ from dsql_migrator.core.cdc_coords import (
     parse_binlog_coordinate,
     validate_gtid,
 )
-from dsql_migrator.core.dsql_metadata import parse_dsql_cluster_id
+from dsql_migrator.core.dsql_metadata import other_dsql_cluster
 from dsql_migrator.core.job_manager import (
     JobNotFoundError,
     is_interrupted_by_restart,
@@ -286,15 +286,19 @@ from dsql_migrator.ui.data_migration._cdc_cleanup import (
 from dsql_migrator.ui.data_migration._cdc_source_check import (
     DATABASE_NAME_HEADER,
     CdcSource,
+    another_cluster_block,
     attach_cdc_source_block,
     cdc_database_name_refusal,
     cdc_source_block,
     cdc_stack_source,
+    cdc_stack_unread,
     own_cdc_source_block,
     render_own_cdc_source,
+    render_stack_of_another_cluster,
     same_host,
     session_cdc_source,
     split_attachable_by_source,
+    stack_of_another_cluster,
 )
 
 _LOGGER = logging.getLogger(__package__)
@@ -3081,6 +3085,8 @@ def cdc_state_is_undetermined(migration_state) -> bool:
 
     Pure (reads already-populated state; no AWS I/O), so it is safe during render.
     """
+    if cdc_stack_unread(migration_state):
+        return True
     if getattr(migration_state, "cdc_stack_phase_checked", False):
         return False  # the probe reported -- absent is then a real answer
     return getattr(migration_state, "cdc_stack_phase", None) is None
@@ -3216,7 +3222,10 @@ def _render_cdc_start_action(
     * **running** — connectors deployed → "Stop CDC" (delete connectors only).
     * **unstable** — an operation is mid-flight or rolled back → guidance.
 
-    A guarded "Delete CDC infrastructure" action is always offered (type-to-
+    A stack with this session's name that writes to another Aurora DSQL cluster is another
+    migration's: one notice with a field for another name, and no action.
+
+    Else a guarded "Delete CDC infrastructure" action is always offered (type-to-
     confirm) for full teardown / rollback recovery. While any lifecycle job runs,
     its ordered stages + stack-event log stream in via ``_render_cdc_deploy_live``.
     """
@@ -3228,6 +3237,9 @@ def _render_cdc_start_action(
     names = getattr(migration_state, "cdc_connector_names", []) or []
     stack_name = getattr(migration_state, "cdc_stack_name", CDC_DEFAULT_STACK_NAME)
     phase, running_names, failed_names = cdc_card_state(migration_state)
+    name_in_use = stack_of_another_cluster(migration_state, session) is not None
+    if name_in_use:
+        phase = "absent"  # what runs there is not this session's
 
     with ui.card().classes("w-full"):  # type: ignore[attr-defined]
         with ui.row().classes("items-center gap-2 no-wrap w-full"):  # type: ignore[attr-defined]
@@ -3297,6 +3309,9 @@ def _render_cdc_start_action(
             )
             if deploying:
                 return  # all action buttons hidden while an operation runs
+        if name_in_use:
+            render_stack_of_another_cluster(ui, migration_state, session, refresh)
+            return  # no Start, Stop, Delete or Deploy over that stack
 
         # The source this pipeline reads, above what the card offers: when it is not this
         # session's, Start CDC and Retry CDC below are held.
@@ -4793,6 +4808,8 @@ def cdc_infra_prep_state(migration_state, job_manager) -> str:
     Returns one of:
 
     * ``"deploying"`` -- an infra create is in flight (show live progress only).
+    * ``"name_in_use"`` -- the stack with this session's name is another migration's:
+      nothing can be deployed before the operator enters another name.
     * ``"ready"``     -- a cdc-stack already exists (deployed earlier / adopted), so
       there is nothing to deploy here; Start CDC happens on the CDC sub-step.
     * ``"adopt"``     -- CDC infrastructure exists under a name this session does not
@@ -4805,13 +4822,17 @@ def cdc_infra_prep_state(migration_state, job_manager) -> str:
     """
     if cdc_infra_deploy_in_flight(migration_state, job_manager):
         return "deploying"
+    if stack_of_another_cluster(migration_state) is not None:
+        return "name_in_use"
     phase = getattr(migration_state, "cdc_stack_phase", None)
     if phase in ("infra", "running", "unstable", "provisioning", "partial"):
         return "ready"
     # Gate on the probe having actually reported: ``cdc_other_stacks`` is only
     # meaningful once the account-wide discovery ran. Showing a fresh-deploy form
     # before then risks a duplicate (billable) MSK cluster.
-    if not getattr(migration_state, "cdc_stack_phase_checked", False):
+    if not getattr(
+        migration_state, "cdc_stack_phase_checked", False
+    ) or cdc_stack_unread(migration_state):
         return "unknown"
     if getattr(migration_state, "cdc_other_stacks", None):
         return "adopt"
@@ -4872,6 +4893,10 @@ def _render_cdc_infra_prep_section(
             ),
         )
         _render_cdc_deploy_live(ui, migration_state, job_manager, refresh, card_running=True)
+        return
+
+    if prep == "name_in_use":
+        render_stack_of_another_cluster(ui, migration_state, session, refresh)
         return
 
     if prep == "ready":
@@ -5167,7 +5192,7 @@ def _render_cdc_adopt_or_deploy_choice(
         (
             "Deploy a CDC pipeline for this table set"
             if out_of_scope
-            else "Deploy a CDC pipeline for this source database"
+            else "Deploy a CDC pipeline for this migration"
         )
         if deploy_is_the_way
         else "Deploy a separate CDC pipeline instead",
@@ -5626,7 +5651,7 @@ def _cdc_plugin_in_use(migration_state, job_manager) -> object:
     belong to another migration and would hold this one's deploy; after the Attach it does
     (``_models.prereq_judged_other_sink``). Pure."""
     deploys = cdc_infra_prep_state(migration_state, job_manager) in (
-        "deploy", "deploying", "adopt"
+        "deploy", "deploying", "adopt", "name_in_use"
     ) or cdc_stack_being_deleted(migration_state, job_manager)
     return _judged_sink_plugin(migration_state, deploy=deploys)
 
@@ -8902,24 +8927,6 @@ def capture_inexact_body(capture) -> str:
     )
 
 
-def _other_cluster_hold(migration_state, session) -> Optional[tuple[str, str]]:
-    """The target connection was changed: the deployed infrastructure (its ``DsqlClusterArn``)
-    writes to another Aurora DSQL cluster than the one this session is connected to."""
-    parameters = getattr(migration_state, "cdc_deployed_parameters", None) or {}
-    deployed = str(parameters.get("DsqlClusterArn") or "").strip().rsplit("/", 1)[-1]
-    connected = parse_dsql_cluster_id(
-        getattr(session.target_config, "cluster_endpoint", None) or ""
-    )
-    if not deployed or not connected or deployed.lower() == connected.lower():
-        return None
-    return (
-        "The CDC infrastructure writes to another Aurora DSQL cluster",
-        f"It was deployed for {deployed}, and the target connection is {connected}. If the Full "
-        f"Load wrote to {deployed}, connect to it again on the Connect step. Otherwise deploy "
-        f"CDC infrastructure for {connected}.",
-    )
-
-
 def _dropped_rows_hold(migration_state, job, captured) -> Optional[tuple[str, str]]:
     """A captured table lost rows in the load, and the operator has not accepted that. A retry
     made while that table was not selected ends DONE, so the load's status does not say it."""
@@ -8977,10 +8984,7 @@ async def cdc_start_hold(
             resnapshot, brief=True, recopied=drop_reload_condition_due(migration_state, job)
         )[:2]
     captured = _cdc_tables_for_config(migration_state, inventory, watermark)
-    hold = (
-        _other_cluster_hold(migration_state, session)
-        or _dropped_rows_hold(migration_state, job, captured)
-    )
+    hold = _dropped_rows_hold(migration_state, job, captured)
     if hold is not None:
         return hold
     advisory = cdc_plugin_advisory(migration_state, session)
@@ -10541,6 +10545,12 @@ def _start_cdc_deploy(
             header="A CDC operation is already in progress",
             body="Wait for it to finish. Its progress is on the CDC step.",
         )
+    # Start sends this session's endpoint, so it would redirect the other migration's sink.
+    # Judged again by the job, on a fresh describe.
+    _start_endpoint = getattr(getattr(session, "target_config", None), "cluster_endpoint", None)
+    _another = another_cluster_block(migration_state, session)
+    if _another is not None:
+        return _refuse(tone="error", header=_another[0], body=_another[1])
     # A running cut-over DEFAULT restore: Start CDC would drop those DEFAULTs again.
     _restore_block = cutover_restore_block_reason(migration_state)
     if _restore_block:
@@ -11243,10 +11253,19 @@ def _start_cdc_deploy(
         _describe = getattr(deployer, "describe_stack_or_none", None)
 
         def _stack_of_this_source():
-            """The stack as it is now and its source; refused when that is another one, or one
-            that its connector must not log in to."""
+            """The stack as it is now and its source; refused when it writes to another cluster,
+            when that source is another one, or one that its connector must not log in to."""
             stack = _describe(stack_name) if callable(_describe) else None
             _stack_params = getattr(stack, "current_parameters", None)
+            _other = other_dsql_cluster(
+                (_stack_params or {}).get("DsqlClusterArn"), _start_endpoint
+            )
+            if _other is not None:
+                raise _start_refusal(
+                    migration_state,
+                    ("error", "", *another_cluster_block(migration_state, session, other=_other)),
+                    getattr(handle, "job_id", None),
+                )
             source = cdc_stack_source(_stack_params)
             block = cdc_source_block(
                 migration_state, stack_name, source, _start_source_config
@@ -11729,6 +11748,19 @@ def _refresh_cdc_source_secret(
     )
 
 
+def _name_in_use(ui, migration_state, session, refresh) -> bool:
+    """At a click that acts on the stack with this session's name: refuse it when that stack is
+    another migration's. The page can have been drawn before the target connection changed."""
+    block = another_cluster_block(migration_state, session)
+    if block is None:
+        return False
+    ui.notify(  # type: ignore[attr-defined]
+        f"{block[0]}. Nothing was changed.", type="negative", position="top"
+    )
+    refresh()
+    return True
+
+
 async def _start_cdc_infra_deploy(
     ui, migration_state, job_manager, refresh, *, inventory=None, session=None
 ) -> None:
@@ -11744,6 +11776,8 @@ async def _start_cdc_infra_deploy(
     from nicegui import run
     from dsql_migrator.core.cdc_deployer import build_cdc_stack_deployer, run_cdc_infra_deploy
 
+    if _name_in_use(ui, migration_state, session, refresh):
+        return
     # The source and its login together, once: another tab can connect the session to another
     # source during the AWS calls below, and a password must never go with another host.
     _login, _source = _CdcSourceLogin.of(session), getattr(session, "source_config", None)
@@ -12367,6 +12401,8 @@ def _start_cdc_stop(
     ui, migration_state, job_manager, refresh, *, session=None
 ) -> None:
     """Submit Stop CDC (blank MskBootstrapServers → delete connectors) as a job."""
+    if _name_in_use(ui, migration_state, session, refresh):
+        return
     _, region = _cdc_target_region(ui, session)
     if region is None:
         return
@@ -12417,6 +12453,8 @@ def _start_cdc_delete(
     ui, migration_state, job_manager, refresh, *, session=None
 ) -> None:
     """Submit Delete CDC infrastructure (full stack delete) as a job."""
+    if _name_in_use(ui, migration_state, session, refresh):
+        return
     _, region = _cdc_target_region(ui, session)
     if region is None:
         return

@@ -42,7 +42,7 @@ from dsql_migrator.core.cdc import (
     stack_has_seeder_lambda,
     unescape_include_entry,
 )
-from dsql_migrator.core.dsql_metadata import parse_dsql_cluster_id
+from dsql_migrator.core.dsql_metadata import other_dsql_cluster, parse_dsql_cluster_id
 from dsql_migrator.core.job_manager import JobManager, JobNotFoundError
 from dsql_migrator.core.msk_connect_controller import LAG_BUCKET_SECONDS
 from dsql_migrator.core.target_connection import DsqlConnector
@@ -63,6 +63,7 @@ _CDC_DISCOVERY_THROTTLE_SECONDS = 5.0
 from dsql_migrator.ui.data_migration._cdc_source_check import (
     cdc_stack_source,
     own_cdc_source_block,
+    stack_of_another_cluster,
 )
 from dsql_migrator.ui.data_migration._models import MigrationType, format_duration
 
@@ -1533,7 +1534,7 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
             assume_role_arn=getattr(migration_state, "cdc_deploy_role_arn", None),
         )
         mine = getattr(migration_state, "cdc_stack_name", CDC_DEFAULT_STACK_NAME)
-        discovery = deployer.describe_stack_or_none(mine)
+        described = deployer.describe_stack_or_none(mine)
         # Account-scoped discovery: OTHER cdc-stacks (canonical dsql-cdc-* OR legacy
         # mysql-dsql-cdc-*) this session does not target. Lets the card offer to ADOPT
         # an existing pipeline instead of deploying a duplicate (a reset single-task
@@ -1551,6 +1552,16 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
         _logger.warning("CDC stack-phase probe failed: %s", exc)
         migration_state.set_cdc_probe_error(str(exc).splitlines()[0] if str(exc) else type(exc).__name__)
         return
+    own_params = getattr(described, "current_parameters", None) or {}
+    endpoint = getattr(target, "cluster_endpoint", None)
+    # A stack with this session's name that writes to another cluster is another migration's.
+    # This session then has no CDC infrastructure, and nothing read below may be taken for its
+    # own; only whose stack it is stays known (``stack_of_another_cluster``).
+    discovery = (
+        described
+        if other_dsql_cluster(own_params.get("DsqlClusterArn"), endpoint) is None
+        else None
+    )
     phase, status = _classify_cdc_stack_phase(discovery)
     # G26: the rollback of a Start restored the stack's parameters, which then no longer hold
     # the start offset that Start offered -- what a later MySQL Start is judged against
@@ -1561,6 +1572,12 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
     # restart keeps the gapless retry. Unknown: nothing is recorded (fail closed).
     offer = _rolled_back_offer(deployer, mine, status)
     migration_state.set_cdc_stack_phase(phase, status=status)
+    arns = {mine: own_params.get("DsqlClusterArn")}
+    _set_arns = getattr(migration_state, "set_cdc_stack_cluster_arns", None)
+    if callable(_set_arns):
+        # With the phase, which says "absent" of another migration's stack: the describes of
+        # the other stacks below take seconds.
+        _set_arns({**migration_state.cdc_stack_cluster_arns, **arns})
     if offer:
         migration_state.note_cdc_offered_seed(
             SimpleNamespace(binlog_file=offer[0], binlog_position=offer[1])
@@ -1606,11 +1623,9 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
     # The DEPLOYED PostgreSQL slot name, from the SAME describe, so the slot-health read
     # looks at the slot the connector actually holds instead of re-deriving a name from a
     # stack name that may have drifted (see cdc_deployed_slot_name).
-    migration_state.set_cdc_deployed_slot_name(
-        (getattr(discovery, "current_parameters", None) or {}).get("PgSlotName")
-        if discovery is not None
-        else None
-    )
+    # (Another migration's too, like the source below: a Start over that deletes that stack
+    # because the operator chose it cleans up by them.)
+    migration_state.set_cdc_deployed_slot_name(own_params.get("PgSlotName"))
     # The DEPLOYED ColumnExcludeList, from the SAME describe, so the preview can show what
     # Start CDC will send (a stack on the 0.1.561 form keeps it byte-for-byte).
     _deployed_params = (
@@ -1625,7 +1640,7 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
     # is not this session's source (_cdc_source_check).
     _set_source = getattr(migration_state, "set_cdc_deployed_source", None)
     if callable(_set_source):
-        _set_source(cdc_stack_source(_deployed_params))
+        _set_source(cdc_stack_source(own_params))
     # ...and its PluginVersion: Start CDC never re-registers the plugins, so the CDC step
     # says when this version bundles a newer sink plugin than the stack runs.
     _set_plugin = getattr(migration_state, "set_cdc_deployed_plugin_version", None)
@@ -1656,9 +1671,9 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
     candidate_tables: "dict[str, list[str]]" = {}
     candidate_sources: "dict[str, tuple]" = {}
     candidate_writers: "set[str]" = set()
-    lambda_stacks = {mine} if stack_has_seeder_lambda(_deployed_params) else set()
-    clusters = {mine: cdc_stack_cluster(_deployed_params)}
-    cluster_id = parse_dsql_cluster_id(getattr(target, "cluster_endpoint", None) or "")
+    lambda_stacks = {mine} if stack_has_seeder_lambda(own_params) else set()
+    clusters = {mine: cdc_stack_cluster(own_params)}
+    cluster_id = parse_dsql_cluster_id(endpoint or "")
     for name, _status in others:
         try:
             candidate = deployer.describe_stack_or_none(name)
@@ -1670,6 +1685,7 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
             candidate_sources[name] = candidate_source
         candidate_tables[name] = cdc_stack_tables(candidate_params)
         clusters[name] = cdc_stack_cluster(candidate_params)
+        arns[name] = candidate_params.get("DsqlClusterArn")
         if cdc_stack_writes_to(candidate, cluster_id):
             candidate_writers.add(name)
         if stack_has_seeder_lambda(candidate_params):
@@ -1687,6 +1703,8 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
     _set_clusters = getattr(migration_state, "set_cdc_stack_clusters", None)
     if callable(_set_clusters):
         _set_clusters(clusters)
+    if callable(_set_arns):
+        _set_arns(arns)
 
 
 def _list_connectors_checked(controller) -> "tuple[bool, list]":
@@ -2020,6 +2038,12 @@ def _discover_cdc_controller(migration_state, session) -> None:
     # Probe the stack phase (cheap describe_stacks) so the lifecycle card reflects
     # the latest state after a deploy/stop/delete completes.
     _probe_cdc_stack_phase(migration_state, session)
+    if stack_of_another_cluster(migration_state, session) is not None:
+        # Connectors are found by the stack's name, so these would be another migration's.
+        migration_state.set_cdc_connector_names([])
+        migration_state.set_cdc_connector_running_names([])
+        _sync_cdc_step_status(session, streaming=False)
+        return
 
     # The controller holds the region + AWS profile it was built with (it makes its own
     # boto3 session per call), and nothing ever invalidated it -- so switching the AWS
@@ -4043,9 +4067,10 @@ def cdc_discovery_fingerprint(migration_state) -> tuple:
     Covers every field ``_ensure_cdc_controller`` / ``_probe_cdc_stack_phase`` write:
     controller presence, connector names, running-connector names, stack phase, the
     other-stacks list, whether the phase probe has reported, the offered start offset it
-    may read from a rolled-back Start's events, the source each stack reads, and which other
-    stacks write to this target. Presence (not identity) for the controller: it is rebuilt on
-    each probe, so comparing the object would always look changed.
+    may read from a rolled-back Start's events, the source each stack reads and the cluster it
+    was deployed for, and which other stacks write to this target. Presence (not identity) for
+    the controller: it is rebuilt on each probe, so comparing the object would always look
+    changed.
     """
     return (
         getattr(migration_state, "cdc_controller", None) is not None,
@@ -4071,4 +4096,6 @@ def cdc_discovery_fingerprint(migration_state) -> tuple:
         # Another stack that starts or stops writing to this target shows or drops the
         # banner's warning.
         tuple(sorted(getattr(migration_state, "cdc_other_stack_writers", None) or ())),
+        # Whose each stack is: another migration's shows a notice, or withholds its Attach.
+        tuple(sorted((getattr(migration_state, "cdc_stack_cluster_arns", None) or {}).items())),
     )

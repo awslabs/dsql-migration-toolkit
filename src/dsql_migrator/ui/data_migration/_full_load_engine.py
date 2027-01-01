@@ -7191,6 +7191,8 @@ NEW_START_POINT_HEADER = "Delete CDC infrastructure and deploy it again before a
 # The CDC state is not read yet (or could not be): whether the stack has streamed is unknown,
 # so the gate holds, as the G17 addition guard does (_table_set_lock.cdc_addition_block_reason).
 NEW_START_POINT_UNREAD_HEADER = "A new Full Load start point waits until the CDC state is read"
+# PostgreSQL: the run would replace the replication slot named after another migration's stack.
+NEW_START_POINT_NAME_HEADER = "The Full Load needs another CDC stack name first"
 _NEW_START_POINT_WHY = (
     "Stop CDC removes the sink without a drain (a rolled-back Start removes it mid-stream), so "
     "its consumer group would re-apply changes older than the new snapshot over the reloaded "
@@ -7233,15 +7235,25 @@ def new_start_point_block(migration_state, engine) -> "Optional[tuple[str, str, 
     and deploy it again, then the Full Load with Drop & reload, then Start CDC (on PostgreSQL
     the route rule's own words, :func:`~dsql_migrator.core.cdc_pg_slot.pg_cdc_route`). Not read
     yet, or unreadable (``cdc_stack_phase_checked`` False): it waits for the read, since an
-    unread stack may have streamed. ``line`` is the one-line form, under 300 characters: the
-    tooltip of the disabled action, the refusal at its click and the engine's
-    (:func:`new_start_point_refusal`). The gate does not depend on CDC streaming now: while
-    it does, the Full Load step's own "Stop CDC first" gate comes first."""
+    unread stack may have streamed. On PostgreSQL it also waits while the stack with this
+    session's name is another migration's: the run creates the replication slot under that
+    name, and drops the one there, which the other migration may read. ``line`` is the one-line
+    form, under 300 characters: the tooltip of the disabled action, the refusal at its click
+    and the engine's (:func:`new_start_point_refusal`). The gate does not depend on CDC
+    streaming now: while it does, the Full Load step's own "Stop CDC first" gate comes first."""
+    from dsql_migrator.ui.data_migration._cdc_source_check import stack_of_another_cluster
     from dsql_migrator.ui.data_migration._cdc_status import cdc_stack_has_streamed
     from dsql_migrator.ui.data_migration._models import MigrationType
 
     if getattr(migration_state, "migration_type", None) is not MigrationType.FULL_LOAD_AND_CDC:
         return None
+    if engine is SourceType.POSTGRES and stack_of_another_cluster(migration_state) is not None:
+        line = (
+            "On a PostgreSQL source the Full Load creates the replication slot under the CDC "
+            f"stack name, and the CDC stack {migration_state.cdc_stack_name} belongs to another "
+            "migration. Enter another CDC stack name in Prerequisites, then start the Full Load."
+        )
+        return NEW_START_POINT_NAME_HEADER, line, line
     if cdc_stack_has_streamed(migration_state):
         if engine is SourceType.POSTGRES:
             from dsql_migrator.core.cdc_pg_slot import pg_cdc_route

@@ -361,6 +361,34 @@ def test_infra_deploy_refuses_existing_stack() -> None:
     assert _statuses(handle)["check_existing"] == "IN_PROGRESS"
 
 
+@pytest.mark.parametrize("status", ["CREATE_COMPLETE", "ROLLBACK_COMPLETE"])
+@pytest.mark.parametrize("cluster, another", [("theirs", True), ("mine", False)])
+def test_infra_deploy_over_another_migrations_stack_asks_for_another_name(
+    status, cluster, another
+) -> None:
+    # "Use Start CDC" or "delete it first" is not for the operator of this migration. The
+    # page can have been drawn before that stack was there.
+    params = _infra_params()
+    params = params.model_copy(update={"filled": [
+        (key, "mine.dsql.us-east-1.on.aws" if key == "DsqlClusterEndpoint" else value)
+        for key, value in params.filled]})
+    arn = f"arn:aws:dsql:us-east-1:111122223333:cluster/{cluster}"
+    deployer = _FakeDeployer(
+        existing=CdcStackDiscovery(status, {"DsqlClusterArn": arn}, status == "CREATE_COMPLETE"))
+    with pytest.raises(CdcDeployError) as exc:
+        _run_infra(
+            _FakeHandle(), deployer, _logs()[1], stack_name=STACK, template_body="T",
+            params=params,
+        )
+    assert "create_stack" not in deployer.calls
+    said = (
+        f"belongs to another migration: it writes to the Aurora DSQL cluster {cluster}. Enter "
+        "another CDC stack name"
+    )
+    assert (said in str(exc.value)) is another
+    assert ("elete" in str(exc.value)) is not another
+
+
 def test_infra_deploy_refuses_rollback_complete() -> None:
     handle = _FakeHandle()
     _, on_log = _logs()

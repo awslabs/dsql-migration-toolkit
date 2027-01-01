@@ -16340,7 +16340,7 @@ def test_start_over_offers_teardown_for_a_stack_under_another_name() -> None:
     )
     # The original two signals must remain -- this ADDS a case, it does not replace them.
     assert "cdc_connector_names" in body
-    assert "cdc_stack_phase" in body
+    assert "_own_stack_phase(" in body
 
 
 def test_start_over_lists_every_stack_that_exists() -> None:
@@ -16429,7 +16429,7 @@ def test_start_over_lists_what_makes_it_offer_a_teardown() -> None:
         if isinstance(node, ast.FunctionDef)
     }
     resolver = ast.unparse(by_name["_cdc_teardown_stack_names"])
-    for signal in ("cdc_stack_phase", "cdc_connector_names", "cdc_other_stacks"):
+    for signal in ("_own_stack_phase(", "cdc_connector_names", "cdc_other_stacks"):
         assert signal in resolver, signal
     assert "cdc_teardown_stack_names(" in resolver
     assert "_cdc_teardown_stack_names()" in ast.unparse(by_name["_cdc_stacks"])

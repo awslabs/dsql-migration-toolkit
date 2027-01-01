@@ -513,16 +513,6 @@ def test_exclusions_that_the_stack_may_not_match_hold_it(monkeypatch) -> None:
     assert header == _cdc_ui.CAPTURE_INEXACT_HEADER and "shop.docs.col$1:" in body
 
 
-def test_infrastructure_of_another_target_cluster_holds_it(monkeypatch) -> None:
-    state = DataMigrationState()
-    arn = "arn:aws:dsql:r:111122223333:cluster/"
-    state.set_cdc_deployed_parameters({"DsqlClusterArn": arn + "xyz"})
-    header, body = _hold(monkeypatch, state)
-    assert "another Aurora DSQL cluster" in header and "xyz" in body and "abc" in body
-    state.set_cdc_deployed_parameters({"DsqlClusterArn": arn + "abc"})
-    assert _hold(monkeypatch, state) is None
-
-
 # ---------------------------------------------------------------------------
 # The Full Load dialog and the page
 # ---------------------------------------------------------------------------
