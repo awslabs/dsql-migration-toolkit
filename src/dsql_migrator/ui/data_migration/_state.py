@@ -142,6 +142,9 @@ class DataMigrationState:
         # How many rows that acceptance covered, so a LARGER later gap re-asks
         # instead of being waved through by a stale flag. None = no count recorded.
         self.accepted_quarantine_rows: Optional[int] = None
+        # The tables those rows belong to, so the acceptance does not cover another table.
+        # None = not recorded.
+        self.accepted_quarantine_tables: Optional[frozenset[str]] = None
         # Provenance of a VpcId derived from the source DB's own DBSubnetGroup, e.g.
         # "the source cluster pgtest-ecommerce (subnet group ...)". Shown beside the
         # field so a prefilled value is never a SILENT substitution: the operator can
@@ -3297,7 +3300,11 @@ class DataMigrationState:
             return True
 
     def set_accept_quarantined_rows(
-        self, accepted: bool, *, gap: "Optional[int]" = None
+        self,
+        accepted: bool,
+        *,
+        gap: "Optional[int]" = None,
+        tables: "Optional[Iterable[str]]" = None,
     ) -> None:
         """Record whether permanently-quarantined rows are accepted (UI thread).
 
@@ -3306,11 +3313,15 @@ class DataMigrationState:
         every later run's gap, of any size and in any table, so a second load that dropped
         thousands completed as a success the operator had never seen -- and the banner still
         said "you accepted that gap". Recording the number lets the finaliser re-ask when
-        the gap GREW. Clearing the flag clears the number with it.
+        the gap GREW, and recording its ``tables`` when the rows are another table's. Clearing
+        the flag clears both with it.
         """
         with self._lock:
             self.accept_quarantined_rows = accepted
             self.accepted_quarantine_rows = int(gap) if accepted and gap is not None else None
+            self.accepted_quarantine_tables = (
+                frozenset(tables) if accepted and tables else None
+            )
 
     def set_active_substep(self, substep: Optional[str]) -> None:
         """Record the active Prerequisites/Full Load/CDC sub-step (UI thread).

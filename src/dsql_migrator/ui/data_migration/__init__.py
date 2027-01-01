@@ -2480,6 +2480,7 @@ def build_data_migration_screen(
                 prior_index_builds = getattr(current, "index_builds", None)
                 accept_quarantined = migration_state.accept_quarantined_rows
                 accepted_rows = migration_state.accepted_quarantine_rows
+                accepted_tables = migration_state.accepted_quarantine_tables
                 migration_state.set_active_substep("full_load")
 
                 def _supersede_previous_run() -> None:
@@ -2515,6 +2516,7 @@ def build_data_migration_screen(
                         watermark=watermark,
                         accept_quarantined_rows=accept_quarantined,
                         accepted_quarantine_rows=accepted_rows,
+                        accepted_quarantine_tables=accepted_tables,
                         prior_job_id=prior_job_id,
                         prior_table_error_job_ids=prior_error_owners,
                         prior_recreated_tables=prior_recreated,
@@ -2802,7 +2804,9 @@ def build_data_migration_screen(
                 # sticky and unscoped, so consenting to a 3-row gap auto-accepted every later
                 # run's gap of any size -- a load that dropped thousands then completed as a
                 # success nobody had agreed to.
-                migration_state.set_accept_quarantined_rows(True, gap=quarantined)
+                migration_state.set_accept_quarantined_rows(
+                    True, gap=quarantined, tables=quarantined_rows_by_table(current)
+                )
                 log_activity(
                     ActivityCategory.FULL_LOAD,
                     "quarantine accepted",

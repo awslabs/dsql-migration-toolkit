@@ -6105,8 +6105,9 @@ def _finalize_run(
     error_log: ErrorLogStore,
     *,
     accept_quarantined_rows: bool,
-    # How many rows that acceptance covered (gap_within_acceptance).
+    # How many rows that acceptance covered, and of which tables (gap_within_acceptance).
     accepted_quarantine_rows: "Optional[int]" = None,
+    accepted_quarantine_tables: "Optional[Collection[str]]" = None,
     inputs: "Optional[DataMigrationInputs]" = None,
     sync_sequences: "Optional[Callable[..., dict]]" = None,
     # Foreign keys the run did NOT apply because they are now an explicit operator action
@@ -6207,14 +6208,23 @@ def _finalize_run(
     # app restart it no longer lists the rows that a table this retry left alone had dropped,
     # so a retry that dropped more passed for the gap the operator had accepted. A record
     # without counts is read from the log's dropped-row entries.
-    quarantined_rows = sum(
-        getattr(c, "rows_quarantined", 0) or 0
+    dropped = {
+        c.chunk_id: c.rows_quarantined
         for c in chunks
-        if c.status == "DONE" and c.chunk_id in table_names
-    ) or _count_quarantined_rows(error_log, job_id, error_job_ids, failed_tables)
+        if c.status == "DONE"
+        and c.chunk_id in table_names
+        and (getattr(c, "rows_quarantined", 0) or 0) > 0
+    }
+    quarantined_rows = sum(dropped.values()) or _count_quarantined_rows(
+        error_log, job_id, error_job_ids, failed_tables
+    )
     quarantine_only = counts.real_failed == 0 and counts.quarantined > 0
     accepted = gap_within_acceptance(
-        accept_quarantined_rows, accepted_quarantine_rows, quarantined_rows
+        accept_quarantined_rows,
+        accepted_quarantine_rows,
+        accepted_quarantine_tables,
+        quarantined_rows,
+        dropped,
     )
     if accepted and quarantine_only:
         if index_pending:
@@ -7972,6 +7982,7 @@ def run_full_load_retry(
     watermark: Optional[Watermark] = None,
     accept_quarantined_rows: bool = False,
     accepted_quarantine_rows: "Optional[int]" = None,
+    accepted_quarantine_tables: "Optional[Collection[str]]" = None,
     # The PRIOR run's identity, so the error-log lineage survives the new job id (see
     # _seed_retry_chunks). Defaulted: an omitting caller just gets the old behavior.
     prior_job_id: Optional[str] = None,
@@ -8269,6 +8280,7 @@ def run_full_load_retry(
         foreign_keys_pending=_fk_pending,
         accept_quarantined_rows=accept_quarantined_rows,
         accepted_quarantine_rows=accepted_quarantine_rows,
+        accepted_quarantine_tables=accepted_quarantine_tables,
         # Not the dropped rows of a table no longer selected: they are no part of the gap
         # that was accepted.
         error_job_ids={t: owner for t, owner in error_job_ids.items() if t in _run_tables},

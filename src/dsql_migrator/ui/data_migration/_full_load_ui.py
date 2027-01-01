@@ -98,6 +98,7 @@ from dsql_migrator.ui.data_migration._models import (
     parse_quarantine_message,
     quarantine_blocked_columns,
     quarantine_candidates,
+    quarantined_rows_by_table,
     SPLIT_SET_FIXED,
     split_read_tables,
     split_reload_route,
@@ -2929,6 +2930,8 @@ def view_gap_accepted(migration_state, job, view) -> bool:
     return dropped_rows_accepted(
         migration_state,
         _quarantined_row_count(view, migration_state.error_log, _view_tables(job, view)),
+        # Empty for a record without these counts: the number alone decides then.
+        quarantined_rows_by_table(view),
     )
 
 

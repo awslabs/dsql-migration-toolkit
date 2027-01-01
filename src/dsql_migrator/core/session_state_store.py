@@ -265,6 +265,11 @@ class SessionSnapshot(BaseModel):
     # sync the accepted path performs.
     full_load_quarantine_accepted: bool = False
     full_load_accepted_quarantine_rows: Optional[int] = None
+    # The tables those rows belong to. None (also in a snapshot written before this field):
+    # the acceptance is limited by the number alone.
+    full_load_accepted_quarantine_tables: Optional[list[str]] = Field(
+        default=None, exclude_if=lambda v: not v
+    )
     # Aurora DSQL's validation of each foreign key "Apply foreign keys" put in place (G142):
     # the VALIDATE job id, the job status and failure details last seen, and the orphan count
     # explaining a failure. The verdict is read back from the target by these ids, so it

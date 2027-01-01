@@ -309,6 +309,10 @@ def capture_session_snapshot(
         full_load_accepted_quarantine_rows=getattr(
             migration_state, "accepted_quarantine_rows", None
         ),
+        full_load_accepted_quarantine_tables=sorted(
+            getattr(migration_state, "accepted_quarantine_tables", None) or ()
+        )
+        or None,
         # Aurora DSQL's validation of each foreign key in place (G142): the job ids it is
         # read back by, and what the watch last saw (see SessionSnapshot).
         foreign_key_validation=_fk_validation_records(migration_state),
@@ -892,7 +896,9 @@ def apply_session_snapshot(
         migration_state, "set_accept_quarantined_rows"
     ):
         migration_state.set_accept_quarantined_rows(  # type: ignore[attr-defined]
-            True, gap=snapshot.full_load_accepted_quarantine_rows
+            True,
+            gap=snapshot.full_load_accepted_quarantine_rows,
+            tables=snapshot.full_load_accepted_quarantine_tables,
         )
     # The foreign-key validation record (G142): the screens read each key's verdict back from
     # Aurora DSQL by these job ids, so a restart does not forget a validation in flight or a
@@ -1174,6 +1180,7 @@ def session_signature(
         getattr(session, "source_secret_id", None),  # type: ignore[attr-defined]
         bool(getattr(migration_state, "accept_quarantined_rows", False)),
         getattr(migration_state, "accepted_quarantine_rows", None),
+        getattr(migration_state, "accepted_quarantine_tables", None),
     )
     infra = migration_state.cdc_infra_inputs()  # type: ignore[attr-defined]
     infra_sig = tuple(sorted(infra.items()))

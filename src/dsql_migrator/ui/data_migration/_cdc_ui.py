@@ -7345,11 +7345,14 @@ def _captured_tables_loaded(job, migration_state, watermark) -> bool:
         return False
     names = cdc_capture_names(migration_state, watermark) or ()
     return capture_load_complete(
-        job,
-        names,
-        accepted=dropped_rows_accepted(
-            migration_state, sum(rows for _name, rows in _dropped_rows(job, names))
-        ),
+        job, names, accepted=_drops_accepted(migration_state, _dropped_rows(job, names))
+    )
+
+
+def _drops_accepted(migration_state, dropped: "list[tuple[str, int]]") -> bool:
+    """:func:`dropped_rows_accepted` for what :func:`_dropped_rows` found. Pure."""
+    return dropped_rows_accepted(
+        migration_state, sum(rows for _name, rows in dropped), [name for name, _rows in dropped]
     )
 
 
@@ -8986,9 +8989,9 @@ def _dropped_rows_hold(migration_state, job, captured) -> Optional[tuple[str, st
     """A captured table lost rows in the load, and the operator has not accepted that. A retry
     made while that table was not selected ends DONE, so the load's status does not say it."""
     dropped = _dropped_rows(job, {table.name for table in captured})
-    rows = sum(rows for _name, rows in dropped)
-    if not dropped or dropped_rows_accepted(migration_state, rows):
+    if not dropped or _drops_accepted(migration_state, dropped):
         return None
+    rows = sum(rows for _name, rows in dropped)
     tables = ", ".join(name for name, _rows in dropped[:5]) + (
         f" and {len(dropped) - 5} more" if len(dropped) > 5 else ""
     )

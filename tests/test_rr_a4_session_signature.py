@@ -101,6 +101,7 @@ _SIGNATURE_COVERAGE: dict[str, str] = {
     "source_secret_id": "signature",
     "full_load_quarantine_accepted": "signature",
     "full_load_accepted_quarantine_rows": "signature",
+    "full_load_accepted_quarantine_tables": "signature",
     "foreign_key_validation": "signature",
     "foreign_key_absent_children": "signature",
     "target_endpoint": "signature",

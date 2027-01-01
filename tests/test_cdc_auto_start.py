@@ -487,6 +487,11 @@ def test_rows_that_the_load_dropped_hold_it_until_they_are_accepted(monkeypatch)
     # A later reload dropped more than that.
     state.set_accept_quarantined_rows(True, gap=2)
     assert _hold(monkeypatch, state, chunks=chunks, tables=["shop.customers"]) is not None
+    # Or what was accepted were the rows of another table.
+    state.set_accept_quarantined_rows(True, gap=3, tables=["shop.orders"])
+    assert _hold(monkeypatch, state, chunks=chunks, tables=["shop.customers"]) is not None
+    state.set_accept_quarantined_rows(True, gap=3, tables=["shop.customers"])
+    assert _hold(monkeypatch, state, chunks=chunks, tables=["shop.customers"]) is None
 
 
 @pytest.mark.parametrize(

@@ -1890,12 +1890,13 @@ def test_the_accepted_quarantine_decision_survives_a_restore() -> None:
     from dsql_migrator.core.session_state_store import SessionSnapshot
 
     session, eval_state, conv_state, migration_state = _populated_states()
-    migration_state.set_accept_quarantined_rows(True, gap=7)
+    migration_state.set_accept_quarantined_rows(True, gap=7, tables=["app.b", "app.a"])
     snapshot = capture_session_snapshot(
         "s1", session, eval_state, conv_state, migration_state
     )
     assert snapshot.full_load_quarantine_accepted is True
     assert snapshot.full_load_accepted_quarantine_rows == 7
+    snapshot = SessionSnapshot.model_validate_json(snapshot.model_dump_json())
 
     restored = DataMigrationState()
     assert restored.accept_quarantined_rows is False
@@ -1905,10 +1906,21 @@ def test_the_accepted_quarantine_decision_survives_a_restore() -> None:
     )
     assert restored.accept_quarantined_rows is True
     assert restored.accepted_quarantine_rows == 7
+    assert restored.accepted_quarantine_tables == {"app.a", "app.b"}
 
     old = SessionSnapshot(session_id="s1")
     assert old.full_load_quarantine_accepted is False
     assert old.full_load_accepted_quarantine_rows is None
+    # A snapshot written before the tables were recorded keeps its acceptance, and one that
+    # has none to record stays readable for the release before.
+    migration_state.set_accept_quarantined_rows(True, gap=7)
+    older = capture_session_snapshot("s1", session, eval_state, conv_state, migration_state)
+    assert "full_load_accepted_quarantine_tables" not in older.model_dump()
+    apply_session_snapshot(
+        older, SessionConnectionState(), EvaluationState(), SchemaConversionState(), restored,
+    )
+    assert restored.accept_quarantined_rows is True
+    assert restored.accepted_quarantine_tables is None
 
 
 def test_recording_either_choice_moves_the_dirty_check() -> None:
@@ -1924,7 +1936,11 @@ def test_recording_either_choice_moves_the_dirty_check() -> None:
     assert after_secret != before, "a new secret reference must move the signature"
 
     migration_state.set_accept_quarantined_rows(True, gap=3)
-    assert _sig() != after_secret, "accepting a gap must move the signature"
+    after_gap = _sig()
+    assert after_gap != after_secret, "accepting a gap must move the signature"
+
+    migration_state.set_accept_quarantined_rows(True, gap=3, tables=["app.a"])
+    assert _sig() != after_gap, "so must the tables it is for"
 
 
 # ---------------------------------------------------------------------------

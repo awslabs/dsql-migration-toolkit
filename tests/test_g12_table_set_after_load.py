@@ -1976,6 +1976,48 @@ def test_an_accepted_gap_then_a_removal_keeps_the_step_done(monkeypatch) -> None
     assert get_status(s.session.workflow, WorkflowStep.FULL_LOAD) is StepStatus.DONE
 
 
+def test_accepted_rows_of_one_table_do_not_cover_another_table(monkeypatch) -> None:
+    # FAILS WITHOUT THE FIX: 3 accepted rows of app.a covered 2 dropped rows of app.b once
+    # app.a was unticked, and the step was Done although nobody had accepted those.
+    accept = "Accept quarantined rows & continue"
+    job = _job("FAILED", [_c("app.a", rows_quarantined=3), _c("app.b")],
+               counts={"app.a": 9, "app.b": 9})
+    s = _screen(monkeypatch, job=job, selected=["app.a", "app.b"])
+
+    def _step():
+        s.ui.buttons.clear()
+        s.content(lambda: None)
+        return (get_status(s.session.workflow, WorkflowStep.FULL_LOAD),
+                [b for b in s.ui.buttons if b.text == accept])
+
+    _step()[1][-1].on_click()
+    assert (s.state.accepted_quarantine_rows, s.state.accepted_quarantine_tables) == (
+        3, {"app.a"})
+    assert _step() == (StepStatus.DONE, [])
+
+    # app.b is loaded again and drops 2 rows; then app.a is unticked.
+    job.chunks[1].rows_quarantined = 2
+    s.state.set_selection(TableSelection(selected_tables=["app.b"]))
+    status, offered = _step()
+    assert status is StepStatus.FAILED and offered
+    offered[-1].on_click()
+    assert _step() == (StepStatus.DONE, [])
+    # app.a again beside it: what was accepted now is the 2 rows of app.b.
+    s.state.set_selection(TableSelection(selected_tables=["app.a", "app.b"]))
+    assert _step()[0] is StepStatus.FAILED
+
+
+def test_a_retry_takes_the_tables_of_the_acceptance_along(monkeypatch) -> None:
+    job = _job("FAILED", [_c("app.a", rows_quarantined=3), _c("app.b", "FAILED")],
+               counts={"app.a": 9, "app.b": 9})
+    s, retry, calls = _retry_route(monkeypatch, job=job, selected=["app.a", "app.b"])
+    s.state.set_accept_quarantined_rows(True, gap=3, tables=["app.a"])
+    retry(["app.b"])
+    (_prior, _tables, kw), = calls
+    assert kw["accept_quarantined_rows"] is True and kw["accepted_quarantine_rows"] == 3
+    assert kw["accepted_quarantine_tables"] == {"app.a"}
+
+
 # ---------------------------------------------------------------------------
 # 17. A running poll tick reads the job no more than before
 # ---------------------------------------------------------------------------

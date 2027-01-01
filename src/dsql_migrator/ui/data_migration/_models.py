@@ -895,25 +895,40 @@ def whole_record_selected(migration_state, job) -> bool:
 
 
 def gap_within_acceptance(
-    accepted: bool, accepted_rows: Optional[int], dropped_rows: int
+    accepted: bool,
+    accepted_rows: Optional[int],
+    accepted_tables: "Optional[Iterable[str]]",
+    dropped_rows: int,
+    dropped_tables: "Iterable[str]",
 ) -> bool:
-    """Are ``dropped_rows`` rows covered by what the operator accepted? Pure.
+    """Are ``dropped_rows`` rows of ``dropped_tables`` covered by what the operator accepted?
+    Pure.
 
-    THE rule, for the run's verdict and for every screen: they agreed to lose a number of rows,
-    so a larger gap asks again. An acceptance without a number (no release saved one) covers
-    any gap, so that nothing that is finished opens again.
+    THE rule, for the run's verdict and for every screen: they agreed to lose a number of rows
+    of the tables they were shown, so a larger gap asks again, and so does a gap in another
+    table. The number alone took 3 accepted rows of one table for 2 rows of another once the
+    first was no longer selected. An acceptance without a number or without tables (saved
+    before they were recorded) is not limited by it, so that nothing that is finished opens
+    again.
     """
-    return bool(accepted) and (accepted_rows is None or dropped_rows <= accepted_rows)
+    return (
+        bool(accepted)
+        and (accepted_rows is None or dropped_rows <= accepted_rows)
+        and (accepted_tables is None or set(dropped_tables) <= set(accepted_tables))
+    )
 
 
-def dropped_rows_accepted(migration_state, dropped_rows: int) -> bool:
-    """:func:`gap_within_acceptance` for this session. ``dropped_rows`` is the count over the
-    table set that is judged: what was accepted for one table does not cover the rows that a
-    table selected later dropped. Pure."""
+def dropped_rows_accepted(
+    migration_state, dropped_rows: int, dropped_tables: "Iterable[str]"
+) -> bool:
+    """:func:`gap_within_acceptance` for this session, over the table set that is judged.
+    Pure."""
     return gap_within_acceptance(
         getattr(migration_state, "accept_quarantined_rows", False),
         getattr(migration_state, "accepted_quarantine_rows", None),
+        getattr(migration_state, "accepted_quarantine_tables", None),
         dropped_rows,
+        dropped_tables,
     )
 
 
