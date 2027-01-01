@@ -78,7 +78,7 @@ class _Jobs:
     def request_cancel(self, _job_id):
         return None
 
-    def submit(self, fn):
+    def submit(self, fn, **_kw):
         self.submitted.append(fn)
         return f"job-{len(self.submitted) + 1}"
 
@@ -789,7 +789,7 @@ def _retry_route(monkeypatch, *, job, selected, report_tables=None):
     if report_tables is not None:
         s.state.set_prereq_report(MigrationMode.FULL_LOAD, _fl_report(*report_tables))
     s.content(lambda: None)
-    s.jobs.submit = lambda fn: fn(SimpleNamespace()) or "job-2"
+    s.jobs.submit = lambda fn, **_kw: fn(SimpleNamespace()) or "job-2"
     return s, captured["ctx"].extra["run_retry_for"], calls
 
 
@@ -1526,7 +1526,7 @@ def _reload_screen(monkeypatch, *, record=("app.a", "app.b"), rules="exclude tab
     session.set_target_verified(True)
     ui.timer = lambda interval, callback=None, *a, **k: ui._El(ui)
     content(lambda: None)
-    jobs.submit = lambda fn: fn(SimpleNamespace()) or "job-2"  # run the retry inline
+    jobs.submit = lambda fn, **_kw: fn(SimpleNamespace()) or "job-2"  # run the retry inline
     return SimpleNamespace(ui=ui, state=state, ctx=captured["ctx"], calls=calls, jobs=jobs,
                            content=content, session=session, tree=tree)
 

@@ -70,7 +70,7 @@ _NEW_START = {
 class _RunningJobs(_Jobs):
     """Records a submitted job and runs it at once on the caller's thread."""
 
-    def submit(self, fn):
+    def submit(self, fn, **_kw):
         job_id = super().submit(fn)
         fn(SimpleNamespace(job_id=job_id))
         return job_id

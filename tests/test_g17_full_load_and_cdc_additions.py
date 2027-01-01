@@ -718,7 +718,7 @@ def _retry_screen(monkeypatch, *, job, selected, report=(), pg=False, phase="abs
     s.session.set_target_verified(True)
     if report:
         s.state.set_prereq_report(MigrationMode.CDC, _cdc_report(*report))
-    s.jobs.submit = lambda fn: fn(SimpleNamespace()) or "job-2"
+    s.jobs.submit = lambda fn, **_kw: fn(SimpleNamespace()) or "job-2"
     return s, s.captured["ctx"].extra["run_retry_for"], calls
 
 

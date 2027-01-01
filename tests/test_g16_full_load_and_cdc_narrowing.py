@@ -915,7 +915,7 @@ def test_a_retry_in_full_load_and_cdc_never_reloads_an_unticked_table(monkeypatc
     job = _job("FAILED", [_c("app.a", "FAILED"), _c("app.b", "FAILED")],
                counts={"app.a": 1, "app.b": 1})
     s = _fc_screen(monkeypatch, job=job, selected=["app.a"])
-    s.jobs.submit = lambda fn: fn(SimpleNamespace()) or "job-2"
+    s.jobs.submit = lambda fn, **_kw: fn(SimpleNamespace()) or "job-2"
     retry = s.captured["ctx"].extra["run_retry_for"]
     retry(["app.a", "app.b"])
     (prior, tables, kw), = calls

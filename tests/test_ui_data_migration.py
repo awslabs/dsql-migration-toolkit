@@ -22765,13 +22765,13 @@ def test_the_fk_action_never_writes_the_full_load_job_slot() -> None:
     import re
 
     src = inspect.getsource(dm.build_data_migration_screen)
-    # Count ASSIGNMENTS, not mentions: exactly two are legitimate -- starting the load, and
-    # the retry (there the new job IS the load). A third means something else re-keyed the
-    # slot the Full Load panel and the CDC handoff read.
+    # Count ASSIGNMENTS, not mentions: exactly one is legitimate, in the helper that starts
+    # the job of a load or a retry (there the new job IS the load). A second means something
+    # else re-keyed the slot the Full Load panel and the CDC handoff read.
     writes = re.findall(r"migration_state\.job_id\s*=(?!=)", src)
-    assert len(writes) == 2, (
+    assert len(writes) == 1 and src.count("_submit_load(") == 3, (
         f"{len(writes)} writes to migration_state.job_id; only starting the load and the "
-        "retry may re-key it. A third erases the load's per-table rows, completion badge "
+        "retry may re-key it. Another erases the load's per-table rows, completion badge "
         "and export watermark, and blocks the CDC handoff."
     )
     # dmshared-04: the FK action lives in make_fk_actions; the screen's own writes are
@@ -23413,7 +23413,7 @@ def test_a_reload_that_replaces_a_table_clears_the_stale_fk_result() -> None:
     # 2. a retry clears it ONLY when it will actually replace a table -- an append-only
     #    retry leaves the constraints in place, and clearing then would nag for no reason.
     retry = src[src.index("retry_replace = ("):]
-    retry = retry[:retry.index("job_manager.submit(work)")]
+    retry = retry[:retry.index("_submit_load(")]
     assert "if retry_replace:" in retry, (
         "the retry's clear must be scoped to replacements:\n" + retry
     )

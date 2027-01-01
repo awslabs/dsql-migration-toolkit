@@ -70,6 +70,7 @@ from dsql_migrator.ui.data_migration import (
     session_source_type,
 )
 from dsql_migrator.ui.data_migration._cdc_teardown import build_cdc_teardown_hooks
+from dsql_migrator.ui.data_migration._live_loads import running_load_text
 from dsql_migrator.ui.data_migration._step_view import data_migration_step_view
 from dsql_migrator.ui.evaluation import (
     EvaluationStore,
@@ -1012,6 +1013,11 @@ def build_page(
                 # So a Connect-only change (notably toggling AI Assist off) is saved
                 # immediately instead of waiting for the next navigation.
                 on_state_change=_persist_session,
+                running_load=lambda: (
+                    running_load_text(JOB_MANAGER, SESSION_STORE.get_or_create(session_id))
+                    if DATA_MIGRATION_STORE.get_or_create(session_id).job_id is None
+                    else None
+                ),
             )
         ),
         step_content={

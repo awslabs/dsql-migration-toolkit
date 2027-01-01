@@ -119,6 +119,7 @@ from dsql_migrator.ui.data_migration._cdc_live_writers import (
     writers_route,
     writers_text,
 )
+from dsql_migrator.ui.data_migration._live_loads import TablesInUse, tables_in_use
 from dsql_migrator.ui.data_migration._index_builds import (
     index_builds_pending,
     index_failure_record,
@@ -755,6 +756,7 @@ def _open_confirm_dialog_now(
     refuse_new_start_point, refuse_cdc_live, triggers, view_drops=None,
     cdc_writers: "Optional[CdcWriters]" = None,
     open_cdc_deploy: "Optional[Callable[[], object]]" = None,
+    in_use: "Callable[[Sequence[str]], Optional[TablesInUse]]" = lambda _names: None,
 ) -> None:
     """Build + open the Full-Load confirm dialog in the TOP-LEVEL client.
 
@@ -825,6 +827,9 @@ def _open_confirm_dialog_now(
     now, whichever session started them. A run over such a table is refused; in a checklist
     dialog only while that table is ticked. None: nothing was read.
 
+    ``in_use`` says why some tables cannot be loaded now because another job of the app -- a
+    load another browser session started -- writes to them. It refuses the run the same way.
+
     A new Full load + CDC load also asks whether CDC starts by itself afterwards
     (:mod:`._cdc_auto_start`). ``open_cdc_deploy`` opens the dialog of Deploy CDC
     infrastructure, once the load has started; None where the account has it already, or the
@@ -840,9 +845,11 @@ def _open_confirm_dialog_now(
     )
     _writers = cdc_writers or CdcWriters()
     selectable = table_reasons is not None
-    # Another session's pipeline holds the run too: nothing below is then a choice. In a
-    # checklist only the ticks say what the run loads (_ticked_writers below).
-    cdc_live_now = cdc_hold_now is not None or (bool(_writers.found) and not selectable)
+    # Another session's pipeline or load holds the run too: nothing below is then a choice. In
+    # a checklist only the ticks say what the run loads (_ticked_writers, _ticked_in_use).
+    cdc_live_now = cdc_hold_now is not None or (
+        not selectable and (bool(_writers.found) or in_use(action_tables) is not None)
+    )
     # Empty targets whose primary key the load will RECREATE from the applied DDL.
     # A changed key is a schema change, so appending cannot deliver it; recreating an
     # empty table destroys nothing, which is why the load does it without asking --
@@ -1035,6 +1042,18 @@ def _open_confirm_dialog_now(
                 _writers_refreshable = ui.refreshable(_writers_block)
                 _writers_refreshable()
                 _changes["writers"] = _writers_refreshable.refresh
+
+            def _ticked_in_use() -> "Optional[TablesInUse]":
+                return in_use(_ticked(action_tables))
+
+            def _in_use_block() -> None:
+                found = _ticked_in_use()
+                if found is not None:
+                    render_notice(ui, tone="error", header=found.header, body=found.text)
+
+            _in_use_refreshable = ui.refreshable(_in_use_block)
+            _in_use_refreshable()
+            _changes["in_use"] = _in_use_refreshable.refresh
             from dsql_migrator.ui.data_migration._models import (
                 start_dialog_exclusion_notes,
             )
@@ -1330,7 +1349,7 @@ def _open_confirm_dialog_now(
                     # streaming (G129).
                     if (
                         (selectable and not checked) or ledger_error or cdc_live_now
-                        or _ticked_writers()
+                        or _ticked_writers() or _ticked_in_use() is not None
                     ):
                         start_btn.disable()
                     else:
@@ -1342,6 +1361,7 @@ def _open_confirm_dialog_now(
                     _changes["triggers"](mode)
                     if _changes.get("writers") is not None:
                         _changes["writers"]()
+                    _changes["in_use"]()
 
                 _sync_label()
                 # Guard must MATCH the radio's creation condition above
@@ -1884,6 +1904,7 @@ def _render_full_load_step(
                 view_drops=view_drops,
                 cdc_writers=cdc_writers,
                 open_cdc_deploy=open_cdc_deploy() if open_cdc_deploy is not None else None,
+                in_use=lambda names: tables_in_use(job_manager, session, names),
             )
         finally:
             _confirm_busy["value"] = False
