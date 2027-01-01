@@ -6468,7 +6468,7 @@ def _render_cdc_infra_form(
         # stacks always take the canonical prefix; a legacy "mysql-dsql-cdc-*" name is
         # still accepted for existing deployments -- see cdc_stack_name_is_valid.)
         name_field = ui.input(  # type: ignore[attr-defined]
-            label="Advanced — CDC stack name (one per source DB)",
+            label="Advanced — CDC stack name (one per migration)",
             value=cdc_stack_name_suffix(
                 getattr(migration_state, "cdc_stack_name", CDC_DEFAULT_STACK_NAME)
             ),
@@ -6476,7 +6476,7 @@ def _render_cdc_infra_form(
         ).props(f'prefix="{CDC_STACK_NAME_PREFIX}"').classes("w-full text-sm")
         ui.label(  # type: ignore[attr-defined]
             "Full stack name = the fixed prefix + your suffix "
-            "(e.g. dsql-cdc-orders). One stack per source DB."
+            "(e.g. dsql-cdc-orders). One stack per migration."
         ).classes("w-full text-xs text-gray-500")
 
         def _current_suffix() -> str:

@@ -5,6 +5,38 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.620
+
+This release (2027-01-01) makes every screen say what really happened, explains failed connections, and gives the app the look of an AWS console.
+
+### Added
+
+- **A second Full Load never writes to tables that another one is loading.** If a load from another browser writes to one of your tables in the same cluster, the tool refuses the start, retry, reload or replace, and names the tables.
+- **Cut over shows the state of CDC.** A box at the top shows both connectors, the lag and the last change applied.
+
+### Changed
+
+- **Each step shows its real result.** The page header, the sidebar and the step bar say for example *3 tables differ*, *2 tables not loaded*, *Loaded - 3 rows dropped* or *CDC stopped - action needed*. Before, they said *Success* or *Failed*.
+- **The main button is the next thing to do.** After an incomplete load it is **Retry unfinished tables**, and after the Full Load of a Full load + CDC migration it is **Continue to CDC**.
+- **Validation shows its verdict at the top of the page.** If only row counts were compared, it asks for a run with checksums before cut over. Cut over names the tables that differ.
+- **A failed connection test says what to check.** This covers the network, the host name, the sign-in, the database, TLS, and the Region and permissions of Aurora DSQL. The driver's own text is under **Details**.
+- **New look.** The app has new fonts, colors, tables and fields. Text has more contrast, long table names stay readable, and the keyboard focus is visible. Failed prerequisite checks come first.
+
+### Fixed
+
+- **Start over no longer stops the CDC of other migrations.** Before, its choice applied to every CDC stack in the Region. Now it covers only the stacks that write to the connected cluster. Any other stack has its own box, which is off.
+- **The CDC step no longer stops or deletes a CDC stack that writes to another cluster.** It names the stack and asks for another name.
+- **A reload that drops more rows than you accepted asks you again.** Before, the step was complete, also after a restart of the app.
+- **PostgreSQL: after you accept dropped rows, CDC continues from the Full Load.** Before, Start CDC copied every table again.
+- **A failed CDC connector no longer shows as streaming.**
+- **Foreign keys are offered only when every table is loaded.** Before, the page said that the load had succeeded although tables were missing.
+- **Another AWS profile needs a new connection test.** Before, a connection stayed verified with the old identity.
+
+### Upgrade notes
+
+- **Only the image changes if you come from v0.1.619.** From an earlier version, update the app stack as the v0.1.619 notes say.
+- **CDC: the plugins stay at v66.** Running CDC infrastructure goes on as before.
+
 ## v0.1.619
 
 This release (2027-01-01) can start CDC by itself after the Full Load, keeps a busy Full Load from being cut off, and lets CDC use more kinds of private networks.
