@@ -155,3 +155,48 @@ def test_the_page_draws_that_order() -> None:
     ui = _ProgressUi()
     fl._render_full_load_progress(ui, job, build_full_load_table_rows(job))
     assert [row["table"] for row in ui.rows] == ["app.c", "app.b", "app.a"]
+
+
+# ---------------------------------------------------------------------------
+# The identity sequences at the end of a run
+# ---------------------------------------------------------------------------
+
+
+def test_the_caption_counts_the_identity_sequences() -> None:
+    manager = JobManager(stall_timeout_seconds=None)
+    seen: list[str] = []
+
+    def _sync(names, *, connection_factory, heartbeat, **_kw):
+        for _name in names:
+            heartbeat()
+            seen.append(full_load_progress_caption(manager.get_status(job_id)))
+        return {}
+
+    def _seed(job) -> None:
+        job.chunks = [ChunkState(chunk_id=name, status="DONE") for name in MANY]
+        job.watermark = _job().watermark
+
+    def _work(handle) -> None:
+        handle.update(_seed)
+        # A retry of one table: the sync covers the whole run.
+        _finalize_run(
+            handle, "j", MANY[:1], _RunCounts(real_failed=0, quarantined=0), ErrorLogStore(),
+            accept_quarantined_rows=False, inputs=SimpleNamespace(), sync_sequences=_sync,
+            sync_table_names=MANY,
+        )
+
+    started = {}
+    job_id = manager.submit(lambda handle: (_wait_for(started), _work(handle)))
+    started["now"] = True
+    assert manager.wait(job_id, timeout=10)
+
+    assert seen[0] == "The tables are loaded. Updating identity sequences: 1 of 30…"
+    assert seen[-1] == "The tables are loaded. Updating identity sequences: 30 of 30…"
+    assert len(seen) == 30
+    # For the page only: an older version reading the stored job would refuse the field.
+    assert "identity_sync" not in manager.get_status(job_id).model_dump_json()
+
+
+def _wait_for(started: dict) -> None:
+    while not started:
+        time.sleep(0.01)

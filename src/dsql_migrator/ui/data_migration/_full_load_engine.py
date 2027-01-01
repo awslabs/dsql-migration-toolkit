@@ -34,7 +34,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
 from functools import partial
-from itertools import islice
+from itertools import count, islice
 from types import SimpleNamespace
 from typing import (
     Any, Callable, Collection, Iterable, Iterator, Mapping, NamedTuple, Optional, Protocol,
@@ -889,8 +889,8 @@ def full_load_progress_caption(job: Optional[MigrationJob]) -> str:
     """Return a live caption describing what an in-progress Full Load is doing.
 
     Gives the user concrete, moving feedback instead of a static spinner: the
-    watermark-capture phase, the table currently exporting/loading, and how many
-    of the selected tables have settled. Pure/NiceGUI-agnostic for testing.
+    watermark-capture phase, the table currently exporting/loading, how many of the
+    tables have loaded, and the run's last work. Pure/NiceGUI-agnostic for testing.
     """
     if job is None or not job.chunks:
         return "Starting Full Load…"
@@ -898,12 +898,18 @@ def full_load_progress_caption(job: Optional[MigrationJob]) -> str:
         return "Capturing export watermark (consistent snapshot)…"
     total = len(job.chunks)
     done = sum(1 for chunk in job.chunks if chunk.status in ("DONE", "FAILED"))
+    loaded = sum(1 for chunk in job.chunks if chunk.status == "DONE")
+    if job.identity_sync is not None:
+        # The last work of a run, over every table: minutes with hundreds of them.
+        return (
+            f"The tables are loaded. Updating identity sequences: {job.identity_sync[0]} of "
+            f"{job.identity_sync[1]}…"
+        )
     if done == total:
         # Every table settled while the job still runs: the run's tail -- its index pass
         # (P4a: the secondary indexes a loaded table still owes are submitted now; since P4d
         # a Drop & reload table's went on before its rows), the views, the identity sync --
         # not a load in progress.
-        loaded = sum(1 for chunk in job.chunks if chunk.status == "DONE")
         head = (
             f"All {total} tables loaded"
             if loaded == total
@@ -937,9 +943,9 @@ def full_load_progress_caption(job: Optional[MigrationJob]) -> str:
                 "building)…"
             )
     if current is not None:
-        base = f"Exporting and loading {current} ({done}/{total} tables done)…"
+        base = f"Exporting and loading {current} ({loaded}/{total} tables done)…"
     else:
-        base = f"Exporting and loading tables ({done}/{total} done)…"
+        base = f"Exporting and loading tables ({loaded}/{total} done)…"
     # Source-load governor: if any still-in-progress table has a reader paused (source
     # Threads_running over the configured ceiling), say so -- so a deliberately throttled
     # read is never mistaken for a hang. Intersect with IN_PROGRESS so a stale count on a
@@ -6195,7 +6201,7 @@ def _finalize_run(
             # permanently dropped, so MAX(pk) is final there as well.)
             _log_identity_sequence_sync(
                 inputs, _sync_names, sync=sync_sequences,
-                heartbeat=getattr(handle, "heartbeat", None),
+                heartbeat=_identity_sync_heartbeat(handle, len(_sync_names)),
             )
         else:
             # A run the OPERATOR stopped returned here silently, so the audit log held a
@@ -6274,7 +6280,7 @@ def _finalize_run(
         # operator happened to run Validation (v0.1.266 re-sync) was it repaired.
         _log_identity_sequence_sync(
             inputs, _sync_names, sync=sync_sequences,
-            heartbeat=getattr(handle, "heartbeat", None),
+            heartbeat=_identity_sync_heartbeat(handle, len(_sync_names)),
         )
         return
     # Name the affected tables and their reasons. "1 of 8 table(s) did not fully load"
@@ -6445,6 +6451,21 @@ def _heartbeat_of(handle: "Optional[JobHandle]") -> Callable[[], None]:
     beat = getattr(handle, "heartbeat", None)
     if not callable(beat):
         return lambda: None
+    return beat
+
+
+def _identity_sync_heartbeat(handle: JobHandle, total: int) -> "Callable[[], None]":
+    """A liveness reporter for the identity sync, which calls it before each of its ``total``
+    tables: it also records which one that is, for :func:`full_load_progress_caption`."""
+    numbers = count(1)
+
+    def beat() -> None:
+        number = next(numbers)
+        try:
+            handle.update(lambda job: setattr(job, "identity_sync", (number, total)))
+        except Exception:  # noqa: BLE001 - liveness only, as JobHandle.heartbeat
+            pass
+
     return beat
 
 

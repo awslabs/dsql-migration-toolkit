@@ -12329,7 +12329,7 @@ class _SyncSpy:
         self.calls: list = []
         self._result = result or {}
 
-    def __call__(self, table_names, *, connection_factory):
+    def __call__(self, table_names, *, connection_factory, heartbeat=None):
         self.calls.append(list(table_names))
         return dict(self._result)
 

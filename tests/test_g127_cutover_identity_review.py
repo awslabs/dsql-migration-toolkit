@@ -490,20 +490,22 @@ def test_the_full_load_finalize_sync_takes_the_load_jobs_heartbeat() -> None:
 
     seen: list = []
 
+    beats: list = []
+
     class _Handle:
         cancelled = False
 
-        def heartbeat(self) -> None:
-            pass
+        def update(self, _mutator) -> None:  # refreshes the job's liveness as a heartbeat does
+            beats.append(1)
 
-    handle = _Handle()
     _finalize_run(
-        handle, "j1", ["t"], _RunCounts(real_failed=0, quarantined=0), ErrorLogStore(),
+        _Handle(), "j1", ["t"], _RunCounts(real_failed=0, quarantined=0), ErrorLogStore(),
         accept_quarantined_rows=False, inputs=object(),
         sync_sequences=lambda names, *, connection_factory, **kw: seen.append(kw) or {},
     )
     (kw,) = seen
-    assert kw["heartbeat"] == handle.heartbeat
+    kw["heartbeat"]()
+    assert beats == [1]
 
 
 def test_the_post_load_syncs_take_the_source_floor_and_a_heartbeat(monkeypatch) -> None:

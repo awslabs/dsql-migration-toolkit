@@ -1461,6 +1461,9 @@ class MigrationJob(BaseModel):
     # workers' throttle transitions; empty by default and additive so persisted
     # snapshots still deserialize (a stale entry on a reloaded terminal job is unread).
     throttled_tables: dict[str, int] = Field(default_factory=dict)
+    # Live UI state, never stored: the run's last work updates the identity sequence of each
+    # table it loaded -- (the table it is at, how many there are). None before that.
+    identity_sync: Optional[tuple[int, int]] = Field(default=None, exclude=True)
     # Retry lineage for the job-keyed error log: table name -> the job id whose error
     # records are AUTHORITATIVE for that table. A retry runs under a NEW job_id (the job
     # manager enforces id uniqueness), and ``_seed_retry_chunks`` carries non-retried
