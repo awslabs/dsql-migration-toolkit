@@ -169,6 +169,14 @@ def test_the_automatic_start_is_said_before_the_first_start() -> None:
     assert cdc_shown_state(state, jobs) is CdcShown.NOT_STARTED
 
 
+def test_an_automatic_start_without_infrastructure_waits_for_the_operator() -> None:
+    state = _state(phase="absent", running=[])
+    state.cdc_auto_start.arm()
+    assert cdc_shown_state(state, _Jobs()) is CdcShown.NOT_STARTED
+    state.set_cdc_deploy_job_id("deploy-job", kind="infra")
+    assert cdc_shown_state(state, _Jobs("RUNNING")) is CdcShown.STARTS_BY_ITSELF
+
+
 def test_every_state_has_a_known_tone_and_only_a_running_stream_is_ok() -> None:
     assert {shown.tone for shown in CdcShown} <= set(STATE_TONES)
     assert [shown for shown in CdcShown if shown.tone == "ok"] == [CdcShown.STREAMING]

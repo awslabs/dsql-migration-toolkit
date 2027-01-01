@@ -430,7 +430,10 @@ def cdc_shown_state(migration_state, job_manager) -> CdcShown:
             return CdcShown.STACK_BUSY
         return CdcShown.STACK_FAILED
 
-    if auto_start_of(migration_state).armed:
+    # Without infrastructure, there or on its way, the operator still has to deploy it.
+    if auto_start_of(migration_state).armed and (
+        phase != "absent" or cdc_infra_deploy_in_flight(migration_state, job_manager)
+    ):
         return CdcShown.STARTS_BY_ITSELF
     if held_of(migration_state) is not None:
         return CdcShown.DID_NOT_START_BY_ITSELF

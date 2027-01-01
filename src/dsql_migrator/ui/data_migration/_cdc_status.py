@@ -2134,12 +2134,8 @@ def _discover_cdc_controller(migration_state, session) -> None:
 def _sync_cdc_step_status(session, *, streaming: bool) -> None:
     """Track the CDC workflow step to whether MY connectors currently exist.
 
-    Promotion used to be one-way: detected connectors moved the step
-    NOT_STARTED -> IN_PROGRESS and nothing ever moved it back, so after a Stop CDC (or
-    a full infrastructure Delete) the Data Migration badge kept reading "CDC:
-    IN_PROGRESS" for a pipeline with no connectors at all -- and because the workflow
-    is persisted, that stale value came back on every restore. The badge's own contract
-    is that it moves BETWEEN NOT_STARTED and IN_PROGRESS, which needs both directions.
+    The workflow is persisted, and a step in it counts as work to resume. What the screens
+    say about CDC is not read from here (``_cdc_state.cdc_shown_state``).
 
     CDC has no terminal DONE (it is continuous replication that ends only by an
     explicit Stop/Delete), so the honest resting state after a teardown is NOT_STARTED:
