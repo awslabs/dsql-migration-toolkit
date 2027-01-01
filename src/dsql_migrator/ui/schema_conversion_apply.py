@@ -170,8 +170,9 @@ class ObjectApplyStatus(str, Enum):
     FAILED = "FAILED"
 
 
-# What the screen says for each result, and its tone (``design.STATE_TONES``). Skipped is the
-# choice the user made for an object that exists, so it is no warning.
+# What the screen says for each result, and its tone (``design.STATE_TONES``). Most skips are
+# what the user asked for: the object is on the target already. The screen warns only when the
+# skipped object has an edit, because that edit may then not be on the target.
 APPLY_STATUS_SHOWN: dict[ObjectApplyStatus, tuple[str, str]] = {
     ObjectApplyStatus.CREATED: ("Created", "ok"),
     ObjectApplyStatus.SKIPPED: ("Skipped", "neutral"),

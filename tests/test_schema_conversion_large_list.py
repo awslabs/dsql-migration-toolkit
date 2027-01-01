@@ -495,6 +495,21 @@ def test_an_apply_result_is_said_in_words_on_every_surface(monkeypatch) -> None:
         assert status.value not in " ".join([*said, row._props["caption"]])
 
 
+def test_a_skip_is_a_warning_only_when_the_edit_may_not_be_on_the_target(monkeypatch) -> None:
+    s = _Screen(monkeypatch, tables=3)
+    for i, status in enumerate(("SKIPPED", "SKIPPED", "CREATED")):
+        _finish(s, i, sc.ObjectApplyStatus(status))
+    for name in ("app.t0000", "app.t0002"):
+        s.state.set_edited_target_ddl(name, f'CREATE TABLE "{name}" ("id" BIGINT)')
+    s.click("Expand all")
+    icons = []
+    for name in _names(0, 3):
+        inside = list(s.rows[name].descendants())
+        said = [str(getattr(e, "text", "")).startswith("Last apply") for e in inside]
+        icons.append(inside[said.index(True) - 1]._props["name"])
+    assert icons == ["warning", "radio_button_unchecked", "check_circle"]
+
+
 def test_a_retried_object_is_the_newest_result() -> None:
     state = sc.SchemaConversionState()
     one = SimpleNamespace(object_name="app.a"), SimpleNamespace(object_name="app.b")

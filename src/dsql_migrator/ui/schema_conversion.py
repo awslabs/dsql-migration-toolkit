@@ -7368,10 +7368,11 @@ def _render_editable_target(
             # Inline apply result (set by the inline per-object Apply), so
             # the user sees the outcome without the page being rebuilt.
             if applied is not None:
+                edit_skipped = user_edited and applied.status is ObjectApplyStatus.SKIPPED
                 with ui.row().classes("items-center gap-2"):  # type: ignore[attr-defined]
                     render_state(
                         ui, _last_apply(applied).capitalize(),
-                        tone=APPLY_STATUS_SHOWN[applied.status][1],
+                        tone="warning" if edit_skipped else APPLY_STATUS_SHOWN[applied.status][1],
                     )
                     if applied.detail:
                         ui.label(applied.detail).classes(  # type: ignore[attr-defined]
