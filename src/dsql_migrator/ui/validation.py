@@ -5604,15 +5604,16 @@ def _render_identity_sync_progress(
 
 
 def _in_progress_label(progress: Optional[tuple[str, int, int]]) -> str:
-    """Build the running-state label, naming the table being compared if known.
+    """Build the running-state label: how many of the tables are compared.
 
     Before the worker reports its first table (or after a restart-orphaned run),
-    ``progress`` is ``None`` and we fall back to the generic comparing message.
+    ``progress`` is ``None`` and we fall back to the generic comparing message. Several
+    tables are compared at the same time, so none is named.
     """
     if not progress:
         return "Comparing source and target…"
-    table, index, total = progress
-    return f"Checking table {index} of {total}: {table}"
+    _table, compared, total = progress
+    return f"{compared:,} of {total:,} table{'' if total == 1 else 's'} compared"
 
 
 def _render_scope_card(

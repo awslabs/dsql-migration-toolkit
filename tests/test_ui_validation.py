@@ -270,7 +270,7 @@ def test_run_validation_forwards_should_cancel() -> None:
 
 def test_run_validation_forwards_on_progress_per_table() -> None:
     # The progress callback must fire once per table so the UI can show
-    # "Checking table i of N: <name>" while a long run streams.
+    # "i of N tables compared" while a long run streams.
     from dsql_migrator.ui.validation import run_validation as _rv
 
     fake = _FakeValidator(_report())
@@ -284,11 +284,12 @@ def test_run_validation_forwards_on_progress_per_table() -> None:
     assert fake.calls[0]["on_progress"] is not None
 
 
-def test_in_progress_label_names_current_table() -> None:
+def test_in_progress_label_says_how_many_tables_are_compared() -> None:
     from dsql_migrator.ui.validation import _in_progress_label
 
     assert _in_progress_label(None) == "Comparing source and target…"
-    assert _in_progress_label(("orders", 3, 10)) == "Checking table 3 of 10: orders"
+    assert _in_progress_label(("orders", 312, 1500)) == "312 of 1,500 tables compared"
+    assert _in_progress_label(("orders", 0, 1)) == "0 of 1 table compared"
 
 
 def test_validation_state_progress_roundtrip_and_clear() -> None:

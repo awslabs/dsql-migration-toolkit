@@ -2436,9 +2436,10 @@ def _default_target_connection_factory(target: TargetConnectionConfig) -> Any:
 # flag).
 CancelCheck = Callable[[], bool]
 
-# A progress callback invoked BEFORE each table is compared, with the table name,
-# its 1-based index, and the total table count -- so the UI can show "checking
-# table i of N: <name>" while a long run streams. Best-effort: the validator
+# A progress callback invoked with a table name, how many tables are compared so far, and
+# the total table count -- so the UI can show "i of N tables compared" while a long run
+# streams (one table after the other: before each, several at a time: after each).
+# Best-effort: the validator
 # ignores any exception it raises so reporting never breaks the comparison.
 ProgressCallback = Callable[[str, int, int], None]
 
@@ -2700,7 +2701,8 @@ class Validator:
                             "Validation cancelled before completing all "
                             "tables."
                         )
-                    _report_progress(table.name, index, total)
+                    # How many tables are compared, as in the parallel run: not this one yet.
+                    _report_progress(table.name, index - 1, total)
                     if getattr(source_connection, "invalidated", False):
                         # An earlier table lost it, and its snapshot with it. A table is
                         # compared within one snapshot, so the next one can have a new one.
