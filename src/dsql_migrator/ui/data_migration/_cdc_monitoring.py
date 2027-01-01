@@ -1593,7 +1593,11 @@ def _render_cdc_live_monitoring(
         # first: which of them exist is not part of this poll's read.
         if refresh is not None and _shown() != drawn:
             migration_state._cdc_discovery_monotonic = None  # read now, not from the cache
-            await run.io_bound(_ensure_cdc_controller, migration_state, session)
+            # Leaving the step cancels this poll, and ``run.io_bound`` alone would then return
+            # as if the read were done: the redraw below would hit the page that is open now.
+            await land_detached(
+                lambda: run.io_bound(_ensure_cdc_controller, migration_state, session)
+            )
             if _shown() != drawn:
                 refresh()
                 return
