@@ -3313,12 +3313,31 @@ def build_data_migration_screen(
                                             icon="arrow_forward",
                                         ).props("color=primary")
                                     elif status is StepStatus.FAILED:
+                                        held = scoped_full_load_view(
+                                            migration_state,
+                                            job_manager,
+                                            selected_names,
+                                            job=job,
+                                        )
+                                        only_dropped = any(
+                                            chunk.rows_quarantined
+                                            for chunk in getattr(held, "chunks", None) or ()
+                                        ) and not (
+                                            unsettled_table_names(held)
+                                            or index_pending_tables(held)
+                                        )
                                         inline_hint(
                                             ui,
-                                            "Retry the failed tables before starting "
-                                            "CDC -- streaming resumes from the "
-                                            "snapshot, so it must not start on "
-                                            "partial data."
+                                            (
+                                                # No table failed, so a retry would do nothing.
+                                                "Accept the dropped rows, or reload their "
+                                                "tables, before starting CDC."
+                                                if only_dropped
+                                                else "Retry the failed tables before "
+                                                "starting CDC -- streaming resumes from "
+                                                "the snapshot, so it must not start on "
+                                                "partial data."
+                                            )
                                             # G16: until CDC starts, a failed table can
                                             # also leave the migration instead -- unless
                                             # every selected table loaded (a run-level
@@ -3330,15 +3349,7 @@ def build_data_migration_screen(
                                                 # This render's table-picker lock (each
                                                 # re-read copies the Full Load record).
                                                 and selection_lock is None
-                                                and untick_can_settle(
-                                                    scoped_full_load_view(
-                                                        migration_state,
-                                                        job_manager,
-                                                        selected_names,
-                                                        job=job,
-                                                    ),
-                                                    None,
-                                                )
+                                                and untick_can_settle(held, None)
                                                 # G137: not while an unfinished table was
                                                 # read in parts -- its untick is refused.
                                                 and not untick_can_settle(

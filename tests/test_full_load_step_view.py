@@ -128,6 +128,22 @@ def test_rows_dropped_by_the_load_stay_in_view_until_cdc_starts(monkeypatch) -> 
     assert _shown(s) == ("1 table not loaded", "bad")
 
 
+def test_dropped_rows_alone_do_not_ask_for_a_retry_before_cdc(monkeypatch) -> None:
+    # No table failed, so there is nothing to retry: the rows are accepted or reloaded.
+    accept = "Accept the dropped rows, or reload their tables, before starting CDC."
+    retry = "Retry the failed tables before starting CDC"
+    only_dropped = _job("FAILED", [_c("app.a", rows_quarantined=3), _c("app.b")])
+    s = _page(monkeypatch, only_dropped, FAILED, mtype=FLC)
+    _draw(s)
+    assert any(t.startswith(accept) for t in s.ui.texts)
+    assert not any(t.startswith(retry) for t in s.ui.texts)
+    both = _job("FAILED", [_c("app.a", rows_quarantined=3), _c("app.b", status="FAILED")])
+    s = _page(monkeypatch, both, FAILED, mtype=FLC)
+    _draw(s)
+    assert any(t.startswith(retry) for t in s.ui.texts)
+    assert not any(t.startswith(accept) for t in s.ui.texts)
+
+
 def test_cdc_only_and_a_session_without_a_load_say_nothing_about_a_load(monkeypatch) -> None:
     s = _page(monkeypatch, _failed_b(), DONE, mtype=MigrationType.CDC_ONLY)
     assert _shown(s) == ("CDC not started", "neutral")
