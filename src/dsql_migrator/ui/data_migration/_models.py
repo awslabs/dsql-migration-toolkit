@@ -930,14 +930,18 @@ def whole_record_selected(migration_state, job) -> bool:
     return all(n in stored for n in record)
 
 
-def capture_load_complete(job, captured: "Iterable[str]") -> bool:
+def capture_load_complete(job, captured: "Iterable[str]", *, accepted: bool = False) -> bool:
     """Did every CAPTURED table load completely although the run as a whole did not? Pure.
 
     True only for a FAILED or CANCELLED record whose unfinished work lies entirely in tables
-    CDC no longer captures (G16): every captured table has a DONE chunk with no quarantined
-    row, and some chunk outside the capture is not DONE or quarantined rows. A run-level
-    failure (every chunk DONE), any gap in a captured table, or an empty capture stays False
-    -- the PostgreSQL slot is then still suppressed (a lossless re-snapshot, the safe side).
+    CDC no longer captures (G16) or in rows the operator ``accepted`` as dropped: every
+    captured table has a DONE chunk with no other quarantined row, and some chunk is not DONE
+    or quarantined rows. A run-level failure (every chunk DONE), any other gap in a captured
+    table, or an empty capture stays False -- the PostgreSQL slot is then still suppressed (a
+    lossless re-snapshot, the safe side).
+
+    Accepting the rows completes the STEP, never the job, which keeps its FAILED: read from
+    the job alone, CDC copied every table again for rows that never load.
     """
     if job is None or getattr(job, "status", None) not in ("FAILED", "CANCELLED"):
         return False
@@ -946,12 +950,14 @@ def capture_load_complete(job, captured: "Iterable[str]") -> bool:
         return False
     by_name = {c.chunk_id: c for c in getattr(job, "chunks", None) or ()}
 
-    def _complete(chunk) -> bool:
-        return chunk.status == "DONE" and not (getattr(chunk, "rows_quarantined", 0) or 0)
+    def _complete(chunk, dropped_ok: bool = False) -> bool:
+        return chunk.status == "DONE" and (
+            dropped_ok or not (getattr(chunk, "rows_quarantined", 0) or 0)
+        )
 
-    if any(n not in by_name or not _complete(by_name[n]) for n in names):
+    if any(n not in by_name or not _complete(by_name[n], accepted) for n in names):
         return False
-    return any(not _complete(c) for n, c in by_name.items() if n not in names)
+    return any(not _complete(c) for c in by_name.values())
 
 
 # ``full_load_scope_names``'s default: compute the pending additions itself.
