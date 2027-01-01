@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """The Connect page starts with what the deployment knows: the source database that ``deploy
---source`` found, and the source secret its role was granted.
+--source`` found, the source secret its role was granted, and the Aurora DSQL cluster.
 
 Each is the last fallback: what the session has, and a developer's DB_* values, win.
 """
@@ -21,10 +21,12 @@ from tests.test_ui_connect_ai_status import _render, _walk
 
 HOST = "shop.cluster-abc123.us-east-1.rds.amazonaws.com"
 ARN = "arn:aws:secretsmanager:us-east-1:111122223333:secret:shop-AbCdEf"
+CLUSTER = "arn:aws:dsql:us-east-1:111122223333:cluster/abcdefghijklmnopqrstuvwxyz"
 NOTE = (
     "Prefilled from this deployment: its app stack's SourceDbEngine, SourceDbHost and "
     "SourceDbPort parameters."
 )
+NO_CLUSTER = "The DSQL cluster must already exist"
 
 
 @pytest.fixture
@@ -195,6 +197,22 @@ def test_a_session_keeps_its_own_secret(deployed, page) -> None:
     assert built.field("Secrets Manager secret ARN or name").value == "my-secret"
 
 
+# --- The target ----------------------------------------------------------------------------------
+
+
+def test_the_cluster_reminder_is_there_only_without_an_endpoint(deployed, page) -> None:
+    built = page()
+    assert built.shown(NO_CLUSTER)
+    endpoint = built.field("Cluster endpoint")
+    endpoint.set_value("abc.dsql.us-east-1.on.aws")
+    assert not built.shown(NO_CLUSTER)
+    endpoint.set_value("")
+    assert built.shown(NO_CLUSTER)
+
+    deployed(DSQL_CLUSTER_ARN=CLUSTER)
+    assert not page().shown(NO_CLUSTER)
+
+
 # --- On the real NiceGUI -------------------------------------------------------------------------
 
 
@@ -202,7 +220,7 @@ def test_what_the_stack_gives_is_only_the_value_of_a_field(deployed) -> None:
     from nicegui import Client, ui
 
     evil = "<img src=x onerror=alert(1)>"
-    deployed(**{**POSTGRES, "SOURCE_DB_HOST": evil}, SOURCE_SECRET_ARN=ARN)
+    deployed(**{**POSTGRES, "SOURCE_DB_HOST": evil}, SOURCE_SECRET_ARN=ARN, DSQL_CLUSTER_ARN=CLUSTER)
     store = SessionStore()
     client = Client(ui.page("/test-connect-deployment"), request=None)
     try:
@@ -228,6 +246,6 @@ def test_what_the_stack_gives_is_only_the_value_of_a_field(deployed) -> None:
     texts = [el.text for el in elements if isinstance(getattr(el, "text", None), str)]
     assert not [text for text in texts if "<img" in text]
     assert not [el for el in elements if "<img" in str(el.props.get("innerHTML", ""))]
-    assert shown(find(ui.label, NOTE))
+    assert shown(find(ui.label, NOTE)) and not shown(find(ui.label, NO_CLUSTER))
     assert shown(find(ui.input, "Secrets Manager secret ARN or name"))
     assert not shown(find(ui.input, "Username"))

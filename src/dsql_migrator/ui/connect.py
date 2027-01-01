@@ -1381,17 +1381,21 @@ def build_connect_page(
             )
             # Before-you-connect prerequisite (action-required) -> a real alert box,
             # not faint gray text, so it is not missed: the cluster is NOT created
-            # here and the identity must already be authorized.
-            render_notice(
-                ui,
-                tone="warning",
-                header="The DSQL cluster must already exist",
-                body=(
-                    "Create the cluster in the Aurora DSQL console, copy its "
-                    "endpoint below, and make sure your identity holds "
-                    "dsql:DbConnectAdmin on it before you connect."
-                ),
-            )
+            # here and the identity must already be authorized. Of no use once there is an
+            # endpoint.
+            cluster_needed = ui.column().classes("w-full")
+            cluster_needed.set_visibility(not tgt_endpoint)
+            with cluster_needed:
+                render_notice(
+                    ui,
+                    tone="warning",
+                    header="The DSQL cluster must already exist",
+                    body=(
+                        "Create the cluster in the Aurora DSQL console, copy its "
+                        "endpoint below, and make sure your identity holds "
+                        "dsql:DbConnectAdmin on it before you connect."
+                    ),
+                )
             # IAM access model in one compact line (no password != open access):
             # auth uses short-lived IAM tokens via the AWS profile / credential
             # chain, gated by that identity's permissions (Req 9.5/9.7/9.9).
@@ -1466,6 +1470,7 @@ def build_connect_page(
                 region = parse_region_from_endpoint(getattr(event, "value", "") or "")
                 if region and region != (target_region.value or ""):
                     target_region.set_value(region)
+                cluster_needed.set_visibility(not target_endpoint.value)
                 invalidate_target()
 
             target_endpoint.on_value_change(on_endpoint_change)
