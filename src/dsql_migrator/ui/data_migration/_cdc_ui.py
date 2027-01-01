@@ -249,6 +249,7 @@ from dsql_migrator.ui.design import (
     quasar_color,
     render_code,
     render_notice,
+    render_state,
     section_header,
 )
 # The target-trigger warning texts (NiceGUI-free, imports only core: no cycle).
@@ -845,6 +846,18 @@ def _render_cdc_source_config_card(
     # button beneath it: "Action needed" / "needs a Full Load watermark" while Start CDC
     # was enabled and would have worked.
     resumes_from_offset = cdc_start_resumes(migration_state, seed, source_type)
+    # The CAUSE of a re-snapshot, derived from the RAW job (the card only sees the
+    # watermark, whose slot has already been suppressed for an unfinished load, so it
+    # cannot tell "never provisioned" from "not honoured yet" on its own).
+    resnapshot_reason = pg_resnapshot_reason(
+        job, source_type=source_type, start_mode=mode, migration_state=migration_state
+    )
+    # A load that still runs is not one that did not finish: CDC waits for it, and then uses
+    # its slot -- unless the operator chose a fresh copy.
+    waits_for_load = False
+    if full_load_running(job) and resnapshot_reason in ("unfinished_load", "no_watermark"):
+        waits_for_load = mode != "manual"
+        resnapshot_reason = None if waits_for_load else "manual"
     _render_cdc_start_point_card(
         ui,
         migration_state,
@@ -867,12 +880,8 @@ def _render_cdc_source_config_card(
         is not None,
         # G147: a binlog position no commit fence made exact (Full load only, or older).
         unfenced_start_point=start_point_unfenced(watermark),
-        # The CAUSE of a re-snapshot, derived from the RAW job (the card only sees the
-        # watermark, whose slot has already been suppressed for an unfinished load, so it
-        # cannot tell "never provisioned" from "not honoured yet" on its own).
-        resnapshot_reason=pg_resnapshot_reason(
-            job, source_type=source_type, start_mode=mode, migration_state=migration_state
-        ),
+        resnapshot_reason=resnapshot_reason,
+        waits_for_load=waits_for_load,
         # Evaluated when Fetch current position is clicked: the tables a Start captures
         # then, whose definitions are recorded with the fetched position.
         captured_names=lambda: [
@@ -907,6 +916,8 @@ def _render_cdc_source_config_card(
         and not (is_pg and (mode == "manual" or not wm_usable))
     ):
         return
+    if waits_for_load:
+        return  # the preview would show the snapshot of a start without the load's slot
 
     # Build the connector config (pure -- no AWS calls). Restrict the table list
     # to what the watermark covered when inventory + watermark exist; otherwise
@@ -1733,6 +1744,8 @@ def _render_cdc_start_point_card(
     # Why a PostgreSQL start re-snapshots (see :func:`pg_resnapshot_reason`), or None when
     # it does not. Passed in because the cause is only visible on the RAW job.
     resnapshot_reason: Optional[str] = None,
+    # PostgreSQL: the Full Load still runs, and CDC starts from its slot after it.
+    waits_for_load: bool = False,
     # MySQL Manual: the names of the tables a Start would capture, called when Fetch
     # current position is clicked so their definitions are recorded with the position.
     captured_names: Optional[Callable[[], Sequence[str]]] = None,
@@ -1861,7 +1874,7 @@ def _render_cdc_start_point_card(
                 if unfenced_start_point and wm_usable
                 else "Where change streaming begins. Automatic resumes exactly where the "
                 "Full Load snapshot ended (no gap, no overlap)."
-                if wm_usable or not is_pg
+                if wm_usable or not is_pg or waits_for_load
                 else "Where change streaming begins. This load left no replication slot "
                 "to resume from, so streaming begins with a fresh snapshot of every "
                 "selected table -- nothing is lost, but the source is read again."
@@ -1878,6 +1891,8 @@ def _render_cdc_start_point_card(
                     "(earlier or later) needs Delete CDC infrastructure and deploy it again "
                     "first."
                 )
+            elif waits_for_load and not resumes_from_offset:
+                render_state(ui, "Waits for the Full Load", tone="active")
             elif ready:
                 ui.badge("Ready", color="positive").props("outline")  # type: ignore[attr-defined]
             else:
@@ -2103,6 +2118,17 @@ def _render_cdc_start_point_card(
         # start while the connector was configured `initial`. ``resnapshot_reason`` comes from
         # the RAW job and is None exactly when the start is gapless, so it is the predicate.
         _pg_resnap = is_pg and resnapshot_reason is not None
+        if waits_for_load and not locked:
+            render_notice(
+                ui,
+                tone="info",
+                header="The Full Load is running",
+                body=(
+                    "When it is done, CDC starts from the replication slot of this load and "
+                    "reads no table again. If a table does not load, retry it on the Full "
+                    "Load step before you start CDC."
+                ),
+            )
         if _pg_resnap and not locked:
             # G27 repair: a resume from this load's slot -- the way back the notice names --
             # is gapless only if a Full Load that is not this migration's first copy did not
