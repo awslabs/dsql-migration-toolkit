@@ -69,6 +69,18 @@ def auto_start_of(migration_state) -> CdcAutoStart:
     return getattr(migration_state, "cdc_auto_start", None) or CdcAutoStart()
 
 
+def held_of(migration_state) -> Optional[Hold]:
+    """Why CDC did not start by itself, while that still is the news."""
+    held = auto_start_of(migration_state).held
+    if (
+        held is not None
+        and held[0] == _NOT_READY_HEADER
+        and getattr(migration_state, "cdc_stack_phase", None) == "absent"
+    ):
+        return None  # that infrastructure was deleted since
+    return held
+
+
 # ---------------------------------------------------------------------------
 # When: a job ends
 # ---------------------------------------------------------------------------
@@ -295,12 +307,9 @@ def render_auto_start(
 ) -> None:
     """What the automatic start waits for, or why it did not start CDC."""
     auto = auto_start_of(migration_state)
-    if auto.held is not None:
-        header, body = auto.held
-        if header == _NOT_READY_HEADER and (
-            getattr(migration_state, "cdc_stack_phase", None) == "absent"
-        ):
-            return  # that infrastructure was deleted since
+    held = held_of(migration_state)
+    if held is not None:
+        header, body = held
         render_notice(
             ui, tone="warning", header=HELD_HEADER,
             body=" ".join(

@@ -529,6 +529,9 @@ class DataMigrationState:
         # and streaming" from "still provisioning" so a CREATING sink is not
         # mislabeled "Streaming". Transient/session-only (re-derived on discovery).
         self.cdc_connector_running_names: list[str] = []
+        # Whether the two lists above come from the account, read since the last Start, Stop
+        # or Delete -- and not from a restored session or from before that operation.
+        self.cdc_connectors_read = False
         # Table set reconciled from the live cdc-stack's ``TableIncludeList`` param
         # (the source connector's table.include.list = each table's ``.name``). This
         # lets an ADOPTED / out-of-band pipeline -- one this session did not itself
@@ -1412,7 +1415,8 @@ class DataMigrationState:
         (``"infra"``) or Start (``"start"``) job targets ``cdc_stack_name`` and takes that
         stack out of the finished-teardown notice (see
         :meth:`_drop_redeployed_teardown_done_locked`). A Start, Stop or Delete ends the
-        connectors the throughput summary describes, and with them a sink stall it holds.
+        connectors the throughput summary describes, and with them a sink stall it holds;
+        which connectors run must be read again after it.
         """
         source = self._connected_source()
         with self._lock:
@@ -1420,6 +1424,7 @@ class DataMigrationState:
             self.cdc_action_kind = kind if job_id is not None else None
             if job_id is not None and kind in ("start", "stop", "delete"):
                 self.cdc_activity = None
+                self.cdc_connectors_read = False
             if job_id is not None and kind in ("infra", "start") and self.cdc_stack_name:
                 self._cdc_redeployed_stacks.add(self.cdc_stack_name)
                 self._drop_redeployed_teardown_done_locked()
@@ -2925,6 +2930,7 @@ class DataMigrationState:
                 self.cdc_slot_health_at = None
                 self.cdc_activity = None  # the other connectors' rates and stall
             self.cdc_connector_running_names = new
+            self.cdc_connectors_read = True
 
     def set_row_counts(
         self,

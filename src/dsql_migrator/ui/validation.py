@@ -133,6 +133,7 @@ from dsql_migrator.ui.cutover_indexes import CutoverIndexCheck
 from dsql_migrator.ui.cutover_objects import CutoverObjectsCheck
 from dsql_migrator.ui.connect import make_source_engine_factory
 from dsql_migrator.ui.data_migration import DataMigrationStore
+from dsql_migrator.ui.data_migration._cdc_state import cdc_running_connectors
 from dsql_migrator.ui.data_migration._foreign_keys import foreign_keys_in_scope
 from dsql_migrator.ui.data_migration._models import (
     _CDC_MIGRATION_TYPES,
@@ -683,13 +684,12 @@ def cdc_active_connector_names(migration_state: object) -> tuple[str, ...]:
     Used by the Validation screen to warn that a non-zero source/target count
     difference may just be CDC lag (the target is a moving target while the stream
     flows), not data loss -- so a confirmatory cut-over check should run with the
-    source quiesced. Reads ``cdc_connector_running_names`` last recorded by the
-    Data Migration screen's read-only poll; it can be stale on this screen (we do
-    not poll MSK here), which is acceptable for an advisory banner. Pure: no AWS,
+    source quiesced. Reads what the Data Migration screen's read-only poll last
+    recorded, a connector whose task stopped left out; it can be stale on this screen
+    (we do not poll MSK here), which is acceptable for an advisory banner. Pure: no AWS,
     no NiceGUI.
     """
-    names = getattr(migration_state, "cdc_connector_running_names", None) or []
-    return tuple(n for n in names if n)
+    return tuple(n for n in cdc_running_connectors(migration_state) if n)
 
 
 @dataclass(frozen=True)

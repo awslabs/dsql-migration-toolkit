@@ -303,6 +303,7 @@ _render_notice = render_notice
 # the ones it reads, and relays none: import them from _cdc_state.
 from dsql_migrator.ui.data_migration._cdc_state import (
     _CDC_POLL_INTERVAL_SECONDS,
+    cdc_card_state,
     cdc_infra_deploy_in_flight,
     cdc_streaming_started,
     cdc_teardown_badge,
@@ -712,7 +713,7 @@ def _render_cdc_step(
     # session is threaded through so the drift banner can offer the opt-in
     # ADD COLUMN fix (it needs the source + target connections).
     _render_cdc_live_monitoring(
-        ui, migration_state, job_manager, session=session,
+        ui, migration_state, job_manager, session=session, refresh=refresh,
         cdc_ai_opener=cdc_ai_opener, ai_post_event=ai_post_event,
         # The in-app recovery for rows CDC dropped over DSQL's per-value limit. Threaded from
         # the caller because the candidate lookup needs the INVENTORY and the exclusion writes
@@ -2676,56 +2677,6 @@ def _render_cdc_runs_on_banner(ui, phase=None) -> None:
                 "(deployed separately) does the streaming."
             ).classes("text-xs text-gray-500")
 
-def classify_cdc_card_phase(
-    detected_names,
-    stack_name: str,
-    probed_phase: Optional[str],
-    running_names=None,
-    failed_names=None,
-) -> Optional[str]:
-    """Resolve the CDC lifecycle card's phase from detected connectors + probe.
-
-    Connector detection is authoritative when it finds connectors; otherwise the
-    probed CloudFormation phase (``absent`` / ``infra`` / ``unstable``) is used.
-
-    Both expected connectors (source AND sink) present:
-
-    - any of them ``FAILED`` (per ``failed_names`` -- task stopped/errored, needs a
-      restart) -> ``"partial"`` (NOT streaming, recovery required) -- this is
-      checked first so a dead task is never mistaken for "still provisioning";
-    - else all ``RUNNING`` (per ``running_names``) -> ``"running"`` (streaming);
-    - else some still coming up (``CREATING``/``UPDATING``) -> ``"provisioning"`` --
-      MSK takes ~10-20 min to bring a connector up, so this avoids the misleading
-      "Streaming" label while a sink is still being created.
-
-    A non-empty but incomplete set is ``"partial"`` -- the post-failed-Start /
-    post-rollback state where (typically) only the source survived: changes are
-    captured into Kafka but never written to DSQL, so it is NOT streaming.
-
-    ``running_names`` (optional) is the subset of detected connectors that are
-    genuinely RUNNING; ``failed_names`` (optional) is the subset the live status
-    view reports FAILED (task dead). When both are omitted the legacy behavior
-    holds -- both present is treated as ``"running"``. NiceGUI-agnostic so the
-    classification is unit-testable. Pure.
-    """
-    names = set(detected_names or [])
-    if not names:
-        return probed_phase
-    expected = set(cdc_expected_connector_names(stack_name))
-    if not expected.issubset(names):
-        return "partial"
-    # Both expected connectors exist. A FAILED connector (task stopped/errored)
-    # needs a restart, NOT more waiting -- treat it as partial (recovery), never
-    # provisioning. Checked before the running/provisioning split below.
-    if failed_names and (set(failed_names) & expected):
-        return "partial"
-    # If we know which are RUNNING, require ALL of them to be RUNNING for
-    # "streaming"; otherwise it is still provisioning (coming up).
-    if running_names is not None and not expected.issubset(set(running_names)):
-        return "provisioning"
-    return "running"
-
-
 def cdc_dead_task_names(expected, names, failed_names) -> list:
     """The expected connectors whose TASK stopped while every expected one exists. Pure.
 
@@ -3059,29 +3010,6 @@ def _session_region(session) -> Optional[str]:
     return getattr(getattr(session, "target_config", None), "region", None)
 
 
-def cdc_live_running_names(discovery_running, connector_states) -> list:
-    """Narrow the discovery "running" set to connectors LIVE-reported RUNNING.
-
-    ``discovery_running`` is the set of connectors whose MSK ``connectorState`` was
-    RUNNING at the last stack/connector discovery -- but a connector can report
-    ``connectorState=RUNNING`` while its TASK has stopped/errored (not actually
-    streaming). The live status view (``connector_states``, built from CloudWatch
-    task health) flips such a connector to a non-RUNNING state. Intersecting the
-    two yields the connectors that are genuinely streaming, so the lifecycle card's
-    phase matches the Pipeline-health rows (a task-dead source → "Incomplete", not
-    a misleading "Streaming").
-
-    When no live states are available yet (no poll has run), the discovery set is
-    used as-is (best signal we have). Pure.
-    """
-    running = [n for n in (discovery_running or [])]
-    if not connector_states:
-        return running
-    return [
-        n for n in running
-        if str(connector_states.get(n, "")).upper() == "RUNNING"
-    ]
-
 def cdc_deploy_card_superseded(
     has_deploy_job: bool, deploying: bool, deploy_job_error, phase
 ) -> bool:
@@ -3268,44 +3196,9 @@ def _render_cdc_start_action(
     )
     deploying = deploy_job is not None and deploy_job.status in ("PENDING", "RUNNING")
 
-    controller = getattr(migration_state, "cdc_controller", None)
     names = getattr(migration_state, "cdc_connector_names", []) or []
     stack_name = getattr(migration_state, "cdc_stack_name", CDC_DEFAULT_STACK_NAME)
-    expected = set(cdc_expected_connector_names(stack_name))
-    detected_names = names if controller is not None else []
-    # "Running" must mean a connector whose TASK is actually streaming, not merely
-    # that the connector resource exists. The live status view folds CloudWatch
-    # task health into per-connector state (a connector MSK reports RUNNING but
-    # whose task stopped/errored becomes FAILED), so intersect the discovery
-    # running-set with the status view's RUNNING connectors. This keeps the top
-    # card's phase in lockstep with the Pipeline-health rows -- so a source whose
-    # task died shows "Incomplete", not a misleading "Streaming".
-    live_states = (
-        getattr(
-            _cdc_status_view(migration_state, job_manager), "connector_states", None
-        )
-        if controller is not None
-        else None
-    )
-    running_names = cdc_live_running_names(
-        getattr(migration_state, "cdc_connector_running_names", []) or [],
-        live_states,
-    ) if controller is not None else []
-    # Connectors the live status view reports FAILED (task stopped/errored). A
-    # FAILED connector needs a RESTART, not more waiting -- so it must classify as
-    # "partial" (recovery), never "provisioning". Without this a dead source task
-    # is mislabeled "Provisioning… (streaming begins once both reach RUNNING)",
-    # telling the user to wait when the fix is to restart.
-    failed_names = (
-        [n for n, s in (live_states or {}).items() if str(s).upper() == "FAILED"]
-    )
-    phase = classify_cdc_card_phase(
-        detected_names,
-        stack_name,
-        getattr(migration_state, "cdc_stack_phase", None),
-        running_names=running_names,
-        failed_names=failed_names,
-    )
+    phase, running_names, failed_names = cdc_card_state(migration_state)
 
     with ui.card().classes("w-full"):  # type: ignore[attr-defined]
         with ui.row().classes("items-center gap-2 no-wrap w-full"):  # type: ignore[attr-defined]

@@ -691,7 +691,7 @@ def build_page(
     # Data Migration is a single step with an inner migration-type selector
     # (Full load only / CDC only / Full load + CDC). One builder serves it; the
     # Full Load phase drives the snapshot run, and in the combined type CDC
-    # CDC step opens automatically from the Full Load watermark.
+    # continues from the Full Load watermark.
     data_migration_content, data_migration_runner = build_data_migration_screen(
         SESSION_STORE,
         session_id,

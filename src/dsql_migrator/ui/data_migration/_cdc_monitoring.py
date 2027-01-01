@@ -41,6 +41,7 @@ from dsql_migrator.core.msk_connect_controller import LAG_BUCKET_SECONDS
 from dsql_migrator.ui.data_migration._cdc_state import (
     _CDC_POLL_INTERVAL_SECONDS,
     _cdc_is_streaming,
+    cdc_card_state,
     cdc_monitoring_visible,
     cdc_pipeline_live,
 )
@@ -1307,6 +1308,8 @@ def _render_cdc_value_conversion_notice(ui, migration_state, session=None) -> No
 def _render_cdc_live_monitoring(
     ui, migration_state, job_manager, session=None, cdc_ai_opener=None,
     ai_post_event=None,
+    # Redraws the whole page: only for a change of the CDC pipeline card, which is drawn once.
+    refresh=None,
     # The DLQ panel rendered INSIDE this section owns the in-app recovery for rows CDC
     # dropped over DSQL's per-value limit, and both hooks come from the caller (the
     # candidate lookup needs the inventory; the exclusion writes migration-wide state).
@@ -1338,6 +1341,7 @@ def _render_cdc_live_monitoring(
     """
     if not cdc_monitoring_visible(migration_state, job_manager):
         return
+    drawn_card = cdc_card_state(migration_state)
     ui.label("Live status").classes("text-sm font-semibold")  # type: ignore[attr-defined]
 
     # --- Live "Stream lag" chart -------------------------------------------------
@@ -1537,7 +1541,10 @@ def _render_cdc_live_monitoring(
         # happens back on the loop after the fetch returns.
         from nicegui import run
 
-        from dsql_migrator.ui.data_migration._cdc_status import land_detached
+        from dsql_migrator.ui.data_migration._cdc_status import (
+            _ensure_cdc_controller,
+            land_detached,
+        )
 
         # Scope the scan-free applied-ops metric read (InsertsApplied / UpdatesApplied /
         # DeletesApplied, from which the panel derives net rows) to the migrated table set.
@@ -1557,6 +1564,16 @@ def _render_cdc_live_monitoring(
                 migration_state.record_cdc_lag_read(None)  # nothing was read at all
 
         await land_detached(_fetch_and_land)
+        # A connector stopped, or runs again: the pipeline card, its actions and the step's
+        # header show the state they were drawn with. Redraw the page once, and not on every
+        # poll: a redraw loses a click that lands during it. The connectors are read again
+        # first: which of them exist is not part of this poll's read.
+        if refresh is not None and cdc_card_state(migration_state) != drawn_card:
+            migration_state._cdc_discovery_monotonic = None  # read now, not from the cache
+            await run.io_bound(_ensure_cdc_controller, migration_state, session)
+            if cdc_card_state(migration_state) != drawn_card:
+                refresh()
+                return
         # PostgreSQL re-keyed tables: start the throttled REPLICA IDENTITY re-read (at most
         # every 2 minutes per session, single flight). Spawned, never awaited, so it cannot
         # delay this poll; the next tick renders what it found. No-op for MySQL.
