@@ -493,6 +493,7 @@ row changes into it. CDC does **not** carry later schema changes from the source
 
 - **If the source schema changes while CDC runs**, make the matching change on Aurora DSQL
   yourself. You cannot re-apply here, because Apply and **Replace** are blocked while CDC streams.
+  **Replace** is also blocked while a Full Load writes to the table, from any browser.
 - **To change a type or a key**, stop CDC, use **Replace** here, then **Drop & reload** the table
   ([§4.2](04-cdc-and-dsql-constraints.md#42-cdc-replicates-data-not-schema--important)).
 

@@ -74,7 +74,8 @@ from step 2 until the application runs on Aurora DSQL.
 **To cut over with CDC**
 
 1. **Let CDC catch up.** On the Data Migration step, wait until **Stream lag** is a few
-   seconds at most. A table without new writes shows `no change applied` instead.
+   seconds at most. A table without new writes shows `no change applied` instead. The **CDC status**
+   box at the top of the **Cut over** screen shows both connectors, the lag and the last change applied.
 2. **Stop writes on the source.** Put the application in maintenance or read-only mode.
 3. **Wait for the final drain.** Wait at least 5 minutes after the last source write. CDC can hold a
    change to a unique index that long. Stream lag then shows `caught up` or `no change applied`,
@@ -98,6 +99,7 @@ from step 2 until the application runs on Aurora DSQL.
 10. **Delete the CDC infrastructure last**, when you are confident. Choose **Start over** at the
     bottom of the sidebar, then **Delete all CDC infrastructure**. This ends replication and stops the
     MSK, MSK Connect and NAT gateway charges. You also need it before a new migration can deploy CDC.
+    CDC stacks of other Aurora DSQL clusters are listed separately and stay unless you select them.
 
 ## 10.4 Prepare Aurora DSQL before you repoint
 

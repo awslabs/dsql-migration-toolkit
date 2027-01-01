@@ -45,7 +45,7 @@ Validation은 마이그레이션한 모든 테이블에 대해 Aurora DSQL과 �
    기본적으로 꺼져 있습니다.
 5. **Start validation**을 선택합니다. 비교는 백그라운드에서 실행되며, 어느 쪽 데이터베이스의 행도 바꾸지
    않습니다.
-6. 결과 맨 위의 판정을 먼저 읽고, 이어서 **Tables needing attention**을 읽습니다.
+6. 페이지 맨 위의 판정을 먼저 읽고, 이어서 **Tables needing attention**을 읽습니다.
 7. 테이블을 고쳤다면 그 옆의 **Re-check**를 선택합니다. 도구가 그 테이블만 다시 비교하고 리포트를
    갱신합니다.
 8. **Export report**에서 **JSON** 또는 **Text**를 선택해, 결과를 cut over 결정의 근거로 보관합니다.
@@ -71,17 +71,21 @@ cut over 여부는 Validation 단계의 결과로 결정하세요.
 
 ## 판정 읽기
 
-결과 맨 위에 나오는 판정은 다음과 같습니다.
+페이지 맨 위에 나오는 판정은 다음과 같습니다. 페이지 헤더와 사이드바에는 *Match*나 *3 tables differ*처럼 짧게
+표시됩니다.
 
 | 판정 | 의미 | 할 일 |
 |---|---|---|
 | **Ready for cut-over** | 실행한 검사에서 모든 테이블이 일치합니다. | 판정에 함께 나온 설명을 읽고 **Cut over**로 넘어갑니다. |
+| **Row counts match - run Row count + checksum before you cut over** | 행 수만 비교했으므로, 값이 바뀐 것은 드러나지 않습니다. | **Row count + checksum**으로 다시 실행합니다. 판정에 **Fast sweep**이 나오면 그것도 끕니다. |
+| **Matched in the last session** 또는 **Row counts matched in the last session** | 비교한 뒤에 앱이 재시작되었습니다. | 계속 진행해도 됩니다. 확실히 하려면 Validation을 다시 실행합니다. |
 | **Row counts match, but records are unverified** | 단일 컬럼 정수 키를 가진 테이블이 없어서 레코드를 하나도 대조하지 못했습니다. | **Row count + checksum**으로 다시 실행합니다. 그때까지 Cut over는 열리지 않습니다. |
 | **Tables match — cut over waits until the result covers every migrated table** | 나중에 선택한 테이블의 결과가 없습니다. | 그 테이블을 적재하고 Validation을 다시 실행하거나, **Objects to validate**에서 끕니다. |
 | **Tables match — cut over waits …** 또는 **is held …** 뒤에 CDC 변경, REPLICA IDENTITY, 소스 스키마가 나옴 | 테이블은 일치하지만 CDC가 변경을 놓쳤을 수 있습니다. | **Re-check N table(s) with CHECKSUM**이 보이면 선택합니다. [§5.5](#55-cdc-dead-letter와-cut-over), [§5.6](#56-재키잉된-postgresql-테이블과-cut-over), [§5.7](#57-소스-스키마-변경과-cut-over) 중 해당하는 절을 보세요. |
 | **Tables may have changed after they were validated — cut over waits** 또는 **A Full Load is running — cut over waits until it finishes** | 비교한 뒤에 테이블을 다시 적재했거나 Schema Conversion에서 **Replace**를 실행했습니다. | 적재가 실행 중이면 끝날 때까지 기다립니다. 적재가 덜 끝난 테이블이나 **Replace**로 다시 만들어진 테이블은 먼저 적재합니다(**Retry unfinished tables** 또는 **Reload specific tables**). 그런 다음 해당 테이블을 **Re-check**합니다. 마지막 Full Load의 기록이 없어졌다는 메시지라면 Full Load를 새로 실행한 뒤 Validation을 다시 실행합니다. |
 | **The missing rows are explained — accept the gap or fix the source and reload** | 누락된 행이 모두 적재할 때 저장하지 못한 행입니다. 그 테이블의 나머지 행은 값이 같은지 확인되지 않았습니다. | [누락된 행](#누락된-행)을 보세요. |
 | **Not ready for cut-over** | 통과하지 못한 테이블이 있거나 고아 행이 발견되었습니다. | [§5.4](#54-불일치-조사와-복구)를 보세요. |
+| **Not ready for cut-over - N tables could not be compared** | 차이는 없었지만 비교가 끝까지 되지 않았습니다. | 각 테이블에 나온 원인을 고친 뒤 **Re-check**를 선택합니다. |
 
 **Per-table results**에서 **match**가 아닌 테이블에는 다음 결과 중 하나가 나옵니다.
 
@@ -190,6 +194,8 @@ Validation은 보통 테이블을 작은 페이지로 나누어 읽습니다. �
 |---|---|
 | **No source changes since the snapshot** | 없습니다. |
 | **Source has advanced since the snapshot — expected with CDC** | Cut over 전에 소스 쓰기를 멈추고, CDC가 드레인된 뒤 Validation을 다시 실행합니다. |
+| **Source has advanced since the snapshot — not replicated now** | CDC를 쓰는 마이그레이션인데 CDC가 실행되고 있지 않습니다. CDC를 시작하거나 고친 뒤 따라잡을 때까지 기다리고, Validation을 다시 실행합니다. |
+| **Source has advanced since the snapshot** | 도구가 아직 CDC 상태를 읽지 못했습니다. Data Migration 단계를 열었다가 돌아옵니다. |
 | **Source has advanced since the snapshot — not replicated** | 소스 쓰기를 멈추고 **Row count + checksum**으로 Validation을 다시 실행합니다. 차이가 나는 테이블이 있으면 **Drop & reload**로 Full Load를 다시 실행합니다. |
 | **Could not tell whether the source changed** | 소스 쓰기를 멈추고 Validation을 다시 실행합니다. |
 | **Compared against the live source (no snapshot)** | 비교할 시작 지점이 없었습니다. CDC only에서는 정상입니다. 소스 쓰기를 멈추고 Validation을 다시 실행합니다. |

@@ -466,14 +466,17 @@ CDC가 시작되기 전에 앱이 재시작된 경우에도 직접 시작하세�
 
 **CDC를 직접 시작하려면**
 
-1. Full Load가 끝나면 CDC 단계를 엽니다.
+1. Full Load가 끝나면 페이지 헤더에서 **Continue to CDC**를 선택합니다. CDC를 시작하기 전까지 헤더에는 *Full
+   Load done - CDC not started*가 표시됩니다.
 2. **CDC start point** 카드에서 **Automatic**을 그대로 둡니다.
 3. **Ready to start CDC** 아래의 테이블 목록을 확인하고 **Start CDC**를 선택합니다.
 4. 대화 상자에 빨간 알림이 있으면 모두 해결합니다. 예를 들어 이 마이그레이션의 외래 키가 이미 Aurora
    DSQL에 있으면 **Remove foreign keys**를 선택합니다. 외래 키는 Cut over에서 다시 추가합니다.
 5. **Start CDC**를 선택합니다. 커넥터가 시작되는 데 보통 5–6분이 걸립니다.
-6. **Pipeline health**에 두 커넥터가 모두 실행 중으로 나올 때까지 기다린 뒤 **Stream lag**를
-   지켜봅니다([§4.6](#46-cdc-진행-모니터링-마이그레이션-모니터)).
+6. 헤더에 *CDC is streaming*이 나올 때까지 기다린 뒤 **Stream lag**를
+   지켜봅니다([§4.6](#46-cdc-진행-모니터링-마이그레이션-모니터)). 시작 직후에는 *CDC state not read yet*가 나오는
+   것이 정상입니다. Amazon CloudWatch가 커넥터 상태를 보고하기까지 몇 분이 걸립니다. 나중에 커넥터가 실패하면
+   헤더에 *CDC stopped - action needed*가 표시됩니다.
 
 **Start 후에 커넥터가 하나만 있으면** **Retry CDC**를 선택해 빠진 커넥터를 만드세요. 계속 실패하면 **Clean
 up leftover connector**를 선택한 뒤 다시 시작하세요.

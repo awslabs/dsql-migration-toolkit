@@ -413,6 +413,9 @@ Remove things in this order, so that nothing is left running and billing:
    still up: **Start over (at the bottom of the sidebar) → Delete all CDC infrastructure** (2–5 minutes). If the app is already gone,
    [remove it by hand](REFERENCE.md#remove-the-cdc-infrastructure-without-the-app).
 
+   This covers the CDC stacks that write to the connected Aurora DSQL cluster, so test the target
+   connection first. CDC of another cluster has its own **Also delete** box.
+
    **PostgreSQL source with Full load + CDC:** if you never deployed the CDC infrastructure, still
    choose **Start over** while the app is up. The Full Load created a replication slot, which keeps
    WAL on the source. The dialog offers to drop the slot and the publication.
@@ -602,7 +605,9 @@ uv run dsql-migration-toolkit deploy --target ec2 --set InstanceType=t3.xlarge
 ### 5. Teardown
 
 Delete the CDC infrastructure first if you deployed it, **while the host is still running**:
-**Start over (at the bottom of the sidebar) → Delete all CDC infrastructure**.
+**Start over (at the bottom of the sidebar) → Delete all CDC infrastructure**. This covers the CDC
+stacks that write to the connected Aurora DSQL cluster, so test the target connection first. CDC of
+another cluster has its own **Also delete** box.
 
 **PostgreSQL source with Full load + CDC:** if you never deployed the CDC infrastructure, still
 choose **Start over** while the host is running. The Full Load created a replication slot, which

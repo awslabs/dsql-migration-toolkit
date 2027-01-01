@@ -398,6 +398,9 @@ AI 어시스트는 내 AWS 자격증명으로 Amazon Bedrock에서만 동작합�
    CDC infrastructure**로 삭제하세요(2–5분). 앱이 이미
    없다면 [직접 제거하세요](REFERENCE.ko.md#앱-없이-cdc-인프라-제거하기).
 
+   연결된 Aurora DSQL 클러스터에 쓰는 CDC 스택에만 적용되므로, 먼저 타깃 연결을 테스트하세요. 다른 클러스터의
+   CDC에는 **Also delete** 상자가 따로 있습니다.
+
    **PostgreSQL 소스에서 Full load + CDC를 실행했다면** CDC 인프라를 배포하지 않았어도 앱이 떠 있는 동안
    **Start over**를 선택하세요. Full Load가 소스에 복제 슬롯을 만들었고, 이 슬롯은 소스에 WAL을 계속 쌓습니다.
    대화 상자에서 슬롯과 publication을 삭제할 수 있습니다.
@@ -580,7 +583,8 @@ uv run dsql-migration-toolkit deploy --target ec2 --set InstanceType=t3.xlarge
 ### 5. Teardown
 
 CDC 인프라를 배포했다면 **호스트가 실행 중일 때** 먼저 삭제하세요: **Start over(사이드바 맨 아래) → Delete all
-CDC infrastructure**.
+CDC infrastructure**. 연결된 Aurora DSQL 클러스터에 쓰는 CDC 스택에만 적용되므로, 먼저 타깃 연결을 테스트하세요.
+다른 클러스터의 CDC에는 **Also delete** 상자가 따로 있습니다.
 
 **PostgreSQL 소스에서 Full load + CDC를 실행했다면** CDC 인프라를 배포하지 않았어도 호스트가 실행 중일 때
 **Start over**를 선택하세요. Full Load가 소스에 복제 슬롯을 만들었고, 이 슬롯은 소스에 WAL을 계속 쌓습니다. 대화

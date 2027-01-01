@@ -47,7 +47,7 @@ caught up, and again as the last check before cut over.
    ([§5.1](#51-what-it-compares)). Both are off by default.
 5. Choose **Start validation**. The comparison runs in the background and changes no
    rows on either database.
-6. Read the verdict at the top of the result, then **Tables needing attention**.
+6. Read the verdict at the top of the page, then **Tables needing attention**.
 7. If you fixed a table, choose **Re-check** beside it. The tool compares only that table
    again and updates the report.
 8. Under **Export report**, choose **JSON** or **Text** to keep the result with your cut-over
@@ -73,17 +73,21 @@ values, so use the Validation step for the cut-over decision.
 
 ## Read the verdict
 
-The following table lists the verdicts at the top of the result.
+The following table lists the verdicts at the top of the page. The page header and the sidebar show the
+short form, such as *Match* or *3 tables differ*.
 
 | Verdict | Meaning | What to do |
 |---|---|---|
 | **Ready for cut-over** | Every table matches in the checks that ran. | Read the note in the verdict, then continue to **Cut over**. |
+| **Row counts match - run Row count + checksum before you cut over** | The run compared only row counts, so a changed value would not show. | Run again with **Row count + checksum**. If the verdict names **Fast sweep**, also turn that off. |
+| **Matched in the last session** or **Row counts matched in the last session** | The app restarted after the comparison. | You can continue. To be sure, run Validation again. |
 | **Row counts match, but records are unverified** | No table has a single-column integer key, so no record was reconciled. | Run again with **Row count + checksum**. Cut over waits for it. |
 | **Tables match — cut over waits until the result covers every migrated table** | A table you selected later has no result. | Load it and run Validation again, or turn it off under **Objects to validate**. |
 | **Tables match — cut over waits …** or **is held …**, naming CDC changes, REPLICA IDENTITY or the source schema | The tables match, but CDC may have missed a change. | Choose **Re-check N table(s) with CHECKSUM** if it is offered. See [§5.5](#55-cdc-dead-letters-and-cut-over), [§5.6](#56-re-keyed-postgresql-tables-and-cut-over) or [§5.7](#57-source-schema-changes-and-cut-over). |
 | **Tables may have changed after they were validated — cut over waits** or **A Full Load is running — cut over waits until it finishes** | A table was loaded again, or Schema Conversion ran **Replace** on it, after the comparison. | If a load is running, wait until it finishes. If a table is not completely loaded, or **Replace** recreated it, load it first (**Retry unfinished tables** or **Reload specific tables**). Then **Re-check** the tables. If the message says that the record of the last Full Load was lost, start a new Full Load and run Validation again. |
 | **The missing rows are explained — accept the gap or fix the source and reload** | The only missing rows are rows that the load could not store. The values of the other rows in those tables are not proven. | See [Missing rows](#missing-rows). |
 | **Not ready for cut-over** | At least one table did not pass, or orphan rows were found. | See [§5.4](#54-investigate-and-repair-a-mismatch). |
+| **Not ready for cut-over - N tables could not be compared** | No difference was found, but the comparison is not complete. | Fix the cause that each table names, then choose **Re-check**. |
 
 A table in **Per-table results** that is not a **match** has one of these results:
 
@@ -198,6 +202,8 @@ point)**.
 |---|---|
 | **No source changes since the snapshot** | Nothing. |
 | **Source has advanced since the snapshot — expected with CDC** | Before cut over, stop source writes, let CDC drain, and run Validation again. |
+| **Source has advanced since the snapshot — not replicated now** | CDC is part of the migration but does not run. Start or repair it, let it catch up, and run Validation again. |
+| **Source has advanced since the snapshot** | The tool has not read the state of CDC yet. Open the Data Migration step, then come back. |
 | **Source has advanced since the snapshot — not replicated** | Stop source writes and run Validation again with **Row count + checksum**. If a table differs, run Full Load again with **Drop & reload**. |
 | **Could not tell whether the source changed** | Stop source writes and run Validation again. |
 | **Compared against the live source (no snapshot)** | The run had no start point to compare with, which is normal with CDC only. Stop source writes and run Validation again. |

@@ -404,6 +404,9 @@ AI アシストは、ご自身の AWS 認証情報を使って Amazon Bedrock �
    (2–5 分)。アプリがすでにない場合は、
    [手動で削除してください](REFERENCE.ja.md#アプリなしで-cdc-インフラを削除する)。
 
+   対象は、接続している Aurora DSQL クラスターに書き込む CDC スタックだけです。先にターゲットの接続をテストして
+   ください。別のクラスターの CDC には、専用の **Also delete** があります。
+
    **PostgreSQL ソースで Full load + CDC を実行した場合:** CDC インフラをデプロイしていなくても、アプリが
    動いている間に **Start over** を選択してください。Full Load がソースにレプリケーションスロットを作成しており、
    このスロットはソースに WAL を保持し続けます。ダイアログで、スロットと publication を削除できます。
@@ -591,7 +594,8 @@ uv run dsql-migration-toolkit deploy --target ec2 --set InstanceType=t3.xlarge
 ### 5. Teardown
 
 CDC インフラをデプロイした場合は、**ホストが動いている間に**先に削除します: **Start over (サイドバーの一番下) → Delete all
-CDC infrastructure**。
+CDC infrastructure**。対象は、接続している Aurora DSQL クラスターに書き込む CDC スタックだけです。先にターゲットの
+接続をテストしてください。別のクラスターの CDC には、専用の **Also delete** があります。
 
 **PostgreSQL ソースで Full load + CDC を実行した場合:** CDC インフラをデプロイしていなくても、ホストが動いている
 間に **Start over** を選択してください。Full Load がソースにレプリケーションスロットを作成しており、このスロットは

@@ -37,7 +37,7 @@ Validation は、移行した Aurora DSQL の各テーブルをソースのテ�
 3. **Comparison mode** で、**Row count** (既定) または **Row count + checksum** を選択します。切り替え前の確認では、**Row count + checksum** を選択してください。値の変化を検出できるのは、チェックサムだけです。
 4. **Reconcile every record** は、オン (既定) のままにします。必要に応じて、**Check for orphan records** ([§5.3](#53-孤児行の検査)) と **Fast sweep** ([§5.1](#51-比較する対象)) をオンにします。この 2 つは、既定ではオフです。
 5. **Start validation** を選択します。比較はバックグラウンドで実行されます。どちらのデータベースの行も変更しません。
-6. 結果の先頭にある判定を読み、次に **Tables needing attention** を確認します。
+6. ページの先頭にある判定を読み、次に **Tables needing attention** を確認します。
 7. テーブルを修正した場合は、その横の **Re-check** を選択します。そのテーブルだけを比較し直し、レポートを更新します。
 8. **Export report** で **JSON** または **Text** を選択し、切り替えを判断した記録として結果を保存します。レポートには主キーの値が含まれますが、それ以外の行の値は含まれません。
 
@@ -53,17 +53,20 @@ Validation は、移行した Aurora DSQL の各テーブルをソースのテ�
 
 ## 判定を読む
 
-結果の先頭には、次のいずれかの判定が表示されます。
+ページの先頭には、次のいずれかの判定が表示されます。ページヘッダーとサイドバーには、*Match* や *3 tables differ* のように短く表示されます。
 
 | 判定 | 意味 | 対処 |
 |---|---|---|
 | **Ready for cut-over** | 実行した検査では、すべてのテーブルが一致しています。 | 判定に付いた注記を読み、**Cut over** に進みます。 |
+| **Row counts match - run Row count + checksum before you cut over** | 行数だけを比較したため、値の変化は検出されません。 | **Row count + checksum** でもう一度実行します。判定に **Fast sweep** が示された場合は、それもオフにします。 |
+| **Matched in the last session** または **Row counts matched in the last session** | 比較の後にアプリが再起動されました。 | このまま続けられます。確実にするには、Validation をもう一度実行します。 |
 | **Row counts match, but records are unverified** | キーが単一の整数列であるテーブルが 1 つもないため、レコードを突き合わせていません。 | **Row count + checksum** でもう一度実行します。Cut over は、その結果を待ちます。 |
 | **Tables match — cut over waits until the result covers every migrated table** | 後から選択したテーブルに、まだ結果がありません。 | そのテーブルをロードして Validation をもう一度実行するか、**Objects to validate** でオフにします。 |
 | **Tables match — cut over waits …** または **is held …** (CDC の変更、REPLICA IDENTITY、ソースのスキーマのいずれかが示される) | テーブルは一致していますが、CDC が変更を取りこぼした可能性があります。 | **Re-check N table(s) with CHECKSUM** が表示されていれば選択します。[§5.5](#55-cdc-の-dead-letter-と切り替え)、[§5.6](#56-リキーされた-postgresql-テーブルと切り替え)、[§5.7](#57-ソーススキーマの変更と切り替え) を参照してください。 |
 | **Tables may have changed after they were validated — cut over waits** または **A Full Load is running — cut over waits until it finishes** | 比較の後に、テーブルがロードし直されたか、Schema Conversion で **Replace** が実行されました。 | ロードが実行中の場合は、終わるまで待ちます。ロードが完了していないテーブルや、**Replace** で作り直されたテーブルは、先にロードします (**Retry unfinished tables** または **Reload specific tables**)。その後、対象のテーブルを **Re-check** します。最後の Full Load の記録が失われたというメッセージの場合は、新しい Full Load を開始し、その後で Validation を再実行します。 |
 | **The missing rows are explained — accept the gap or fix the source and reload** | 欠けているのは、ロードで格納できなかった行だけです。そのテーブルのほかの行の値が同じかどうかは、確認されていません。 | [欠けている行](#欠けている行) を参照してください。 |
 | **Not ready for cut-over** | 合格しなかったテーブルがあるか、孤児行が見つかりました。 | [§5.4](#54-不一致を調査して修復する) を参照してください。 |
+| **Not ready for cut-over - N tables could not be compared** | 違いは見つかっていませんが、比較が完了していません。 | 各テーブルに示された原因を解消し、**Re-check** を選択します。 |
 
 **Per-table results** で **match** 以外になったテーブルには、次のいずれかの結果が表示されます。
 
@@ -146,6 +149,8 @@ Validation は通常、テーブルを小さなページに分けて読みます
 |---|---|
 | **No source changes since the snapshot** | 対処は不要です。 |
 | **Source has advanced since the snapshot — expected with CDC** | 切り替えの前に、ソースへの書き込みを止め、CDC をドレインしてから、Validation をもう一度実行します。 |
+| **Source has advanced since the snapshot — not replicated now** | CDC を使う移行ですが、CDC が動いていません。CDC を開始するか修復し、追いつくまで待ってから、Validation をもう一度実行します。 |
+| **Source has advanced since the snapshot** | ツールがまだ CDC の状態を読み取っていません。Data Migration ステップを開いてから戻ります。 |
 | **Source has advanced since the snapshot — not replicated** | ソースへの書き込みを止め、**Row count + checksum** で Validation をもう一度実行します。違いのあるテーブルがあれば、**Drop & reload** で Full Load をもう一度実行します。 |
 | **Could not tell whether the source changed** | ソースへの書き込みを止め、Validation をもう一度実行します。 |
 | **Compared against the live source (no snapshot)** | 比較の基準になる開始位置がありませんでした。CDC only では正常です。ソースへの書き込みを止め、Validation をもう一度実行します。 |

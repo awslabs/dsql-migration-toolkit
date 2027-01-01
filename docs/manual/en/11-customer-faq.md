@@ -732,6 +732,10 @@ hand. If you only want to repeat the migration on the same deployment, see
    Choose **Start over** (at the bottom of the sidebar) → **Delete all CDC infrastructure**. This also deletes the
    CDC source secret and, on PostgreSQL, the replication slot and the publication.
 
+   This choice covers the CDC stacks that write to the connected Aurora DSQL cluster, so test the
+   target connection first. A CDC stack of another cluster has its own **Also delete** box, which
+   is off: another migration can still need it.
+
    **PostgreSQL source with Full load + CDC:** if you never deployed the CDC infrastructure, still
    choose **Start over** while the app is running. The Full Load created a replication slot, which
    keeps WAL on the source. The dialog offers to drop the slot and the publication.
@@ -792,7 +796,8 @@ publication. Then continue with step 2 above.
 
 Choose **Start over** at the bottom of the sidebar. In a narrow window, open the sidebar with the menu
 icon at the top left. Start over clears the session: the connections, the plan and the progress. It
-deletes AWS resources only if you choose that in its dialog.
+deletes AWS resources only if you choose that in its dialog. CDC that writes to another Aurora DSQL
+cluster stays as it is, unless you select its own box.
 
 Start over also stops a running evaluation, Full Load or validation. A stopped Full Load
 finishes the batches it is writing. The rows already written stay in Aurora DSQL. A running

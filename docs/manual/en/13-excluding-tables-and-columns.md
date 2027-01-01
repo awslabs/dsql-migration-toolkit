@@ -452,7 +452,8 @@ When exclusions apply, the dialog shows the following before you confirm:
 - How many tables your rules leave out.
 
 The **Start migration** or **Re-run migration** button in the page header opens the same dialog
-when the migration type has a Full Load step.
+when the migration type has a Full Load step. While tables are not loaded, that button is **Retry
+unfinished tables (N)** instead.
 
 With CDC only, there is no Full Load step. The header button then refuses to run while
 exclusions apply. To start that run, switch the migration type to Full load + CDC.
@@ -640,12 +641,12 @@ while no other operation runs and no CDC stack exists.
 | Action | What happens |
 |---|---|
 | **Untick a table** | It stays as is on Aurora DSQL. This migration no longer loads or validates it. If a table rule unselects it, the tool also forgets its excluded columns. |
-| **Tick a table that is not loaded yet** | The Full Load step reads Failed. Choose **Retry unfinished tables** to load the table. Loaded tables are kept. Run the prerequisite checks again if the tool asks. |
+| **Tick a table that is not loaded yet** | The Full Load step says how many tables are not loaded. Choose **Retry unfinished tables** to load the table. Loaded tables are kept. Run the prerequisite checks again if the tool asks. |
 | **Tick a table that is already loaded** | It is kept as is. To load it again, use **Reload specific tables**. If a rule had unselected it, its column rules do not apply until you use Change & reload. |
 
 After you add a table:
 
-- **Foreign keys.** Apply foreign keys again when the card asks. Keys already in place are
+- **Foreign keys.** When the table is loaded, apply foreign keys again if the card asks. Keys already in place are
   kept. If you only untick tables after a complete pass, you do not need to apply them again.
 - **Validation.** Run Validation again after the table is loaded. Cut over waits for it,
   unless you turn off the table's chip under **Objects to validate**.
@@ -706,7 +707,7 @@ The table list can also be locked for one of these reasons:
 3. On the Full Load step, choose **Retry unfinished tables**. The tool checks that CDC can
    capture the table with no gap, and then loads it. Loaded tables are kept.
 4. If the table is not loaded, read the reason in its row and correct it.
-5. Start CDC after the step reads Done. Start CDC, Validation and Cut over wait until then.
+5. Start CDC when every table is loaded. Start CDC, Validation and Cut over wait until then.
 
 > [!WARNING]
 > The table must be empty on Aurora DSQL. If it holds rows, the load drops and reloads it.

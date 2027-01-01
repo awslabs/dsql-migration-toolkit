@@ -376,12 +376,12 @@ binlog がすでにない場合は、**Re-run Full Load** を **Drop & reload** 
 
 **CDC を自分で開始するには**
 
-1. Full Load が完了したら、CDC ステップを開きます。
+1. Full Load が完了したら、ページヘッダーの **Continue to CDC** を選択します。CDC を開始するまで、ヘッダーには *Full Load done - CDC not started* と表示されます。
 2. **CDC start point** カードで、**Automatic** のままにします。
 3. **Ready to start CDC** の下に表示されるテーブルを確認し、**Start CDC** を選択します。
 4. ダイアログで、赤い通知をすべて解消します。たとえば、この移行の外部キーがすでに Aurora DSQL にある場合は、**Remove foreign keys** を選択します。外部キーは Cut over で追加し直します。
 5. **Start CDC** を選択します。コネクタの開始には、通常 5–6 分かかります。
-6. **Pipeline health** に両方のコネクタが実行中と表示されるまで待ち、その後は **Stream lag** を確認します ([§4.6](#46-cdc-進捗のモニタリング-マイグレーションモニター))。
+6. ヘッダーに *CDC is streaming* と表示されるまで待ち、その後は **Stream lag** を確認します ([§4.6](#46-cdc-進捗のモニタリング-マイグレーションモニター))。開始した直後に *CDC state not read yet* と表示されるのは正常です。Amazon CloudWatch がコネクタの状態を報告するまで数分かかります。後でコネクタが失敗した場合は、ヘッダーに *CDC stopped - action needed* と表示されます。
 
 **Start の後にコネクタが 1 つしかない場合は、** **Retry CDC** を選択し、足りないコネクタを作成します。何度も失敗する場合は、**Clean up leftover connector** を選択してから、もう一度開始します。
 

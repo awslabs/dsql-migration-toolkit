@@ -72,7 +72,8 @@ Cut over는 애플리케이션이 소스 사용을 멈추고 Aurora DSQL을 쓰�
 **CDC를 쓰면서 cut over하려면**
 
 1. **CDC가 따라잡을 때까지 기다립니다.** Data Migration 단계에서 **Stream lag**가 몇 초 이내가 될 때까지
-   기다립니다. 새 쓰기가 없는 테이블에는 대신 `no change applied`가 표시됩니다.
+   기다립니다. 새 쓰기가 없는 테이블에는 대신 `no change applied`가 표시됩니다. **Cut over** 화면 맨 위의 **CDC
+   status** 상자에도 두 커넥터의 상태, 지연, 마지막으로 적용된 변경이 나옵니다.
 2. **소스의 쓰기를 멈춥니다.** 애플리케이션을 점검 모드나 읽기 전용 모드로 둡니다.
 3. **최종 드레인을 기다립니다.** 소스의 마지막 쓰기 후 최소 5분을 기다립니다. 고유 인덱스와 관련된 변경은 CDC가
    그만큼 오래 붙잡고 있을 수 있습니다. 그다음 Stream lag에는 `caught up`이나 `no change applied`가
@@ -96,6 +97,7 @@ Cut over는 애플리케이션이 소스 사용을 멈추고 Aurora DSQL을 쓰�
 10. **CDC 인프라는 맨 마지막에 삭제합니다.** 문제가 없다고 확신할 때 하세요. 사이드바 맨 아래의 **Start over**를
     선택한 다음 **Delete all CDC infrastructure**를 선택합니다. 복제가 끝나고 MSK, MSK Connect, NAT
     게이트웨이의 비용도 더 이상 들지 않습니다. 새 마이그레이션에서 CDC를 배포하려 할 때도 먼저 삭제해야 합니다.
+    다른 Aurora DSQL 클러스터의 CDC 스택은 따로 표시되며, 선택하지 않으면 그대로 둡니다.
 
 ## 10.4 애플리케이션을 전환하기 전에 Aurora DSQL 준비하기
 

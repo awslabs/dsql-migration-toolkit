@@ -238,6 +238,11 @@ It cannot know that CDC deleted a row, and would add that row again. For this re
 Load runs while CDC streams, and Start CDC waits for a running Full Load. This also applies to a
 pipeline that [another session started](04-cdc-and-dsql-constraints.md#if-another-session-started-cdc).
 
+Two Full Loads never write to the same table at the same time. While a load that another browser
+started writes to one of your tables, **Start**, **Retry**, **Reload** and **Replace** are refused
+for it, and the message names the tables. To follow that load, open the app in the browser that
+started it.
+
 ### Identity columns
 
 If you converted a key to an identity column, the tool moves its sequence past the largest
@@ -298,6 +303,9 @@ over, after CDC's final drain, because CDC's writes fire triggers too.
 **Start migration** in the page header (**Re-run migration** after the first run) opens the same
 dialog, on a migration type that has a Full Load. A **Drop & reload** choice counts only for the
 run that you confirm. The next dialog starts on **Append** again.
+
+If a run left tables that are not loaded, the header button is **Retry unfinished tables (N)**. To
+load every table again, use **Re-run all tables** on the Full Load step.
 
 **CDC only** has no Full Load step, so there the header button runs a load with no dialog:
 
@@ -462,8 +470,8 @@ narrower type in Schema Conversion.
 
 ### The run-level verdict
 
-A run with failed tables or quarantined rows is not complete, and the step reports it as failed.
-You have two ways to complete it:
+A run with failed tables or quarantined rows is not complete. The step says what is missing, such
+as *2 tables not loaded* or *Loaded - 3 rows dropped*. You have two ways to complete it:
 
 - Fix the cause and load the affected tables again.
 - If quarantined rows are the only problem, choose **Accept quarantined rows & continue**. The

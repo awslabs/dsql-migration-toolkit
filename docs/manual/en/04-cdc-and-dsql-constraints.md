@@ -498,14 +498,17 @@ started, because the tool does not store this choice.
 
 **To start CDC yourself**
 
-1. When the Full Load is complete, open the CDC step.
+1. When the Full Load is complete, choose **Continue to CDC** in the page header. The header says
+   *Full Load done - CDC not started* until you start CDC.
 2. On the **CDC start point** card, keep **Automatic**.
 3. Check the tables listed under **Ready to start CDC**, then choose **Start CDC**.
 4. In the dialog, resolve each red notice. For example, if Aurora DSQL already has this
    migration's foreign keys, choose **Remove foreign keys**. Cut over adds them again.
 5. Choose **Start CDC**. The connectors usually need 5–6 minutes.
-6. Wait until **Pipeline health** shows both connectors running, then follow **Stream lag**
-   ([§4.6](#46-monitoring-cdc-progress-the-migration-monitor)).
+6. Wait until the header says *CDC is streaming*, then follow **Stream lag**
+   ([§4.6](#46-monitoring-cdc-progress-the-migration-monitor)). Right after a start, *CDC state not
+   read yet* is normal: Amazon CloudWatch needs a few minutes to report the connectors. If a
+   connector fails later, the header says *CDC stopped - action needed*.
 
 **If only one connector exists after a Start,** choose **Retry CDC** to create the missing
 one. If that keeps failing, choose **Clean up leftover connector**, then start again.
