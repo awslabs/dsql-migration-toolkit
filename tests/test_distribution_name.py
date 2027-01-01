@@ -105,6 +105,7 @@ def test_both_console_scripts_run_the_same_main() -> None:
 def test_the_ec2_execstart_command_is_a_console_script() -> None:
     template = (_REPO / "deploy" / "cloudformation-ec2.yaml").read_text(encoding="utf-8")
     commands = re.findall(r"^\s*ExecStart=(\S+)", template, re.M)
+    commands.remove("/bin/sh")  # the unit that tells the console that the app answers
     assert len(commands) == 1, commands
     assert Path(commands[0]).name in _PROJECT["scripts"]
 

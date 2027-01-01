@@ -17,6 +17,9 @@ from __future__ import annotations
 
 import pathlib
 import re
+import shlex
+import shutil
+import subprocess
 
 import pytest
 
@@ -342,3 +345,128 @@ def test_an_iam_change_does_not_reach_the_host() -> None:
     # An update that changes only these policies must neither restart nor replace the host.
     host = str(_load()["Resources"]["AppHost"])
     assert "BedrockInvokePolicy" not in host and "CdcDeployRole" not in host
+
+
+# -- what the host says on the instance console ---------------------------------
+
+_BASH = shutil.which("bash")
+# Every program the script runs that would touch the machine. The call that starts with $FAIL
+# fails; `id` finds no user, as on a new host.
+_STUB = """#!/bin/sh
+call="$(basename "$0") $*"
+echo "$call" >> "$ROOT/calls"
+case "$call" in
+  "$FAIL"*) echo "output of a command" >&2; exit 3;;
+  id*) exit 1;;
+  "aws secretsmanager"*) echo s3cr3t;;
+esac
+"""
+_PROGRAMS = ("dnf", "systemctl", "curl", "useradd", "id", "readlink", "blkid", "mkfs.xfs",
+             "mount", "chown", "sudo", "aws", "install")
+
+
+def _rendered(root: pathlib.Path) -> str:
+    """The user data as the host gets it, with every path of the host moved into ``root``."""
+    values = {"SourceMode": "git", "AppPort": "8081"}
+    script = re.sub(
+        r"\$\{(?!!)([^}]+)\}", lambda m: values.get(m[1], m[1].replace("::", "-")), _user_data()
+    ).replace("${!", "${")
+    script = re.sub(r"(?<![\w/.-])/(var|etc|opt)/", rf"{root}/\1/", script)
+    return script.replace("/dev/console", f"{root}/console").replace("/dev/sdf", f"{root}/sdf")
+
+
+def _first_boot(root: pathlib.Path, fail: str = "nothing") -> "tuple[int, str]":
+    """Run it as the first boot does; its exit code, and what reached the console."""
+    for directory in ("bin", "var/log", "var/lib", "etc/systemd/system", "opt"):
+        (root / directory).mkdir(parents=True)
+    for name in _PROGRAMS:
+        (root / "bin" / name).write_text(_STUB)
+        (root / "bin" / name).chmod(0o755)
+    for name in ("sdf", "console", "etc/fstab"):
+        (root / name).touch()
+    done = subprocess.run(
+        [_BASH, "--noprofile", "--norc"], input=_rendered(root), text=True, capture_output=True,
+        env={"PATH": f"{root}/bin:/usr/bin:/bin", "ROOT": str(root), "FAIL": fail},
+        timeout=60, check=False,
+    )
+    return done.returncode, (root / "console").read_text()
+
+
+@pytest.mark.skipif(_BASH is None, reason="needs bash")
+def test_the_rendered_user_data_is_valid_bash(tmp_path: pathlib.Path) -> None:
+    done = subprocess.run([_BASH, "-n"], input=_rendered(tmp_path), text=True,
+                          capture_output=True, check=False)
+    assert (done.returncode, done.stderr) == (0, "")
+    assert len(_rendered(tmp_path).encode()) < 16 * 1024  # what EC2 takes as user data
+
+
+@pytest.mark.skipif(_BASH is None, reason="needs bash")
+@pytest.mark.parametrize(("fail", "step"), [
+    ("dnf", "install the base packages"),
+    ("curl", "install uv"),
+    ("useradd", "create the service user"),
+    ("mount", "mount the state volume"),
+    ("sudo -u dsqlapp -H git", "get the app source"),
+    ("sudo -u dsqlapp -H /usr/local/bin/uv", "install the Python packages"),
+    ("aws secretsmanager", "read the storage secret"),
+    ("systemctl enable --now dsql-migrator.service", "start the service"),
+])
+def test_a_first_boot_that_fails_says_only_its_step_on_the_console(
+    tmp_path: pathlib.Path, fail: str, step: str
+) -> None:
+    from dsql_migrator.core import app_deploy
+
+    code, console = _first_boot(tmp_path, fail)
+    assert code == 3
+    assert console == f"\ndsql-migrator-host: install failed: {step}\n"
+    (said,) = app_deploy._HOST_SAYS.findall(console)  # `deploy` and `status` read all of it
+    assert said == f"{app_deploy._HOST_FAILED}{step}"
+    # What the command printed is in the root-only log, and only there.
+    log = tmp_path / "var/log/dsql-migrator-userdata.log"
+    assert "output of a command" in log.read_text()
+
+
+@pytest.mark.skipif(_BASH is None, reason="needs bash")
+@pytest.mark.parametrize("fail", ["nothing", "systemctl enable --now dsql-migrator-ready"])
+def test_a_host_says_ready_once_the_app_answers_and_never_holds_it_up(
+    tmp_path: pathlib.Path, fail: str
+) -> None:
+    from dsql_migrator.core import app_deploy
+
+    # The script itself says nothing, also when the unit that says "ready" cannot be started.
+    assert _first_boot(tmp_path, fail) == (0, "")
+    calls = (tmp_path / "calls").read_text().splitlines()
+    assert calls[-2:] == ["systemctl enable --now dsql-migrator.service",
+                          "systemctl enable --now dsql-migrator-ready.service"]
+    units = tmp_path / "etc/systemd/system"
+    assert "dsql-migrator-ready" not in (units / "dsql-migrator.service").read_text()
+    lines = (units / "dsql-migrator-ready.service").read_text().splitlines()
+    # It counts as started at once (a oneshot would hold up the boot), on every boot.
+    assert "Type=simple" in lines and "WantedBy=multi-user.target" in lines
+    assert not [line for line in lines if re.match(r"(Requires|BindsTo|PartOf|Before)=", line)]
+
+    # Its command: the app answers at the third try, on the port of the env file.
+    stub = tmp_path / "bin"
+    (stub / "curl").write_text('#!/bin/sh\necho "$*" >> "$ROOT/tries"\n'
+                               '[ "$(wc -l < "$ROOT/tries")" -ge 3 ]\n')
+    (stub / "sleep").write_text("#!/bin/sh\n")
+    (stub / "sleep").chmod(0o755)
+    (command,) = [line.removeprefix("ExecStart=") for line in lines if line.startswith("Exec")]
+    done = subprocess.run(
+        shlex.split(command), text=True, capture_output=True, timeout=60, check=True,
+        env={"PATH": f"{stub}:/usr/bin:/bin", "ROOT": str(tmp_path)},
+    )
+    tries = (tmp_path / "tries").read_text().splitlines()
+    assert len(tries) == 3 and tries[0].endswith("http://127.0.0.1:8081/")
+    console = (tmp_path / "console").read_text()
+    assert console == "\ndsql-migrator-host: ready\n" and done.stdout + done.stderr == ""
+    assert app_deploy._HOST_SAYS.findall(console) == ["ready"]
+    # systemd itself replaces ${NAME} and $$ in a command, and takes % and \ as its own.
+    assert not re.search(r"\$\{|\$\$|[%\\]", command)
+
+
+def test_the_host_writes_two_fixed_texts_to_its_console() -> None:
+    writes = [line for line in _user_data().splitlines() if "/dev/console" in line]
+    assert len(writes) == 2
+    steps = re.findall(r'(?m)^STEP=(.*)$', _user_data())
+    assert len(steps) == 8 and all(re.fullmatch(r'"[A-Za-z ]+"', step) for step in steps)

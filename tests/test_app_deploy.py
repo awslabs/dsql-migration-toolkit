@@ -49,6 +49,26 @@ PUBLISHED = yaml.safe_load((DEPLOY / "cloudformation.yaml").read_text())["Parame
 ]["Default"]
 
 
+SERVICE = f"arn:aws:ecs:{REGION}:{ME}:service/{NAME}-cluster/{NAME}-Service-1"
+LOGS = f"/ecs/{NAME}-mysql-dsql-migrator"
+# What the two stacks have one of, as far as the commands read it.
+APP_RESOURCES = {
+    "fargate": [
+        {"LogicalResourceId": logical, "ResourceType": kind, "PhysicalResourceId": physical}
+        for logical, kind, physical in (
+            ("LogGroup", "AWS::Logs::LogGroup", LOGS),
+            ("TargetGroup", "AWS::ElasticLoadBalancingV2::TargetGroup", "arn:tg"),
+            ("Service", "AWS::ECS::Service", SERVICE))],
+    "ec2": [{"LogicalResourceId": "AppHost", "ResourceType": "AWS::EC2::Instance",
+             "PhysicalResourceId": "i-1", "ResourceStatus": "CREATE_COMPLETE",
+             "LastUpdatedTimestamp": NOW}],
+}
+# The console of the EC2 host (its lines end in CR LF there), and what the host says on it.
+BOOT = "[    0.000000] Linux version 6.1.0 (amzn2023)\r\n[    5.1] cloud-init: done\r\nlogin: "
+READY = "\r\ndsql-migrator-host: ready\r\n"
+FAILED = "\r\ndsql-migrator-host: install failed: get the app source\r\n"
+
+
 _BOTOCORE = Session()
 _MODELS: dict[str, Any] = {}
 
@@ -141,6 +161,10 @@ class FakeAws:
         self.pending = 0  # reads of the change set before it is made
         self.offered = ["a", "b"]  # the zones that offer the host's instance type
         self.stopped: list[dict] = []  # the stopped ECS tasks
+        self.tasks = (1, 1)  # running and desired, of the ECS service
+        self.targets: list[dict] = [{"State": "healthy"}]
+        self.console: Any = BOOT + READY  # of the EC2 host; a list: one per read
+        self.power = "running"
 
     @classmethod
     def _with(cls, **attributes: Any) -> "FakeAws":
@@ -341,7 +365,29 @@ class FakeAws:
         return {"StackEvents": self.events[::-1]}
 
     def cloudformation_list_stack_resources(self, StackName: str) -> dict:
-        return {"StackResourceSummaries": self._stack(StackName).get("_resources", [])}
+        stack = self._stack(StackName)
+        host = any(p["ParameterKey"] == "HostSubnetId" for p in stack["Parameters"])
+        rows = APP_RESOURCES["ec2" if host else "fargate"]
+        return {"StackResourceSummaries": stack.get("_resources", rows)}
+
+    def ecs_describe_services(self, cluster: str, services: list) -> dict:
+        assert (cluster, services) == (f"{NAME}-cluster", [SERVICE])
+        return {"services": [dict(zip(("runningCount", "desiredCount"), self.tasks))]}
+
+    def elbv2_describe_target_health(self, TargetGroupArn: str) -> dict:
+        assert TargetGroupArn == "arn:tg"
+        return {"TargetHealthDescriptions": [{"TargetHealth": t} for t in self.targets]}
+
+    def ec2_get_console_output(self, InstanceId: str, Latest: bool) -> dict:
+        assert InstanceId == "i-1" and Latest
+        output = self.console
+        if isinstance(output, list):
+            output = output.pop(0) if len(output) > 1 else output[0]
+        return {"InstanceId": InstanceId, **({"Output": output} if output else {})}
+
+    def ec2_describe_instances(self, InstanceIds: list) -> dict:
+        assert InstanceIds == ["i-1"]
+        return {"Reservations": [{"Instances": [{"State": {"Name": self.power}}]}]}
 
     def ecs_list_tasks(self, cluster: str, desiredStatus: str) -> dict:
         assert (cluster, desiredStatus) == (f"{NAME}-cluster", "STOPPED")
@@ -1297,7 +1343,7 @@ def _service_fails(aws: FakeAws, tasks: list[dict]) -> str:
         if logical == "Service":
             aws.events[-1] |= {
                 "ResourceType": "AWS::ECS::Service", "PhysicalResourceId":
-                f"arn:aws:ecs:{REGION}:{ME}:service/{NAME}-cluster/{NAME}-Service-1"}
+                SERVICE}
 
     aws.event = event  # type: ignore[method-assign]
     with pytest.raises(DeployError) as caught:
@@ -1325,10 +1371,6 @@ def test_a_service_that_gave_up_without_a_readable_cause_still_fails_clearly(aws
     assert f"{BREAKER}\n" in _service_fails(FakeAws(), [])
 
 
-SERVICE = f"arn:aws:ecs:{REGION}:{ME}:service/{NAME}-cluster/{NAME}-Service-1"
-LOGS = f"/ecs/{NAME}-mysql-dsql-migrator"
-
-
 def _task(number: int, minutes: int, reason: str, **more: Any) -> dict:
     """A stopped task of the app's service, made ``minutes`` after :data:`NOW`."""
     made = NOW + timedelta(minutes=minutes)
@@ -1339,9 +1381,7 @@ def _task(number: int, minutes: int, reason: str, **more: Any) -> dict:
 def _watch_service(aws: FakeAws, stack: str, steps: dict[int, Any], *, polls: int = 60) -> Person:
     """Follow a stack whose ECS service is starting; ``steps`` happen at those polls."""
     arn = (aws.stacks.get(NAME) or aws.add_stack(NAME, stack, {}))["StackId"]
-    aws.stacks[NAME]["_resources"] = [
-        {"LogicalResourceId": "LogGroup", "ResourceType": "AWS::Logs::LogGroup",
-         "PhysicalResourceId": LOGS}]
+    aws.stacks[NAME]["_resources"] = APP_RESOURCES["fargate"]
     aws.event(NAME, stack, "", stack=True)
     for physical in ("", SERVICE):  # the first event of a create has no physical ID yet
         aws.event("Service", stack, "")
@@ -1940,6 +1980,71 @@ def test_an_ec2_host_deploy(aws: FakeAws) -> None:
     assert aws.names("acm") == []
     assert "about 4 minutes" in ask.text
     assert result.inputs["target"] == "ec2" and result.inputs["subnets"] == ["subnet-priv-a"]
+
+
+NEW_HOST = {"target": "ec2", "dsql": DSQL_ARN, "source": "shop"}
+STOPPED_AT = "get the app source"  # the step in FAILED
+
+
+def test_a_new_host_is_ready_when_it_says_so(aws: FakeAws) -> None:
+    # FAILS WITHOUT THE FIX: "Done" came about 4 minutes before the app existed.
+    aws.console = ["", *[BOOT] * 25, BOOT + READY]
+    waits: list[float] = []
+    ask = Person(True)
+    request = DeployRequest(**NEW_HOST)
+    assert app_deploy.deploy(
+        request, session=aws, ask=ask, sleep=waits.append, now=lambda: NOW).created
+    assert sum(waits) == 260  # seconds
+    assert [line for line in ask.lines if "Still installing" in line] == [
+        "  Still installing (2 minutes).", "  Still installing (4 minutes)."]
+    done = ask.lines.index(f"Done: {HOST} is CREATE_COMPLETE, and the app is ready.")
+    assert "takes about 4 minutes" in "\n".join(ask.lines[:done])
+    assert "minutes" not in "\n".join(ask.lines[done:])
+
+
+def test_a_failed_install_names_the_step_and_where_to_read_why(aws: FakeAws) -> None:
+    aws.console = ["", BOOT + FAILED]
+    ask = Person(True)
+    with pytest.raises(DeployError) as caught:
+        _deploy(aws, ask, **NEW_HOST, profile="work")
+    tail = f"--region {REGION} --profile work"
+    assert str(caught.value).splitlines() == [
+        f"The stack {HOST} exists, but its host could not install the app. It stopped at the "
+        f"step: {STOPPED_AT}.",
+        f"To read why, open a shell on the host: aws ssm start-session --target i-1 {tail}",
+        "and run there: sudo tail -n 40 /var/log/dsql-migrator-userdata.log",
+        "A host installs the app at its first boot only. Fix the cause, delete the stack with: "
+        f"uv run {NAME} destroy --stack-name {HOST} {tail} -- then deploy again."]
+    assert caught.value.exit_code == 1 and "Done:" not in ask.text
+
+
+@pytest.mark.parametrize(("console", "error", "text", "reads"), [
+    (BOOT, None, "After 12 minutes the host has not said that the app is ready. To read why", 72),
+    (BOOT, _error("UnauthorizedOperation"), "ec2:GetConsoleOutput was denied", 1),
+    (BOOT, _error("UnsupportedOperation"), "Could not read the host's console", 5),
+    (BOOT, KeyboardInterrupt(), "Stopped waiting. The host goes on installing the app", 1),
+    (BOOT + READY, [_error("RequestLimitExceeded"), None], "and the app is ready.", 2),
+])
+def test_a_host_that_cannot_be_waited_for_is_still_deployed(
+    aws: FakeAws, console: str, error: Any, text: str, reads: int
+) -> None:
+    aws.console = console
+    if error:
+        aws.errors["ec2", "get_console_output"] = error
+    ask = Person(True)
+    assert _deploy(aws, ask, **NEW_HOST).created
+    assert text in ask.text and aws.names().count("get_console_output") == reads
+    assert f"Done: {HOST} is CREATE_COMPLETE" in ask.text
+    unknown = text.startswith(("ec2:", "Could not", "Stopped"))
+    assert ("allow about 4 minutes before you connect" in ask.text) is unknown
+
+
+def test_an_update_of_a_host_does_not_wait_for_its_first_boot(aws: FakeAws) -> None:
+    _host(aws)
+    aws.console = BOOT
+    ask = Person(True)
+    _deploy(aws, ask, target="ec2")
+    assert "get_console_output" not in aws.names() and "installs the app, which" not in ask.text
 
 
 def test_an_ec2_update_prints_the_port_forward_and_what_it_does_not_do(aws: FakeAws) -> None:

@@ -1379,6 +1379,7 @@ def follow(
 
     The end is the stack's OWN event with a finished status. ``DescribeStacks`` can still
     show the state from before the operation right after it was started.
+    While an ECS service of the stack starts, it also says why a task of it stopped.
     """
     look = f"To look at it: {command('status', name, aws.region, profile)}"
     events: list[dict] = []
@@ -1517,10 +1518,10 @@ def _add_why_no_task(aws: Aws, event: dict, since: Any = None) -> None:
         event["ResourceStatusReason"] = f"{reason} The app's task stopped: {stops[-1].why}"
 
 
-def _resources_by_type(aws: Aws, stack: str) -> dict[str, str]:
-    """The physical ID of the stack's resources, by type. Only for a type it has one of."""
+def _resources_by_type(aws: Aws, stack: str) -> dict[str, dict]:
+    """The stack's resources that exist, by type. Only for a type it has one of."""
     return {
-        str(row.get("ResourceType")): str(row.get("PhysicalResourceId") or "")
+        str(row.get("ResourceType")): row
         for row in aws.pages(
             "cloudformation", "list_stack_resources", "list the stack's resources",
             "StackResourceSummaries", StackName=stack,
@@ -1529,10 +1530,14 @@ def _resources_by_type(aws: Aws, stack: str) -> dict[str, str]:
     }
 
 
+def _resource_id(rows: Mapping[str, Mapping[str, Any]], kind: str) -> str:
+    return str(rows.get(kind, {}).get("PhysicalResourceId") or "")
+
+
 def _log_command(aws: Aws, stack: str, since: str, profile: Optional[str]) -> str:
     """The command that prints the app's log; ``""`` when the log group is not known."""
     try:
-        group = _resources_by_type(aws, stack).get("AWS::Logs::LogGroup")
+        group = _resource_id(_resources_by_type(aws, stack), "AWS::Logs::LogGroup")
     except DeployError:
         return ""
     return _tail_log(aws, group, since, profile) if group else ""
@@ -1754,8 +1759,9 @@ def deploy(
     )
     if status not in {"CREATE_COMPLETE", "UPDATE_COMPLETE"}:
         raise _failed(job, status, root_causes(events, stack_id))
+    ready = not job.fargate and job.previous is None and _wait_for_the_host(job, sleep)
     ask.say("")
-    ask.say(f"Done: {name} is {status}.")
+    ask.say(f"Done: {name} is {status}{', and the app is ready' if ready else ''}.")
     look = command("status", name, aws.region, request.profile)
     try:
         _say_how_to_reach(job, values, stack_outputs(describe_stack(aws, name) or {}))
@@ -1783,7 +1789,7 @@ def _deletes_the_failed_stack(
     ask.say(f"The stack {name} is ROLLBACK_COMPLETE: its first deploy failed and was undone.")
     if not job.fargate:
         try:
-            volume = _resources_by_type(aws, name).get("AWS::EC2::Volume")
+            volume = _resource_id(_resources_by_type(aws, name), "AWS::EC2::Volume")
         except DeployError:
             ask.say("If it left a state volume, that volume bills until you delete it.")
         else:
@@ -2595,9 +2601,7 @@ def _say_how_to_reach(
             f"Sign in as {parameters['CognitoAdminEmail']}: Cognito emailed a temporary password "
             "there."
         )
-    if not job.fargate and new:
-        ask.say("The host is still installing the app: allow about 4 minutes before you connect.")
-    elif job.host_replaced:
+    if job.host_replaced:
         ask.say("If the host was replaced, it installs the app again before it can be opened.")
     if not new:
         return
@@ -2629,6 +2633,90 @@ def _inputs(job: _Deploy, values: Mapping[str, Value]) -> dict[str, Any]:
         inputs["subnets"] = [values["HostSubnetId"].value]
     inputs |= {"ai": request.ai, "set": dict(request.set)}
     return {key: value for key, value in inputs.items() if value}
+
+
+# --- What the single EC2 host says of itself -------------------------------------------------
+
+# What the host writes to its console (the UserData of cloudformation-ec2.yaml), and the line
+# a Linux kernel starts with: a host that says nothing after it has restarted since.
+_HOST_SAYS = re.compile(r"dsql-migrator-host: (ready|install failed: [A-Za-z ]+)|Linux version \d")
+_HOST_FAILED = "install failed: "
+_HOST_POLL_SECONDS = 10.0
+_HOST_MINUTES = 12  # the installation takes about 4
+
+
+def _read_host(aws: Aws, host: str) -> str:
+    """The last thing the host said: ``ready``, ``install failed: <step>``, ``restarted`` (it
+    was ready, and has not said so since it restarted), or ``""`` for nothing."""
+    answer = aws.call(
+        "ec2", "get_console_output", "read the host's console", InstanceId=host, Latest=True
+    )
+    said = [match[1] for match in _HOST_SAYS.finditer(str(answer.get("Output") or ""))]
+    last = next((line for line in reversed(said) if line), "")
+    # It installs at the first boot only, so a restart changes nothing about a failed one.
+    return "restarted" if last == "ready" and said[-1] != "ready" else last.strip()
+
+
+def _why_the_install_failed(aws: Aws, host: str, profile: Optional[str]) -> str:
+    return (
+        "To read why, open a shell on the host: aws ssm start-session --target "
+        f"{host} {_aws_options(aws.region, profile)}\n"
+        "and run there: sudo tail -n 40 /var/log/dsql-migrator-userdata.log"
+    )
+
+
+def _wait_for_the_host(job: _Deploy, sleep: Callable[[float], None]) -> bool:
+    """Wait until a new host says on its console that the app answers. ``False`` when that is
+    not known: the stack is there either way."""
+    aws, ask, profile = job.aws, job.ask, job.request.profile
+    ask.say("")
+    ask.say(
+        "The stack is there. Its host now installs the app, which takes about 4 minutes. Ctrl-C "
+        "stops only the waiting."
+    )
+    said, polls, failures = "", 0, 0
+    try:
+        host = _resource_id(_resources_by_type(aws, job.name), "AWS::EC2::Instance")
+        while not said and polls < _HOST_MINUTES * 60 / _HOST_POLL_SECONDS:
+            if polls:
+                sleep(_HOST_POLL_SECONDS)
+            minutes, rest = divmod(polls * _HOST_POLL_SECONDS, 60)
+            if minutes and minutes % 2 == 0 and not rest:
+                ask.say(f"  Still installing ({minutes:.0f} minutes).")
+            polls += 1
+            try:
+                said = _read_host(aws, host)
+                failures = 0
+            except DeployError as exc:
+                failures += 1
+                if exc.code in _DENIED or failures >= _READ_FAILURES_TOLERATED:
+                    raise
+    except DeployError as exc:
+        ask.say(
+            f"{exc}\nSo it is not known when the app is ready. The host is still installing it: "
+            "allow about 4 minutes before you connect."
+        )
+        return False
+    except KeyboardInterrupt:
+        ask.say(
+            "Stopped waiting. The host goes on installing the app: allow about 4 minutes before "
+            "you connect."
+        )
+        return False
+    if said.startswith(_HOST_FAILED):
+        raise DeployError(
+            f"The stack {job.name} exists, but its host could not install the app. It stopped "
+            f"at the step: {said.removeprefix(_HOST_FAILED)}.\n"
+            f"{_why_the_install_failed(aws, host, profile)}\n"
+            "A host installs the app at its first boot only. Fix the cause, delete the stack "
+            f"with: {command('destroy', job.name, aws.region, profile)} -- then deploy again."
+        )
+    if not said:
+        ask.say(
+            f"After {_HOST_MINUTES} minutes the host has not said that the app is ready. "
+            f"{_why_the_install_failed(aws, host, profile)}"
+        )
+    return said == "ready"
 
 
 # --- status ----------------------------------------------------------------------------------
