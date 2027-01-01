@@ -73,9 +73,14 @@ def _error(code: str, operation: str = "Op", message: str = "no") -> ClientError
     return ClientError({"Error": {"Code": code, "Message": message}}, operation)
 
 
+_CIDRS = {"pub-a": "172.31.0.0/24", "pub-b": "172.31.1.0/24",
+          "priv-a": "172.31.16.0/20", "priv-b": "172.31.32.0/20"}
+
+
 def _subnet(name: str, az: str, table: str, **more: Any) -> dict:
     return {
         "SubnetId": f"subnet-{name}", "AvailabilityZone": f"{REGION}{az}", "State": "available",
+        "CidrBlock": _CIDRS.get(name, "172.31.200.0/24"),
         "AvailableIpAddressCount": 200, "Tags": [{"Key": "Name", "Value": name}],
         "_table": table, **more,
     }
@@ -86,6 +91,12 @@ NAT = [{"DestinationCidrBlock": "10.0.0.0/16", "GatewayId": "local"},
 IGW = [{"DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-1"}]
 TGW = [{"DestinationCidrBlock": "0.0.0.0/0", "TransitGatewayId": "tgw-1"}]
 LOCAL = [{"DestinationCidrBlock": "10.0.0.0/16", "GatewayId": "local"}]
+
+
+def _rule(group: str, port: int = 3307, **more: Any) -> dict:
+    """An inbound rule for one TCP port; ``more`` says from where."""
+    return {"GroupId": group, "IsEgress": False, "IpProtocol": "tcp", "FromPort": port,
+            "ToPort": port, **more}
 
 
 class FakeAws:
@@ -142,6 +153,7 @@ class FakeAws:
         self.pending = 0  # reads of the change set before it is made
         self.offered = ["a", "b"]  # the zones that offer the host's instance type
         self.stopped: list[dict] = []  # the stopped ECS tasks
+        self.rules: list[dict] = [_rule("sg-1", CidrIpv4="0.0.0.0/0", IsEgress=True)]
 
     @classmethod
     def _with(cls, **attributes: Any) -> "FakeAws":
@@ -223,9 +235,20 @@ class FakeAws:
             {"NetworkAclId": self.acls.get(s["SubnetId"], "acl-1"),
              "Associations": [{"SubnetId": s["SubnetId"]}]} for s in self.subnets]}
 
-    def ec2_describe_subnets(self, Filters: list) -> dict:
+    def ec2_describe_subnets(
+        self, Filters: Optional[list] = None, SubnetIds: Optional[list] = None
+    ) -> dict:
+        if SubnetIds:
+            return {"Subnets": [s for s in self.subnets if s["SubnetId"] in SubnetIds]}
         assert Filters == [{"Name": "vpc-id", "Values": ["vpc-1"]}]
         return {"Subnets": self.subnets}
+
+    def ec2_describe_security_group_rules(self, Filters: list, NextToken: str = "") -> dict:
+        (only,) = Filters
+        assert only["Name"] == "group-id"
+        rows = [r for r in self.rules if r["GroupId"] in only["Values"]]
+        return {"SecurityGroupRules": rows[1:]} if NextToken else {
+            "SecurityGroupRules": rows[:1], "NextToken": "2"}
 
     def ec2_describe_instance_type_offerings(self, LocationType: str, Filters: list) -> dict:
         assert LocationType == "availability-zone"
@@ -632,6 +655,154 @@ def test_usage_errors_exit_2_before_anything_is_made(
         _deploy(aws, Person(), **options)
     assert caught.value.exit_code == 2
     assert _changed_nothing(aws)
+
+
+# --- Does the source let the app in? ---------------------------------------------------------
+
+
+def _authorize(cidr: str, group: str = "sg-1", port: int = 3307) -> str:
+    return ("  aws ec2 authorize-security-group-ingress --group-id "
+            f"{group} --protocol tcp --port {port} --cidr {cidr} --region {REGION}")
+
+
+A_AND_B = (_authorize("172.31.16.0/20"), _authorize("172.31.32.0/20"))
+
+
+def _plan_and_end(ask: Person) -> tuple[str, str]:
+    plan, end = ask.text.split("Applying.")
+    return plan, end
+
+
+def test_a_source_that_does_not_accept_the_app_gets_the_commands(aws: FakeAws) -> None:
+    aws.rules += [
+        _rule("sg-1", CidrIpv4="10.0.0.0/8"),  # another range
+        _rule("sg-1", port=22, CidrIpv4="0.0.0.0/0"),  # another port
+        _rule("sg-1", IpProtocol="udp", CidrIpv4="0.0.0.0/0"),
+        _rule("sg-1", CidrIpv4="172.31.16.0/24"),  # a part of the subnet
+        _rule("sg-1", CidrIpv6="::/0"),
+        # The app's own group is new, so a rule by group is not for it.
+        _rule("sg-1", ReferencedGroupInfo={"GroupId": "sg-app"}),
+    ]
+    ask = Person(True)
+    _deploy(aws, ask, **FIRST, profile="my profile")
+    for text in _plan_and_end(ask):
+        for line in A_AND_B:
+            assert f"{line} --profile 'my profile'" in text.splitlines()
+        assert ("The source does not accept the app yet: no rule of sg-1, sg-2 lets in TCP 3307 "
+                "from 172.31.16.0/20, 172.31.32.0/20. This tool does not change the source: "
+                "someone who may change sg-1 runs:") in text
+    plan, end = _plan_and_end(ask)
+    assert "while the stack is being created" in plan
+    assert "Next: open the app and start at Connect. The source does not accept" in end
+    assert not [name for name in aws.names("ec2") if not name.startswith("describe_")]
+
+
+@pytest.mark.parametrize("rules", [
+    [_rule("sg-2", CidrIpv4="172.31.0.0/16")],  # not the group the app's own rule names
+    [_rule("sg-1", port=0, ToPort=65535, CidrIpv4="0.0.0.0/0")],
+    [_rule("sg-1", IpProtocol="-1", FromPort=-1, ToPort=-1, CidrIpv4="172.31.0.0/16")],
+    [_rule("sg-1", CidrIpv4="172.31.16.0/20"), _rule("sg-2", CidrIpv4="172.31.32.0/20")],
+    [_rule("sg-1", CidrIpv4=cidr)  # two halves of one subnet, and the other one
+     for cidr in ("172.31.16.0/21", "172.31.24.0/21", "172.31.32.0/20")],
+    [_rule("sg-1", CidrIpv4="172.31.0.0/16"), _rule("sg-1", PrefixListId="pl-1")],
+])
+def test_a_source_that_accepts_the_app_says_so(aws: FakeAws, rules: list) -> None:
+    aws.rules += rules
+    ask = Person(True)
+    _deploy(aws, ask, **FIRST)
+    plan, end = _plan_and_end(ask)
+    assert ("The source already accepts the app: sg-1, sg-2 let in TCP 3307 from 172.31.16.0/20, "
+            "172.31.32.0/20.") in plan
+    assert "start at Connect. The source already accepts it." in end
+    assert "authorize-security-group-ingress" not in ask.text and "has to" not in end
+
+
+def test_only_what_is_not_covered_gets_a_command(aws: FakeAws) -> None:
+    aws.rules.append(_rule("sg-1", CidrIpv4="172.31.16.0/20"))
+    ask = Person(True)
+    _deploy(aws, ask, **FIRST)
+    plan, _ = _plan_and_end(ask)
+    assert A_AND_B[1] in plan and A_AND_B[0] not in plan
+
+
+def test_a_rule_added_during_the_deploy_is_seen_at_the_end(aws: FakeAws) -> None:
+    class Adds(Person):
+        def confirm(self, question: str) -> bool:
+            aws.rules.append(_rule("sg-1", CidrIpv4="172.31.0.0/16"))
+            return super().confirm(question)
+
+    ask = Adds(True)
+    _deploy(aws, ask, **FIRST)
+    plan, end = _plan_and_end(ask)
+    assert A_AND_B[0] in plan and A_AND_B[0] not in end
+    assert "The source already accepts it." in end
+
+
+def test_what_cannot_be_judged_is_said_with_the_commands(aws: FakeAws) -> None:
+    aws.rules.append(_rule("sg-2", PrefixListId="pl-1"))
+    ask = Person(True)
+    _deploy(aws, ask, **FIRST)
+    assert ("could not be told for certain: a rule of sg-2 names a prefix list. It has to let in "
+            "TCP 3307 from 172.31.16.0/20, 172.31.32.0/20. This tool does not change the source: "
+            "if a rule is missing, someone who may change sg-1 runs:") in ask.text
+    assert A_AND_B[0] in ask.text
+
+
+@pytest.mark.parametrize("error", ["UnauthorizedOperation", "InternalError", "ExpiredToken"])
+def test_rules_that_cannot_be_read_do_not_stop_the_deploy(aws: FakeAws, error: str) -> None:
+    aws.errors["ec2", "describe_security_group_rules"] = _error(error)
+    ask = Person(True)
+    assert _deploy(aws, ask, **FIRST).created
+    assert "could not be told for certain" in ask.text and A_AND_B[0] in ask.text
+    if error == "UnauthorizedOperation":
+        assert "ec2:DescribeSecurityGroupRules was denied" in ask.text
+
+
+def test_a_source_known_by_its_range_keeps_the_sentence(aws: FakeAws) -> None:
+    ask = Person(True)
+    _deploy(aws, ask, dsql=DSQL_ARN, certificate=CERT, vpc_id="vpc-1",
+            source_cidr="10.9.0.0/24", source_port=3306)
+    assert "The source has to accept TCP 3306 from the app's subnets." in ask.text
+    assert "describe_security_group_rules" not in aws.names()
+
+
+def test_an_update_looks_only_when_the_source_or_the_subnets_change(aws: FakeAws) -> None:
+    for options, looks in (
+        ({}, False), ({"source": "shop"}, False), ({"alb_subnets": ("subnet-priv-a",
+                                                                   "subnet-priv-b")}, False),
+        ({"subnets": ("subnet-priv-a", "subnet-priv-b")}, False),  # as it is
+        ({"source": "aurora"}, True), ({"source_port": 3308}, True),
+        ({"source_cidr": "10.9.0.0/24"}, False),
+    ):
+        aws = FakeAws()
+        _deployed(aws)
+        ask = Person(True)
+        _deploy(aws, ask, **options)
+        assert ("describe_security_group_rules" in aws.names()) is looks, options
+        assert ("does not accept" in ask.text or "for certain" in ask.text) is looks, options
+        assert "start at Connect" not in ask.text
+
+
+def test_an_update_of_the_source_reads_the_subnets_it_keeps(aws: FakeAws) -> None:
+    _deployed(aws)
+    aws.rules += [_rule("sg-9", 5432, ReferencedGroupInfo={"GroupId": "sg-app"})]
+    ask = Person(True)
+    _deploy(aws, ask, source="aurora")
+    for text in _plan_and_end(ask):
+        assert "for certain: a rule of sg-9 names another security group" in text
+        assert _authorize("172.31.16.0/20", "sg-9", 5432) in text
+    # The subnets that change, with the source as it is: only the stack's own group is known.
+    aws = FakeAws()
+    _deployed(aws, ServiceSubnetIds="subnet-pub-a,subnet-pub-b")
+    ask = Person(True)
+    _deploy(aws, ask, subnets=("subnet-priv-a", "subnet-priv-b"))
+    assert "only sg-2 was checked" in ask.text and _authorize("172.31.16.0/20", "sg-2") in ask.text
+
+
+def test_the_ec2_hosts_one_subnet_is_checked(aws: FakeAws) -> None:
+    ask = Person(True)
+    _deploy(aws, ask, target="ec2", dsql=DSQL_ARN, source="shop")
+    assert A_AND_B[0] in ask.text and A_AND_B[1] not in ask.text
 
 
 # --- A list instead of --dsql and --source ---------------------------------------------------

@@ -22,6 +22,7 @@ import hashlib
 import ipaddress
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -1637,6 +1638,8 @@ class _Deploy:
     notes: list[str] = field(default_factory=list)
     undo: _Undo = field(default_factory=_Undo)
     host_replaced: bool = False  # the update replaces the EC2 host, or may
+    #: Every security group of the source; empty when it was not looked up in RDS.
+    source_groups: tuple[str, ...] = ()
 
     @property
     def fargate(self) -> bool:
@@ -2043,6 +2046,7 @@ def _new_values(job: _Deploy) -> dict[str, Value]:
     arn = find_dsql_cluster(aws, parse_dsql(str(request.dsql)), job.account)
     if request.source:
         source = find_source(aws, request.source, job.ask)
+        job.source_groups = source.security_groups
         vpc_id, vpc_origin = source.vpc_id, f"the source DB {source.label}"
         _source_values(job, values, source)
     else:
@@ -2108,6 +2112,7 @@ def _updated_values(job: _Deploy) -> dict[str, Value]:
     vpc_id = previous.get("VpcId", "")
     if request.source:
         source = find_source(aws, request.source, job.ask)
+        job.source_groups = source.security_groups
         if source.vpc_id != vpc_id:
             raise DeployError(
                 f"The source is in {source.vpc_id} and the stack {job.name} runs in {vpc_id}. A "
@@ -2247,6 +2252,104 @@ def _show_values(job: _Deploy, values: Mapping[str, Value]) -> None:
     ask.say("")
 
 
+# --- Does the source let the app in? ---------------------------------------------------------
+
+
+class SourceAccess(NamedTuple):
+    accepts: bool
+    lines: tuple[str, ...]  # what was found and, unless it accepts, the commands that fix it
+
+
+def _source_access(job: _Deploy, values: Mapping[str, Value]) -> Optional[SourceAccess]:
+    """Whether the source's security groups let in the subnets the app runs in.
+
+    ``None`` when there is nothing to check: no group is known (a source given by its address
+    range), or an update changes neither the source nor the subnets. It reads with the
+    operator's own credentials and never raises: what cannot be read is said. Nothing here, or
+    anywhere in the tool, changes the source's security groups.
+    """
+    aws, previous = job.aws, job.previous
+    subnets = "ServiceSubnetIds" if job.fargate else "HostSubnetId"
+    group = job.effective(values, "SourceDbSecurityGroupId")
+    if not group or previous is not None and all(
+        key not in values or values[key].value == previous.get(key)
+        for key in ("SourceDbSecurityGroupId", "SourceDbPort", subnets)
+    ):
+        return None
+    groups = job.source_groups or (group,)
+    group = group if group in groups else groups[0]
+    port = int(job.effective(values, "SourceDbPort"))
+    unsure = []
+    if not job.source_groups:
+        unsure.append(f"only {group} was checked, and the database can have other groups")
+    ranges: list[str] = []
+    rules: list[dict] = []
+    try:
+        ranges = [
+            str(row["CidrBlock"])
+            for row in aws.pages(
+                "ec2", "describe_subnets", "read the app's subnets", "Subnets",
+                SubnetIds=job.effective(values, subnets).split(","),
+            )
+        ]
+        rules = list(
+            aws.pages(
+                "ec2", "describe_security_group_rules",
+                "read the rules of the source's security groups", "SecurityGroupRules",
+                Filters=[{"Name": "group-id", "Values": list(groups)}],
+            )
+        )
+    except DeployError as exc:
+        unsure.append(str(exc).rstrip("."))
+    opened = []
+    for rule in rules:
+        if rule.get("IsEgress") or not _lets_in(rule, port):
+            continue
+        if rule.get("CidrIpv4"):
+            opened.append(ipaddress.IPv4Network(rule["CidrIpv4"], strict=False))
+        elif rule.get("PrefixListId"):
+            unsure.append(f"a rule of {rule.get('GroupId')} names a prefix list")
+        elif rule.get("ReferencedGroupInfo") and previous is not None:
+            # A new stack's security group does not exist yet, so no rule can name it.
+            unsure.append(f"a rule of {rule.get('GroupId')} names another security group")
+    opened = list(ipaddress.collapse_addresses(opened))
+    closed = [r for r in ranges if not any(ipaddress.IPv4Network(r).subnet_of(n) for n in opened)]
+    named = ", ".join(groups)
+    if ranges and not closed:
+        return SourceAccess(
+            True, (f"The source already accepts the app: {named} {'let' if groups[1:] else 'lets'} "
+                   f"in TCP {port} from {', '.join(ranges)}.",),
+        )
+    wanted = f"TCP {port} from {', '.join(closed) or 'the subnets of the app'}"
+    found = f"The source does not accept the app yet: no rule of {named} lets in {wanted}."
+    if unsure:
+        found = (
+            "Whether the source accepts the app could not be told for certain: "
+            f"{'; '.join(dict.fromkeys(unsure))}. It has to let in {wanted}."
+        )
+    profile = f" --profile {shlex.quote(job.request.profile)}" if job.request.profile else ""
+    return SourceAccess(
+        False,
+        (
+            f"{found} This tool does not change the source"
+            f"{': if a rule is missing,' if unsure else ':'} someone who may change {group} "
+            f"{'runs:' if closed else 'adds it.'}",
+            *(
+                f"  aws ec2 authorize-security-group-ingress --group-id {group} --protocol tcp "
+                f"--port {port} --cidr {cidr} --region {aws.region}{profile}"
+                for cidr in closed
+            ),
+        ),
+    )
+
+
+def _lets_in(rule: Mapping[str, Any], port: int) -> bool:
+    protocol = str(rule.get("IpProtocol"))
+    return protocol == "-1" or (
+        protocol == "tcp" and int(rule.get("FromPort", -1)) <= port <= int(rule.get("ToPort", -1))
+    )
+
+
 # --- The change set --------------------------------------------------------------------------
 
 
@@ -2339,6 +2442,13 @@ def _apply(
     if _updates_an_older_host(job):
         risky.append("the host's access to Kafka, which its Start CDC needs")
     _say_what_the_host_runs(job, values, changes)
+    access = _source_access(job, values)
+    if access:
+        for line in ("", *access.lines):
+            ask.say(line)
+        if not access.accepts and job.previous is None:
+            ask.say("This can be done while the stack is being created.")
+        ask.say("")
     if job.previous is not None and changes:
         ask.say(
             "The update can restart the app: a Full Load or Validation running in it is "
@@ -2652,13 +2762,20 @@ def _say_how_to_reach(
         ask.say("The host is still installing the app: allow about 4 minutes before you connect.")
     elif job.host_replaced:
         ask.say("If the host was replaced, it installs the app again before it can be opened.")
-    if not new:
-        return
-    group = parameters.get("SourceDbSecurityGroupId")
-    ask.say(
-        f"Next: open the app and start at Connect. The source{f' ({group})' if group else ''} has "
-        f"to accept TCP {parameters['SourceDbPort']} from the app's subnets."
-    )
+    access = _source_access(job, values)  # read again: a rule may have been added meanwhile
+    first = "Next: open the app and start at Connect."
+    if access and access.accepts:
+        if new:
+            ask.say(f"{first} The source already accepts it.")
+    elif access:
+        ask.say(f"{first if new else 'Next:'} {access.lines[0]}")
+        for line in access.lines[1:]:
+            ask.say(line)
+    elif new:
+        ask.say(
+            f"{first} The source has to accept TCP {parameters['SourceDbPort']} from the app's "
+            "subnets."
+        )
 
 
 def _inputs(job: _Deploy, values: Mapping[str, Value]) -> dict[str, Any]:
