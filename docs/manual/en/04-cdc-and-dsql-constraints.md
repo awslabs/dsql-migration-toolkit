@@ -717,7 +717,7 @@ load's slot*), choose **Resume from the Full Load's slot instead** on the start 
 
 > [!IMPORTANT]
 > Give each migration in one AWS account and Region its own CDC stack name. On PostgreSQL, the
-> slot's name also derives from it.
+> slot's name derives from the CDC stack name.
 
 ### Other Start CDC messages
 
