@@ -796,6 +796,20 @@ def build_connect_page(
         state.set_target_verified(False)
         update_next_state()
 
+    def ask_to_test_again(side: str, status: object) -> None:
+        """Say that a test does not count: what it was about was changed meanwhile, in this
+        tab or in another one of the session, so the card is drawn from the session too."""
+        if status.is_deleted:  # type: ignore[attr-defined]
+            return
+        status.set_text(  # type: ignore[attr-defined]
+            f"The {side} connection or the AWS profile was changed during this test. "
+            "Test it again."
+        )
+        status.classes(  # type: ignore[attr-defined]
+            replace=f"text-sm {INLINE_HINT_TEXT['warning']}"
+        )
+        update_next_state()
+
     with ui.column().classes("w-full max-w-3xl gap-4"):
         ui.label("Connect").classes("text-2xl font-bold")
 
@@ -1148,6 +1162,7 @@ def build_connect_page(
             async def on_test_source() -> None:
                 state.source_failure = None
                 update_next_state()
+                source_status.classes(replace="text-sm")  # not the color of the last result
                 use_secret = source_auth_method.value == AUTH_METHOD_SECRET
                 # The identity that reads the secret is the one that checks the host.
                 aws_profile = state.aws_profile
@@ -1256,11 +1271,7 @@ def build_connect_page(
                 if state.source_config is not config or (
                     use_secret and state.aws_profile != aws_profile
                 ):
-                    if not source_status.is_deleted:
-                        source_status.set_text(
-                            "The source connection or the AWS profile was changed during this "
-                            "test. Test it again."
-                        )
+                    ask_to_test_again("source", source_status)
                     return
                 # Record the verdict before any UI update (state is always safe).
                 state.set_source_verified(
@@ -1279,10 +1290,12 @@ def build_connect_page(
                     info = await run.io_bound(
                         instance_info_fetcher, config, state.aws_profile
                     )
-                    if state.source_config is config:
-                        state.set_source_instance_class(
-                            info.instance_class if info is not None else None
-                        )
+                    if state.source_config is not config or not state.source_verified:
+                        ask_to_test_again("source", source_status)
+                        return
+                    state.set_source_instance_class(
+                        info.instance_class if info is not None else None
+                    )
                 # The page may have been rebuilt while awaiting; skip UI updates
                 # on a deleted element to avoid touching a stale slot (NiceGUI
                 # #3028). The rebuilt page reflects the persisted state.
@@ -1424,6 +1437,7 @@ def build_connect_page(
             async def on_test_target() -> None:
                 state.target_failure = None
                 update_next_state()
+                target_status.classes(replace="text-sm")  # not the color of the last result
                 try:
                     config = build_target_config(
                         cluster_endpoint=(target_endpoint.value or "").strip(),
@@ -1468,10 +1482,7 @@ def build_connect_page(
                 )
                 if state.aws_profile != aws_profile:
                     # The verdict is about an identity that is no longer used.
-                    if not target_status.is_deleted:
-                        target_status.set_text(
-                            "The AWS profile was changed during this test. Test it again."
-                        )
+                    ask_to_test_again("target", target_status)
                     return
                 state.set_target_verified(
                     result.success, None if result.success else result
@@ -1482,6 +1493,9 @@ def build_connect_page(
                     cluster_name = await run.io_bound(
                         cluster_name_fetcher, config, state.aws_profile
                     )
+                    if not state.target_verified:
+                        ask_to_test_again("target", target_status)
+                        return
                     state.set_target_cluster_name(cluster_name)
                 if target_status.is_deleted:
                     return
