@@ -1612,7 +1612,7 @@ def test_effort_summary_states_how_many_objects_need_work() -> None:
 
     ui = _ItemUi()
     _render_assessment(ui, report)
-    assert f"({needing} of {len(report.items)} objects need work)" in ui.texts
+    assert f"({needing} of {len(report.items)} objects need a review or work)" in ui.texts
 
 
 def test_effort_summary_is_omitted_when_no_object_needs_work() -> None:
@@ -3120,3 +3120,91 @@ def test_the_search_matches_a_rule_and_the_conflict_badges_are_bounded() -> None
     _render_target(ui, result)
     assert "app.t0" in ui.texts and f"app.t{TARGET_CONFLICT_BADGES}" not in ui.texts
     assert any("and 5 more" in text for text in ui.texts)
+
+
+# -- The verdict says what a review is, and what is really made by hand ---------------------------
+
+
+def _ci_table(name: str) -> TableDef:
+    return TableDef(
+        name=name,
+        columns=[
+            ColumnDef(name="id", mysql_type="int", nullable=False),
+            ColumnDef(name="label", mysql_type="varchar(50)", collation="utf8mb4_0900_ai_ci"),
+        ],
+        primary_key=["id"],
+    )
+
+
+def test_a_schema_that_converts_without_an_edit_is_not_called_manual_conversion() -> None:
+    """Every MySQL table with a case-insensitive text column is "Review needed": it converts,
+    and the application may need a change. The verdict called that manual conversion."""
+    from dsql_migrator.core.assessor import CompatibilityAssessor
+    from dsql_migrator.ui.evaluation import _SCORE_BANDS, compute_migration_score
+
+    inventory = SourceInventory(tables=[_ci_table(f"app.t{i}") for i in range(6)])
+    score = compute_migration_score(CompatibilityAssessor().assess(inventory))
+    assert (score.band, score.score, score.tone) == ("Moderate effort", 57, "warning")
+    assert score.summary == (
+        "Several objects need a review: after the conversion, your application may see "
+        "different behavior."
+    )
+    assert not [text for *_rest, text in _SCORE_BANDS if "manual" in text]
+
+
+def test_the_verdict_counts_what_must_be_re_created_by_hand() -> None:
+    from dsql_migrator.core.assessor import CompatibilityAssessor
+    from dsql_migrator.core.models import ObjectRef, ObjectType, SourceType
+    from dsql_migrator.ui.evaluation import compute_migration_score
+
+    tables = [_ci_table(f"app.t{i}") for i in range(20)]
+    report = CompatibilityAssessor().assess(
+        SourceInventory(
+            tables=tables,
+            triggers=[
+                ObjectRef(name=f"app.trg_{x}", object_type=ObjectType.TRIGGER) for x in "ab"
+            ],
+            routines=[ObjectRef(name="app.pay", object_type=ObjectType.PROCEDURE)],
+        )
+    )
+    assert compute_migration_score(report).summary.endswith(
+        " 2 triggers and 1 stored procedure must be re-created by hand: the tool does not "
+        "convert them."
+    )
+    # An event has no Aurora DSQL form to re-create: it is Unsupported, which says so.
+    event = CompatibilityAssessor().assess(
+        SourceInventory(
+            tables=tables,
+            events=[ObjectRef(name="app.nightly", object_type=ObjectType.EVENT)],
+        )
+    )
+    assert "by hand" not in compute_migration_score(event).summary
+    # A PostgreSQL trigger that is off on the source is left out, not re-created.
+    postgres = CompatibilityAssessor(source_type=SourceType.POSTGRES).assess(
+        SourceInventory(
+            triggers=[
+                ObjectRef(name="app.t.on", object_type=ObjectType.TRIGGER),
+                ObjectRef(
+                    name="app.t.off", object_type=ObjectType.TRIGGER, source_state="disabled"
+                ),
+            ],
+        )
+    )
+    assert compute_migration_score(postgres).summary.endswith(
+        " 1 trigger must be re-created by hand: the tool does not convert it."
+    )
+
+
+def test_the_verdict_counts_the_standalone_sequences_to_create() -> None:
+    from dsql_migrator.core.assessor import PG_STANDALONE_SEQUENCE_RULE_ID
+    from dsql_migrator.core.models import AssessmentItem, AssessmentReport
+    from dsql_migrator.ui.evaluation import compute_migration_score
+
+    item = AssessmentItem(
+        object_name="app.ticket_seq", rule_id=PG_STANDALONE_SEQUENCE_RULE_ID,
+        classification=Classification.MANUAL, kind="SEQUENCE", effort=EffortLevel.SIMPLE,
+    )
+    score = compute_migration_score(AssessmentReport.from_items([item]))
+    assert score.summary.endswith(
+        " 1 sequence must be re-created by hand: the tool does not convert it."
+    )

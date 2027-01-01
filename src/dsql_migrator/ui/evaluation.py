@@ -57,6 +57,7 @@ from dsql_migrator.core.assessor import (
     KIND_LABELS,
     PG_CATALOG_CHECKED_RULE_ID,
     PG_CATALOG_UNREAD_RULE_ID,
+    PG_STANDALONE_SEQUENCE_RULE_ID,
     CompatibilityAssessor,
     carry_probe_results,
     source_visibility_items,
@@ -81,6 +82,7 @@ from dsql_migrator.core.models import (
 from dsql_migrator.core.target_introspector import TargetIntrospector
 from dsql_migrator.ui.ai_assist import ai_is_usable
 from dsql_migrator.ui.connect import make_source_engine_factory
+from dsql_migrator.ui.cutover_objects import cutover_source_objects
 from dsql_migrator.ui.design import (
     EXPANSION_PANEL_CLASSES,
     definition_row,
@@ -549,6 +551,12 @@ _NO_EFFORT_PENALTY: dict[str, float] = {
 # "how ready is this migration", reusing the shared notice tones so the score
 # card matches the rest of the AWS-style UI.
 #
+# A "Review needed" object converts and its data migrates; what it may need is a change in
+# the application. So the texts say "review": "manual conversion" told the owner of a schema
+# that converts without one edit (every MySQL table with a case-insensitive text column is
+# Review needed) to plan for work there is not. What really is made by hand is said, with its
+# number, by :func:`_recreate_by_hand_text`.
+#
 # The ratio alone does not pick the band when something BLOCKS the migration, because an
 # average dilutes a blocker into nothing: one cluster-level quota item among 1,001
 # otherwise-clean tables is 1/1002 of the worst case, so the card read a green "Ready --
@@ -561,13 +569,15 @@ _SCORE_BANDS: tuple[tuple[int, str, str, str], ...] = (
     (90, "Ready", "success",
      "Almost everything converts automatically — a straightforward migration."),
     (70, "Low effort", "success",
-     "Mostly automatic with a little manual work on a few objects."),
+     "Most objects convert automatically or need only a short review."),
     (45, "Moderate effort", "warning",
-     "A meaningful share of objects need manual conversion — plan for it."),
+     "Several objects need a review: after the conversion, your application may see "
+     "different behavior."),
     (1, "Significant effort", "warning",
-     "Many objects need manual work or are unsupported — budget time and review."),
+     "Many objects need a review or cannot move as they are — plan time for them."),
     (0, "High effort", "error",
-     "Most objects need manual work or cannot move as-is — expect substantial rework."),
+     "Almost every object needs a lot of work or cannot move as it is — expect "
+     "substantial rework."),
 )
 
 # A database-level Aurora DSQL limit the source exceeds (tables / schemas / views per
@@ -702,6 +712,8 @@ def compute_migration_score(report: AssessmentReport) -> Optional[MigrationScore
             plural="" if unsupported == 1 else "s",
             verb="needs" if unsupported == 1 else "need",
         )
+    if not blockers:
+        summary += _recreate_by_hand_text(report)
 
     return MigrationScore(
         score=score,
@@ -713,6 +725,35 @@ def compute_migration_score(report: AssessmentReport) -> Optional[MigrationScore
         manual=manual,
         unsupported=unsupported,
     )
+
+
+def _kind_count(kind: str, count: int) -> str:
+    """``count`` objects of an assessment ``kind`` in words: "6 tables", "1 view"."""
+    if kind == KIND_DATABASE.upper():
+        noun = "database-level items"
+    else:
+        noun = KIND_LABELS.get(kind, "objects").lower()
+    return f"{count:,} {noun[:-1] if count == 1 else noun}"
+
+
+def _recreate_by_hand_text(report: AssessmentReport) -> str:
+    """The verdict's sentence on what the tool does not convert, or ``""``: the triggers,
+    functions and procedures Cut over lists to re-create, and the PostgreSQL sequences no
+    column owns. An event or a materialized view is not among them: it has no Aurora DSQL
+    form to re-create, and is Unsupported."""
+    counts: dict[str, int] = {}
+    for group in cutover_source_objects(report, is_postgres=False):
+        if group.to_create:
+            counts[group.kind] = counts.get(group.kind, 0) + len(group.names)
+    for item in report.items:
+        if item.rule_id == PG_STANDALONE_SEQUENCE_RULE_ID:
+            counts[item.kind] = counts.get(item.kind, 0) + 1
+    if not counts:
+        return ""
+    parts = [_kind_count(kind, counts[kind]) for kind in _KIND_DISPLAY_ORDER if kind in counts]
+    listed = " and ".join([", ".join(parts[:-1]), parts[-1]] if len(parts) > 1 else parts)
+    them = "it" if sum(counts.values()) == 1 else "them"
+    return f" {listed} must be re-created by hand: the tool does not convert {them}."
 
 
 def _blocked_summary(blockers: list) -> str:
@@ -2804,8 +2845,8 @@ def _render_assessment(
         "text-base font-semibold"
     )
     # Effort distribution, beside the list and the effort filter it describes. The count
-    # is spelled out as "objects needing work" because it is NOT the object total: an
-    # object with no required work (all-AUTO, or only a recommendation) carries no effort
+    # is spelled out as "objects need a review or work" because it is NOT the object total:
+    # an object with no required work (all-AUTO, or only a recommendation) carries no effort
     # estimate and so appears in none of these buckets.
     if any(item.effort is not None for item in report.assessed_items):
         with ui.row().classes("items-center gap-2 flex-wrap"):  # type: ignore[attr-defined]
@@ -2816,7 +2857,7 @@ def _render_assessment(
                 render_tag(ui, f"{effort_label(level.value)}: {count:,}")
             needing = sum(report.effort_summary.values())
             ui.label(  # type: ignore[attr-defined]
-                f"({needing:,} of {len(report.assessed_items):,} objects need work)"
+                f"({needing:,} of {len(report.assessed_items):,} objects need a review or work)"
             ).classes("text-xs text-gray-500")
 
     # The list's filters, search and pages. A non-UI caller (no eval_state) gets the list
