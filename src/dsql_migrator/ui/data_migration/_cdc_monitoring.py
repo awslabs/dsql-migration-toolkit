@@ -265,6 +265,9 @@ async def read_cdc_status(migration_state, tables, *, logs: bool = True) -> None
             fetched = await run.io_bound(_fetch_cdc_status, migration_state, tables, logs)
         except Exception:  # noqa: BLE001 - keep the last good view on any error
             fetched = None
+            migration_state.note_cdc_status_read(
+                datetime.now(timezone.utc), "The connectors could not be read."
+            )
         if fetched is not None:
             _apply_cdc_status(migration_state, fetched, logs)
         elif _cdc_is_streaming(migration_state):
