@@ -33,18 +33,18 @@ Validation は、移行した Aurora DSQL の各テーブルをソースのテ�
 **Validation を実行するには**
 
 1. **Validation** ステップを開きます。
-2. **Objects to validate** で、すべてのテーブルを選択したままにします。対象から外すテーブルがある場合は、そのテーブルを選択してオフにします。
+2. **Objects to validate** で、すべてのテーブルを選択したままにします。対象から外すテーブルがある場合は、そのテーブルを選択してオフにします。テーブルが 20 個を超える場合は、先に **Show the N tables** を開きます。
 3. **Comparison mode** で、**Row count** (既定) または **Row count + checksum** を選択します。切り替え前の確認では、**Row count + checksum** を選択してください。値の変化を検出できるのは、チェックサムだけです。
 4. **Reconcile every record** は、オン (既定) のままにします。必要に応じて、**Check for orphan records** ([§5.3](#53-孤児行の検査)) と **Fast sweep** ([§5.1](#51-比較する対象)) をオンにします。この 2 つは、既定ではオフです。
 5. **Start validation** を選択します。比較はバックグラウンドで実行されます。どちらのデータベースの行も変更しません。
-6. ページの先頭にある判定を読み、次に **Tables needing attention** を確認します。
+6. ページの先頭にある判定を読み、次に **Tables needing attention** を確認します。レポートは、比較が終わるとすぐに表示されます。**Cut over** は、identity シーケンスの更新も終わると開きます。
 7. テーブルを修正した場合は、その横の **Re-check** を選択します。そのテーブルだけを比較し直し、レポートを更新します。
 8. **Export report** で **JSON** または **Text** を選択し、切り替えを判断した記録として結果を保存します。レポートには主キーの値が含まれますが、それ以外の行の値は含まれません。
 
 **Cancel validation** を選択すると、レポートを作らずに実行を中止します。実行中の文は、終わるまで続きます。[非常に大きなテーブル](#非常に大きなテーブル) では、時間がかかることがあります。
 
 > [!NOTE]
-> 比較の後、ツールは Aurora DSQL の identity シーケンスを、移行した行より先の値まで進めます。*Identity sequence sync failed — do not cut over yet* という通知が表示された場合は、Validation をもう一度実行してください。そのまま切り替えると、アプリケーションの最初の挿入でキーが重複することがあります。もう一度失敗した場合は、通知に示された各シーケンスを `ALTER TABLE … ALTER COLUMN … RESTART WITH` で進めてください。
+> 比較の後、ツールは Aurora DSQL の identity シーケンスを、移行した行より先の値まで進めます。**Stop updating** を選択すると、この更新だけが止まり、レポートは残ります。*Identity sequence sync failed — do not cut over yet* という通知、または更新が終わらなかったという通知が表示された場合は、Validation をもう一度実行してください。そのまま切り替えると、アプリケーションの最初の挿入でキーが重複することがあります。もう一度失敗した場合は、通知に示された各シーケンスを `ALTER TABLE … ALTER COLUMN … RESTART WITH` で進めてください。
 
 **コマンドラインから確認する (任意)。** 読み取り専用のスクリプトが 2 つあります。違いが見つかると、0 以外のコードで終了します ([`scripts/README.md`](../../../scripts/README.md))。どちらも値は比較しません。切り替えの判断には Validation ステップを使ってください。
 
@@ -61,6 +61,8 @@ Validation は、移行した Aurora DSQL の各テーブルをソースのテ�
 | **Row counts match - run Row count + checksum before you cut over** | 行数だけを比較したため、値の変化は検出されません。 | **Row count + checksum** でもう一度実行します。判定に **Fast sweep** が示された場合は、それもオフにします。 |
 | **Matched in the last session** または **Row counts matched in the last session** | 比較の後にアプリが再起動されました。 | このまま続けられます。確実にするには、Validation をもう一度実行します。 |
 | **Row counts match, but records are unverified** | キーが単一の整数列であるテーブルが 1 つもないため、レコードを突き合わせていません。 | **Row count + checksum** でもう一度実行します。Cut over は、その結果を待ちます。 |
+| **Tables match — cut over waits until the identity sequences are updated** | 比較は終わり、シーケンスを更新しています。 | 待ちます。 |
+| **Tables match — update the identity sequences before you cut over** または **… are not updated yet** | シーケンスの更新が止められたか、失敗したか、実行されていません。 | Validation をもう一度実行するか、**Cut over** で **Sync identity sequences** を選択します。 |
 | **Tables match — cut over waits until the result covers every migrated table** | 後から選択したテーブルに、まだ結果がありません。 | そのテーブルをロードして Validation をもう一度実行するか、**Objects to validate** でオフにします。 |
 | **Tables match — cut over waits …** または **is held …** (CDC の変更、REPLICA IDENTITY、ソースのスキーマのいずれかが示される) | テーブルは一致していますが、CDC が変更を取りこぼした可能性があります。 | **Re-check N table(s) with CHECKSUM** が表示されていれば選択します。[§5.5](#55-cdc-の-dead-letter-と切り替え)、[§5.6](#56-リキーされた-postgresql-テーブルと切り替え)、[§5.7](#57-ソーススキーマの変更と切り替え) を参照してください。 |
 | **Tables may have changed after they were validated — cut over waits** または **A Full Load is running — cut over waits until it finishes** | 比較の後に、テーブルがロードし直されたか、Schema Conversion で **Replace** が実行されました。 | ロードが実行中の場合は、終わるまで待ちます。ロードが完了していないテーブルや、**Replace** で作り直されたテーブルは、先にロードします (**Retry unfinished tables** または **Reload specific tables**)。その後、対象のテーブルを **Re-check** します。最後の Full Load の記録が失われたというメッセージの場合は、新しい Full Load を開始し、その後で Validation を再実行します。 |
@@ -248,7 +250,7 @@ Aurora DSQL にトリガーがあるテーブルでは、CHECKSUM の差異の�
 1. CDC が実行中の場合は、追いつくのを待ってから **Stop CDC** を選択します。
 2. **CDC only** の場合は、移行タイプを **Full load + CDC** に切り替えます。CDC only には Full Load ステップがありません。
 3. Full Load ステップに **Retry unfinished tables** が表示されていれば、先に選択します。**Reload specific tables** は、未完了のテーブルがなくなると表示されます。
-4. **Reload specific tables** を選択し、テーブルを選んで、**Drop & reload** を選択します。
+4. **Reload specific tables** を選択し、テーブルを選んで、**Drop & reload** を選択します。**Full load only** の場合は、Validation ステップの **Reload these tables…** からも同じダイアログを開けます。違いのあるテーブルが選択された状態で開きます。
 5. CDC を使う場合は、**Start CDC** を選択し、追いつくのを待ちます。
 6. Validation ステップで **Re-check** を選択します。
 

@@ -40,7 +40,8 @@ Evaluation은 소스 스키마와 타깃에 이미 있는 객체를 읽어 호�
 **Evaluation을 실행하려면**
 
 1. 마이그레이션 사용자에게 [§1.1](01-setup.md#11-사전-요구사항)의 권한을 부여하세요.
-2. **Run evaluation**을 선택하세요. 테이블을 읽을 때마다 진행 상황이 표시됩니다.
+2. **Evaluation** 단계를 여세요. 첫 평가는 저절로 시작됩니다. 실행이 실패했거나 취소했다면 **Run
+   evaluation**을, 리포트를 새로 만들려면 **Re-run evaluation**을 선택하세요.
 3. [리포트를 읽고](#리포트-읽기) 필요한 조치를 하세요([리포트 활용법](#리포트-활용법)).
 
 실행을 멈추려면 **Cancel evaluation**을 선택하세요. 읽고 있던 테이블까지만 읽고 멈춥니다. Evaluation을
@@ -74,6 +75,7 @@ Evaluation은 소스 스키마와 타깃에 이미 있는 객체를 읽어 호�
 |---|---|
 | **Migration readiness** | 객체별 작업을 평가한 0~100점의 점수와 그 점수에 붙는 *등급*. |
 | **Compatibility by object kind** | 객체 종류별 **Automatic**, **Review needed**, **Unsupported** 객체 수. |
+| **Findings** | 항목마다 그 항목이 나온 객체 수. 항목을 선택하면 해당 객체만 나열됩니다. |
 | **Objects by importance (most critical first)** | 종류별로 묶은 모든 객체. 객체를 펼치면 항목과 작업량이 보입니다. |
 | **Classification** 필터, **Estimated manual effort** 필터, 검색 상자 | 조건에 맞는 객체만 보여 줍니다. 검색 상자에는 객체 이름이나 규칙 ID를 입력합니다. |
 | **Target analysis (Aurora DSQL)** | **Objects already exist on target**과 **Names held on the target by another object**. 이미 있는 객체를 건너뛸지 교체할지는 적용할 때 선택합니다. |
@@ -93,9 +95,9 @@ Evaluation은 소스 스키마와 타깃에 이미 있는 객체를 읽어 호�
 #### 준비도 점수
 
 점수는 작업의 우선순위를 정하고 계획을 세우는 데 쓰세요. 소요 시간을 뜻하지는 않습니다. 100점은 모든
-객체가 자동으로 변환된다는 뜻입니다. 작업이 필요한 객체가 하나라도 있으면 100점이 되지 않습니다.
+객체가 자동으로 변환된다는 뜻입니다. 검토나 작업이 필요한 객체가 하나라도 있으면 100점이 되지 않습니다.
 
-작업이 필요한 객체에는 가중치가 있습니다. Simple은 1, Medium은 3, Significant는 7입니다. 추정치가 없는
+그런 객체에는 가중치가 있습니다. Simple은 1, Medium은 3, Significant는 7입니다. 추정치가 없는
 **Unsupported** 객체는 Significant로 계산합니다. 점수는 가중치의 합을 최악의 경우, 즉 모든 객체가
 Significant인 경우와 비교한 값입니다.
 
@@ -135,15 +137,15 @@ Significant인 경우와 비교한 값입니다.
 항목별로 할 일은 [§2.4](#24-evaluation-항목-참조)에 있습니다.
 
 > [!TIP]
-> 한 가지 수정이 여러 객체에 적용되는 경우가 많습니다. 해당 객체를 모두 보려면 객체 목록의 검색 상자에
-> `BYTEA_KEY` 같은 규칙 ID를 입력하세요.
+> 한 가지 수정이 여러 객체에 적용되는 경우가 많습니다. 해당 객체를 모두 보려면 **Findings**에서 그 항목을
+> 선택하세요.
 
 ## 2.2 Schema Conversion — DSQL DDL 생성·적용
 
 **스키마를 변환하려면**
 
-1. **Object browser**에서 타깃에 만들 스키마나 객체를 선택하세요. 전부 만들려면 **Select all**을
-   선택하세요.
+1. **Object browser**에는 처음에 모든 객체가 선택되어 있습니다. 타깃에 만들지 않을 객체는 선택을
+   해제하세요.
 2. **Preserve foreign keys**를 켠 채로 둘지, 끌지 정하세요([외래 키](#외래-키)).
 3. **Generate DDL for selected**를 선택하세요.
 4. 테이블마다 기본 키 전략을 고르세요([기본 키 전략 선택](#기본-키-전략-선택)). Aurora DSQL에 테이블이

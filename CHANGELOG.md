@@ -7,35 +7,39 @@ All notable changes to this project are recorded here. This project follows
 
 ## v0.1.621
 
-This release (2027-01-02) makes the `deploy` command easier: it lets you choose the cluster and the source from a list, and it says at once why the app does not start.
+This release (2027-01-02) makes the `deploy` command easier, and the app easier to use with hundreds of tables and fewer clicks.
 
 ### Added
 
-- **`deploy` lists your Aurora DSQL clusters and source databases.** You choose by number, so you need no ARN or identifier. If there is only one, `deploy` uses it and says so.
-- **`deploy` checks whether the source lets the app in.** If no security group rule does, it prints the AWS CLI commands that add one. It does not change the source itself.
-- **Connect starts with the source you deployed for.** The engine, host and port are filled in. If you gave the stack a source secret, **AWS Secrets Manager** is selected.
-- **`status` says whether the app runs.** It shows why the last task failed, and the command that shows the app's log.
-- **A new single EC2 host can use any public subnet.** The host gets a public IP address for its outbound traffic. It still accepts no inbound connection.
+- **`deploy` lists your Aurora DSQL clusters and source databases.** You choose by number, so you need no ARN or identifier.
+- **`deploy` checks whether the source lets the app in.** If not, it prints the AWS CLI commands that add the security group rule.
+- **Connect starts with the source you deployed for.** After a restart of the app, its last button takes you back to your step.
+- **`status` says whether the app runs,** why the last task failed, and how to read the log.
+- **Evaluation lists each finding with its number of objects.** Choose one to see the objects.
+- **Validation has a button that reloads the tables that differ.** It is there for **Full load only**.
+- **The sidebar says when a newer version is available.** The app asks GitHub once a day and sends nothing about your deployment. `DSQL_MIGRATOR_UPDATE_CHECK=false` turns it off.
 
 ### Changed
 
-- **A deploy that cannot work fails sooner.** ECS gives up after two failed tasks. `deploy` prints why the first one stopped, within seconds.
-- **`deploy` offers to delete a failed first deploy and try again.** Before, you had to run `destroy` first. With `--yes`, you still do.
-- **On a new single EC2 host, `deploy` waits until the app is ready.** If the installation fails, it names the step. Before, the command ended while the host was still installing.
-- **A new single EC2 host installs the release that its template belongs to.** Before, it installed the newest code of the `main` branch. If you set `SourceRepoUrl` to a fork, set `SourceRepoRef` too.
-- **`status`, `destroy` and a later `deploy` find your stack by themselves.** They read its name and region from the `deploy.toml` of the first deploy. An exported `AWS_REGION` that names another region wins. Without that file, they list the tool's app stacks in the region.
-- **The guides clone the repository without old file versions.** This downloads about 100 MB instead of 1 GB.
+- **Less to click.** Evaluation starts by itself, and Schema Conversion starts with all objects selected.
+- **Long table lists are folded.** The progress table shows problems first, and the overall progress counts rows.
+- **The checks before a Full Load are much faster with many tables.** For 300 tables from a computer outside the Region, minutes became seconds.
+- **Validation shows its report as soon as the comparison ends.** It also shows how many tables are compared. Cut over opens when the identity sequences are updated too.
+- **A deploy that cannot work fails sooner.** `deploy` prints why the first task stopped, and ECS gives up after two. It offers to delete a failed first deploy and try again.
+- **A new single EC2 host installs the release of its template,** not the newest code of `main`. `deploy` waits until the app is ready. Any public subnet works. For a fork, set `SourceRepoRef` too.
+- **`status`, `destroy` and a later `deploy` find your stack by themselves.** They read `deploy.toml`. An exported `AWS_REGION` that names another region wins.
+- **The guides clone about 100 MB instead of 1 GB.**
 
 ### Fixed
 
-- **Python 3.10: a retry works on a table whose primary key is a timestamp.** Before, a retry or an append over rows that were already loaded could fail. The container image was not affected.
+- **Python 3.10: a retry works on a table whose primary key is a timestamp.** Before, it could fail over rows that were already loaded. The container image was not affected.
+- **The choice cards work with the keyboard.**
 - **`deploy` says when an Aurora cluster without a VPC cannot be the source.**
-- **Connect no longer asks for a cluster that is already filled in.**
 
 ### Upgrade notes
 
 - **Update the app stack with `deploy` or the new template, not only the image.** To fill in Connect on an existing stack, add `--source` once.
-- **Single EC2 host: deploy a new stack** under another `--stack-name`. If you run `deploy` on an existing EC2 stack instead, the host restarts once and keeps its version.
+- **Single EC2 host: deploy a new stack** under another `--stack-name`. An existing one restarts once and keeps its version.
 - **CDC: the plugins stay at v66.** Running CDC infrastructure goes on as before.
 
 ## v0.1.620

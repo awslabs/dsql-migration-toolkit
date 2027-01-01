@@ -1103,6 +1103,7 @@ MSK Connect *上で*動作するオープンソースソフトウェアです。
 | `DSQL_MIGRATOR_APP_HOST` | `127.0.0.1` | UI がバインドするホスト/インターフェース。 |
 | `DSQL_MIGRATOR_ALLOWED_HOSTS` | _(未設定)_ | UI がループバックアドレスにバインドしているときだけ使用（ローカルと EC2 ホストが該当）。このとき UI は `localhost` と `127.0.0.1` にだけ応答し、ほかのホスト名は *Invalid host header* で拒否する。リバースプロキシ経由で別の名前で開く場合は、その名前をカンマ区切りで指定。ワイルドカードは使用できない。 |
 | `DSQL_MIGRATOR_APP_PORT` | `8080` | UI がリッスンするポート。 |
+| `DSQL_MIGRATOR_UPDATE_CHECK` | `true` | アプリが 1 日に 1 回、`api.github.com` から最新リリースの番号を読み取り、新しいバージョンがあればサイドバーに表示する。デプロイに関する情報は送信しない。インターネットに接続できない場合は何も表示しない。`false` で無効。 |
 | `DSQL_MIGRATOR_AWS_REGION` | _(未設定)_ | boto3 クライアント用の AWS リージョン。 |
 | `DSQL_MIGRATOR_AWS_PROFILE` | _(未設定)_ | 任意のグローバル AWS 名前付きプロファイル。未設定時は標準チェーンにフォールバック。プロファイル名（非機密）のみ保存。 |
 | `DSQL_MIGRATOR_JOB_STATE_PATH` | `job_state.sqlite` | Full Load ジョブのスナップショット（状態、テーブルごとの進捗、ウォーターマーク）— 再起動後の再開用。 |

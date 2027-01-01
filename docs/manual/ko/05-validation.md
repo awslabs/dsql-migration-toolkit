@@ -38,6 +38,7 @@ Validation은 마이그레이션한 모든 테이블에 대해 Aurora DSQL과 �
 
 1. **Validation** 단계를 엽니다.
 2. **Objects to validate**에서 모든 테이블을 선택된 상태로 둡니다. 테이블을 빼려면 그 테이블을 누릅니다.
+   테이블이 20개를 넘으면 먼저 **Show the N tables**를 펼칩니다.
 3. **Comparison mode**에서 **Row count**(기본값) 또는 **Row count + checksum**을 선택합니다. Cut over
    전의 확인에는 **Row count + checksum**을 선택하세요. 값이 바뀐 것은 체크섬으로만 알 수 있습니다.
 4. **Reconcile every record**(모든 레코드 대조)는 켜진 상태(기본값)로 둡니다. 필요하면 **Check for orphan
@@ -45,7 +46,8 @@ Validation은 마이그레이션한 모든 테이블에 대해 Aurora DSQL과 �
    기본적으로 꺼져 있습니다.
 5. **Start validation**을 선택합니다. 비교는 백그라운드에서 실행되며, 어느 쪽 데이터베이스의 행도 바꾸지
    않습니다.
-6. 페이지 맨 위의 판정을 먼저 읽고, 이어서 **Tables needing attention**을 읽습니다.
+6. 페이지 맨 위의 판정을 먼저 읽고, 이어서 **Tables needing attention**을 읽습니다. 리포트는 비교가 끝나면
+   바로 나옵니다. **Cut over**는 identity 시퀀스까지 갱신된 뒤에 열립니다.
 7. 테이블을 고쳤다면 그 옆의 **Re-check**를 선택합니다. 도구가 그 테이블만 다시 비교하고 리포트를
    갱신합니다.
 8. **Export report**에서 **JSON** 또는 **Text**를 선택해, 결과를 cut over 결정의 근거로 보관합니다.
@@ -55,9 +57,10 @@ Validation은 마이그레이션한 모든 테이블에 대해 Aurora DSQL과 �
 실행되므로, [매우 큰 테이블](#매우-큰-테이블)에서는 멈추는 데 시간이 걸릴 수 있습니다.
 
 > [!NOTE]
-> 비교가 끝나면 도구가 Aurora DSQL의 identity 시퀀스를 마이그레이션한 행의 값 뒤로 옮깁니다. *Identity
-> sequence sync failed — do not cut over yet*라는 알림이 나오면 Validation을 다시 실행하세요. 그대로
-> 두면 애플리케이션의 첫 insert에서 키 중복 오류가 날 수 있습니다. 다시 실행해도 실패하면, 알림에 나온
+> 비교가 끝나면 도구가 Aurora DSQL의 identity 시퀀스를 마이그레이션한 행의 값 뒤로 옮깁니다. **Stop
+> updating**을 선택하면 이 작업만 멈추고 리포트는 남습니다. *Identity sequence sync failed — do not cut
+> over yet*라는 알림이나 갱신이 끝나지 않았다는 알림이 나오면 Validation을 다시 실행하세요. 그대로 두면
+> 애플리케이션의 첫 insert에서 키 중복 오류가 날 수 있습니다. 다시 실행해도 실패하면, 알림에 나온
 > 시퀀스마다 `ALTER TABLE … ALTER COLUMN … RESTART WITH`를 실행해 값을 옮기세요.
 
 **명령줄에서 확인하기(선택).** 읽기 전용 스크립트가 두 개 있습니다. 다른 점이 있으면 0이 아닌 종료 코드를
@@ -80,6 +83,8 @@ cut over 여부는 Validation 단계의 결과로 결정하세요.
 | **Row counts match - run Row count + checksum before you cut over** | 행 수만 비교했으므로, 값이 바뀐 것은 드러나지 않습니다. | **Row count + checksum**으로 다시 실행합니다. 판정에 **Fast sweep**이 나오면 그것도 끕니다. |
 | **Matched in the last session** 또는 **Row counts matched in the last session** | 비교한 뒤에 앱이 재시작되었습니다. | 계속 진행해도 됩니다. 확실히 하려면 Validation을 다시 실행합니다. |
 | **Row counts match, but records are unverified** | 단일 컬럼 정수 키를 가진 테이블이 없어서 레코드를 하나도 대조하지 못했습니다. | **Row count + checksum**으로 다시 실행합니다. 그때까지 Cut over는 열리지 않습니다. |
+| **Tables match — cut over waits until the identity sequences are updated** | 비교는 끝났고 시퀀스를 갱신하는 중입니다. | 기다립니다. |
+| **Tables match — update the identity sequences before you cut over** 또는 **… are not updated yet** | 시퀀스 갱신을 멈췄거나, 실패했거나, 실행하지 않았습니다. | Validation을 다시 실행하거나, **Cut over**에서 **Sync identity sequences**를 선택합니다. |
 | **Tables match — cut over waits until the result covers every migrated table** | 나중에 선택한 테이블의 결과가 없습니다. | 그 테이블을 적재하고 Validation을 다시 실행하거나, **Objects to validate**에서 끕니다. |
 | **Tables match — cut over waits …** 또는 **is held …** 뒤에 CDC 변경, REPLICA IDENTITY, 소스 스키마가 나옴 | 테이블은 일치하지만 CDC가 변경을 놓쳤을 수 있습니다. | **Re-check N table(s) with CHECKSUM**이 보이면 선택합니다. [§5.5](#55-cdc-dead-letter와-cut-over), [§5.6](#56-재키잉된-postgresql-테이블과-cut-over), [§5.7](#57-소스-스키마-변경과-cut-over) 중 해당하는 절을 보세요. |
 | **Tables may have changed after they were validated — cut over waits** 또는 **A Full Load is running — cut over waits until it finishes** | 비교한 뒤에 테이블을 다시 적재했거나 Schema Conversion에서 **Replace**를 실행했습니다. | 적재가 실행 중이면 끝날 때까지 기다립니다. 적재가 덜 끝난 테이블이나 **Replace**로 다시 만들어진 테이블은 먼저 적재합니다(**Retry unfinished tables** 또는 **Reload specific tables**). 그런 다음 해당 테이블을 **Re-check**합니다. 마지막 Full Load의 기록이 없어졌다는 메시지라면 Full Load를 새로 실행한 뒤 Validation을 다시 실행합니다. |
@@ -329,7 +334,9 @@ Aurora DSQL에 트리거가 있는 테이블의 CHECKSUM 차이는 트리거 때
    없습니다.
 3. Full Load 단계에 **Retry unfinished tables**가 보이면 먼저 선택합니다. **Reload specific tables**는
    끝나지 않은 테이블이 없을 때 나타납니다.
-4. **Reload specific tables**를 선택하고, 테이블을 고른 뒤 **Drop & reload**를 선택합니다.
+4. **Reload specific tables**를 선택하고, 테이블을 고른 뒤 **Drop & reload**를 선택합니다. **Full load
+   only**라면 Validation 단계의 **Reload these tables…** 버튼을 써도 됩니다. 차이가 있는 테이블이 선택된
+   상태로 같은 대화 상자가 열립니다.
 5. CDC를 쓴다면 **Start CDC**를 선택하고 따라잡을 때까지 기다립니다.
 6. Validation 단계에서 **Re-check**를 선택합니다.
 

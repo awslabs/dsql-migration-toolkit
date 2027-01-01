@@ -61,7 +61,8 @@ recreated in either case. The dialog lists it.
 
 **To watch the load**
 
-1. Read each table's row in the progress table:
+1. Read the overall share of rows above the progress table, then each table's row. Tables with a
+   problem come first:
 
    | Column | What it shows |
    |---|---|
@@ -72,6 +73,9 @@ recreated in either case. The dialog lists it.
 
 2. To stop, choose **Stop Full Load**. Batches in flight finish first. Loaded tables are
    kept, and you can retry the rest.
+
+At the end, the page says *Updating identity sequences*. With hundreds of tables, this can take
+minutes.
 
 ### After the load
 

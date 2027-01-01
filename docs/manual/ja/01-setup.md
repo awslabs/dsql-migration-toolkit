@@ -202,7 +202,7 @@ Aurora DSQL クラスターが必要です。ツールはクラスターを作�
 4. **Test source connection** を選択します。テストに失敗した場合は、確認する点がメッセージに表示されます。ドライバーの元のメッセージは **Details** にあります。
 5. **Target (Aurora DSQL)** の各フィールドに入力します。[ターゲットのフィールド](#ターゲットのフィールド) を参照してください。
 6. **Test target connection** を選択します。
-7. 両方のテストに成功したら、**Next: Evaluation** を選択します ([第 2 章](02-evaluation-and-schema-conversion.md))。
+7. 両方のテストに成功したら、**Next: Evaluation** を選択します ([第 2 章](02-evaluation-and-schema-conversion.md))。ツールを再起動した後は、このボタンで作業中だったステップに戻れます。
 
 Full load + CDC を使う予定なら、Full Load を開始する前にソースの準備も済ませてください ([§1.6](#16-cdc-のためのソース準備))。
 

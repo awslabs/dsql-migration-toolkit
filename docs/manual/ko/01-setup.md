@@ -252,7 +252,8 @@ unfinished tables**를 선택하세요. 끝나지 않은 테이블을 각각 처
 5. **Target (Aurora DSQL)** 아래의 필드를 채웁니다. [타깃 필드](#타깃-필드)를 참고하세요.
 6. **Test target connection**을 선택합니다.
 7. 두 테스트가 모두 성공하면 **Next: Evaluation**을
-   선택합니다([2장](02-evaluation-and-schema-conversion.md)).
+   선택합니다([2장](02-evaluation-and-schema-conversion.md)). 도구를 재시작한 뒤에는 이 버튼이 작업하던
+   단계로 돌아갑니다.
 
 Full load + CDC를 쓸 계획이라면 Full Load를 시작하기 전에 소스도
 준비하세요([§1.6](#16-cdc를-위한-소스-준비)).

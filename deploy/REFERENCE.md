@@ -1113,6 +1113,7 @@ Validation tabs) — no redeploy; resets on restart.
 | `DSQL_MIGRATOR_APP_HOST` | `127.0.0.1` | Host/interface the UI binds to. |
 | `DSQL_MIGRATOR_ALLOWED_HOSTS` | _(unset)_ | Used only while the UI binds to a loopback address, as it does locally and on the EC2 host. The UI then answers only to `localhost` and `127.0.0.1`, and refuses any other host name with *Invalid host header*. If you open it through a reverse proxy under another name, list that name here, separated by commas. Wildcards are not accepted. |
 | `DSQL_MIGRATOR_APP_PORT` | `8080` | Port the UI listens on. |
+| `DSQL_MIGRATOR_UPDATE_CHECK` | `true` | Once a day the app reads the number of the latest release from `api.github.com`, and the sidebar says when a newer version is available. It sends nothing about your deployment. Without internet access, nothing is shown. `false` turns it off. |
 | `DSQL_MIGRATOR_AWS_REGION` | _(unset)_ | AWS region for boto3 clients. |
 | `DSQL_MIGRATOR_AWS_PROFILE` | _(unset)_ | Optional global AWS named profile; falls back to the standard chain. Only the (non-secret) name is stored. |
 | `DSQL_MIGRATOR_JOB_STATE_PATH` | `job_state.sqlite` | Full Load job snapshots (status, per-table progress, watermark) for resume after restart. |

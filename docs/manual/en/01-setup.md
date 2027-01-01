@@ -264,7 +264,8 @@ connection.
 5. Under **Target (Aurora DSQL)**, fill in the fields. See [Target fields](#target-fields).
 6. Choose **Test target connection**.
 7. When both tests succeed, choose **Next: Evaluation**
-   ([Chapter 2](02-evaluation-and-schema-conversion.md)).
+   ([Chapter 2](02-evaluation-and-schema-conversion.md)). After a restart of the tool, the button
+   takes you back to the step you were on.
 
 If you plan to use Full load + CDC, also prepare the source
 ([§1.6](#16-prepare-the-source-for-cdc)) before you start the Full Load.

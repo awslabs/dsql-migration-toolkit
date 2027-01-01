@@ -38,7 +38,8 @@ caught up, and again as the last check before cut over.
 **To run Validation**
 
 1. Open the **Validation** step.
-2. Under **Objects to validate**, keep every table selected. Choose a table to leave it out.
+2. Under **Objects to validate**, keep every table selected. Choose a table to leave it out. With
+   more than 20 tables, open **Show the N tables** first.
 3. Under **Comparison mode**, choose **Row count** (the default) or **Row count + checksum**.
    For the check before cut over, choose **Row count + checksum**: only a checksum sees a
    changed value.
@@ -47,7 +48,8 @@ caught up, and again as the last check before cut over.
    ([§5.1](#51-what-it-compares)). Both are off by default.
 5. Choose **Start validation**. The comparison runs in the background and changes no
    rows on either database.
-6. Read the verdict at the top of the page, then **Tables needing attention**.
+6. Read the verdict at the top of the page, then **Tables needing attention**. The report appears
+   when the comparison ends. **Cut over** opens when the identity sequences are updated too.
 7. If you fixed a table, choose **Re-check** beside it. The tool compares only that table
    again and updates the report.
 8. Under **Export report**, choose **JSON** or **Text** to keep the result with your cut-over
@@ -58,8 +60,8 @@ finishes first, which can take a while on a [very large table](#very-large-table
 
 > [!NOTE]
 > After the comparison, the tool advances the identity sequences on Aurora DSQL past the
-> migrated rows. If a notice says *Identity sequence sync failed — do not cut over yet*, run
-> Validation again. Otherwise the application's first insert can hit a duplicate key. If it fails
+> migrated rows. **Stop updating** stops that and keeps the report. If a notice says *Identity
+> sequence sync failed — do not cut over yet*, or that the update did not finish, run Validation again. Otherwise the application's first insert can hit a duplicate key. If it fails
 > again, advance each named sequence with `ALTER TABLE … ALTER COLUMN … RESTART WITH`.
 
 **From the command line (optional).** Two read-only scripts exit with a nonzero code when
@@ -82,6 +84,8 @@ short form, such as *Match* or *3 tables differ*.
 | **Row counts match - run Row count + checksum before you cut over** | The run compared only row counts, so a changed value would not show. | Run again with **Row count + checksum**. If the verdict names **Fast sweep**, also turn that off. |
 | **Matched in the last session** or **Row counts matched in the last session** | The app restarted after the comparison. | You can continue. To be sure, run Validation again. |
 | **Row counts match, but records are unverified** | No table has a single-column integer key, so no record was reconciled. | Run again with **Row count + checksum**. Cut over waits for it. |
+| **Tables match — cut over waits until the identity sequences are updated** | The comparison is done and the sequences are being updated. | Wait. |
+| **Tables match — update the identity sequences before you cut over** or **… are not updated yet** | The update was stopped, failed or did not run. | Run Validation again, or choose **Sync identity sequences** on **Cut over**. |
 | **Tables match — cut over waits until the result covers every migrated table** | A table you selected later has no result. | Load it and run Validation again, or turn it off under **Objects to validate**. |
 | **Tables match — cut over waits …** or **is held …**, naming CDC changes, REPLICA IDENTITY or the source schema | The tables match, but CDC may have missed a change. | Choose **Re-check N table(s) with CHECKSUM** if it is offered. See [§5.5](#55-cdc-dead-letters-and-cut-over), [§5.6](#56-re-keyed-postgresql-tables-and-cut-over) or [§5.7](#57-source-schema-changes-and-cut-over). |
 | **Tables may have changed after they were validated — cut over waits** or **A Full Load is running — cut over waits until it finishes** | A table was loaded again, or Schema Conversion ran **Replace** on it, after the comparison. | If a load is running, wait until it finishes. If a table is not completely loaded, or **Replace** recreated it, load it first (**Retry unfinished tables** or **Reload specific tables**). Then **Re-check** the tables. If the message says that the record of the last Full Load was lost, start a new Full Load and run Validation again. |
@@ -345,7 +349,9 @@ This repair keeps the original CDC start point, so CDC can continue afterward.
    Load step.
 3. On the Full Load step, choose **Retry unfinished tables** first if it is shown. **Reload
    specific tables** appears when no table is left unfinished.
-4. Choose **Reload specific tables**, select the table, and choose **Drop & reload**.
+4. Choose **Reload specific tables**, select the table, and choose **Drop & reload**. With **Full
+   load only**, **Reload these tables…** on the Validation step opens this dialog with the tables
+   that differ selected.
 5. With CDC, choose **Start CDC** and let it catch up.
 6. On the Validation step, choose **Re-check**.
 

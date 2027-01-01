@@ -41,7 +41,8 @@ value for those (`ZERO_DATES`, [§6.2](06-limitations.md#62-migration-process-li
 **To run an evaluation**
 
 1. Give the migration user the privileges in [§1.1](01-setup.md#11-prerequisites).
-2. Choose **Run evaluation**. The progress shows each table as it is read.
+2. Open the **Evaluation** step. The first evaluation starts by itself. After a failed or cancelled
+   run, choose **Run evaluation**. For a new report, choose **Re-run evaluation**.
 3. [Read the report](#read-the-report), then act on it
    ([How to use the report](#how-to-use-the-report)).
 
@@ -77,6 +78,7 @@ The report has the following parts:
 |---|---|
 | **Migration readiness** | A score from 0 to 100 for the per-object work, and a label for it, the *band*. |
 | **Compatibility by object kind** | The number of **Automatic**, **Review needed** and **Unsupported** objects of each kind. |
+| **Findings** | Each finding and the number of objects that have it. Choose one to list only those objects. |
 | **Objects by importance (most critical first)** | Every object, grouped by kind. Expand one to see its findings and its effort. |
 | **Classification** and **Estimated manual effort** filters, and the search box | Only the objects that match. The search box takes an object name or a rule ID. |
 | **Target analysis (Aurora DSQL)** | **Objects already exist on target**, and **Names held on the target by another object**. You choose to skip or replace existing objects when you apply. |
@@ -96,9 +98,9 @@ session, for example with `SET sql_mode` or `SET TIME ZONE`. Check those setting
 #### The readiness score
 
 Use the score to rank and plan the work, not as a time estimate. A score of 100 means that every
-object converts automatically. The score stays below 100 while any object needs work.
+object converts automatically. The score stays below 100 while any object needs a review or work.
 
-Each object that needs work has a weight: Simple is 1, Medium is 3 and Significant is 7. An
+Each of those objects has a weight: Simple is 1, Medium is 3 and Significant is 7. An
 **Unsupported** object with no estimate counts as Significant. The score compares the total with the
 worst case, in which every object is Significant.
 
@@ -138,15 +140,14 @@ If a value exceeds the limit, do one of the following. Otherwise, the finding ne
 [§2.4](#24-findings-reference) says what to do about each finding.
 
 > [!TIP]
-> One fix often applies to many objects. To list them, enter the rule ID, such as `BYTEA_KEY`, in
-> the search box of the object list.
+> One fix often applies to many objects. To list them, choose the finding under **Findings**.
 
 ## 2.2 Schema Conversion — generate and apply the DSQL DDL
 
 **To convert the schema**
 
-1. In the **Object browser**, select the schemas or objects to create on the target, or choose
-   **Select all**.
+1. In the **Object browser**, all objects are selected at first. Clear the ones that you do not
+   want to create on the target.
 2. Keep or clear **Preserve foreign keys** ([Foreign keys](#foreign-keys)).
 3. Choose **Generate DDL for selected**.
 4. For each table, choose the primary-key strategy
