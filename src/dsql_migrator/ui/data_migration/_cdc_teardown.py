@@ -342,7 +342,11 @@ def build_cdc_teardown_hooks(
 
     def _teardown_info(migration_state, state: str, **extra) -> dict:
         """The banner info of the teardown the marker tracks."""
-        from dsql_migrator.ui.data_migration._cdc_status import teardown_queue_progress
+        from dsql_migrator.core.cdc_deployer import another_migrations_stack
+        from dsql_migrator.ui.data_migration._cdc_status import (
+            _current_job,
+            teardown_queue_progress,
+        )
         from dsql_migrator.ui.data_migration._models import cdc_stack_has_lambda
 
         info = {
@@ -354,8 +358,15 @@ def build_cdc_teardown_hooks(
             ),
             **extra,
         }
-        if state == "failed" and _tracked_cleanup_open(migration_state):
-            info["cleanup_open"] = True
+        if state == "failed":
+            job = _current_job(JOB_MANAGER, migration_state.cdc_teardown_job_id)
+            refused = another_migrations_stack(
+                JOB_MANAGER.get_error(job.job_id) if job is not None else None
+            )
+            if refused:
+                info["refused"] = refused
+            elif _tracked_cleanup_open(migration_state):
+                info["cleanup_open"] = True
         # With several stacks, say WHICH one of how many is being torn down -- the
         # banner names a single stack, so without this it looked like the only one.
         progress = teardown_queue_progress(
@@ -446,6 +457,7 @@ def build_cdc_teardown_hooks(
         ``unfinished`` for the first stack with something left and no job on it, else
         ``running`` while a job works on one. A record with nothing left goes away here,
         and one that Finish cleanup completed is reported as done. No AWS call."""
+        from dsql_migrator.core.cdc_deployer import another_migrations_stack
         from dsql_migrator.ui.data_migration._cdc_cleanup import (
             cleanup_can_finish,
             cleanup_is_open,
@@ -470,12 +482,12 @@ def build_cdc_teardown_hooks(
                     "stack": stack,
                 }
                 continue
+            error = None
+            if finishing and getattr(
+                _current_job(JOB_MANAGER, job_id), "status", None
+            ) == "FAILED":
+                error = JOB_MANAGER.get_error(job_id)
             if cleanup_is_open(record):
-                error = None
-                if finishing and getattr(
-                    _current_job(JOB_MANAGER, job_id), "status", None
-                ) == "FAILED":
-                    error = JOB_MANAGER.get_error(job_id)
                 return {
                     "state": "unfinished",
                     "stack": stack,
@@ -491,7 +503,11 @@ def build_cdc_teardown_hooks(
             migration_state.forget_cdc_cleanup(stack)
             if finishing:
                 migration_state.set_cdc_teardown_done(
-                    kind="in_use" if record.get("in_use") else "cleanup",
+                    kind="taken"
+                    if another_migrations_stack(error)
+                    else "in_use"
+                    if record.get("in_use")
+                    else "cleanup",
                     stacks=[
                         f"replication slot {cleanup_slot_names(record)[0]}"
                         if record.get("slot_only")
@@ -778,6 +794,7 @@ def build_cdc_teardown_hooks(
             on_log=lambda _ts, _msg: None,
             own_stack=True,
             resume=record,
+            clusters={record["stack"]: record.get("cluster")},
         )
 
     def _launch_cdc_teardown(
@@ -795,6 +812,7 @@ def build_cdc_teardown_hooks(
         track_in_queue: Optional[list] = None,
         own_stack: bool = False,
         slot_reused: bool = False,
+        clusters: Optional[Mapping[str, str]] = None,
     ) -> Optional[str]:
         """Submit a CDC teardown (stop/delete) for Start over or the banner's one-click
         "Retry cleanup", through the CDC step's own ``submit_cdc_teardown`` -- the one
@@ -802,7 +820,7 @@ def build_cdc_teardown_hooks(
         report, the source-write audit and the session's ``source_credentials`` (for
         the session's own stack only) reach these two paths as well. It records the
         durable marker + the retry context ({region, role_arn, profile, cleanup_secret,
-        source}: ``source`` is the non-secret ``source_identity``; never the
+        source, clusters}: ``source`` is the non-secret ``source_identity``; never the
         credentials). The deploy-log lines are dropped: that log belongs to the CDC
         card's own lifecycle job, which these paths do not set. Returns the submitted
         job id, or ``None`` when the ownership guard declined to overwrite a different,
@@ -826,16 +844,20 @@ def build_cdc_teardown_hooks(
             track_in_queue=track_in_queue,
             own_stack=own_stack,
             slot_reused=slot_reused,
+            clusters=clusters,
         )
         return job_id if claimed else None
 
-    def _cdc_teardown_on_reset(choices: Mapping[str, str]) -> None:
+    def _cdc_teardown_on_reset(
+        choices: Mapping[str, str], clusters: Optional[Mapping[str, str]] = None
+    ) -> None:
         """Submit the CDC teardowns chosen in Start over (called BEFORE the reset).
 
         ``choices``: by stack name, ``"stop"`` (delete only the 2 MSK connectors, keep
         MSK/VPC/IAM for a fast restart) or ``"delete"`` (tear down the whole cdc-stack).
         Exactly those stacks are touched: another one that exists may be another
-        migration's. All config is captured now (into the durable marker's retry ctx and the job
+        migration's. ``clusters``: by stack name, the cluster that the dialog showed.
+        All config is captured now (into the durable marker's retry ctx and the job
         closure; the session's source credentials into the job closure only), so the
         imminent session reset cannot race it; the teardown runs in the background and
         stays visible/retryable via the persistent banner.
@@ -907,6 +929,7 @@ def build_cdc_teardown_hooks(
                 # Only the first claims the single durable marker; the queue below is
                 # what keeps the rest visible.
                 track_in_queue=launched_queue,
+                clusters=clusters,
             )
             if job_id is None:
                 job_id = launched
@@ -972,8 +995,7 @@ def build_cdc_teardown_hooks(
                 ui.notify(done, type="positive", position="top", timeout=8000)  # type: ignore[attr-defined]
             else:
                 ui.notify(  # type: ignore[attr-defined]
-                    "CDC teardown did not complete cleanly — a banner with a "
-                    "Retry cleanup button stays on screen until it succeeds.",
+                    "CDC teardown did not finish — see the banner at the top of the page.",
                     type="warning",
                     position="top",
                     timeout=8000,
@@ -1081,6 +1103,7 @@ def build_cdc_teardown_hooks(
             # for a stack the operator had renamed.
             own_stack=recorded_source is not None,
             slot_reused=bool(record.get("slot_reused")),
+            clusters=ctx.get("clusters"),
         )
         # The other stacks of this Start over stay tracked behind the retried one.
         migration_state.requeue_cdc_teardown(

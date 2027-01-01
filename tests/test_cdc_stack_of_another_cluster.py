@@ -115,6 +115,10 @@ def _session(config=None):
     ("", _endpoint("x"), None),
     (None, _endpoint("x"), None),
     ("y", _endpoint("x"), None),
+    # An id alone, as Start over lists it.
+    (_arn("y"), "x", "y"),
+    (_arn("x", sep=":"), "X ", None),
+    (_arn("y"), "x-1", None),
 ])
 def test_two_clusters_are_told_apart_only_when_it_is_certain(arn, endpoint, other) -> None:
     assert other_dsql_cluster(arn, endpoint) == other

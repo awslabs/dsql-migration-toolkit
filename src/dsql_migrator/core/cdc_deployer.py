@@ -968,6 +968,32 @@ def _retry_infra_without_azs(
     return _with_subnet_param(params, selection.subnet_ids)
 
 
+_ANOTHER_MIGRATIONS = "belongs to another migration: it writes to the Aurora DSQL cluster"
+
+
+def _refuse_another_migrations_stack(
+    stack, stack_name: str, cluster: Optional[str], then: str
+) -> None:
+    """Raise when ``stack``, as just described, writes to another Aurora DSQL cluster than
+    ``cluster`` (an endpoint or an id). Every copy of the app uses the same default stack name,
+    so a stack can have been deleted and its name taken since the operator saw it. Nothing
+    happens when one of the two is not known. ``then``: the end of the message."""
+    other = other_dsql_cluster(
+        (getattr(stack, "current_parameters", None) or {}).get("DsqlClusterArn"), cluster
+    )
+    if other is not None:
+        raise CdcDeployError(f"cdc-stack '{stack_name}' {_ANOTHER_MIGRATIONS} {other}. {then}")
+
+
+def another_migrations_stack(error: Optional[str]) -> Optional[str]:
+    """That refusal's message when it is what ended a job with ``error``, else ``None``. Nothing
+    was changed then, and the usual next steps (a retry, a delete in the AWS console) would act
+    on the other migration's stack."""
+    if _ANOTHER_MIGRATIONS not in (error or ""):
+        return None
+    return error.removeprefix(f"{CdcDeployError.__name__}: ")  # type: ignore[union-attr]
+
+
 def run_cdc_infra_deploy(
     handle,
     *,
@@ -1080,16 +1106,11 @@ def run_cdc_infra_deploy(
         existing = deployer.describe_stack_or_none(stack_name)
         if existing is not None:
             status = existing.stack_status
-            other = other_dsql_cluster(
-                (getattr(existing, "current_parameters", None) or {}).get("DsqlClusterArn"),
-                _param_value(params, "DsqlClusterEndpoint"),
+            # Neither Start nor Delete is for the operator of this migration.
+            _refuse_another_migrations_stack(
+                existing, stack_name, _param_value(params, "DsqlClusterEndpoint"),
+                "Enter another CDC stack name, then deploy.",
             )
-            if other is not None:
-                # Neither Start nor Delete is for the operator of this migration.
-                raise CdcDeployError(
-                    f"cdc-stack '{stack_name}' belongs to another migration: it writes to the "
-                    f"Aurora DSQL cluster {other}. Enter another CDC stack name, then deploy."
-                )
             if status.startswith("ROLLBACK"):  # not UPDATE_ROLLBACK_*: that stack is whole
                 raise CdcDeployError(
                     f"cdc-stack '{stack_name}' is in '{status}' from a failed "
@@ -1669,6 +1690,7 @@ def run_cdc_stop(
     stack_name: str,
     deployer: CdcStackDeployer,
     on_log: Callable[[datetime, str], None],
+    cluster: Optional[str] = None,
     stop_timeout_seconds: float = 600.0,
     poll_interval_seconds: float = _POLL_INTERVAL_SECONDS,
     sleep: Callable[[float], None] = None,  # type: ignore[assignment]
@@ -1677,7 +1699,9 @@ def run_cdc_stop(
 
     Walks :data:`CDC_STOP_STAGES`. MSK / VPC / plugins / IAM are preserved for a
     fast restart. Idempotent: if the stack already has ``MskBootstrapServers=""``
-    (already stopped, or infra-only) no update is submitted.
+    (already stopped, or infra-only) no update is submitted. ``cluster``: the Aurora DSQL
+    cluster (endpoint or id) of the stack the operator saw; a stack that writes to another one
+    now is not touched.
     """
     driver = _StageDriver(
         handle, stages=CDC_STOP_STAGES, on_log=on_log, sleep=sleep
@@ -1686,6 +1710,12 @@ def run_cdc_stop(
         # 1. discover
         driver.stage("discover_stack", "IN_PROGRESS")
         driver.log(f"Discovering cdc-stack '{stack_name}'…")
+        if cluster:
+            # Before discover_stack, which can continue the rollback of a failed update.
+            _refuse_another_migrations_stack(
+                deployer.describe_stack_or_none(stack_name), stack_name, cluster,
+                "Nothing was stopped: the stack you chose does not exist any more.",
+            )
         discovery = deployer.discover_stack(stack_name)
         already_stopped = (discovery.current_parameters.get("MskBootstrapServers", "") == "")
         driver.stage("discover_stack", "DONE")
@@ -2138,8 +2168,13 @@ def run_cdc_delete(
     created_at_lsn: Optional[str] = None,
     drop_slot: Optional[Callable[[], bool]] = None,
     on_step: Optional[Callable[[str, object], None]] = None,
+    cluster: Optional[str] = None,
 ) -> None:
     """Delete the entire cdc-stack (full teardown / rollback recovery).
+
+    ``cluster``: the Aurora DSQL cluster (endpoint or id) of the stack the operator saw. A stack
+    that writes to another one now is not touched, in any status, and ``("in_use", {...})``
+    (below) is reported: the slot and the secret of that name are the other migration's.
 
     A stack can also go away OUTSIDE this job (deleted in the CloudFormation console after
     a DELETE_FAILED, or this app restarted mid-delete), with the slot and the secret still
@@ -2227,6 +2262,14 @@ def run_cdc_delete(
             driver.stage("discover_stack", "DONE")
             driver.stage("submit_delete", "DONE")
         else:
+            try:
+                _refuse_another_migrations_stack(
+                    existing, stack_name, cluster,
+                    "Nothing was deleted: the stack you chose does not exist any more.",
+                )
+            except CdcDeployError:
+                _step("in_use", _cleanup_params(existing))
+                raise
             if only_statuses is not None and existing.stack_status not in only_statuses:
                 if not existing.stack_status.startswith("DELETE_"):
                     _step("in_use", _cleanup_params(existing))

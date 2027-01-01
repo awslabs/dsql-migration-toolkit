@@ -529,6 +529,7 @@ def test_the_cdc_step_delete_behaves_as_before(monkeypatch) -> None:
     assert state.cdc_teardown_ctx == {
         "region": REGION, "role_arn": None, "profile": None, "cleanup_secret": True,
         "source": ("source.example.internal", 5432, "app"),
+        "clusters": {STACK: f"abc.dsql.{REGION}.on.aws"},
     }
     assert events == [("delete CDC infrastructure", "started", f"stack {STACK}")]
     assert refreshed == [1]
@@ -567,7 +568,7 @@ def test_the_cdc_step_stop_behaves_as_before(monkeypatch) -> None:
     assert (state.cdc_teardown_job_id, state.cdc_teardown_kind) == (job_id, "stop")
     assert state.cdc_teardown_ctx == {
         "region": REGION, "role_arn": None, "profile": None, "cleanup_secret": False,
-        "source": None,
+        "source": None, "clusters": {STACK: f"abc.dsql.{REGION}.on.aws"},
     }
     assert [e[0] for e in events] == ["CDC applied rows (final)", "stop CDC connectors"]
     assert events[-1][1] == "started"
