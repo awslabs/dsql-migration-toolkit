@@ -1675,9 +1675,12 @@ def deploy(
                     f"{found.target}, or choose another --stack-name."
                 )
             step = next_step(status, name, aws.region, request.profile)
-            if step:
+            if status == "ROLLBACK_COMPLETE" and _deletes_the_failed_stack(job, existing, sleep):
+                existing = None
+            elif step:
                 raise DeployError(f"The stack {name} is {status}. {step}")
-            job.previous = stack_parameters(existing)
+            else:
+                job.previous = stack_parameters(existing)
     if job.previous is None:
         check_stack_name(name, stack, new=True)
     # After the stack is identified: a missing --target must not read as an unknown parameter.
@@ -1719,6 +1722,38 @@ def deploy(
     if job.previous is not None:
         return DeployResult()
     return DeployResult(created=True, inputs=_inputs(job, values))
+
+
+def _deletes_the_failed_stack(
+    job: _Deploy, stack: Mapping[str, Any], sleep: Callable[[float], None]
+) -> bool:
+    """Offer to delete a stack whose first create failed and was undone: nothing of it can be
+    used, and CloudFormation takes no update of it. ``False`` when it is still there."""
+    request, aws, ask, name = job.request, job.aws, job.ask, job.name
+    if (
+        request.yes or request.dry_run or not ask.interactive
+        or not request.dsql  # the deploy after it would stop for want of --dsql
+        or stack.get("EnableTerminationProtection")
+    ):
+        return False
+    check_stack_name(name, job.stack, new=True)
+    ask.say(f"The stack {name} is ROLLBACK_COMPLETE: its first deploy failed and was undone.")
+    if not job.fargate:
+        try:
+            volume = _resources_by_type(aws, name).get("AWS::EC2::Volume")
+        except DeployError:
+            ask.say("If it left a state volume, that volume bills until you delete it.")
+        else:
+            if volume:
+                ask.say(
+                    f"It leaves the state volume {volume}, which bills until you delete it: aws ec2 "
+                    f"delete-volume --volume-id {volume} "
+                    f"{_aws_options(aws.region, request.profile)}"
+                )
+    if not ask.confirm(f"Delete the failed stack {name} and deploy again?"):
+        return False
+    _delete(aws, name, str(stack["StackId"]), ask, request.profile, sleep)
+    return True
 
 
 def _caller_account(aws: Aws) -> str:
@@ -2685,7 +2720,14 @@ def destroy(
     ask.say("A Full Load or Validation running in the app stops.")
     if not yes and ask.type_name(f"Type the stack name ({name}) to delete it:") != name:
         raise Declined("Declined: nothing was deleted.")
-    stack_id = str(stack["StackId"])
+    _delete(aws, name, str(stack["StackId"]), ask, profile, sleep)
+
+
+def _delete(
+    aws: Aws, name: str, stack_id: str, ask: Operator, profile: Optional[str],
+    sleep: Callable[[float], None],
+) -> None:
+    """Delete the stack and wait until it is gone."""
     seen: set[str] = set()
     _events(aws, stack_id, seen)
     unknown = (

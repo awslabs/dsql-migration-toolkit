@@ -329,6 +329,8 @@ class FakeAws:
         for event in self.outcome:
             self.event(*event)
         self.event(stack["StackName"], self.final or "DELETE_COMPLETE", "", stack=True)
+        if not self.final:
+            del self.stacks[stack["StackName"]]
         return {}
 
     def cloudformation_describe_stack_events(self, StackName: str) -> dict:
@@ -1821,8 +1823,69 @@ def test_a_stack_that_cannot_be_updated_says_what_to_do(
 ) -> None:
     _deployed(aws, status=status)
     with pytest.raises(DeployError, match=text):
-        _deploy(aws, Person(), **FIRST)
+        _deploy(aws, _nobody(), **FIRST, **YES)
     assert _changed_nothing(aws)
+
+
+def test_a_failed_first_deploy_is_deleted_after_a_yes_and_deployed_again(aws: FakeAws) -> None:
+    failed = _deployed(aws, status="ROLLBACK_COMPLETE")["StackId"]
+    ask = Person(True, True)
+    assert _deploy(aws, ask, **FIRST).created
+    assert ask.asked == [
+        f"Delete the failed stack {NAME} and deploy again?", f"Apply this to {NAME}?"]
+    names = aws.names()
+    assert names.index("delete_stack") < names.index("create_change_set")
+    assert aws.last("delete_stack") == {"StackName": failed}  # the ID, not the name
+    assert aws.last("create_change_set")["ChangeSetType"] == "CREATE"
+    assert ask.text.index(f"Done: {NAME} is deleted.") < ask.text.index("Creating the ECS")
+    assert "state volume" not in ask.text
+
+
+@pytest.mark.parametrize("why", ["no", "--yes", "no terminal", "--dry-run", "protected", "no dsql"])
+def test_a_failed_first_deploy_is_never_deleted_without_a_yes(aws: FakeAws, why: str) -> None:
+    stack = _deployed(aws, status="ROLLBACK_COMPLETE")
+    stack["EnableTerminationProtection"] = why == "protected"
+    ask = {"no": Person(False), "no terminal": _nobody()}.get(why, Person())
+    options = {"--yes": YES, "no terminal": YES, "--dry-run": {"dry_run": True}}.get(why, {})
+    with pytest.raises(DeployError, match=f"is ROLLBACK_COMPLETE. .*destroy --stack-name {NAME}"):
+        _deploy(aws, ask, **({} if why == "no dsql" else FIRST), **options)
+    assert _changed_nothing(aws)
+
+
+@pytest.mark.parametrize("state", ["CREATE_FAILED", "ROLLBACK_FAILED", "DELETE_FAILED",
+                                   "ROLLBACK_IN_PROGRESS", "UPDATE_ROLLBACK_FAILED"])
+def test_only_a_rolled_back_create_is_offered_for_deletion(aws: FakeAws, state: str) -> None:
+    _deployed(aws, status=state)
+    with pytest.raises(DeployError, match=f"is {state}"):
+        _deploy(aws, Person(), **FIRST)  # a question without an answer fails the test
+    assert _changed_nothing(aws)
+
+
+def test_a_failed_deletion_of_the_failed_stack_ends_the_deploy(aws: FakeAws) -> None:
+    _deployed(aws, status="ROLLBACK_COMPLETE")
+    aws.outcome, aws.final = [("Sg", "DELETE_FAILED", "in use")], "DELETE_FAILED"
+    with pytest.raises(DeployError, match="(?s)Sg .*in use.*is DELETE_FAILED"):
+        _deploy(aws, Person(True), **FIRST)
+    assert "create_change_set" not in aws.names()
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_what_a_failed_host_leaves_is_said_before_its_deletion(
+    aws: FakeAws, readable: bool
+) -> None:
+    stack = _host(aws)
+    stack |= {"StackStatus": "ROLLBACK_COMPLETE", "_resources": [
+        {"LogicalResourceId": "AppHost", "ResourceType": "AWS::EC2::Instance",
+         "PhysicalResourceId": "i-1", "ResourceStatus": "DELETE_COMPLETE"},
+        {"LogicalResourceId": "StateVolume", "ResourceType": "AWS::EC2::Volume",
+         "PhysicalResourceId": "vol-1", "ResourceStatus": "DELETE_SKIPPED"}]}
+    if not readable:
+        aws.errors["cloudformation", "list_stack_resources"] = _error("AccessDenied")
+    ask = Person(False)
+    with pytest.raises(DeployError, match="ROLLBACK_COMPLETE"):
+        _deploy(aws, ask, target="ec2", dsql=DSQL_ARN, source="shop")
+    assert "bills until you delete it" in ask.text
+    assert (f"aws ec2 delete-volume --volume-id vol-1 --region {REGION}" in ask.text) is readable
 
 
 def test_a_first_deploy_stopped_with_delete_stack_says_so(aws: FakeAws) -> None:
