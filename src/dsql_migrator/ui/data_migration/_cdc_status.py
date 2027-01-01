@@ -42,7 +42,7 @@ from dsql_migrator.core.cdc import (
     stack_has_seeder_lambda,
     unescape_include_entry,
 )
-from dsql_migrator.core.dsql_metadata import other_dsql_cluster, parse_dsql_cluster_id
+from dsql_migrator.core.dsql_metadata import parse_dsql_cluster_id
 from dsql_migrator.core.job_manager import JobManager, JobNotFoundError
 from dsql_migrator.core.msk_connect_controller import LAG_BUCKET_SECONDS
 from dsql_migrator.core.target_connection import DsqlConnector
@@ -62,6 +62,7 @@ _CDC_DISCOVERY_THROTTLE_SECONDS = 5.0
 # Pure formatters/view-models from the sibling submodule (NiceGUI-free).
 from dsql_migrator.ui.data_migration._cdc_source_check import (
     cdc_stack_source,
+    cluster_of_another_migration,
     own_cdc_source_block,
     stack_of_another_cluster,
 )
@@ -1553,13 +1554,12 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
         migration_state.set_cdc_probe_error(str(exc).splitlines()[0] if str(exc) else type(exc).__name__)
         return
     own_params = getattr(described, "current_parameters", None) or {}
-    endpoint = getattr(target, "cluster_endpoint", None)
     # A stack with this session's name that writes to another cluster is another migration's.
     # This session then has no CDC infrastructure, and nothing read below may be taken for its
     # own; only whose stack it is stays known (``stack_of_another_cluster``).
     discovery = (
         described
-        if other_dsql_cluster(own_params.get("DsqlClusterArn"), endpoint) is None
+        if cluster_of_another_migration(session, own_params.get("DsqlClusterArn")) is None
         else None
     )
     phase, status = _classify_cdc_stack_phase(discovery)
@@ -1673,7 +1673,7 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
     candidate_writers: "set[str]" = set()
     lambda_stacks = {mine} if stack_has_seeder_lambda(own_params) else set()
     clusters = {mine: cdc_stack_cluster(own_params)}
-    cluster_id = parse_dsql_cluster_id(endpoint or "")
+    cluster_id = parse_dsql_cluster_id(getattr(target, "cluster_endpoint", None) or "")
     for name, _status in others:
         try:
             candidate = deployer.describe_stack_or_none(name)

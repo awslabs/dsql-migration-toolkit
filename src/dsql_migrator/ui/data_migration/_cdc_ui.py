@@ -298,6 +298,7 @@ from dsql_migrator.ui.data_migration._cdc_source_check import (
     same_host,
     session_cdc_source,
     split_attachable_by_source,
+    stack_click_block,
     stack_of_another_cluster,
 )
 
@@ -3085,11 +3086,11 @@ def cdc_state_is_undetermined(migration_state) -> bool:
 
     Pure (reads already-populated state; no AWS I/O), so it is safe during render.
     """
-    if cdc_stack_unread(migration_state):
-        return True
     if getattr(migration_state, "cdc_stack_phase_checked", False):
         return False  # the probe reported -- absent is then a real answer
-    return getattr(migration_state, "cdc_stack_phase", None) is None
+    return getattr(migration_state, "cdc_stack_phase", None) is None or cdc_stack_unread(
+        migration_state
+    )
 
 
 def cdc_redeploy_needs_confirmation(migration_state) -> bool:
@@ -4830,9 +4831,7 @@ def cdc_infra_prep_state(migration_state, job_manager) -> str:
     # Gate on the probe having actually reported: ``cdc_other_stacks`` is only
     # meaningful once the account-wide discovery ran. Showing a fresh-deploy form
     # before then risks a duplicate (billable) MSK cluster.
-    if not getattr(
-        migration_state, "cdc_stack_phase_checked", False
-    ) or cdc_stack_unread(migration_state):
+    if not getattr(migration_state, "cdc_stack_phase_checked", False):
         return "unknown"
     if getattr(migration_state, "cdc_other_stacks", None):
         return "adopt"
@@ -10548,7 +10547,7 @@ def _start_cdc_deploy(
     # Start sends this session's endpoint, so it would redirect the other migration's sink.
     # Judged again by the job, on a fresh describe.
     _start_endpoint = getattr(getattr(session, "target_config", None), "cluster_endpoint", None)
-    _another = another_cluster_block(migration_state, session)
+    _another = stack_click_block(migration_state, session)
     if _another is not None:
         return _refuse(tone="error", header=_another[0], body=_another[1])
     # A running cut-over DEFAULT restore: Start CDC would drop those DEFAULTs again.
@@ -11749,9 +11748,10 @@ def _refresh_cdc_source_secret(
 
 
 def _name_in_use(ui, migration_state, session, refresh) -> bool:
-    """At a click that acts on the stack with this session's name: refuse it when that stack is
-    another migration's. The page can have been drawn before the target connection changed."""
-    block = another_cluster_block(migration_state, session)
+    """At a click that acts on the stack with this session's name: refuse it when that stack is,
+    or can be, another migration's (:func:`stack_click_block`). The page can have been drawn
+    before the target connection changed."""
+    block = stack_click_block(migration_state, session)
     if block is None:
         return False
     ui.notify(  # type: ignore[attr-defined]

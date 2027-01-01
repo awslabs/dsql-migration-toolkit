@@ -55,6 +55,7 @@ from dsql_migrator.ui.data_migration._cdc_source_check import (
     CdcSource,
     cdc_source_difference,
     cdc_stack_source,
+    cdc_stack_unread,
     is_same_source,
     session_cdc_source,
 )
@@ -1837,6 +1838,19 @@ class DataMigrationState:
                     self.selection_cdc_stack = None
             self.cdc_stack_name = candidate
         return True
+
+    @property
+    def cdc_stack_phase_checked(self) -> bool:
+        """Whether ``cdc_stack_phase`` was read, and is about the stack this session has now.
+
+        Every gate that waits for that read asks here. Another migration's stack is recorded as
+        "absent"; once the session connects to that stack's own cluster, that says nothing, and
+        it must not open a gate that an unread stack holds."""
+        return self._cdc_stack_phase_checked and not cdc_stack_unread(self)
+
+    @cdc_stack_phase_checked.setter
+    def cdc_stack_phase_checked(self, read: bool) -> None:
+        self._cdc_stack_phase_checked = read
 
     def set_cdc_stack_phase(
         self, phase: Optional[str], *, status: Optional[str] = None

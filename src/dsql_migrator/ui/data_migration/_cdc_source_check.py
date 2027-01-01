@@ -273,21 +273,34 @@ def _target_endpoint(migration_state, session) -> str:
     return getattr(getattr(session, "target_config", None), "cluster_endpoint", None) or ""
 
 
+def cluster_of_another_migration(session, arn: object) -> Optional[str]:
+    """The id of the Aurora DSQL cluster ``arn``, when it is certainly not the one this session
+    is connected to; else ``None``. Pure.
+
+    Only a connection that was tested counts, as for Start over: a mistyped endpoint must not
+    take this session's own running CDC away from it."""
+    if not getattr(session, "target_verified", False):
+        return None
+    target = getattr(session, "target_config", None)
+    return other_dsql_cluster(arn, getattr(target, "cluster_endpoint", None))
+
+
 def stack_of_another_cluster(
     migration_state, session=None, name: Optional[str] = None
 ) -> Optional[str]:
-    """The id of the Aurora DSQL cluster that the cdc-stack ``name`` (by default the one this
-    session targets) writes to, when that is certainly not the cluster this session is
-    connected to; else ``None``. By the last describe and the target as it is now. Pure."""
+    """:func:`cluster_of_another_migration` for the cdc-stack ``name`` (by default the one this
+    session targets), by its last describe. Pure."""
     arns = getattr(migration_state, "cdc_stack_cluster_arns", None) or {}
     name = name or getattr(migration_state, "cdc_stack_name", CDC_DEFAULT_STACK_NAME)
-    return other_dsql_cluster(arns.get(name), _target_endpoint(migration_state, session))
+    session = session if session is not None else getattr(migration_state, "_session", None)
+    return cluster_of_another_migration(session, arns.get(name))
 
 
 def cdc_stack_unread(migration_state) -> bool:
     """Whether the recorded phase "absent" is not about the stack that has this session's name
     now: that stack was described while the session was connected to another cluster, or had
-    another stack name, and nothing was kept of it. Pure."""
+    another stack name, and nothing was kept of it. ``cdc_stack_phase_checked`` is then
+    ``False``. Pure."""
     arns = getattr(migration_state, "cdc_stack_cluster_arns", None) or {}
     return (
         getattr(migration_state, "cdc_stack_phase", None) == "absent"
@@ -312,6 +325,29 @@ def another_cluster_block(
         f"{connected}, so the app does not start, stop, change or delete that stack here. To "
         "run CDC for this session, enter another CDC stack name on the CDC step, then deploy "
         f"its infrastructure. To work with {name}, connect to its cluster on the Connect step.",
+    )
+
+
+def stack_click_block(migration_state, session) -> "Optional[tuple[str, str]]":
+    """``(header, body)`` while no click may act on the stack this session targets, else
+    ``None``: it is another migration's, or it can be, because it writes to another cluster
+    than a target that was not tested. A test of the connection tells which. Until then the
+    stack is shown as this session's, but a pipeline that was stopped or deleted cannot be
+    taken back. Pure."""
+    block = another_cluster_block(migration_state, session)
+    if block is not None or getattr(session, "target_verified", False):
+        return block
+    arns = getattr(migration_state, "cdc_stack_cluster_arns", None) or {}
+    name = getattr(migration_state, "cdc_stack_name", CDC_DEFAULT_STACK_NAME)
+    endpoint = _target_endpoint(migration_state, session)
+    other, connected = other_dsql_cluster(arns.get(name), endpoint), parse_dsql_cluster_id(endpoint)
+    if other is None:
+        return None
+    return (
+        f"Test the target connection first: the CDC stack {name} writes to another cluster",
+        f"It writes to the Aurora DSQL cluster {other}. The target of this session is "
+        f"{connected}, and that connection is not tested. Test it on the Connect step, then try "
+        "again.",
     )
 
 

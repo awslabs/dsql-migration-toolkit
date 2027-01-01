@@ -78,9 +78,10 @@ def cdc_state_note(
         return (
             "warning",
             "CDC is not running",
-            f"{not_copied} The CDC stack with this session's name belongs to another "
-            "migration. Enter another CDC stack name on the Data Migration step, deploy and "
-            "start CDC, let it catch up, then run validation.",
+            # CDC can have run before, for another target: no word on since when.
+            "Changes made in the source database are not copied to this target. The CDC stack "
+            "with this session's name belongs to another migration. The CDC section on the Data "
+            "Migration step says how to run CDC here. Let it catch up, then run validation.",
         )
     if shown is CdcShown.STACK_FAILED:
         # CDC can have run before it, or never: no word on since when nothing is copied.

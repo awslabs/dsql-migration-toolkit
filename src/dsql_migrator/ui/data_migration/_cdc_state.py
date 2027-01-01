@@ -461,6 +461,20 @@ def _running_job_kind(migration_state, job_manager) -> Optional[str]:
     return None
 
 
+def _ended_by_the_operator(migration_state) -> Optional[CdcShown]:
+    """How the operator ended this migration's own CDC, or ``None``: it was never started, or
+    it should still run. For a finished migration whose stack name was used again since: it
+    needs no CDC and no other name. Pure.
+
+    A restored session does not know its last Stop or Delete any more, only that CDC ran; it
+    does know a last Start (session_persistence)."""
+    kind = getattr(migration_state, "cdc_action_kind", None)
+    if kind == "stop":
+        return CdcShown.STOPPED
+    ran = getattr(migration_state, "cdc_ops_window_start", None) is not None
+    return CdcShown.DELETED if kind == "delete" or (kind is None and ran) else None
+
+
 def cdc_shown_state(migration_state, job_manager) -> CdcShown:
     """What to say about CDC now, from what this process has read. Pure: no AWS call.
 
@@ -475,7 +489,7 @@ def cdc_shown_state(migration_state, job_manager) -> CdcShown:
     if by_job is not None:
         return by_job
     if stack_of_another_cluster(migration_state) is not None:
-        return CdcShown.NAME_IN_USE
+        return _ended_by_the_operator(migration_state) or CdcShown.NAME_IN_USE
     operation = _stack_operation(migration_state)
     if operation not in (None, CdcShown.STARTING):
         return operation

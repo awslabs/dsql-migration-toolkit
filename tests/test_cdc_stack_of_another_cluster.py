@@ -12,6 +12,7 @@ probe to the screens and to each click. Doubles only: no AWS, no source, no Auro
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -23,6 +24,7 @@ from dsql_migrator.core.dsql_metadata import other_dsql_cluster
 from dsql_migrator.core.models import SourceType, StepStatus, TargetConnectionConfig
 from dsql_migrator.core.s3_provision import PLUGIN_VERSION
 from dsql_migrator.core.table_selection import TableSelection
+from dsql_migrator.ui.cdc_now import cdc_state_note
 from dsql_migrator.ui.data_migration import (
     DataMigrationState,
     MigrationType,
@@ -37,10 +39,19 @@ from dsql_migrator.ui.data_migration._cdc_state import (
     cdc_shown_state,
 )
 from dsql_migrator.ui.data_migration._full_load_engine import (
+    NEW_START_POINT_HEADER,
     NEW_START_POINT_NAME_HEADER,
+    NEW_START_POINT_UNREAD_HEADER,
     new_start_point_block,
 )
 from dsql_migrator.ui.data_migration._step_view import cdc_step_view
+from dsql_migrator.ui.data_migration._table_set_lock import (
+    TABLE_SET_WAIT_CDC_CHECK,
+    TABLE_SET_WAIT_CDC_UNREAD,
+    cdc_addition_block_reason,
+    table_set_wait_reason,
+)
+from dsql_migrator.ui.validation import _cdc_state_unread
 from dsql_migrator.ui.workflow import WorkflowStep, get_status, with_status
 from tests import test_ui_data_migration as udm
 from tests.test_cdc_stack_source_check import (
@@ -49,13 +60,14 @@ from tests.test_cdc_stack_source_check import (
     _button,
     _config,
     _params,
-    _session,
     _Ui,
 )
+from tests.test_cdc_stack_source_check import _session as _untested_session
 
 MINE, THEIRS = "x", "y"  # the cluster ids; ``_session`` is connected to MINE
 STACK = DataMigrationState().cdc_stack_name
 HEADER = f"The CDC stack {STACK} belongs to another migration"
+UNTESTED = f"Test the target connection first: the CDC stack {STACK} writes to another cluster"
 NO_JOBS = udm._StubJobManager({})
 RUNNING = {"DeploySink": "true", "MskBootstrapServers": "b-1.example:9098"}
 
@@ -66,6 +78,12 @@ def _arn(cluster, region="us-east-1", partition="aws", sep="/") -> str:
 
 def _endpoint(cluster, region="us-east-1") -> str:
     return f"{cluster}.dsql.{region}.on.aws"
+
+
+def _session(config=None):
+    session = _untested_session(config)
+    session.set_target_verified(True)
+    return session
 
 
 # --- Is it another cluster? -----------------------------------------------------------------
@@ -151,8 +169,11 @@ def _found(monkeypatch, cluster=THEIRS, *, engine=SourceType.MYSQL, **extra):
     return state, session
 
 
-def _connect(session, endpoint) -> None:
+def _connect(session, endpoint, *, tested=True) -> None:
+    """As the Connect step does it: the target is recorded, then the test's result."""
+    session.set_target_verified(False)  # the edit
     session.set_target(TargetConnectionConfig(cluster_endpoint=endpoint, region="us-east-1"))
+    session.set_target_verified(tested)
 
 
 def test_nothing_of_another_migrations_stack_is_taken_for_this_sessions(monkeypatch) -> None:
@@ -211,6 +232,21 @@ def test_the_target_of_this_moment_counts(monkeypatch) -> None:
     assert cdc_pipeline_live(state)
 
 
+def test_an_endpoint_whose_test_failed_does_not_take_the_own_stack_away(monkeypatch) -> None:
+    """FAILS WITHOUT THE FIX: a mistyped endpoint is recorded before it is tested. The running
+    pipeline became another migration's, and Stop and Delete were gone."""
+    state, session = _found(monkeypatch, MINE)
+    names, shown = list(state.cdc_connector_names), cdc_shown_state(state, NO_JOBS)
+    _connect(session, _endpoint("typo"), tested=False)
+    assert stack_of_another_cluster(state) is None and cdc_pipeline_live(state)
+    _discover(monkeypatch, state, session, {STACK: _running(MINE)})
+    assert state.cdc_stack_phase == "running" and state.cdc_connector_names == names != []
+    assert cdc_shown_state(state, NO_JOBS) is shown
+    ui, _ = _card(state, session)
+    assert HEADER not in ui.texts
+    assert _button(ui, "Stop CDC") and _button(ui, "Delete CDC infrastructure")
+
+
 @pytest.mark.parametrize("endpoint", [_endpoint(THEIRS), "db.example.com"])
 def test_connecting_to_that_stacks_cluster_asks_for_a_new_read(monkeypatch, endpoint) -> None:
     """Nothing of it was kept, so "there is no stack" is not known to be true any more."""
@@ -221,6 +257,25 @@ def test_connecting_to_that_stacks_cluster_asks_for_a_new_read(monkeypatch, endp
     assert _cdc_ui.cdc_infra_prep_state(state, NO_JOBS) == "unknown"
     _discover(monkeypatch, state, session, {STACK: _running(THEIRS)})
     assert cdc_pipeline_live(state) and state.cdc_stack_phase == "running"
+
+
+@pytest.mark.parametrize("engine", [SourceType.MYSQL, SourceType.POSTGRES])
+@pytest.mark.parametrize("error", [None, "AccessDenied"])
+def test_what_waits_for_the_stack_waits_until_that_read(monkeypatch, engine, error) -> None:
+    """FAILS WITHOUT THE FIX: the session connected to the cluster of a stack that streams, and
+    until the next good read a new Full Load was offered: its rows, then the older changes."""
+    state, session = _found(monkeypatch, engine=engine)
+    state.migration_type = MigrationType.FULL_LOAD_AND_CDC
+    assert state.cdc_stack_phase_checked
+    _connect(session, _endpoint(THEIRS))
+    state.set_cdc_probe_error(error)
+    assert new_start_point_block(state, engine)[0] == NEW_START_POINT_UNREAD_HEADER
+    wait = table_set_wait_reason(state, NO_JOBS, status=StepStatus.DONE)
+    assert wait == (TABLE_SET_WAIT_CDC_UNREAD if error else TABLE_SET_WAIT_CDC_CHECK)
+    assert "the CDC state" in cdc_addition_block_reason(state, NO_JOBS, ["app.orders"])
+    assert _cdc_state_unread(state)
+    _discover(monkeypatch, state, session, {STACK: _running(THEIRS)})
+    assert new_start_point_block(state, engine)[0] == NEW_START_POINT_HEADER
 
 
 def test_the_page_never_says_not_started_while_the_other_stacks_are_read(monkeypatch) -> None:
@@ -305,6 +360,38 @@ def test_the_step_header_says_it_once_the_load_is_done(monkeypatch) -> None:
     assert view.tone == "warning" and view.action.label == "Continue to CDC"
 
 
+@pytest.mark.parametrize("kind, shown", [
+    ("delete", CdcShown.DELETED),
+    ("stop", CdcShown.STOPPED),
+    (None, CdcShown.DELETED),           # a Delete before the app restarted
+    ("start", CdcShown.NAME_IN_USE),    # it should still run
+    ("infra", CdcShown.NAME_IN_USE),    # deployed again, to start again
+])
+def test_a_migration_that_ended_its_cdc_needs_no_other_name(monkeypatch, kind, shown) -> None:
+    """FAILS WITHOUT THE FIX: a finished migration deleted its CDC and another one took the
+    default stack name; it was then told that its changes were never copied, and to deploy."""
+    state, session = _found(monkeypatch, MINE)
+    state.migration_type = MigrationType.FULL_LOAD_AND_CDC
+    state.job_id = "load"
+    session.workflow = with_status(session.workflow, WorkflowStep.FULL_LOAD, StepStatus.DONE)
+    state.set_cdc_ops_window_start(datetime(2026, 1, 1, tzinfo=timezone.utc))
+    if kind is not None:
+        state.set_cdc_deploy_job_id("ended", kind=kind)
+    _discover(monkeypatch, state, session, {STACK: _running(THEIRS)})
+    assert cdc_shown_state(state, NO_JOBS) is shown
+    view = cdc_step_view(session, state, NO_JOBS)
+    tone, _header, body = cdc_state_note(state.migration_type, shown)
+    if shown is CdcShown.NAME_IN_USE:
+        assert view.tone == tone == "warning"
+    else:
+        assert (view.label, view.tone, view.action) == (shown.label, "neutral", None)
+        assert tone == "info" and "deploy" not in body
+    # CDC ran before: its changes until then are on the target.
+    assert "after the Full Load started" not in body
+    ui, _ = _card(state, session)
+    assert HEADER in ui.texts and [b.text for b in ui.buttons] == ["Use this name"]
+
+
 @pytest.mark.parametrize("name, cluster, offered", [
     ("dsql-cdc-theirs", THEIRS, False), ("dsql-cdc-mine", MINE, True),
     ("dsql-cdc-old", None, True),  # it does not say
@@ -355,6 +442,26 @@ def test_a_page_drawn_before_the_target_changed_cannot_touch_that_stack(monkeypa
     assert ui.said == [f"{HEADER}. Nothing was changed."]
 
 
+@pytest.mark.parametrize("cluster, endpoint", [
+    (THEIRS, _endpoint(MINE)),  # a restored session, and another migration took the name
+    (MINE, _endpoint("typo")),
+])
+@pytest.mark.parametrize("click", [
+    _cdc_ui._start_cdc_stop, _cdc_ui._start_cdc_delete, _click_deploy,
+])
+def test_a_click_waits_for_the_test_that_tells_whose_the_stack_is(
+    monkeypatch, click, cluster, endpoint
+) -> None:
+    state, session = udm._cdc_state_ready_for_deploy(), _untested_session(_config())
+    _connect(session, endpoint, tested=False)
+    state.bind_session(session)
+    _discover(monkeypatch, state, session, {STACK: _running(cluster)})
+    ui, refreshed = _ClickUi(), []
+    click(ui, state, udm._StubJobManager({}), lambda: refreshed.append(1), session=session)
+    assert ui.said == [f"{UNTESTED}. Nothing was changed."] and refreshed == [1]
+    assert state.cdc_deploy_job_id is None
+
+
 @pytest.mark.parametrize("click, kind", [
     (_cdc_ui._start_cdc_stop, "stop"), (_cdc_ui._start_cdc_delete, "delete"),
 ])
@@ -369,7 +476,7 @@ def test_stop_and_delete_still_act_on_this_sessions_stack(monkeypatch, click, ki
     assert calls == [(kind, STACK)]
 
 
-def _start(monkeypatch, *, read, now):
+def _start(monkeypatch, *, read, now, tested=True):
     """Start CDC from a session connected to MINE. ``read``: the cluster the last probe read for
     the stack; ``now``: the one a describe finds at the click."""
     real = _cdc_ui._start_cdc_deploy
@@ -377,6 +484,7 @@ def _start(monkeypatch, *, read, now):
     def _connected(ui, state, jobs, refresh, *, inventory=None, session=None):
         session.source_config.host = PROD
         session.target_config.cluster_endpoint = _endpoint(MINE)
+        session.target_verified = tested
         return real(ui, state, jobs, refresh, inventory=inventory, session=session)
 
     monkeypatch.setattr(_cdc_ui, "_start_cdc_deploy", _connected)
@@ -394,6 +502,11 @@ def test_start_does_not_redirect_the_stack_of_another_migration(monkeypatch) -> 
     run = _start(monkeypatch, read=THEIRS, now=THEIRS)
     assert not run["submitted"] and run["kwargs"] == {}
     assert [n["header"] for n in run["notices"]] == [HEADER]
+
+
+def test_start_asks_for_a_test_of_a_target_that_the_stack_does_not_write_to(monkeypatch) -> None:
+    run = _start(monkeypatch, read=THEIRS, now=THEIRS, tested=False)
+    assert not run["submitted"] and [n["header"] for n in run["notices"]] == [UNTESTED]
 
 
 @pytest.mark.parametrize("read", [None, MINE])
@@ -423,6 +536,7 @@ def test_cdc_does_not_start_by_itself_on_that_stack(monkeypatch, cluster, held) 
     world = _World(monkeypatch)
     world.session.target_config = TargetConnectionConfig(
         cluster_endpoint=_endpoint(MINE), region="us-east-1")
+    world.session.target_verified = True
 
     def read_stack(state, _session) -> None:
         state.set_cdc_stack_phase("absent" if held else "infra", status="CREATE_COMPLETE")
