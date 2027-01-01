@@ -49,9 +49,19 @@ import logging
 import re
 import threading
 import functools
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Awaitable, Callable, Collection, Mapping, Optional, Protocol, Sequence
+from typing import (
+    Awaitable,
+    Callable,
+    Collection,
+    Iterator,
+    Mapping,
+    Optional,
+    Protocol,
+    Sequence,
+)
 
 from dsql_migrator.core.ai_assistant import validate_suggested_sql
 from dsql_migrator.core.assessment_strategist import (
@@ -208,6 +218,7 @@ from dsql_migrator.ui.schema_conversion_apply import (  # noqa: F401
     predrop_owned_foreign_keys,
     replace_table_names,
     replace_view_names,
+    tables_not_dropped,
     composite_leading_candidates,
     composite_leading_from_ddl,
     default_applier_factory,
@@ -1851,8 +1862,11 @@ def build_schema_conversion_screen(
     # Data Migration card kept rendering a green "referential integrity is in place on the
     # target" with its Apply button withdrawn, and the cut-over finish gate stayed
     # un-blocked. Injected because this screen owns no data-migration/validation state.
-    # Given the tables' names: a validation from before no longer describes them either.
-    on_target_tables_replaced: Optional[Callable[[Sequence[str]], None]] = None,
+    # Given the tables' names: a validation from before no longer describes them either. May
+    # return what takes that note back for the tables that were not dropped after all.
+    on_target_tables_replaced: Optional[
+        Callable[[Sequence[str]], Optional[Callable[[Sequence[str]], None]]]
+    ] = None,
     open_ai_scope: Optional[Callable[..., object]] = None,
     ai_post_event: Optional[Callable[..., object]] = None,
     ai_tools: "Optional[Sequence[Mapping[str, object]]]" = None,
@@ -2107,7 +2121,9 @@ def build_schema_conversion_screen(
         if any(r.status is ObjectApplyStatus.CREATED for r in results):
             _applier_cache.clear()
 
-    def _invalidate_applied_foreign_keys(tables: Sequence[str]) -> None:
+    def _invalidate_applied_foreign_keys(
+        tables: Sequence[str],
+    ) -> Optional[Callable[[Sequence[str]], None]]:
         """Tell the other steps their foreign-key verdicts, and the validation of
         ``tables``, no longer describe the target.
 
@@ -2118,11 +2134,36 @@ def build_schema_conversion_screen(
         prompt for constraints that are in fact still there, and re-applying one is a no-op.
         """
         if on_target_tables_replaced is None:
-            return
+            return None
         try:
-            on_target_tables_replaced(tables)
+            return on_target_tables_replaced(tables)
         except Exception:  # noqa: BLE001 - advisory; never fail the apply over it
             logger.warning("Could not invalidate the applied-foreign-key state", exc_info=True)
+            return None
+
+    @contextmanager
+    def _replacing(
+        handle: object, objects: Sequence[ApplyObject], replaced: Sequence[str]
+    ) -> Iterator[list[ObjectApplyResult]]:
+        """Around the REPLACE of the tables ``replaced``: note them as re-created for the other
+        steps and for every session. The caller puts the results in the list it is given.
+
+        Noted before, because a table is empty from its DROP on, and again after: a validation
+        started meanwhile may have read a table before its turn. A table that was not dropped
+        (Aurora DSQL refused it, or the apply did not get that far) still has its rows, so the
+        note is taken back for it: CDC would otherwise wait for a load that it does not need."""
+        results: list[ObjectApplyResult] = []
+        take_back = _invalidate_applied_foreign_keys(replaced) if replaced else None
+        yield results
+        if not replaced:
+            return
+        kept = tables_not_dropped(objects, results)
+        if kept and take_back is not None:
+            take_back(kept)
+        mark = getattr(handle, "mark_dropped", None)
+        if kept and callable(mark):
+            mark(kept, dropped=False)
+        _invalidate_applied_foreign_keys([table for table in replaced if table not in kept])
 
     def _predrop_replace_blocking_foreign_keys(
         objects: Sequence[ApplyObject], beat: Optional[Callable[[], None]] = None
@@ -2280,6 +2321,7 @@ def build_schema_conversion_screen(
                 else None
             )
             if refusal:
+                _handle.mark_dropped(replaced, dropped=False)
                 refusal = f"Nothing was dropped. {refusal}"
                 log_activity(
                     ActivityCategory.SCHEMA_CONVERSION,
@@ -2330,31 +2372,26 @@ def build_schema_conversion_screen(
             # paths now agree. run_schema_apply invokes this itself, under the same
             # confirmed-REPLACE gate as the view pre-drop, so the per-object "Apply to
             # target" button gets it too.
-            if mode is ApplyMode.REPLACE and confirmed and replace_table_names(objects):
-                # Any recreated table loses its OWN constraints as well (DROP TABLE takes
-                # them with it), and that produces no pre-drop pair, so the invalidation is
-                # keyed on "a table is being replaced", not on what the pre-drop dropped.
-                _invalidate_applied_foreign_keys(replace_table_names(objects))
-            results = run_schema_apply(
-                objects,
-                predrop_foreign_keys=lambda objs: _predrop_replace_blocking_foreign_keys(
-                    objs, beat=getattr(_handle, "heartbeat", None)
-                ),
-                applier=applier,
-                mode=mode,
-                confirmed=confirmed,
-                # Each object is several serial DDL statements, each on a fresh
-                # IAM-token/TLS DSQL connection, so a few hundred objects crossed the
-                # 900 s stall window and the healthy apply was reaped as FAILED with the
-                # Full-Load-worded stall message while it kept creating objects. One
-                # object is a real unit of work, so stamp liveness here.
-                on_object_start=_beat_then(conv_state.begin_apply_object),
-                on_object_result=_beat_then(_record_and_log),
-            )
-            if mode is ApplyMode.REPLACE and confirmed and replace_table_names(objects):
-                # Again at the end: a validation started meanwhile may have read a table
-                # before its turn.
-                _invalidate_applied_foreign_keys(replace_table_names(objects))
+            # Any recreated table loses its OWN constraints as well (DROP TABLE takes them
+            # with it), and that produces no pre-drop pair, so the invalidation is keyed on
+            # "a table is being replaced", not on what the pre-drop dropped.
+            with _replacing(_handle, objects, replaced) as results:
+                results += run_schema_apply(
+                    objects,
+                    predrop_foreign_keys=lambda objs: _predrop_replace_blocking_foreign_keys(
+                        objs, beat=getattr(_handle, "heartbeat", None)
+                    ),
+                    applier=applier,
+                    mode=mode,
+                    confirmed=confirmed,
+                    # Each object is several serial DDL statements, each on a fresh
+                    # IAM-token/TLS DSQL connection, so a few hundred objects crossed the
+                    # 900 s stall window and the healthy apply was reaped as FAILED with the
+                    # Full-Load-worded stall message while it kept creating objects. One
+                    # object is a real unit of work, so stamp liveness here.
+                    on_object_start=_beat_then(conv_state.begin_apply_object),
+                    on_object_result=_beat_then(_record_and_log),
+                )
             _invalidate_applier_cache_if_target_changed(results)
             if merge:
                 conv_state.merge_apply_results(results)
@@ -2984,12 +3021,12 @@ def build_schema_conversion_screen(
         def _apply_one() -> "list[ObjectApplyResult]":
             # Held by the thread that drops the table, so until it has finished even when this
             # page is closed: a load confirmed meanwhile would lose the rows it had written.
-            with job_manager.holding(target_writes(session, replaced, replaces=True)):
-                if replaced:
-                    _invalidate_applied_foreign_keys(replaced)
+            with job_manager.holding(
+                target_writes(session, replaced, replaces=True)
+            ) as handle, _replacing(handle, one, replaced) as results:
                 # Applying converted DDL means the step is no longer "skipped".
                 session.set_schema_conversion_skipped(False)
-                return run_schema_apply(
+                results += run_schema_apply(
                     one, applier=applier, mode=mode, confirmed=confirmed,
                     # The single-object path forces REPLACE for any EDITED object even in
                     # global SKIP mode, so it is the likeliest route straight after a key edit
@@ -2997,6 +3034,7 @@ def build_schema_conversion_screen(
                     # the pre-drop too.
                     predrop_foreign_keys=_predrop_replace_blocking_foreign_keys,
                 )
+            return results
 
         try:
             results = await _run.io_bound(_apply_one)
@@ -3004,9 +3042,6 @@ def build_schema_conversion_screen(
             in_use = in_use_by(refused.running, replaced, own_job_id=_own_load_id())
             _safe_post_await_ui(client, lambda: _open_block_dialog(writers, in_use))
             return None
-        if replaced:
-            # Again at the end, as the bulk apply does.
-            _invalidate_applied_foreign_keys(replaced)
         _invalidate_applier_cache_if_target_changed(results)
         conv_state.merge_apply_results(results)
         # The same per-object audit line the bulk path writes. Without it this button --

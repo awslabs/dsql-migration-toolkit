@@ -916,8 +916,14 @@ def test_the_apply_job_is_refused_when_the_pipeline_started_after_the_click(
     s.ui.click("Confirm replace")
     (work,) = s.jobs.works
     s.account.stacks.append(_stack(cluster="c", tables=ORDERS_AND_ITEMS))
+    kept = []
     with pytest.raises(sc.SchemaApplyRefusedError) as refused:
-        work(SimpleNamespace(job_id="job-1"))
+        work(SimpleNamespace(
+            job_id="job-1",
+            mark_dropped=lambda tables, dropped: kept.append((sorted(tables), dropped))))
+    # No other session may take these tables for empty.
+    every = sorted(ORDERS_AND_ITEMS.split(","))
+    assert kept == [(every if go is _apply_all else ["shop.items"], False)]
     first = str(refused.value).split("\n", 1)[0]
     assert first == (
         f"Nothing was dropped. The CDC pipeline {OTHER} is writing to tables this replace "

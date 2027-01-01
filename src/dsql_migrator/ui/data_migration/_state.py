@@ -675,6 +675,8 @@ class DataMigrationState:
         # non-zero I/U/D. Windowing from here counts only post-Full-Load events. ``None``
         # -> the reader's default window (no watermark known yet).
         self.cdc_ops_window_start: Optional[datetime] = None
+        # When Start CDC was last submitted. The window above can begin long before it.
+        self.cdc_last_start_at: Optional[datetime] = None
         # Per-table end-to-end replication lag (milliseconds) from the sink's
         # ``ReplicationLagMs`` CloudWatch metric (apply time minus source commit time).
         # Refreshed every CDC poll; drives the time-based "Stream lag" column (a far
@@ -2028,7 +2030,7 @@ class DataMigrationState:
             self.cdc_applied_ops_by_table = {}
             self.cdc_applied_logged_totals = None
             self.cdc_applied_logged_at = None
-            self.cdc_ops_window_start = None
+            self.cdc_ops_window_start = self.cdc_last_start_at = None
             self.cdc_replication_lag_by_table = {}
             self.cdc_lag_last = {}
             self.cdc_lag_read_failed = False

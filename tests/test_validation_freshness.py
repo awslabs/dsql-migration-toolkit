@@ -260,17 +260,18 @@ def test_a_validation_after_the_replace_releases_it(monkeypatch) -> None:
 
 
 def test_a_failed_replace_is_not_said_to_have_emptied_its_tables(monkeypatch) -> None:
-    """A Replace marks its tables before the first DROP, so it also holds them when Aurora DSQL
-    refused the DROP: the notice said they were recreated and empty, and asked for a reload."""
+    """A Replace marks its tables before the first DROP, so it also holds them when it is not
+    known whether the DROP ran: the notice said they were recreated and empty, and asked for a
+    reload."""
     from tests.test_v596_replace_trigger_disclosure import _TABLES, _screen
 
     vstate = ValidationState()
     screen = _screen(monkeypatch, triggers={}, on_replaced=vstate.note_tables_recreated)
 
-    def _refused(*_args):
-        raise RuntimeError("cannot drop table because other objects depend on it")
+    def _lost(*_args):
+        raise RuntimeError("the connection is lost")
 
-    monkeypatch.setattr(screen.applier, "apply_object", _refused)
+    monkeypatch.setattr(screen.applier, "apply_object", _lost)
     screen.runner()
     screen.ui.run_timers()
     screen.ui.click("Confirm replace")
@@ -285,6 +286,42 @@ def test_a_failed_replace_is_not_said_to_have_emptied_its_tables(monkeypatch) ->
     assert "Schema Conversion ran Replace on shop.orders, shop.items after" in body
     assert "The tables that it recreated have lost their rows: load them again" in body
     assert body.endswith("Then re-check them on the Validation step.")
+
+
+@pytest.mark.parametrize("go", ["all", "one object"])
+def test_a_table_whose_drop_aurora_dsql_refused_is_not_noted(monkeypatch, go) -> None:
+    """It still has its rows. The note of an earlier Replace stays, and during the Replace
+    every table is noted: each can be empty by then."""
+    import asyncio
+
+    from tests.test_v596_replace_trigger_disclosure import _screen
+
+    vstate, told, during = ValidationState(), [], []
+    vstate.note_tables_recreated(["shop.orders"], at=BEFORE)
+    s = _screen(monkeypatch, triggers={}, on_replaced=vstate.note_tables_recreated)
+    real = s.applier.apply_object
+
+    def _apply(name, *rest):
+        during.append(vstate.tables_recreated_at["shop.orders"] > BEFORE)
+        if name == "shop.orders":
+            raise RuntimeError("cannot drop table because other objects depend on it")
+        return real(name, *rest)
+
+    monkeypatch.setattr(s.applier, "apply_object", _apply)
+    if go == "all":
+        s.runner()
+        s.ui.run_timers()
+        s.ui.click("Confirm replace")
+        s.jobs.works[0](SimpleNamespace(
+            heartbeat=lambda: None,
+            mark_dropped=lambda tables, dropped: told.append((list(tables), dropped))))
+        assert told == [(["shop.orders"], False)]
+    else:
+        asyncio.run(s.apply_object("shop.orders"))
+        s.ui.click("Confirm replace")
+    assert during[0]
+    assert vstate.tables_recreated_at.pop("shop.orders") == BEFORE
+    assert ("shop.items" in vstate.tables_recreated_at) is (go == "all")
 
 
 def test_one_objects_replace_marks_its_table_before_and_after(monkeypatch) -> None:
@@ -334,8 +371,10 @@ def test_a_replace_reports_its_tables_and_a_restart_keeps_them(validated) -> Non
         capture_session_snapshot,
     )
 
-    app._forget_applied_foreign_keys("s-replace", ["app.b"])
+    take_back = app._forget_applied_foreign_keys("s-replace", ["app.b", "app.c"])
     vstate = app.VALIDATION_STORE.get_or_create("s-replace")
+    assert set(vstate.tables_recreated_at) == {"app.b", "app.c"}
+    take_back(["app.c"])
     assert set(vstate.tables_recreated_at) == {"app.b"}
 
     saved = ValidationState()

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import threading
 import time
+from datetime import datetime, timezone
 
 import pytest
 
@@ -844,6 +845,45 @@ def test_a_job_whose_worker_could_not_start_frees_its_tables(monkeypatch) -> Non
     assert manager.running_writes("c1") == []
     assert [job.status for job in manager.list_jobs()] == ["FAILED"]
     manager.wait(manager.submit(_ends_done, writes=_writes("app.a")), timeout=5)
+
+
+def test_the_last_rewrite_of_a_table_is_known_to_every_session() -> None:
+    manager = JobManager(stall_timeout_seconds=None)
+
+    def run(writes, *, drops=(), keeps=(), done=(), at=None):
+        def work(handle) -> None:
+            handle.mark_dropped(drops)
+            handle.mark_dropped(keeps, dropped=False)
+            handle.update(lambda job: job.chunks.extend(
+                ChunkState(chunk_id=name, status="DONE",
+                           finished_at=at or datetime.now(timezone.utc)) for name in done))
+
+        assert manager.wait(manager.submit(work, writes=writes), timeout=5)
+
+    def last(*tables, target="c1"):
+        found = manager.last_rewrites(target, tables or ["app.a", "app.b"])
+        return {name: rewrite.loaded for name, rewrite in found.items()}
+
+    run(_writes("app.a", "app.b"))  # a load that only added rows, or never got to them
+    assert last() == {}
+    run(_writes("app.a", "app.b", replaces=True), keeps=["app.b"])
+    assert last() == {"app.a": False} and last("app.q") == {} and last(target="c2") == {}
+    run(_writes("app.a", "app.b"), drops=["app.a", "app.b"], done=["app.a"])
+    assert last() == {"app.a": True, "app.b": False}
+    # A retry carries the tables that it leaves alone, with the time of their own load.
+    run(_writes("app.a", "app.b"), drops=["app.a"], done=["app.a"],
+        at=datetime(2026, 1, 1, tzinfo=timezone.utc))
+    assert last() == {"app.a": False, "app.b": False}
+
+
+def test_what_its_caller_waited_for_stays_known_when_it_emptied_a_table() -> None:
+    manager = JobManager(stall_timeout_seconds=None)
+    with manager.holding(_writes("app.a", "app.b", replaces=True)) as handle:
+        handle.mark_dropped(["app.b"], dropped=False)
+    with manager.holding(_writes("app.c")):
+        pass
+    assert set(manager.last_rewrites("c1", ["app.a", "app.b", "app.c"])) == {"app.a"}
+    assert manager.list_jobs() == [] and manager.running_writes("c1") == []
 
 
 def test_a_job_read_back_after_a_restart_holds_no_table() -> None:

@@ -25,7 +25,7 @@ import ipaddress
 import logging
 import os
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -122,9 +122,12 @@ DATA_MIGRATION_STORE = DataMigrationStore()
 VALIDATION_STORE = ValidationStore()
 
 
-def _forget_applied_foreign_keys(session_id: str, tables: Sequence[str] = ()) -> None:
+def _forget_applied_foreign_keys(
+    session_id: str, tables: Sequence[str] = ()
+) -> Callable[[Iterable[str]], None] | None:
     """Drop every "foreign keys applied" verdict for ``session_id``, and note that
     ``tables`` are being recreated, so Cut over waits until they are validated again.
+    Returns what takes that note back (``ValidationState.note_tables_recreated``).
 
     Called when a confirmed Schema Conversion REPLACE is about to recreate target TABLES:
     DSQL drops a table's foreign keys with the table, so the verdicts held by Data Migration
@@ -146,14 +149,16 @@ def _forget_applied_foreign_keys(session_id: str, tables: Sequence[str] = ()) ->
         logging.getLogger(__name__).warning(
             "Could not clear the Full Load foreign-key result", exc_info=True
         )
+    take_back = None
     try:
         _validation = VALIDATION_STORE.get_or_create(session_id)
-        _validation.note_tables_recreated(tables)
+        take_back = _validation.note_tables_recreated(tables)
         _validation.clear_cutover_outcomes()
     except Exception:  # noqa: BLE001 - advisory
         logging.getLogger(__name__).warning(
             "Could not clear the cut-over foreign-key result", exc_info=True
         )
+    return take_back
 
 # Per-session Query Playground inputs/outputs (process memory only).
 PLAYGROUND_STORE = PlaygroundStore()

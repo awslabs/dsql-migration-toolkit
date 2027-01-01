@@ -23286,12 +23286,9 @@ def test_a_confirmed_schema_replace_forgets_the_applied_foreign_keys() -> None:
     import dsql_migrator.ui.schema_conversion as sc
 
     screen = inspect.getsource(sc.build_schema_conversion_screen)
-    assert "_invalidate_applied_foreign_keys(replace_table_names(objects))" in screen
-    assert screen.count("_invalidate_applied_foreign_keys(replaced)") == 2, (
-        "both apply paths (bulk and per-object) must invalidate"
-    )
-    guard = "confirmed and replace_table_names("
-    assert guard in screen, screen[:0] or "not gated on a table replace"
+    assert "_invalidate_applied_foreign_keys(replaced) if replaced else None" in screen
+    assert "with _replacing(_handle, objects, replaced)" in screen, "the bulk apply"
+    assert "_replacing(handle, one, replaced)" in screen, "one object's apply"
     body = screen[screen.index("def _invalidate_applied_foreign_keys"):]
     body = body[:body.index("def _predrop_replace_blocking_foreign_keys")]
     assert "foreign_keys_blocking_replace" not in body, (

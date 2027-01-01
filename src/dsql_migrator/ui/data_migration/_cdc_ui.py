@@ -11631,6 +11631,7 @@ def _start_cdc_deploy(
     migration_state.set_cdc_ops_window_start(
         watermark.snapshot_timestamp if watermark is not None else None
     )
+    migration_state.cdc_last_start_at = datetime.now(timezone.utc)
     _log_cdc_event(_action, detail=_detail)
     auto_start_of(migration_state).disarm()
     if on_refused is None:

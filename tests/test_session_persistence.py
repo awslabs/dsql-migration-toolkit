@@ -585,6 +585,7 @@ def test_cdc_ops_window_start_round_trips_for_reconnect() -> None:
     session, eval_state, conv_state, migration_state = _populated_states()
     ts = datetime(2026, 8, 24, 3, 4, 5, tzinfo=timezone.utc)
     migration_state.set_cdc_ops_window_start(ts)
+    started = migration_state.cdc_last_start_at = datetime(2026, 8, 24, 5, tzinfo=timezone.utc)
 
     snapshot = capture_session_snapshot(
         "s1", session, eval_state, conv_state, migration_state
@@ -594,7 +595,7 @@ def test_cdc_ops_window_start_round_trips_for_reconnect() -> None:
     m2 = DataMigrationState()
     apply_session_snapshot(snapshot, SessionConnectionState(), EvaluationState(),
                            SchemaConversionState(), m2)
-    assert m2.cdc_ops_window_start == ts
+    assert m2.cdc_ops_window_start == ts and m2.cdc_last_start_at == started
 
 
 def test_teardown_reconnect_drops_stale_connectors_and_job_link() -> None:

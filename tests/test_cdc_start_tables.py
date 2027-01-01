@@ -1,7 +1,8 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""CDC does not start over a table that another job writes to, or that Replace emptied."""
+"""CDC does not start over a table that another job writes to, or that a Replace or an
+unfinished load of any browser session emptied."""
 
 from __future__ import annotations
 
@@ -12,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from dsql_migrator.core.job_manager import JobManager
+from dsql_migrator.core.job_manager import JobManager, RunningWrites
 from dsql_migrator.core.models import (
     ChunkState,
     MigrationJob,
@@ -35,7 +36,7 @@ from tests.test_ui_data_migration import _StartButtonUi
 LOADED = datetime(2026, 10, 1, 12, tzinfo=timezone.utc)
 AFTER, BEFORE = LOADED + timedelta(minutes=5), LOADED - timedelta(minutes=5)
 RELOAD = "Reload the re-created tables first"
-CHECK = "Check that the re-created tables are loaded"
+CHECK = "Check that these tables are loaded"
 TABLES = ("shop.orders", "shop.items")
 
 
@@ -60,6 +61,7 @@ class _Jobs:
     def __init__(self, job) -> None:
         self.job, self.app = job, JobManager(stall_timeout_seconds=None)
         self.running_writes = self.app.running_writes
+        self.last_rewrites = self.app.last_rewrites
 
     def get_status(self, _job_id):
         return self.job
@@ -146,6 +148,20 @@ class _Migration:
 
         return end
 
+    def other_load(self, *, drops, loads):
+        """A load of ``shop.orders`` in another browser, from its start to its end."""
+        def work(handle) -> None:
+            if drops:
+                handle.mark_dropped(["shop.orders"])
+            if loads:
+                handle.update(lambda job: job.chunks.append(ChunkState(
+                    chunk_id="shop.orders", status="DONE",
+                    finished_at=datetime.now(timezone.utc))))
+
+        app = self.jobs.app
+        assert app.wait(app.submit(
+            work, writes=target_writes(self.session, ["shop.orders"], replaces=False)), timeout=5)
+
 
 @pytest.mark.parametrize(
     ("replaces", "header"),
@@ -159,10 +175,59 @@ def test_cdc_waits_for_a_job_that_writes_to_its_tables(monkeypatch, replaces, he
     hold = m.hold()
     assert hold.header == header and hold.blocks and hold.tone == "info"  # it ends by itself
     assert "shop.orders" in hold.body and "shop.items" not in hold.body
-    assert "Wait until" in hold.body
+    # Not "then try again", nor a stop: what the job leaves can need another load.
+    assert "Wait until" in hold.body and "before" in hold.body
+    assert "try again" not in hold.body and "Stop Full Load" not in hold.body
     assert m.automatic(monkeypatch) == (hold.header, hold.body) == m.click()
     end()
+    hold = m.hold()
+    if replaces:
+        # The Replace has left the table empty, whichever session ran it.
+        assert (hold.tone, hold.header, hold.blocks) == ("error", RELOAD, True)
+        assert "shop.orders" in hold.body and "shop.items" not in hold.body
+        m.other_load(drops=False, loads=True)
     assert m.hold() is None and m.automatic(monkeypatch) is None
+
+
+@pytest.mark.parametrize("kind", ["own", "stopping", "another"])
+def test_start_cdc_is_not_told_to_stop_a_load_or_to_try_again(kind) -> None:
+    """A load that is stopped leaves its tables empty or half loaded."""
+    m = _Migration()
+    running = RunningWrites(
+        "load" if kind == "own" else "other", target_writes(m.session, ["shop.orders"]), LOADED,
+        stopping=kind == "stopping")
+    m.jobs.running_writes = lambda *_a: [running]
+    body = m.hold().body
+    assert body.endswith("Wait until that load ends. A table that it does not finish must be "
+                         "loaded again before CDC starts.")
+    assert "again in a minute" not in body and "Stop Full Load" not in body
+
+
+@pytest.mark.parametrize(
+    ("drops", "loads", "holds"),
+    [(True, False, True), (True, True, False), (False, False, False)],
+    ids=["dropped, then stopped", "dropped and loaded", "added rows, then stopped"],
+)
+def test_a_table_that_another_browsers_load_left_unfinished_is_loaded_first(
+    drops, loads, holds
+) -> None:
+    m = _Migration()
+    m.other_load(drops=drops, loads=loads)
+    hold = m.hold()
+    assert (hold.header if hold else None) == (RELOAD if holds else None)
+    # This session's own load of the table clears it.
+    m.jobs.job.chunks[0].finished_at = datetime.now(timezone.utc)
+    assert m.hold() is None
+
+
+def test_a_job_on_another_cluster_does_not_hold_cdc() -> None:
+    m = _Migration()
+    cluster, m.session.target_config.cluster_endpoint = (
+        m.session.target_config.cluster_endpoint, "xyz.dsql.us-east-1.on.aws")
+    m.write(replaces=True)()
+    assert m.hold().header == RELOAD
+    m.session.target_config.cluster_endpoint = cluster
+    assert m.hold() is None
 
 
 def test_a_job_on_other_tables_does_not_hold_cdc() -> None:
@@ -259,6 +324,39 @@ def test_what_only_the_operator_can_know_is_a_warning(monkeypatch, lost) -> None
         inventory=m.inventory))
     assert any(CHECK in text for text in dialog.texts)
     assert dialog.start_disabled is False
+
+
+def test_cdc_only_asks_about_a_table_that_its_own_load_did_not_finish() -> None:
+    """Full load + CDC does not get here with such a table; CDC only asks nothing else."""
+    m = _Migration(MigrationType.CDC_ONLY)
+    chunk = m.jobs.job.chunks[0]
+    chunk.status, chunk.finished_at = "FAILED", AFTER
+    hold = m.hold()
+    assert (hold.header, hold.blocks) == (CHECK, False)
+    assert "shop.orders" in hold.body and "shop.items" not in hold.body
+    assert "To load it with this tool, run Full load + CDC instead." in hold.body
+    chunk.status, chunk.finished_at = "PENDING", None  # stopped before its turn
+    assert m.hold() == hold
+
+
+@pytest.mark.parametrize("postgres", [False, True], ids=["mysql", "postgresql"])
+def test_cdc_only_asks_once_about_a_table(monkeypatch, postgres) -> None:
+    """The start fills an empty table, or the operator said that it was loaded."""
+    m = _Migration(MigrationType.CDC_ONLY, postgres=postgres)
+    # Later than the start point that the start takes, the one of the load.
+    m.replaced.note_tables_recreated(["shop.orders"], at=AFTER)
+    assert m.hold().header == CHECK
+    monkeypatch.setattr(m.jobs, "submit", lambda *_a, **_k: "start-1")
+    assert _cdc_ui._start_cdc_deploy(
+        SimpleNamespace(notify=lambda *_a, **_k: None), m.state, m.jobs, m._refresh,
+        inventory=m.inventory, session=m.session)
+    assert m.state.cdc_ops_window_start == LOADED
+    m.state.set_cdc_has_committed_offset(True)
+    assert m.hold() is None
+    m.replaced.note_tables_recreated(["shop.orders"])
+    assert m.hold().header == CHECK
+    # An attached pipeline was not started here.
+    assert m.state.adopt_cdc_stack("dsql-cdc-other") and m.state.cdc_last_start_at is None
 
 
 def test_a_postgresql_start_that_copies_every_table_again_needs_no_load() -> None:

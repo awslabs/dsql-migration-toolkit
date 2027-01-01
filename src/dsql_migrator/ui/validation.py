@@ -2735,13 +2735,32 @@ class ValidationState:
 
     def note_tables_recreated(
         self, tables: "Iterable[str]", *, at: Optional[datetime] = None
-    ) -> None:
+    ) -> "Callable[[Iterable[str]], None]":
         """A schema REPLACE runs on ``tables``: a comparison that started before now may no
         longer describe them (:func:`validation_stale_tables`). Kept across a new run, which
-        is dated against it."""
+        is dated against it.
+
+        Returns what takes this note back for the tables given to it: those that turned out
+        not to be dropped."""
         stamp = at or datetime.now(timezone.utc)
+        names = list(tables)
         with self._lock:
-            self._tables_recreated_at.update({name: stamp for name in tables})
+            before = {
+                name: self._tables_recreated_at[name]
+                for name in names
+                if name in self._tables_recreated_at
+            }
+            self._tables_recreated_at.update({name: stamp for name in names})
+
+        def take_back(kept: "Iterable[str]") -> None:
+            with self._lock:
+                for name in kept:
+                    if self._tables_recreated_at.get(name) == stamp:
+                        del self._tables_recreated_at[name]
+                        if name in before:
+                            self._tables_recreated_at[name] = before[name]
+
+        return take_back
 
     @property
     def tables_recreated_at(self) -> "dict[str, datetime]":

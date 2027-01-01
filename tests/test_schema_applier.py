@@ -1023,6 +1023,15 @@ def test_replace_surfaces_dropped_but_not_recreated_when_create_fails() -> None:
     detail = result.detail.lower()
     assert "dropped" in detail and "recreated" in detail
     assert connection.executed == ['DROP TABLE IF EXISTS "orders"']  # the DROP did commit
+    assert not result.drop_refused
+
+
+def test_a_replace_says_when_aurora_dsql_refused_the_drop() -> None:
+    """The table still has its rows, so it needs no new load."""
+    applier, connection, _ = _applier(existing={"orders"}, connection=_DependencyConnection())
+    result = applier.apply(_CREATE_ORDERS, ApplyMode.REPLACE, confirmed=True)
+    assert result.status is ApplyStatus.FAILED and result.drop_refused
+    assert connection.executed == []
 
 
 # ---------------------------------------------------------------------------

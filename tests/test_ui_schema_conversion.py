@@ -78,6 +78,7 @@ from dsql_migrator.ui.schema_conversion import (
     render_target_ddl,
     replace_confirmation_message,
     run_schema_apply,
+    tables_not_dropped,
     schema_apply_is_complete,
     selected_object_names,
     split_sql_statements,
@@ -891,6 +892,43 @@ def test_dsql_applier_reports_each_statement_on_failure() -> None:
     assert "Apply failed:" not in summary
     # Both statements were attempted (the table succeeded, the index failed).
     assert len(core.calls) == 2
+
+
+_OK = ApplyResult(object_name="x", status=ApplyStatus.CREATED)
+_FAILED = ApplyResult(object_name="x", status=ApplyStatus.FAILED, detail="boom")
+_REFUSED = _FAILED.model_copy(update={"drop_refused": True})
+
+
+@pytest.mark.parametrize(
+    ("results", "kept"),
+    [
+        (RuntimeError("the login has expired"), True),
+        ([_FAILED], True),
+        ([_OK, _REFUSED], True),
+        ([_OK, _FAILED], False),
+        ([_OK, _OK, _FAILED], False),
+        ([_OK, _OK, _OK], False),
+    ],
+    ids=["catalog not read", "schema failed", "drop refused", "drop or create failed",
+         "index failed", "replaced"],
+)
+def test_a_replace_tells_which_tables_it_did_not_drop(results, kept) -> None:
+    def core(_target, _profile):
+        if isinstance(results, Exception):
+            raise results
+        return _FakeCoreApplier(results)
+
+    obj = ApplyObject(
+        object_name="shop.categories",
+        ddls=('CREATE SCHEMA IF NOT EXISTS "shop"',
+              _CREATE_CATEGORIES.replace('"categories"', '"shop"."categories"'),
+              _CREATE_IDX_PARENT))
+    applied = run_schema_apply(
+        [obj], applier=DsqlSchemaApplier(_target(), core_factory=core),
+        mode=ApplyMode.REPLACE, confirmed=True)
+    assert tables_not_dropped([obj], applied) == ({"shop.categories"} if kept else set())
+    if isinstance(results, Exception):
+        assert applied[0].detail == "RuntimeError: the login has expired"
 
 
 def test_dsql_applier_aborts_indexes_when_table_fails() -> None:

@@ -1000,6 +1000,8 @@ class ApplyResult(BaseModel):
     # result text (e.g. a view skipped because an earlier version created it under its
     # lower-case name). Empty for an ordinary outcome.
     note: str = ""
+    # FAILED because Aurora DSQL refused the DROP: the object is still there, with its rows.
+    drop_refused: bool = False
 
 
 # ---------------------------------------------------------------------------

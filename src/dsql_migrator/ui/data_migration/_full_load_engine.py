@@ -112,7 +112,7 @@ from dsql_migrator.core.column_exclusion import views_referencing as _views_refe
 from dsql_migrator.core.exclusion_overlay import (
     OverlayRefusedError, build_overlay_statements,
 )
-from dsql_migrator.core.schema_applier import recreate_table
+from dsql_migrator.core.schema_applier import drop_was_refused, recreate_table
 from dsql_migrator.core.overlay_ledger import (
     LedgerDecision,
     LedgerRead,
@@ -4227,15 +4227,28 @@ def _thread_load_recreated(
     """Did a thread-path load recreate ``name``? A replace table is recreated before its first
     row (``migrate_table``), so one that finished was (G137: its earlier copy is gone). A
     failed or stopped one may not have been, so it keeps its record."""
+    return outcome in (
+        _TableLoadOutcome.LOADED, _TableLoadOutcome.QUARANTINED
+    ) and _thread_load_replaces(migrator, name)
+
+
+def _thread_load_replaces(migrator: "DataMigrator", name: str) -> bool:
     inputs = getattr(migrator, "_inputs", None)
     # DataMigrationInputs.replaces, spelled with getattr: the thread path's test doubles
     # carry only the two fields (or no inputs at all).
     return (
-        outcome in (_TableLoadOutcome.LOADED, _TableLoadOutcome.QUARANTINED)
-        and inputs is not None
+        inputs is not None
         and not getattr(inputs, "cdc_coexisting", False)
         and name in (getattr(inputs, "replace_tables", None) or ())
     )
+
+
+def _mark_dropped(handle: JobHandle, name: str) -> None:
+    """Tell every session that the run dropped this table, or may have: until a load fills it
+    again, CDC must not start over it."""
+    mark = getattr(handle, "mark_dropped", None)
+    if callable(mark):
+        mark([name])
 
 
 # The activity details of the run's index pass (P4a): counts and table counts only.
@@ -5126,6 +5139,8 @@ def _migrate_tables_in_parallel(
         )
 
         def _load(table: TableDef) -> _TableLoadOutcome:
+            if not handle.cancelled and _thread_load_replaces(migrator, table.name):
+                _mark_dropped(handle, table.name)
             outcome = _migrate_one_table(
                 handle, job_id, table, migrator, error_log, load_stats=load_stats,
                 deferred_indexes=deferred_indexes, before_load_indexes=index_hook,
@@ -5394,9 +5409,14 @@ def _migrate_tables_in_parallel(
                 if is_replace:
                     if prepass is not None and handle.cancelled:
                         break  # the rest stay PENDING and are settled as unfinished
+                    dropped = True
                     try:
                         replace_index_ddls[tbl.name] = table_recreator(tbl)
                     except Exception as exc:  # noqa: BLE001 - see below
+                        # Refused, by Aurora DSQL or by the recreator itself: it has its rows.
+                        dropped = not (
+                            drop_was_refused(exc) or isinstance(exc, FullLoadIncompleteError)
+                        )
                         if reused is not None:
                             reused.discard()  # the next table starts on a fresh connection
                         # A run with the overlay pre-pass fails only this table; any other run
@@ -5422,6 +5442,8 @@ def _migrate_tables_in_parallel(
                         # row loaded and the watchdog failed a healthy run. A recreated table is
                         # a real unit of work, so stamping here cannot mask a wedged connect.
                         handle.heartbeat()
+                        if dropped:
+                            _mark_dropped(handle, tbl.name)
                     recreated_names.add(tbl.name)
                     if prepass is not None:
                         prepass.recreated(tbl.name)

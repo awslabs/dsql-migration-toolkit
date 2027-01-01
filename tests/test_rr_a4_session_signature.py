@@ -84,6 +84,7 @@ _SIGNATURE_COVERAGE: dict[str, str] = {
     "cdc_deploy_job_id": "signature",
     "cdc_action_kind": "signature",
     "cdc_ops_window_start": "signature",
+    "cdc_last_start_at": "signature",
     "cdc_stack_name": "signature",
     "cdc_infra_inputs": "signature",
     "cdc_cleanup_records": "signature",
@@ -209,6 +210,9 @@ _ONE_FIELD_EDITS = {
     ),
     "cdc_ops_window_start": lambda _s, m: m.set_cdc_ops_window_start(
         datetime(2026, 11, 6, 1, 2, 3, tzinfo=timezone.utc)
+    ),
+    "cdc_last_start_at": lambda _s, m: setattr(
+        m, "cdc_last_start_at", datetime(2026, 11, 6, 1, 2, 3, tzinfo=timezone.utc)
     ),
 }
 

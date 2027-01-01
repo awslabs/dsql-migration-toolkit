@@ -294,6 +294,7 @@ def capture_session_snapshot(
         cdc_deploy_job_id=getattr(migration_state, "cdc_deploy_job_id", None),
         cdc_action_kind=getattr(migration_state, "cdc_action_kind", None),
         cdc_ops_window_start=getattr(migration_state, "cdc_ops_window_start", None),
+        cdc_last_start_at=getattr(migration_state, "cdc_last_start_at", None),
         cdc_stack_name=getattr(migration_state, "cdc_stack_name", None),
         cdc_infra_inputs=dict(migration_state.cdc_infra_inputs()),  # type: ignore[attr-defined]
         cdc_cleanup_records={
@@ -879,6 +880,7 @@ def apply_session_snapshot(
         migration_state.set_cdc_ops_window_start(  # type: ignore[attr-defined]
             snapshot.cdc_ops_window_start
         )
+    migration_state.cdc_last_start_at = snapshot.cdc_last_start_at  # type: ignore[attr-defined]
 
     # Restore the CDC infrastructure identity + inputs so the lifecycle card knows
     # which cdc-stack this session owns and the VpcId/subnet it deployed with. On
@@ -1219,6 +1221,7 @@ def session_signature(
         # start, so neither is saved only when some neighbouring field happens to move.
         tuple(getattr(migration_state, "cdc_connector_names", None) or ()),
         getattr(migration_state, "cdc_ops_window_start", None),
+        getattr(migration_state, "cdc_last_start_at", None),
         # A step of a CDC delete that is cleaned up, or left, on the job thread.
         repr(getattr(migration_state, "cdc_cleanup_records", None) or {}),
         # AI Assist preference, so toggling it (or changing the model/region)

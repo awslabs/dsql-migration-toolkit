@@ -67,6 +67,11 @@ def pg_stored_name(name: str) -> str:
     return raw[:_PG_NAME_MAX_BYTES].decode("utf-8", errors="ignore")
 
 
+def pg_stored_table(table: str) -> str:
+    """``schema.table`` as the catalog stores it: each part cut (:func:`pg_stored_name`)."""
+    return ".".join(pg_stored_name(part) for part in str(table).split(".", 1))
+
+
 def pg_stored_names(names: Iterable[object]) -> "list[str]":
     """Each of ``names`` as the catalog stores it (:func:`pg_stored_name`), in order: what a
     column list of the source or of the target DDL is compared with one the catalog gave."""
@@ -79,4 +84,5 @@ __all__ = [
     "pg_quote_if_needed",
     "pg_stored_name",
     "pg_stored_names",
+    "pg_stored_table",
 ]
