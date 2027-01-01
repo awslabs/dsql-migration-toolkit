@@ -95,7 +95,10 @@ from dsql_migrator.core.models import (
     drift_is_determinable,
 )
 from dsql_migrator.core.table_selection import TableSelectionError, TableSelector
-from dsql_migrator.core.target_introspector import TargetTrigger
+from dsql_migrator.core.target_introspector import (
+    IDENTITY_SYNC_STOPPED_REASON,
+    TargetTrigger,
+)
 from dsql_migrator.core.validator import (
     EndpointUnreachable,
     ValidationCancelled,
@@ -136,7 +139,7 @@ from dsql_migrator.ui.cdc_replica_identity_gate import (
     replica_identity_verdict_hold,
     schedule_replica_identity_probe,
 )
-from dsql_migrator.ui.conversion_memo import render_conversion_wait
+from dsql_migrator.ui.conversion_memo import conversion_pending, render_conversion_wait
 from dsql_migrator.ui.cutover_defaults import (
     CutoverDefaultsSnapshot,
     CutoverRestoreOutcome,
@@ -502,6 +505,44 @@ def run_validation(
 
 
 _IDENTITY_DEFER_TABLE_SAMPLE = 5
+
+# How the identity-sequence sync of the last full run stands while it is NOT done and clean
+# (ValidationState.identity_sync_open). Only then may a match read as ready for cut over.
+IDENTITY_SYNC_RUNNING = "running"
+# The report shows the target behind the source, or a table was not compared: not run.
+IDENTITY_SYNC_DEFERRED = "deferred"
+IDENTITY_SYNC_FAILED = "failed"
+# Stopped, or the app restarted while it ran: which sequences it advanced is not known.
+IDENTITY_SYNC_UNFINISHED = "unfinished"
+
+# Every way to repeat it; each is safe, a sequence never moves backwards.
+_IDENTITY_SYNC_AGAIN = (
+    "Click Re-run validation, or use Sync identity sequences on the Cut over step (it is "
+    "there when a migrated table has an identity key)."
+)
+
+
+def identity_sync_sentence(validation_state: "ValidationState") -> str:
+    """What is left of the last run's identity-sequence sync, in one line for a reader that
+    sees only the verdict (the AI tools); ``""`` when nothing is. Pure."""
+    phase = validation_state.identity_sync_open
+    if phase == IDENTITY_SYNC_RUNNING:
+        return (
+            _identity_sync_label(validation_state.identity_sync_progress)
+            + ". Not ready for cut over until this is done."
+        )
+    return {
+        IDENTITY_SYNC_DEFERRED: "The identity sequences are not updated yet. ",
+        IDENTITY_SYNC_FAILED: "Some identity sequences could not be updated. ",
+        IDENTITY_SYNC_UNFINISHED: "The update of the identity sequences did not finish. ",
+    }[phase] + _IDENTITY_SYNC_AGAIN if phase else ""
+
+
+def _identity_sync_label(progress: "Optional[tuple[int, int]]") -> str:
+    """The line on the page while the sync runs: ``progress`` is ``(checked, total)``."""
+    if progress is None:
+        return "Updating identity sequences"
+    return f"Updating identity sequences: {progress[0]:,} of {progress[1]:,} tables"
 
 
 def identity_sync_deferred_tables(report: "ValidationReport") -> tuple[str, ...]:
@@ -986,6 +1027,12 @@ def validation_step_view(
         and not _running_job_alive(job_manager, validation_state)
     ):
         return FINISHED_UNSEEN
+    if (
+        status is StepStatus.IN_PROGRESS
+        and report is not None
+        and _running_job_alive(job_manager, validation_state)
+    ):
+        return StepView("Updating identity sequences", "active")
     if report is None or status is not StepStatus.DONE:
         return None
     rechecking = len(validation_state.recheck_tables)
@@ -1041,6 +1088,7 @@ def _verdict_inputs(
         "cdc_gate": dlq,
         "replica_identity_gate": replica_identity,
         "catalog_drift_gate": catalog_drift,
+        "identity_open": validation_state.identity_sync_open,
     }
 
 
@@ -2653,6 +2701,13 @@ class ValidationState:
         # readiness -- a silent post-cut-over duplicate-key risk. None until a run's sync
         # has run; then a dict (empty == every table advanced/no-op'd). Lock-guarded.
         self._identity_sync_failed: Optional[dict[str, str]] = None
+        # How that sync stands (an IDENTITY_SYNC_* value, "" when it ended or never ran) and
+        # how many tables it has checked: the report is shown before the sync, so "not
+        # finished" must never read as "nothing to do". Lock-guarded.
+        self._identity_sync_phase: str = ""
+        self._identity_sync_progress: Optional[tuple[int, int]] = None
+        # Whether the user opened the list of tables (shown closed when it is long).
+        self.table_list_open: bool = False
         # Result of the operator-triggered "Sync identity sequences" action in the
         # cut-over runbook (an explicit button, NOT a render side-effect). ``None`` until
         # the operator clicks it; then a dict of {table: RESTART WITH value} (empty ==
@@ -3156,6 +3211,7 @@ class ValidationState:
         replica_identity_waiver: object = None,
         catalog_drift_waiver: object = None,
         tables_recreated_at: "Optional[Mapping[str, datetime]]" = None,
+        identity_sync: str = "",
     ) -> None:
         """Re-hydrate a persisted result on reconnect (no elapsed time available).
 
@@ -3173,9 +3229,15 @@ class ValidationState:
         dead-letter gate's evidence; an older snapshot has none, which the gate reads as
         "compare time unknown" -- unproven, never resolved. ``replica_identity_waiver`` is
         the REPLICA IDENTITY gate's recorded waiver and ``catalog_drift_waiver`` the
-        source-schema gate's (``None`` on an older snapshot).
+        source-schema gate's (``None`` on an older snapshot). ``identity_sync`` is the saved
+        :attr:`identity_sync_open`: one that ran when the app stopped did not finish.
         """
         with self._lock:
+            self._identity_sync_phase = (
+                IDENTITY_SYNC_UNFINISHED
+                if identity_sync == IDENTITY_SYNC_RUNNING
+                else identity_sync
+            )
             self._result = report
             self._error = None
             self._progress = None
@@ -3220,6 +3282,7 @@ class ValidationState:
         result: ValidationReport,
         *,
         compared_overrides: "Optional[Mapping[str, datetime]]" = None,
+        syncing: bool = False,
     ) -> None:
         """Record a successful run's report (clears any prior error + progress).
 
@@ -3228,8 +3291,13 @@ class ValidationState:
         (``mark_run_started``) becomes the compare start of every table, except those in
         ``compared_overrides`` (the run's own CHECKSUM pass, which started later). A
         CDC dead-letter waiver belongs to the previous verdict and is dropped.
+
+        ``syncing``: the run goes on with the identity sequences. Set under the same lock as
+        the report, so that no page ever draws a match without it.
         """
         with self._lock:
+            self._identity_sync_phase = IDENTITY_SYNC_RUNNING if syncing else ""
+            self._identity_sync_progress = None
             self._result = result
             self._error = None
             self._progress = None
@@ -3252,6 +3320,8 @@ class ValidationState:
         self,
         advanced: "Optional[dict[str, int]]",
         failed: "Optional[dict[str, str]]" = None,
+        *,
+        stopped: bool = False,
     ) -> None:
         """Record the identity-sequence re-sync outcome for the last full run.
 
@@ -3259,12 +3329,54 @@ class ValidationState:
         empty dict means the sync ran with nothing to advance, and ``None`` means it
         was not run. ``failed`` maps each table whose sync errored to a value-free
         reason (a failed automatic advance is a post-cut-over duplicate-key risk, so it
-        must reach the results panel / readiness, not just the activity log). Set by the
-        worker after a completed comparison.
+        must reach the results panel / readiness, not just the activity log). ``stopped``:
+        the user stopped it before every table was checked. Set by the worker after a
+        completed comparison.
         """
         with self._lock:
             self._identity_sync = advanced
             self._identity_sync_failed = failed
+            self._identity_sync_progress = None
+            self._identity_sync_phase = (
+                IDENTITY_SYNC_DEFERRED
+                if advanced is None
+                else IDENTITY_SYNC_UNFINISHED
+                if stopped
+                else IDENTITY_SYNC_FAILED
+                if failed
+                else ""
+            )
+
+    def set_identity_sync_progress(self, checked: int, total: int) -> None:
+        """How many of its tables the running sync has checked (worker thread)."""
+        with self._lock:
+            self._identity_sync_progress = (checked, total)
+
+    @property
+    def identity_sync_progress(self) -> "Optional[tuple[int, int]]":
+        """``(checked, total)`` tables of the running sync, or ``None`` before the first."""
+        with self._lock:
+            return self._identity_sync_progress
+
+    def settle_identity_sync(self) -> None:
+        """The job of the run ended: a sync that still reads as running did not finish."""
+        with self._lock:
+            if self._identity_sync_phase == IDENTITY_SYNC_RUNNING:
+                self._identity_sync_phase = IDENTITY_SYNC_UNFINISHED
+
+    @property
+    def identity_sync_open(self) -> str:
+        """An ``IDENTITY_SYNC_*`` value while the sync of the current report is not done and
+        clean, else ``""``. The sync of Cut over covers every table of the report, so once it
+        ended without a failure nothing is left of this one."""
+        with self._lock:
+            if (
+                self._identity_sync_phase != IDENTITY_SYNC_RUNNING
+                and self._cutover_identity_sync_covered
+                and not self._cutover_identity_sync_failed
+            ):
+                return ""
+            return self._identity_sync_phase
 
     @property
     def identity_sync(self) -> "Optional[dict[str, int]]":
@@ -3404,6 +3516,8 @@ class ValidationState:
             self._recheck_error = None
             self._identity_sync = None
             self._identity_sync_failed = None
+            self._identity_sync_phase = ""
+            self._identity_sync_progress = None
             self.interrupted_by_restart = False
             self._run_started_wall = None
             self._compared_run_start = None
@@ -3547,6 +3661,7 @@ def build_validation_screen(
     ai_tool_execute: "Optional[Callable[[str, Mapping[str, object]], str]]" = None,
     overlay_facts_reader: "Optional[Callable[..., Mapping[str, Any]]]" = None,
     target_trigger_reader: "Optional[Callable[[Sequence[str]], Mapping[str, Any]]]" = None,
+    open_step: "Optional[Callable[[WorkflowStep], object]]" = None,
 ) -> tuple[Callable[[Callable[[], None]], None], Callable[[], None]]:
     """Build the Validation screen, returning ``(content_builder, runner)``.
 
@@ -3562,7 +3677,7 @@ def build_validation_screen(
     ``target_trigger_reader`` (``names -> {table: (TargetTrigger, ...)}``) replaces the
     read of the Aurora DSQL triggers on the tables whose CHECKSUM differs
     (:func:`~dsql_migrator.core.target_introspector.target_triggers` over the session's
-    target by default).
+    target by default). ``open_step`` opens another step of the journey.
     """
     from nicegui import ui
 
@@ -3839,7 +3954,26 @@ def build_validation_screen(
             return "The source inventory has no tables to validate."
         return None
 
+    def _refuse_second_run() -> bool:
+        """Whether a run, a re-check or the sync at the end of a run still has the one job
+        slot (a page drawn before it can still offer both): said, never dropped silently, and
+        never started beside it -- the older job would write over the newer one's outcome."""
+        if not _running_job_alive(job_manager, validation_state):
+            return False
+        ui.notify(  # type: ignore[attr-defined]
+            (
+                "Validation is still updating the identity sequences."
+                if validation_state.identity_sync_open == IDENTITY_SYNC_RUNNING
+                else "Validation is still comparing tables."
+            )
+            + " Wait until it finishes, then start this again.",
+            type="warning",
+        )
+        return True
+
     def runner() -> None:
+        if _refuse_second_run():
+            return
         gate = _run_prerequisite_error()
         if gate is not None:
             validation_state.set_error(gate)
@@ -4048,7 +4182,15 @@ def build_validation_screen(
                 # Start over reset the session after this run's last cancel check: its
                 # verdict, and the identity sync below, belong to no session any more.
                 return
-            validation_state.set_result(result, compared_overrides=_overrides)
+            # The report is shown now; the identity sequences follow (see below), or are
+            # deferred when this report shows that the target is behind.
+            _behind = identity_sync_deferred_tables(result)
+            _deferred = _behind or tuple(
+                item.table for item in result.items if item.target_unreachable
+            )
+            validation_state.set_result(
+                result, compared_overrides=_overrides, syncing=not _deferred
+            )
             _note_checksum_triggers(result.items, inputs.target_config)
             # Record the verdict in the audit trail. Validation is the step that PROVES
             # source == target, so its outcome (match/mismatch, mode, how many tables
@@ -4137,7 +4279,10 @@ def build_validation_screen(
                         else ""
                     )
                     + (
-                        (_held_clause or "; ready for cut-over")
+                        (
+                            _held_clause
+                            or "; ready for cut-over once the identity sequences are updated"
+                        )
                         if _summary.ready_for_cutover
                         else ""
                     )
@@ -4193,10 +4338,6 @@ def build_validation_screen(
             # application's first insert cannot collide. The same when Aurora DSQL gave no
             # connection for a table: whether it is behind is not known, and the sync would
             # wait for connections again.
-            _behind = identity_sync_deferred_tables(result)
-            _deferred = _behind or tuple(
-                item.table for item in result.items if item.target_unreachable
-            )
             if _deferred:
                 # None (not {}) == "did not run": {} means "ran, nothing to advance",
                 # which the readiness panel would read as a completed safeguard.
@@ -4229,6 +4370,12 @@ def build_validation_screen(
             else:
                 # Every migrated identity table, not only the ones this run compared (see
                 # _cutover_identity_tables): a table whose chip is off took CDC's ids too.
+                def _sync_stopped() -> bool:
+                    # Start over, too: the sequences are no session's business any more.
+                    return bool(
+                        getattr(handle, "cancelled", False)
+                    ) or not validation_state.run_is_current(_run_started)
+
                 _names = _with_identity_tables(
                     [table.name for table in scoped_tables],
                     lambda: _cutover_identity_tables(
@@ -4236,6 +4383,19 @@ def build_validation_screen(
                         migration_state=migration_state,
                     ),
                 )
+                _checked = 0
+
+                def _sync_beat() -> None:
+                    # Called before each table. One beat per table keeps the stall watchdog
+                    # off the job.
+                    nonlocal _checked
+                    _beat = getattr(handle, "heartbeat", None)
+                    if callable(_beat):
+                        _beat()
+                    if validation_state.run_is_current(_run_started):
+                        validation_state.set_identity_sync_progress(_checked, len(_names))
+                    _checked += 1
+
                 advanced, failed = resync_identity_sequences(
                     target_config,
                     _names,
@@ -4245,11 +4405,22 @@ def build_validation_screen(
                         session, eval_store, conversion_store, session_id, _names,
                         migration_state=migration_state,
                     ),
-                    # The job's tail: one beat per table keeps the stall watchdog off it.
-                    heartbeat=getattr(handle, "heartbeat", None),
-                    should_stop=lambda: bool(getattr(handle, "cancelled", False)),
+                    heartbeat=_sync_beat,
+                    should_stop=_sync_stopped,
                 )
-                validation_state.set_identity_sync(advanced, failed)
+                if validation_state.run_is_current(_run_started):
+                    validation_state.set_identity_sync(
+                        advanced, failed,
+                        stopped=bool(failed) and bool(getattr(handle, "cancelled", False)),
+                    )
+                if not advanced and not failed:
+                    # Closes the "once the identity sequences are updated" of the verdict.
+                    log_activity(
+                        ActivityCategory.VALIDATION,
+                        "identity sequences checked",
+                        status=ActivityStatus.SUCCESS,
+                        detail=f"{len(_names)} table(s): no identity sequence had to be advanced",
+                    )
             if advanced:
                 detail = ", ".join(
                     f"{name} -> RESTART WITH {value}"
@@ -4326,6 +4497,8 @@ def build_validation_screen(
         report = validation_state.result
         if report is None:
             return  # nothing to merge into (the report was cleared)
+        if _refuse_second_run():
+            return
         wanted = tuple(dict.fromkeys(tables))  # de-dup, keep order
         if not wanted:
             return
@@ -4496,6 +4669,27 @@ def build_validation_screen(
             return ""
         return history_options_hint(gate)
 
+    def _open_reload(refresh: Callable[[], None]) -> None:
+        """Data Migration with its Reload specific tables dialog for the tables that differ.
+        Asked again at the click: the page can be older than what the offer depends on."""
+        inv = _inventory()
+        offer = None
+        if inv is not None and not _running_job_alive(job_manager, validation_state):
+            offer = _reload_tables_offer(
+                session, validation_state, migration_state, job_manager, inv, conv_state
+            )
+        if offer is None or open_step is None:
+            ui.notify(  # type: ignore[attr-defined]
+                "These tables cannot be reloaded right now. Open Data Migration: its Full "
+                "Load section says why.",
+                type="warning",
+            )
+            refresh()
+            return
+        migration_state.set_active_substep("full_load")
+        migration_state.pending_reload_confirm = (offer.tables, offer.drop)
+        open_step(WorkflowStep.FULL_LOAD)
+
     def _schedule_dlq_check(refresh: Callable[[], None]) -> None:
         try:
             (gate,) = _cdc_gates(
@@ -4544,13 +4738,19 @@ def build_validation_screen(
         ):
             return
 
+        # Read once: the worker can store the report while this page is drawn. A job that is
+        # still alive beside its report is updating the identity sequences.
+        report = validation_state.result
+        syncing = (
+            status is StepStatus.IN_PROGRESS
+            and report is not None
+            and _running_job_alive(job_manager, validation_state)
+        )
         with ui.column().classes("w-full gap-3"):
             # The verdict goes first, above the scope and the options of the next run, and is
             # drawn into this place when the report is rendered below.
             verdict_area = (
-                ui.column().classes("w-full gap-3")
-                if validation_state.result is not None
-                else None
+                ui.column().classes("w-full gap-3") if report is not None else None
             )
             ui.label(
                 "The final pre-cut-over check: exact counts, checksums and per-table "
@@ -4706,13 +4906,13 @@ def build_validation_screen(
                     body=(
                         "The run was stopped before completing, so no report was "
                         "produced. Adjust the scope/options if needed and Re-run to "
-                        "validate again. Nothing on the target was changed "
-                        "(validation is read-only)."
+                        "validate again. Nothing on the target was changed: the "
+                        "comparison only reads."
                     ),
                 )
 
             _reconciled_late = False
-            if status is StepStatus.IN_PROGRESS:
+            if status is StepStatus.IN_PROGRESS and not syncing:
                 # Guard against a "stuck spinner": the step is IN_PROGRESS but no
                 # live job is actually running it. This happens when the persisted
                 # session snapshot restored IN_PROGRESS after a process restart /
@@ -4730,7 +4930,8 @@ def build_validation_screen(
                     # flip's persist did not land, or a reconnect restored a stale
                     # status). Reconcile to DONE so the completed report shows --
                     # never a misleading "not started"/"interrupted" for a run that
-                    # produced a result.
+                    # produced a result. Its identity sync, if it did not end, is unfinished.
+                    validation_state.settle_identity_sync()
                     session.set_workflow(
                         with_status(
                             session.workflow,
@@ -4774,7 +4975,7 @@ def build_validation_screen(
                         "A validation run was in progress but is no longer "
                         "active (the app restarted or the page was reloaded). "
                         "No report was produced and nothing on the target was "
-                        "changed (validation is read-only). Click Re-run to "
+                        "changed: the comparison only reads. Click Re-run to "
                         "validate again."
                     ),
                 )
@@ -4788,7 +4989,7 @@ def build_validation_screen(
                 ui.timer(0.05, refresh, once=True)  # type: ignore[attr-defined]
 
             result = validation_state.result
-            if result is not None and status is not StepStatus.IN_PROGRESS:
+            if result is not None and (syncing or status is not StepStatus.IN_PROGRESS):
                 # On-demand AI diagnosis of mismatches is opt-in (AI Assist on).
                 # Build the shared chat drawer + a streamer bound to the validation
                 # grounding; when AI is off, no opener is passed and the renderer
@@ -4887,7 +5088,7 @@ def build_validation_screen(
                     diagnose_provider=diagnose_provider,
                     restored=validation_state.restored,
                     completed_at=validation_state.completed_at,
-                    recheck_provider=None if busy else _start_recheck,
+                    recheck_provider=None if busy or syncing else _start_recheck,
                     rechecking_tables=rechecking,
                     rechecked_tables=validation_state.rechecked_tables,
                     rechecked_at=validation_state.rechecked_at,
@@ -4899,6 +5100,15 @@ def build_validation_screen(
                     cdc_running=bool(active),
                     migration_type=_mtype,
                     full_load_record=_full_load_record,
+                    reload_offer=(
+                        None
+                        if busy or syncing or open_step is None or inventory is None
+                        else _reload_tables_offer(
+                            session, validation_state, migration_state, job_manager,
+                            inventory, conv_state,
+                        )
+                    ),
+                    open_reload=lambda: _open_reload(refresh),
                     identity_sync=validation_state.identity_sync,
                     identity_sync_failed=validation_state.identity_sync_failed,
                     excluded_values_remedy=(
@@ -4922,6 +5132,11 @@ def build_validation_screen(
                     _install_recheck_poll_timer(
                         ui, job_manager, validation_state, refresh
                     )
+                if syncing:
+                    with verdict_area:  # type: ignore[union-attr]
+                        _render_identity_sync_progress(
+                            ui, job_manager, session, validation_state, refresh
+                        )
 
     return content, runner
 
@@ -5237,8 +5452,8 @@ def _render_in_progress(
                 status=ActivityStatus.INFO,
                 detail=(
                     "operator cancelled the comparison -- tables not yet started are "
-                    "skipped and no verdict is produced for them; validation is read only, "
-                    "so nothing on the target changed"
+                    "skipped and no verdict is produced for them; the comparison is "
+                    "read only, so nothing on the target changed"
                 ),
             )
             job_manager.request_cancel(job_id)
@@ -5249,26 +5464,27 @@ def _render_in_progress(
         "Cancel already requested — tables not yet started are skipped, and a long "
         "reconciliation stops within a few thousand rows. A COUNT(*) or checksum "
         "already running on a large table has no interruption point, so it finishes "
-        "first (this can take minutes). Nothing is being written either way — "
-        "validation is read-only."
+        "first (this can take minutes). Nothing is being written either way: the "
+        "comparison is read-only."
     )
     _RUNNING_TIP = (
         "Stop the comparison. Tables not yet started are skipped; the ones already "
-        "running finish first. Read-only, so nothing is left half-changed."
+        "running finish first. The comparison only reads, so nothing is left half-changed."
     )
     _STOPPING_NOTICE = (
         "Cancelling — finishing the comparisons already running",
         "Tables not yet started are skipped. A COUNT(*) or checksum already running "
         "on a large table cannot be interrupted mid-query, so it completes first — "
         "minutes on a large table, and every table running concurrently does the "
-        "same. No partial report is produced, and nothing is modified: validation "
+        "same. No partial report is produced, and nothing is modified: the comparison "
         "only reads both engines.",
     )
     _RUNNING_NOTICE = (
         "Comparison in progress — safe to leave running",
         "Exact COUNT(*)/checksum + per-table PK reconciliation on both engines — "
-        "minutes for a large database. Runs in the background; read-only (the target "
-        "is never modified).",
+        "minutes for a large database. Runs in the background. The comparison only reads. "
+        "After it, the identity sequences on Aurora DSQL are updated so that new ids do not "
+        "collide with the migrated rows; nothing else on the target is changed.",
     )
 
     with ui.column().classes("w-full gap-2"):  # type: ignore[attr-defined]
@@ -5355,16 +5571,80 @@ def _render_in_progress(
     )
 
 
+def _render_identity_sync_progress(
+    ui: object,
+    job_manager: JobManager,
+    session: object,
+    validation_state: "ValidationState",
+    refresh: Callable[[], None],
+) -> None:
+    """Under the verdict of a finished comparison: how far the identity sequences are, with a
+    way to stop. Updated in place by the poll, as :func:`_render_in_progress`."""
+
+    def _stop() -> None:
+        job_id = validation_state.job_id
+        if job_id is not None:
+            log_activity(
+                ActivityCategory.VALIDATION,
+                "identity sequence update: stop requested",
+                status=ActivityStatus.WARNING,
+                detail=(
+                    "the report is kept; sequences not reached yet stay as they are -- run "
+                    "Validation again, or Sync identity sequences on Cut over"
+                ),
+            )
+            job_manager.request_cancel(job_id)
+        _sync()
+
+    with ui.column().classes("w-full gap-2"):  # type: ignore[attr-defined]
+        with ui.row().classes("items-center gap-3 no-wrap"):  # type: ignore[attr-defined]
+            ui.spinner(size="sm")  # type: ignore[attr-defined]
+            status_label = ui.label().classes("text-sm text-gray-700")  # type: ignore[attr-defined]
+            stop_button = ui.button(  # type: ignore[attr-defined]
+                "Stop updating", icon="stop_circle", on_click=_stop
+            ).props("outline color=grey-8 no-caps")
+        progress_bar = ui.linear_progress(  # type: ignore[attr-defined]
+            value=0.0, show_value=False
+        ).props("rounded color=primary").classes("w-full")
+        inline_hint(
+            ui,
+            "The comparison is finished and its report is below. New rows get their ids from "
+            "these sequences, so they must be past the migrated rows before you cut over. "
+            "Runs in the background.",
+            tone="neutral",
+        )
+
+    def _sync() -> None:
+        if getattr(status_label, "is_deleted", False):
+            return
+        job_id = validation_state.job_id
+        stopping = job_id is not None and job_manager.is_cancel_requested(job_id)
+        progress = validation_state.identity_sync_progress
+        status_label.set_text(
+            "Stopping after the current table" if stopping else _identity_sync_label(progress)
+        )
+        stop_button.set_enabled(not stopping)
+        progress_bar.set_visibility(progress is not None and not stopping)
+        if progress is not None:
+            progress_bar.set_value(progress[0] / progress[1] if progress[1] else 0.0)
+
+    _sync()
+    _install_poll_timer(
+        ui, job_manager, session, validation_state, refresh, on_tick=_sync, reported=True
+    )
+
+
 def _in_progress_label(progress: Optional[tuple[str, int, int]]) -> str:
-    """Build the running-state label, naming the table being compared if known.
+    """Build the running-state label: how many of the tables are compared.
 
     Before the worker reports its first table (or after a restart-orphaned run),
-    ``progress`` is ``None`` and we fall back to the generic comparing message.
+    ``progress`` is ``None`` and we fall back to the generic comparing message. Several
+    tables are compared at the same time, so none is named.
     """
     if not progress:
         return "Comparing source and target…"
-    table, index, total = progress
-    return f"Checking table {index} of {total}: {table}"
+    _table, compared, total = progress
+    return f"{compared:,} of {total:,} table{'' if total == 1 else 's'} compared"
 
 
 def _render_scope_card(
@@ -5432,6 +5712,10 @@ def _render_scope_card(
         _render_object_filter(ui, scope_tables, validation_state, status, refresh)
 
 
+# Up to this many tables, each has its chip on the page; more go into a closed list.
+_CHIPS_IN_SIGHT = 20
+
+
 def _render_object_filter(
     ui: object,
     scope_tables: "list[str]",
@@ -5481,32 +5765,11 @@ def _render_object_filter(
 
         return _handler
 
-    with ui.column().classes("gap-2 w-full"):  # type: ignore[attr-defined]
-        # Header row: label + Include all / Exclude all shortcuts + live count.
-        with ui.row().classes("items-center gap-2 no-wrap w-full"):  # type: ignore[attr-defined]
-            _kv_label(ui, "Objects to validate")
-            ui.space()  # type: ignore[attr-defined]
-            # Same props as the identical shortcuts on the other object pickers
-            # (Schema Conversion's and Data Migration's "Select all"/"Unselect all"):
-            # the affirmative action is primary + done_all, the clearing one grey-7 +
-            # remove_done. These carried only "flat dense no-caps size=sm", so beside
-            # those screens they lost both the color and the icon and read as a
-            # different app.
-            ui.button(  # type: ignore[attr-defined]
-                "Include all", on_click=_set_excluded(set())
-            ).props(
-                "flat dense no-caps size=sm color=primary icon=done_all"
-            ).set_enabled(not disabled and bool(excluded))
-            ui.button(  # type: ignore[attr-defined]
-                "Exclude all", on_click=_set_excluded(set(in_scope))
-            ).props(
-                "flat dense no-caps size=sm color=grey-7 icon=remove_done"
-            ).set_enabled(not disabled and included_count > 0)
-
-        # One chip row per schema. A chip is ON (included) unless excluded; clicking
+    def _chips(chip_groups: "list[tuple[str, list[str]]]") -> None:
+        # One row per schema. A chip is ON (included) unless excluded; clicking
         # toggles it. Schema heading shown only for a multi-schema scope.
         multi_schema = len(groups) > 1
-        for schema, names in groups:
+        for schema, names in chip_groups:
             with ui.column().classes("gap-1 w-full"):  # type: ignore[attr-defined]
                 if multi_schema:
                     ui.label(schema).classes(  # type: ignore[attr-defined]
@@ -5531,6 +5794,69 @@ def _render_object_filter(
                         )
                         if disabled:
                             chip.set_enabled(False)  # type: ignore[attr-defined]
+
+    with ui.column().classes("gap-2 w-full"):  # type: ignore[attr-defined]
+        # Header row: label + Include all / Exclude all shortcuts + live count.
+        with ui.row().classes("items-center gap-2 no-wrap w-full"):  # type: ignore[attr-defined]
+            _kv_label(ui, "Objects to validate")
+            ui.space()  # type: ignore[attr-defined]
+            # Same props as the identical shortcuts on the other object pickers
+            # (Schema Conversion's and Data Migration's "Select all"/"Unselect all"):
+            # the affirmative action is primary + done_all, the clearing one grey-7 +
+            # remove_done. These carried only "flat dense no-caps size=sm", so beside
+            # those screens they lost both the color and the icon and read as a
+            # different app.
+            ui.button(  # type: ignore[attr-defined]
+                "Include all", on_click=_set_excluded(set())
+            ).props(
+                "flat dense no-caps size=sm color=primary icon=done_all"
+            ).set_enabled(not disabled and bool(excluded))
+            ui.button(  # type: ignore[attr-defined]
+                "Exclude all", on_click=_set_excluded(set(in_scope))
+            ).props(
+                "flat dense no-caps size=sm color=grey-7 icon=remove_done"
+            ).set_enabled(not disabled and included_count > 0)
+
+        # Few tables: every chip is here. Many would push the rest of the page away: they go
+        # into a list that stays closed until it is opened, and only the tables taken out
+        # stay in sight.
+        if len(scope_tables) <= _CHIPS_IN_SIGHT:
+            _chips(groups)
+        else:
+            out = [name for name in scope_tables if name in excluded]
+            if out:
+                ui.label("Left out of the validation").classes(  # type: ignore[attr-defined]
+                    "text-xs text-gray-600"
+                )
+                _chips(group_objects_by_schema(out[:_CHIPS_IN_SIGHT]))
+                if len(out) > _CHIPS_IN_SIGHT:
+                    inline_hint(
+                        ui,
+                        f"and {len(out) - _CHIPS_IN_SIGHT:,} more, in the list below",
+                        tone="neutral",
+                    )
+            built = False
+
+            def _build() -> None:
+                nonlocal built
+                if not built:
+                    built = True
+                    with expansion:  # type: ignore[attr-defined]
+                        _chips(groups)
+
+            def _on_open(event: object) -> None:
+                # Kept in the state: taking a table out draws the page again.
+                validation_state.table_list_open = bool(getattr(event, "value", False))
+                if validation_state.table_list_open:
+                    _build()
+
+            expansion = ui.expansion(  # type: ignore[attr-defined]
+                f"Show the {len(scope_tables):,} tables",
+                value=validation_state.table_list_open,
+                on_value_change=_on_open,
+            ).classes("w-full")
+            if validation_state.table_list_open:
+                _build()
 
         # Hint: spell out exactly what will be validated + the all-by-default rule.
         total = len(scope_tables)
@@ -5758,8 +6084,14 @@ def _install_poll_timer(
     validation_state: ValidationState,
     refresh: Callable[[], None],
     on_tick: Optional[Callable[[], None]] = None,
+    reported: bool = False,
 ) -> None:
     """Poll the running validation job once and re-arm via the next render.
+
+    ``reported``: the page already shows the report of this run. A job of one that does not
+    re-renders once the report is there: the job goes on with the identity sequences. A job
+    that ends beside its report leaves the step DONE however it ended -- the comparison is
+    finished, and the state says that the sequences are not.
 
     ``on_tick`` (when given) updates the live panel IN PLACE while the job is still
     running, and this function re-arms its own timer -- so the region, and any tooltip
@@ -5795,6 +6127,7 @@ def _install_poll_timer(
                 if validation_state.result is not None
                 else StepStatus.FAILED
             )
+            validation_state.settle_identity_sync()
             if _mapped is StepStatus.FAILED:
                 validation_state.set_error(
                     "The validation job record was lost (the app restarted, or the job "
@@ -5816,12 +6149,17 @@ def _install_poll_timer(
             # a q-tooltip is a child of its anchor, so the tooltip the user is hovering
             # is destroyed on every tick (0.5s -> unreadable flicker). Falls back to
             # refresh() when no in-place updater was supplied.
-            if on_tick is None:
+            if on_tick is None or (
+                not reported and validation_state.result is not None
+            ):
                 refresh()
                 return
             on_tick()
             ui.timer(_POLL_INTERVAL_SECONDS, poll, once=True)  # type: ignore[attr-defined]
             return
+        validation_state.settle_identity_sync()
+        if validation_state.result is not None:
+            mapped = StepStatus.DONE
         if mapped is StepStatus.FAILED:
             validation_state.set_error(
                 job_manager.get_error(job_id) or "Validation failed."
@@ -5867,6 +6205,9 @@ def _render_result(
     full_load_record: bool = True,
     checksum_trigger_lines: "Optional[Mapping[str, str]]" = None,
     stale: StaleTables = StaleTables(),
+    identity_open: str = "",
+    reload_offer: "Optional[ReloadTables]" = None,
+    open_reload: "Optional[Callable[[], None]]" = None,
     verdict_area: "Optional[object]" = None,
 ) -> None:
     """Render the cut-over readiness report: verdict, checks, then the details.
@@ -5948,6 +6289,7 @@ def _render_result(
             replica_identity_gate=replica_identity_gate,
             catalog_drift_gate=catalog_drift_gate,
             stale=stale,
+            identity_open=identity_open,
         )
     # On a no-go, the recovery path is its own prominent section right under the
     # verdict (how to fix it + ordered steps + the AI diagnosis action). The go
@@ -5970,6 +6312,8 @@ def _render_result(
             cdc_running=cdc_running,
             migration_type=migration_type,
             full_load_record=full_load_record,
+            reload_offer=reload_offer,
+            open_reload=open_reload,
         )
     _render_failing_tables(
         ui, report, summary, drift,
@@ -6023,6 +6367,7 @@ def _render_verdict_area(
     replica_identity_gate: "Optional[object]",
     catalog_drift_gate: "Optional[object]",
     stale: StaleTables,
+    identity_open: str,
 ) -> None:
     """The verdict of ``report`` and what qualifies it: how old it is, which tables it does
     not cover, the re-checks that release it, and the identity sequences of the run."""
@@ -6050,6 +6395,7 @@ def _render_verdict_area(
         ui, summary, drift, cdc_gate=cdc_gate, scope_missing=scope_missing,
         replica_identity_gate=replica_identity_gate,
         catalog_drift_gate=catalog_drift_gate, stale=stale, restored=restored,
+        identity_open=identity_open,
     )
     if stale and not summary.ready_for_cutover:
         _tone, _header, _stale_body = stale_tables_hold(stale, where="here")
@@ -6164,7 +6510,7 @@ def _render_verdict_area(
     # here (right under the verdict, before cut-over) makes the repair visible instead
     # of silent. Only shown when something was actually advanced.
     if identity_sync:
-        detail = ", ".join(
+        detail = _bounded_outcomes(
             f"{name} → {value}" for name, value in sorted(identity_sync.items())
         )
         render_notice(
@@ -6183,12 +6529,29 @@ def _render_verdict_area(
     # left only in the activity log: surface it on the results panel as an error so the
     # verdict is not read as "ready" while a sequence still lags the migrated rows
     # (FIX 7). The reasons are value-free (Property 7).
-    _real_failed, _not_identity = _split_not_identity(identity_sync_failed or {})
+    # The tables a stop left out did not fail: the notice about the stop is theirs.
+    _real_failed, _not_identity = _split_not_identity(
+        {
+            name: reason
+            for name, reason in (identity_sync_failed or {}).items()
+            if reason != IDENTITY_SYNC_STOPPED_REASON
+        }
+    )
+    if identity_open == IDENTITY_SYNC_UNFINISHED:
+        render_notice(
+            ui,
+            tone="warning",
+            header="The update of the identity sequences did not finish",
+            body=(
+                "It was stopped, or the app restarted while it ran, so some sequences may "
+                "still be behind the migrated rows: the application's first insert after "
+                f"cut over could then hit a duplicate key. {_IDENTITY_SYNC_AGAIN}"
+            ),
+        )
     _render_not_identity_notice(ui, _not_identity)
     if _real_failed:
-        _failed_detail = "; ".join(
-            f"{name} ({reason})"
-            for name, reason in sorted(_real_failed.items())
+        _failed_detail = _bounded_outcomes(
+            f"{name} ({reason})" for name, reason in sorted(_real_failed.items())
         )
         render_notice(
             ui,
@@ -6203,6 +6566,15 @@ def _render_verdict_area(
                 f"{_failed_detail}."
             ),
         )
+
+
+def _bounded_outcomes(lines: "Iterable[str]", limit: int = 10) -> str:
+    """The first ``limit`` per-table outcomes; the activity log has them all."""
+    listed = list(lines)
+    more = len(listed) - limit
+    return "; ".join(listed[:limit]) + (
+        f" (and {more:,} more, in the activity log)" if more > 0 else ""
+    )
 
 
 class _Section:
@@ -6283,6 +6655,38 @@ def row_counts_only_header(summary: ValidationSummary, *, restored: bool) -> str
     )
 
 
+# What a match reads as while the identity sequences are not done: (label of the step, header,
+# tone, sentence after the body).
+_IDENTITY_OPEN_VERDICT = {
+    IDENTITY_SYNC_RUNNING: (
+        "Updating identity sequences",
+        "Tables match — cut over waits until the identity sequences are updated",
+        "info",
+        "The identity sequences on Aurora DSQL are being updated now; cut over opens after "
+        "that.",
+    ),
+    IDENTITY_SYNC_DEFERRED: (
+        "Tables match, identity sequences not updated",
+        "Tables match — the identity sequences are not updated yet",
+        "info",
+        "They were left alone because a table was behind the source, or could not be "
+        "compared, when Validation ran. " + _IDENTITY_SYNC_AGAIN,
+    ),
+    IDENTITY_SYNC_FAILED: (
+        "Tables match, identity sequences not updated",
+        "Tables match — update the identity sequences before you cut over",
+        "warning",
+        "Some identity sequences could not be updated. " + _IDENTITY_SYNC_AGAIN,
+    ),
+    IDENTITY_SYNC_UNFINISHED: (
+        "Tables match, identity sequences not updated",
+        "Tables match — update the identity sequences before you cut over",
+        "warning",
+        "",
+    ),
+}
+
+
 def report_verdict(
     summary: ValidationSummary, drift: DriftDisplay,
     *, cdc_gate: "Optional[object]" = None, scope_missing: "Sequence[str]" = (),
@@ -6290,6 +6694,7 @@ def report_verdict(
     catalog_drift_gate: "Optional[object]" = None,
     stale: StaleTables = StaleTables(),
     restored: bool = False,
+    identity_open: str = "",
 ) -> Verdict:
     """The overall go/no-go cut-over verdict. Pure.
 
@@ -6323,6 +6728,9 @@ def report_verdict(
 
     ``stale`` (:func:`validation_stale_tables`) comes before every other reading of a
     matching report: the match describes rows the target may no longer hold.
+
+    ``identity_open`` (``ValidationState.identity_sync_open``) comes last: a match is not
+    "Ready" while the identity sequences are being updated, or were not.
     """
     if summary.ready_for_cutover:
         if stale and not scope_missing:
@@ -6457,6 +6865,17 @@ def report_verdict(
         if caveats:
             body += " Note: " + "; ".join(caveats) + "."
         body += verdict_resolved_suffix(cdc_gate)  # type: ignore[arg-type]
+        if identity_open:
+            _open_label, _open_header, _open_tone, _open_body = _IDENTITY_OPEN_VERDICT[
+                identity_open
+            ]
+            # Row counts alone ask for another run anyway; that one updates them again.
+            if summary.row_counts_only:
+                _open_header = header
+            return _one_box(
+                _open_label, tone=_open_tone, header=_open_header,
+                body=f"{body} {_open_body}".rstrip(),
+            )
         return _one_box(
             label, tone="info" if restored else "success", header=header, body=body
         )
@@ -6602,6 +7021,83 @@ def _render_recheck_note(
 _FACTS_PK_SAMPLE = 5
 
 
+class ReloadTables(NamedTuple):
+    """What Validation asks Data Migration's Reload specific tables dialog to start with."""
+
+    tables: "tuple[str, ...]"  # ticked
+    drop: bool  # Drop & reload chosen
+
+
+def _reload_tables_offer(
+    session: object,
+    validation_state: "ValidationState",
+    migration_state: object,
+    job_manager: JobManager,
+    inventory: SourceInventory,
+    conv_state: object,
+) -> "Optional[ReloadTables]":
+    """The tables of the report that a reload repairs, when Data Migration offers Reload
+    specific tables for them now; else ``None``. Full load only: with CDC, differences are
+    first to be waited for, and the card says what else comes before a reload.
+
+    Whether it is offered is that section's own answer (``reload_specific_offer`` and its run
+    guard). Left out: a table that is short by exactly the rows the load dropped and
+    reported, one that could not be compared, and one that changed since its comparison (it
+    needs a re-check). A changed or an extra row is repaired by Drop & reload alone.
+
+    Called while the page is drawn: no I/O, and ``None`` while the guard would first have to
+    convert a large schema."""
+    from dsql_migrator.ui.data_migration import (
+        reload_specific_offer,
+        retry_added_tables_guard,
+        scoped_full_load_view,
+    )
+    from dsql_migrator.ui.data_migration._cdc_status import _current_job
+    from dsql_migrator.ui.data_migration._models import MigrationType
+
+    report = validation_state.result
+    if (
+        report is None
+        or getattr(session, "migration_type", None) is not MigrationType.FULL_LOAD_ONLY
+        or migration_state.migration_type is not MigrationType.FULL_LOAD_ONLY  # type: ignore[attr-defined]
+    ):
+        return None
+    job = _current_job(job_manager, migration_state.job_id)  # type: ignore[attr-defined]
+    if (
+        job is None
+        or job.status in ("PENDING", "RUNNING")
+        or conversion_pending(conv_state, inventory, session_source_type(session))
+    ):
+        return None
+    view = scoped_full_load_view(
+        migration_state, job_manager, migration_state.drawn_selection(), job=job  # type: ignore[attr-defined]
+    )
+    offer = reload_specific_offer(
+        migration_state, job_manager, session, view,
+        retry_added_tables_guard(migration_state, job_manager, session, inventory, []),
+    )
+    if offer is None or offer.refusal is not None:
+        return None
+    stale = validation_stale_tables(
+        validation_state, migration_state, job_manager,
+        session.workflow,  # type: ignore[attr-defined]
+    )
+    wanted = (
+        set(summarize_validation(report).differing_tables) & set(offer.loaded)
+    ) - {*stale.recreated, *stale.reloaded}
+    if not wanted:
+        return None
+    return ReloadTables(
+        tuple(sorted(wanted)),
+        drop=any(
+            item.checksum_match is False
+            or (item.reconcile is not None and item.reconcile.extra_on_target > 0)
+            for item in report.items
+            if item.table in wanted
+        ),
+    )
+
+
 def _render_recovery_section(
     ui: object, summary: ValidationSummary, drift: DriftDisplay, *,
     diagnose_provider=None,
@@ -6611,8 +7107,13 @@ def _render_recovery_section(
     cdc_running: bool = False,
     migration_type: "Optional[object]" = None,
     full_load_record: bool = True,
+    reload_offer: "Optional[ReloadTables]" = None,
+    open_reload: "Optional[Callable[[], None]]" = None,
 ) -> None:
     """Render the mismatch-recovery guidance as its OWN titled section card.
+
+    ``reload_offer`` (:func:`_reload_tables_offer`): on the two cards that tell a Full load
+    only migration to Drop & reload, a button that opens that dialog (``open_reload``).
 
     Grouping it in a Cloudscape "Container" (the same `_section` every other block
     uses) makes the recovery path a first-class, scannable unit rather than loose
@@ -6982,6 +7483,24 @@ def _render_recovery_section(
                 else "Steps to recover",
                 steps,
             )
+        if (
+            reload_offer is not None
+            and full_load_only
+            and not (nothing_to_backfill or fully_explained or rest_explained)
+            and (summary.has_extra_target_rows or summary.checksum_only_tables)
+        ):
+            count = len(reload_offer.tables)
+            with ui.row().classes("w-full justify-end items-center gap-3"):  # type: ignore[attr-defined]
+                inline_hint(
+                    ui,
+                    f"Opens the reload dialog on Data Migration with {_tables(count)} ticked"
+                    + (" and Drop & reload chosen" if reload_offer.drop else "")
+                    + ". Nothing is reloaded until you confirm it there.",
+                    tone="neutral",
+                )
+                ui.button(  # type: ignore[attr-defined]
+                    "Reload these tables…", icon="replay", on_click=open_reload
+                ).props("no-caps color=primary")
         # Last: a parent row still missing on the target leaves orphans too, so the other
         # tables come first.
         if summary.orphan_count:

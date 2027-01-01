@@ -2531,6 +2531,10 @@ NOT_AN_IDENTITY_REASON = (
 )
 
 
+# The outcome of every table a stop left out of the sync.
+IDENTITY_SYNC_STOPPED_REASON = "not synced: the job was stopped"
+
+
 def split_not_identity(failed: "Mapping[str, str]") -> "tuple[dict[str, str], list[str]]":
     """``(real failures, tables whose target key is no identity)``: the second is no failed
     RESTART -- there is no sequence to retry or advance -- and needs other advice."""
@@ -2683,7 +2687,7 @@ def sync_identity_sequences(
                     connection = _connect_for_sync(connection_factory, stop_here)
             except Exception as exc:  # noqa: BLE001 - no table that is left can be synced
                 reason = (
-                    "not synced: the job was stopped"
+                    IDENTITY_SYNC_STOPPED_REASON
                     if isinstance(exc, _SyncStopped)
                     else _first_error_line(exc)
                 )

@@ -126,6 +126,7 @@ _SIGNATURE_COVERAGE: dict[str, str] = {
     "active_view": "signature",
     "validation_report": "covered by _validation_sig (completed_at / rechecked_at stamp it)",
     "validation_completed_at": "signature",
+    "validation_identity_sync": "signature",
     "validation_rechecked_tables": "covered by _validation_sig (set with rechecked_at)",
     "validation_rechecked_at": "signature",
     "validation_run_started_at": "covered by _validation_sig (set with the report it dates)",

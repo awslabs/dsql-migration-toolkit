@@ -21,7 +21,7 @@ import dataclasses
 import logging
 import time
 from datetime import datetime, timezone
-from typing import Callable, Mapping, Optional, Sequence
+from typing import Callable, Mapping, NamedTuple, Optional, Sequence
 
 from dsql_migrator.core.batched_import import is_unconfirmed_index_failure
 from dsql_migrator.core.error_log import ErrorLogStore
@@ -772,6 +772,7 @@ def _open_confirm_dialog_now(
     cdc_writers: "Optional[CdcWriters]" = None,
     open_cdc_deploy: "Optional[Callable[[], object]]" = None,
     in_use: "Callable[[Sequence[str]], Optional[TablesInUse]]" = lambda _names: None,
+    drop_chosen: bool = False,
 ) -> None:
     """Build + open the Full-Load confirm dialog in the TOP-LEVEL client.
 
@@ -796,6 +797,9 @@ def _open_confirm_dialog_now(
     set is every loaded table and pre-checking all of them would offer a
     full re-load behind a button that says the opposite. ``checklist_hint``
     replaces the retry-specific instruction line for that case.
+    A collection of names ticks those alone, and ``drop_chosen`` opens with Drop & reload
+    chosen where that choice is offered (both for Validation's Reload these tables): only
+    where the dialog starts from, the operator still decides.
 
     ``addition_forced`` (G17: ``{table: reason}``) names the Full load + CDC tables
     selected after the Full Load that the probe found holding rows: they are dropped and
@@ -932,7 +936,14 @@ def _open_confirm_dialog_now(
     # with the full action set (all pre-checked) -- the common "retry everything".
     # A scoped reload starts EMPTY: its action set is every loaded table, so
     # pre-checking would arm a full re-load from a button that says "specific".
-    checked: set = set(action_tables) if preselect else set()
+    # A collection of names ticks those (Validation asked for them).
+    checked: set = (
+        set(action_tables) & set(preselect) if not isinstance(preselect, bool)
+        else set(action_tables) if preselect else set()
+    )
+    # After the missing-table warning above, which is for a run that appends.
+    if drop_chosen and radio_tables and not cdc_live_now:
+        migration_state.set_reload_mode("drop")
     # The overlay's changes section ("refresh") and the trigger notices ("triggers")
     # re-render when the reload choice flips or a tick changes.
     _changes: dict = {}
@@ -1112,7 +1123,7 @@ def _open_confirm_dialog_now(
 
                         with ui.row().classes("items-start gap-2 no-wrap w-full"):
                             ui.checkbox(
-                                value=bool(preselect), on_change=_toggle
+                                value=name in checked, on_change=_toggle
                             ).props("dense")
                             with ui.column().classes("gap-0 min-w-0"):
                                 ui.label(name).classes(
@@ -1619,6 +1630,7 @@ def _render_full_load_step(
         cdc_additions=frozenset(),
         keeps_watermark=False,
         index_only=frozenset(),
+        drop_chosen=False,
     ) -> None:
         """Probe which target tables hold data, then open the confirm dialog.
 
@@ -1631,7 +1643,8 @@ def _render_full_load_step(
         ``start_full_load``); ``title`` is the dialog heading. ``table_reasons``
         (Retry-failed / scoped Reload) turns the dialog into a per-table checklist and
         makes ``on_confirm`` receive the checked subset; ``preselect=False`` starts that
-        checklist empty and ``checklist_hint`` replaces its instruction line.
+        checklist empty (a collection of names: with those ticked), ``drop_chosen`` with Drop
+        & reload chosen, and ``checklist_hint`` replaces its instruction line.
         ``cdc_additions`` (G17: the Full load + CDC tables the watermark does not cover yet,
         as the step rendered them) -- each the probe finds holding rows is forced to Drop &
         reload (an empty one appends).
@@ -1893,6 +1906,7 @@ def _render_full_load_step(
                     title=title, table_reasons=table_reasons, preselect=preselect,
                     checklist_hint=checklist_hint, cdc_additions=cdc_additions,
                     keeps_watermark=keeps_watermark, index_only=index_only,
+                    drop_chosen=drop_chosen,
                 )
 
             cdc_writers = await writers_read if writers_read is not None else None
@@ -1924,6 +1938,7 @@ def _render_full_load_step(
                 in_use=lambda names: tables_in_use(
                     job_manager, session, names, own_job_id=migration_state.job_id
                 ),
+                drop_chosen=drop_chosen,
             )
         finally:
             _confirm_busy["value"] = False
@@ -1969,6 +1984,10 @@ def _render_full_load_step(
     # button is enabled.
     _retry_asked = bool(getattr(migration_state, "pending_retry_confirm", False))
     migration_state.pending_retry_confirm = False
+    # ...or Validation for its Reload specific tables: used once, so that the button itself
+    # opens the dialog with nothing ticked.
+    _reload_asked = getattr(migration_state, "pending_reload_confirm", None)
+    migration_state.pending_reload_confirm = None
 
     async def _open_reload_confirm(table_name: str, event: object = None) -> None:
         """Per-table Reload -> the same probe + Drop-vs-Append confirm dialog.
@@ -2758,31 +2777,27 @@ def _render_full_load_step(
                 # converges over it), so this only adds the missing entry point:
                 # the identical confirm checklist, starting EMPTY so nothing is reloaded
                 # by accident.
-                _loaded = sorted(
-                    c.chunk_id for c in job.chunks if c.status == "DONE"
+                _offer = reload_specific_offer(
+                    migration_state, job_manager, session, job, guard_reason
                 )
-                if _loaded and retry_tables is not None:
-                    # getattr, not attribute access: this branch renders for ANY
-                    # terminal job, including a UI double / a session-less render, and a
-                    # missing flag must read as "not verified" (button disabled) rather
-                    # than raising out of the whole step.
-                    _rl_missing: list[str] = []
-                    if not getattr(session, "source_verified", False):
-                        _rl_missing.append("source")
-                    if not getattr(session, "target_verified", False):
-                        _rl_missing.append("target")
+                _loaded = _offer.loaded if _offer is not None else []
+                if _offer is not None and retry_tables is not None:
 
-                    async def _confirm_scoped_reload(event: object = None) -> None:
+                    async def _confirm_scoped_reload(
+                        event: object = None, *, ticked=(), drop_chosen=False
+                    ) -> None:
                         await _open_full_load_confirm(
                             event,
-                            probe_tables=list(_loaded),
+                            # The ticked ones first: they can be few of many.
+                            probe_tables=sorted(_loaded, key=lambda n: n not in ticked),
                             on_confirm=retry_tables,
                             title="Reload selected tables?",
                             # A checklist needs the reasons map to render; every entry is
                             # blank here because there is no failure to explain -- the
                             # hint line below carries the meaning instead.
                             table_reasons={n: "" for n in _loaded},
-                            preselect=False,
+                            preselect=frozenset(ticked),
+                            drop_chosen=drop_chosen,
                             # G25 (rule D): on a stack that has streamed the next Start
                             # continues from where streaming stopped, and its sink's
                             # unapplied tail comes from the CDC topics.
@@ -2798,37 +2813,66 @@ def _render_full_load_step(
                             keeps_watermark=True,  # retry_tables, original watermark
                         )
 
-                    _reload_hold = cdc_load_hold(
-                        migration_state, job_manager, keeps_watermark=True
-                    )
                     with ui.row().classes("items-center gap-2 w-full"):
                         _reload_btn = ui.button(
                             "Reload specific tables…",
                             on_click=_confirm_scoped_reload,
                             icon="replay",
                         ).props("color=primary outline")
-                        if _rl_missing:
+                        if _offer.refusal is not None:
                             _reload_btn.disable()
-                            _reload_btn.tooltip(
-                                f"Reconnect the {' and '.join(_rl_missing)} connection "
-                                "first (Connect step) — credentials are not restored "
-                                "after a restart."
-                            )
-                        elif guard_reason:
-                            _reload_btn.disable()
-                            _reload_btn.tooltip(guard_reason)
-                        elif _reload_hold is not None:
-                            # Same rule as Retry (G129): a reload under a live sink writes
-                            # back the rows the sink deletes while the table is copied (G132:
-                            # while a CDC operation runs, the wait for it).
-                            _reload_btn.disable()
-                            _reload_btn.tooltip(_reload_hold[0])
+                            _reload_btn.tooltip(_offer.refusal)
                         else:
                             _reload_btn.tooltip(
                                 "Re-load only the tables you pick (e.g. after "
                                 "re-applying one table's schema, which recreates it "
                                 "empty). Other tables are not touched."
                             )
+                            if _reload_asked is not None:
+                                _ticked_names, _drop = _reload_asked
+                                _open_for_header(
+                                    lambda: _confirm_scoped_reload(
+                                        ticked=frozenset(_ticked_names), drop_chosen=_drop
+                                    )
+                                )
+
+
+class ReloadOffer(NamedTuple):
+    """Reload specific tables, as the Full Load section offers it."""
+
+    loaded: "list[str]"  # the tables its dialog lists
+    refusal: Optional[str]  # why the button is disabled
+
+
+def reload_specific_offer(
+    migration_state, job_manager, session, job, guard_reason: Optional[str]
+) -> Optional[ReloadOffer]:
+    """What Reload specific tables can reload in ``job`` (the view of the selected tables), or
+    ``None`` when the section does not show it: a table is left unfinished, which Retry
+    unfinished tables is for, or none was loaded. One answer for the button there and for the
+    one on Validation. No I/O.
+
+    getattr for the session: a double or a render without one reads as not verified."""
+    if unsettled_table_names(job) or index_pending_tables(job):
+        return None
+    loaded = sorted(c.chunk_id for c in job.chunks if c.status == "DONE")
+    if not loaded:
+        return None
+    missing = [
+        end for end in ("source", "target") if not getattr(session, f"{end}_verified", False)
+    ]
+    if missing:
+        return ReloadOffer(
+            loaded,
+            f"Reconnect the {' and '.join(missing)} connection first (Connect step) — "
+            "credentials are not restored after a restart.",
+        )
+    if guard_reason:
+        return ReloadOffer(loaded, guard_reason)
+    # Same rule as Retry (G129): a reload under a live sink writes back the rows the sink
+    # deletes while the table is copied (G132: while a CDC operation runs, the wait for it).
+    hold = cdc_load_hold(migration_state, job_manager, keeps_watermark=True)
+    return ReloadOffer(loaded, hold[0] if hold is not None else None)
 
 
 def _retry_refusal(

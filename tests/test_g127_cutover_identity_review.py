@@ -422,7 +422,11 @@ def test_the_validation_run_syncs_every_migrated_identity_table_with_the_floor_a
     assert asked == [[EVENTS, ORDERS]]
     assert kw["source_next_values"] == {ORDERS: 11, EVENTS: 21}
     assert set(kw["expected_identity"]) == {ORDERS, EVENTS}
-    assert isinstance(getattr(kw["heartbeat"], "__self__", None), JobHandle)
+    # The heartbeat of the sync also counts its tables; the job still gets every beat.
+    beats: list = []
+    monkeypatch.setattr(JobHandle, "heartbeat", lambda self: beats.append(self))
+    kw["heartbeat"]()
+    assert len(beats) == 1
 
 
 # ---------------------------------------------------------------------------

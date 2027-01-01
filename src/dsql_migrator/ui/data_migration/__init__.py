@@ -5959,6 +5959,7 @@ from dsql_migrator.ui.data_migration._full_load_ui import (  # noqa: E402,F401
     FULL_LOAD_RECORD_LOST,
     cdc_load_hold,
     full_load_step_for_scope,
+    reload_specific_offer,
     submit_scope_identity_sync,
     _view_tables,
     _QUARANTINE_PK_CHIP_LIMIT,

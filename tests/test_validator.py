@@ -582,6 +582,18 @@ def test_parallel_validation_matches_sequential_and_preserves_order() -> None:
     assert all(item.matched for item in report.items)
 
 
+@pytest.mark.parametrize("workers, counted", [(1, [0, 1, 2]), (3, [1, 2, 3])])
+def test_progress_counts_the_tables_that_are_compared(workers, counted) -> None:
+    """One after the other, the first call said 1 while nothing was compared yet."""
+    counts = {"orders": 5, "customers": 3, "items": 9}
+    seen: list = []
+    _parallel_validator(counts, counts).validate(
+        _SOURCE_CONFIG, _TARGET_CONFIG, [_table(name) for name in counts],
+        max_workers=workers, on_progress=lambda _t, done, total: seen.append((done, total)),
+    )
+    assert seen == [(done, 3) for done in counted]
+
+
 # ---------------------------------------------------------------------------
 # Target-connection reconnect on an aged-out / dropped DSQL connection.
 #

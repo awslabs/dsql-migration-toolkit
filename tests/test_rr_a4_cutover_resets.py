@@ -71,6 +71,8 @@ _WRITES = {
         "_rechecked_at",
         "_compared_run_start",
         "_compared_overrides",
+        "_identity_sync_phase",
+        "_identity_sync_progress",
     },
     "clear_outputs": _FK_OUTCOMES
     | _VERDICT_SCOPED
@@ -84,6 +86,8 @@ _WRITES = {
         "_recheck_error",
         "_identity_sync",
         "_identity_sync_failed",
+        "_identity_sync_phase",
+        "_identity_sync_progress",
         "interrupted_by_restart",
         "_run_started_wall",
         "_compared_run_start",

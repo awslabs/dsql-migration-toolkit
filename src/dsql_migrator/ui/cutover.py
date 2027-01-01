@@ -1896,6 +1896,13 @@ def build_cutover_screen(
                 type="warning",
             )
             return
+        if validation_state.identity_sync_open == IDENTITY_SYNC_RUNNING:
+            ui.notify(  # type: ignore[attr-defined]
+                "Validation is still updating the identity sequences. Wait until it "
+                "finishes, then confirm the cut over.",
+                type="warning",
+            )
+            return
         # ...nor rows that changed after it compared them.
         _stale = _cutover_stale()
         if _stale:
@@ -2181,6 +2188,29 @@ def build_cutover_screen(
             _tone, _header, _body = stale_tables_hold(_stale)
             with _section(ui, icon="fact_check", title="Validate the changed tables"):
                 render_notice(ui, tone=_tone, header=_header, body=_body)
+            return
+
+        # Validation shows its report before the identity sequences are updated. Until that
+        # job ends, a new row could still get the id of a migrated one. (The sidebar keeps
+        # this step closed meanwhile; an open page of it does not know.)
+        if validation_state.identity_sync_open == IDENTITY_SYNC_RUNNING:
+            with _section(ui, icon="fact_check", title="Wait for Validation"):
+                render_notice(
+                    ui,
+                    tone="info",
+                    header="Validation is still updating the identity sequences",
+                    body=(
+                        "The comparison is finished. The cut-over runbook appears here when "
+                        "the sequences are updated: open Validation to see how far it is, "
+                        "then come back."
+                    ),
+                )
+                if open_step is not None:
+                    with ui.row().classes("w-full justify-end"):  # type: ignore[attr-defined]
+                        ui.button(  # type: ignore[attr-defined]
+                            "Open Validation",
+                            on_click=lambda: open_step(WorkflowStep.VALIDATION),
+                        ).props("no-caps color=primary")
             return
 
         release = cutover_release_state(
@@ -2738,6 +2768,7 @@ def build_cutover_screen(
                 job_manager, getattr(migration_state, "fk_revalidation_job_id", None)
             ),
             identity_pending_count=_identity_pending,
+            identity_sync_behind=bool(validation_state.identity_sync_open),
             cdc_drained_confirmed=validation_state.cutover_cdc_drained_confirmed,
             on_cdc_drained_change=validation_state.set_cutover_cdc_drained_confirmed,
             inputs_unknown=_gate_inputs_unknown,
@@ -3282,6 +3313,7 @@ def _render_cutover_section(
     fk_revalidating: bool = False,
     fk_holding: "Collection[tuple[str, str]]" = (),
     identity_pending_count: int = 0,
+    identity_sync_behind: bool = False,
     cdc_drained_confirmed: bool = False,
     on_cdc_drained_change: "Optional[Callable[[bool], None]]" = None,
     inputs_unknown: bool = False,
@@ -3315,6 +3347,8 @@ def _render_cutover_section(
     once the application writes to DSQL those rows live only on DSQL (this tool
     replicates MySQL -> DSQL, not the reverse).
 
+    ``identity_sync_behind``: the last Validation did not update every identity sequence and
+    no sync here has since, so the button is needed, not only advised.
     ``identity_sync_provider`` (when given) wires an explicit "Sync identity
     sequences" button, shown just before the repoint step: it advances identity keys
     past the current target MAX(pk) so the app's first insert after cut-over cannot
@@ -3760,6 +3794,16 @@ def _render_cutover_section(
                                 "Done — no server-generated key needed advancing.",
                                 tone="success",
                             )
+                if identity_sync_behind and identity_sync_result is None:
+                    render_notice(
+                        ui,
+                        tone="warning",
+                        header="Validation did not update every identity sequence",
+                        body=(
+                            "Click Sync identity sequences before you repoint the "
+                            "application. Otherwise its first insert may hit a duplicate key."
+                        ),
+                    )
                 # A FAILED RESTART WITH must never read as done: surface it as an ERROR
                 # so the operator does not repoint the app onto lagging sequences (the
                 # app's first insert would collide, 23505). Audit finding D2 — this used
@@ -4610,6 +4654,7 @@ def _render_cutover_defaults_block(
 # the END, after this module's own definitions, because validation imports this module at
 # ITS end (to re-export the names above): either module can then be imported first.
 from dsql_migrator.ui.validation import (  # noqa: E402
+    IDENTITY_SYNC_RUNNING,
     DriftDisplay,
     StaleTables,
     ValidationState,

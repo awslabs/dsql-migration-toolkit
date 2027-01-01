@@ -544,9 +544,13 @@ def build_page(
             pass
         # --- Validation: latest verdict (counts only) ---
         try:
-            from dsql_migrator.ui.validation import summarize_validation
+            from dsql_migrator.ui.validation import (
+                identity_sync_sentence,
+                summarize_validation,
+            )
 
-            _vr = VALIDATION_STORE.get_or_create(session_id).result
+            _vstate = VALIDATION_STORE.get_or_create(session_id)
+            _vr = _vstate.result
             if _vr is not None:
                 _vs = summarize_validation(_vr)
                 _line = (
@@ -557,7 +561,8 @@ def build_page(
                     _line += (
                         f" [missing {_vs.missing_on_target}, extra {_vs.extra_on_target}]"
                     )
-                facts.append(_line)
+                _open = identity_sync_sentence(_vstate)
+                facts.append(f"{_line}. {_open}" if _open else _line)
         except Exception:  # noqa: BLE001
             pass
         return MigrationContext(
@@ -729,6 +734,7 @@ def build_page(
         conversion_store=SCHEMA_CONVERSION_STORE,
         open_ai_scope=_open_ai_scope,
         ai_post_event=_ai_post_event,
+        open_step=lambda step: _nav["select"](step),
         # The mismatch chat can root-cause a divergence against the real converted
         # DDL / target schema / live row counts via the shared read-only tools.
         ai_tool_execute=_ai_tool_execute,

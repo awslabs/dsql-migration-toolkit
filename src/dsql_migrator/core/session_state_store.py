@@ -362,6 +362,10 @@ class SessionSnapshot(BaseModel):
     # note since a stored verdict can go stale as the source advances.
     validation_report: Optional[ValidationReport] = None
     validation_completed_at: Optional[datetime] = None
+    # How the run's identity-sequence sync stood while it was not done and clean
+    # (``ValidationState.identity_sync_open``); "" when nothing was left of it, and on a
+    # snapshot of an older version.
+    validation_identity_sync: str = ""
     # Tables in ``validation_report`` whose result came from a later per-table
     # re-check, and when that re-check finished. Persisted so the reconnected report
     # can still state that those rows are NEWER than the rest of the run -- without
