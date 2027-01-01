@@ -310,3 +310,47 @@ def test_the_dialog_keeps_its_choice_outside_the_expanders(monkeypatch) -> None:
     assert "25 selected table(s) already contain data on the target." in shown
     assert "Drop & reload — DROP and recreate" in shown
     assert not any(name in shown for name in MANY)
+
+
+# ---------------------------------------------------------------------------
+# "Checking target…" says how far it is
+# ---------------------------------------------------------------------------
+
+
+def _slow_read(names, *, on_table, **_k):
+    for _name in names:
+        on_table()
+    time.sleep(0.8)  # the text follows every half second
+    return []
+
+
+def test_the_clicked_button_shows_how_much_of_the_target_is_checked(monkeypatch) -> None:
+    ui = _TagsUi()
+    texts: list[str] = []
+    make = ui.button
+
+    def _button(text="", *a, **k):
+        button = make(text, *a, **k)
+        if text == "Start Full Load":
+            button.set_text, button.is_deleted = texts.append, False
+        return button
+
+    ui.button = _button
+    _open_start(monkeypatch, rows=[], ui=ui, in_thread=True, reads=_slow_read)
+    # Rows, key and existence are asked table by table: the first of the three is done.
+    assert texts == ["Checking target…", "Checking target… 33%", "Start Full Load"]
+
+
+def test_the_page_headers_button_gets_a_note_beside_it(monkeypatch) -> None:
+    ui = _TagsUi()
+    notes: list = []
+
+    def _notification(text, **_k):
+        notes.append(SimpleNamespace(message=text, gone=False))
+        notes[-1].dismiss = lambda: setattr(notes[-1], "gone", True)
+        return notes[-1]
+
+    ui.notification = _notification
+    _open_start(monkeypatch, rows=[], ui=ui, in_thread=True, reads=_slow_read, header=True)
+    (note,) = notes
+    assert (note.message, note.gone) == ("Checking target… 33%", True)

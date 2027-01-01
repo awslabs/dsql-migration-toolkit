@@ -21,6 +21,7 @@ import dataclasses
 import logging
 import time
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Callable, Mapping, Optional, Sequence
 
 from dsql_migrator.core.batched_import import is_unconfirmed_index_failure
@@ -1691,9 +1692,7 @@ def _render_full_load_step(
         original_text = getattr(btn, "text", None) if btn is not None else None
         # Preserve the button's own icon (play_arrow for Start, restart_alt for the
         # terminal Re-run, replay for Reload) so restore does not swap it wrongly.
-        original_icon = None
-        if btn is not None:
-            original_icon = getattr(btn, "_props", {}).get("icon")
+        original_icon = getattr(btn, "icon", None) if btn is not None else None
         if btn is not None:
             try:
                 btn.disable()
@@ -1707,6 +1706,25 @@ def _render_full_load_step(
         # changes and the user sees no feedback until the await below returns.
         import asyncio
         await asyncio.sleep(0)
+        # The target is asked about one table at a time: with hundreds of them, show how far
+        # that is -- on the clicked button, or beside the page header's, which nothing here
+        # can write to.
+        checks_done = 0
+        counting = note = None
+
+        def _one_check_more() -> None:
+            nonlocal checks_done
+            checks_done += 1
+
+        async def _show_checks(total: int) -> None:
+            while True:
+                await asyncio.sleep(0.5)
+                text = f"{CHECKING_TARGET} {min(99, checks_done * 100 // total)}%"
+                if note is not None:
+                    note.message = text
+                elif not getattr(btn, "is_deleted", False):
+                    btn.set_text(text)
+
         try:
             # Beside the target probe below, not after it: the pipelines that write to these
             # tables now, whichever session started them. Not while this session's own CDC
@@ -1792,7 +1810,10 @@ def _render_full_load_step(
                     )
                     names = list(load_tables)
                     found = frozenset(
-                        tables_with_rows(names, connection_factory=connector.connect)
+                        tables_with_rows(
+                            names, connection_factory=connector.connect,
+                            on_table=_one_check_more,
+                        )
                     )
                     # Read every target's REAL primary key on the same trip, over a
                     # SINGLE connection (target_primary_keys, not a per-table
@@ -1804,14 +1825,18 @@ def _render_full_load_step(
                     # applied key (the state right after "Apply all to target"), and
                     # doing it here keeps the render path I/O-free.
                     keys = target_primary_keys(
-                        names, connection_factory=connector.connect
+                        names, connection_factory=connector.connect,
+                        on_table=_one_check_more,
                     )
                     # Which of the selected tables EXIST on the target -- distinct from
                     # `found` (rows), so the dialog can warn when a table is genuinely
                     # missing (deleted, or Schema Conversion not applied) and an append
                     # would fail it. See tables_present.
                     present = frozenset(
-                        tables_present(names, connection_factory=connector.connect)
+                        tables_present(
+                            names, connection_factory=connector.connect,
+                            on_table=_one_check_more,
+                        )
                     )
                     # The overlay facts, ONE read over the overlay columns and every
                     # recorded set column -- only when an action table needs them.
@@ -1846,6 +1871,13 @@ def _render_full_load_step(
                         found_triggers = None
                     return found, keys, present, overlay_facts, found_triggers
 
+                if len(load_tables) > _TABLE_TAGS_SHOWN:
+                    if btn is None:
+                        note = ui.notification(
+                            CHECKING_TARGET, position="top", spinner=True, timeout=None
+                        )
+                    # Its rows, its key and whether it exists: three checks a table.
+                    counting = asyncio.ensure_future(_show_checks(3 * len(load_tables)))
                 try:
                     found, keys, present, facts, triggers = await run.io_bound(_probe)
                     migration_state.set_tables_with_data(found)
@@ -1958,6 +1990,10 @@ def _render_full_load_step(
             )
         finally:
             _confirm_busy["value"] = False
+            if counting is not None:
+                counting.cancel()
+            if note is not None:
+                note.dismiss()
             if btn is not None and not getattr(btn, "is_deleted", False):
                 try:
                     if original_icon:
@@ -1967,6 +2003,11 @@ def _render_full_load_step(
                     btn.enable()
                 except Exception:  # noqa: BLE001
                     pass
+
+    def _clicked(button: object) -> object:
+        """The click event of ``button``. NiceGUI hands it only to a handler whose argument has
+        no default, and the page header opens the same dialogs without one."""
+        return SimpleNamespace(sender=button)
 
     def _open_for_header(open_dialog: "Callable[[], object]") -> None:
         """Open a dialog that the button in the page header asked for. That button is not the
@@ -2437,7 +2478,9 @@ def _render_full_load_step(
         if not terminal_with_failures:
             start_label = "Re-run Full Load" if job is not None else "Start Full Load"
             start_btn = ui.button(
-                start_label, on_click=_open_full_load_confirm, icon="play_arrow"
+                start_label,
+                on_click=lambda: _open_full_load_confirm(_clicked(start_btn)),
+                icon="play_arrow",
             ).props("color=primary")
             _start_hold = cdc_load_hold(migration_state, job_manager, keeps_watermark=False)
             if not selected_names:
@@ -2593,7 +2636,7 @@ def _render_full_load_step(
                 with ui.row().classes("items-center gap-2 w-full"):
                     rerun_btn = ui.button(
                         "Re-run all tables",
-                        on_click=_open_full_load_confirm,
+                        on_click=lambda: _open_full_load_confirm(_clicked(rerun_btn)),
                         icon="restart_alt",
                     ).props("color=primary outline")
                     if connections_missing:
@@ -2708,7 +2751,7 @@ def _render_full_load_step(
 
                     retry_btn = ui.button(
                         f"Retry unfinished tables ({len(failed)})",
-                        on_click=_confirm_retry_failed,
+                        on_click=lambda: _confirm_retry_failed(_clicked(retry_btn)),
                         icon="replay",
                     ).props("color=primary")
                     _refusal = _retry_refusal(
@@ -2835,7 +2878,7 @@ def _render_full_load_step(
                     with ui.row().classes("items-center gap-2 w-full"):
                         _reload_btn = ui.button(
                             "Reload specific tables…",
-                            on_click=_confirm_scoped_reload,
+                            on_click=lambda: _confirm_scoped_reload(_clicked(_reload_btn)),
                             icon="replay",
                         ).props("color=primary outline")
                         if _rl_missing:

@@ -605,6 +605,7 @@ def tables_with_rows(
     table_names: Sequence[str],
     *,
     connection_factory: Callable[[], Any],
+    on_table: Optional[Callable[[], None]] = None,
 ) -> set[str]:
     """Return which of ``table_names`` currently hold at least one row on target.
 
@@ -614,6 +615,7 @@ def tables_with_rows(
     would be dropped and recreated. A schema-qualified name (``schema.table``) is
     quoted with :class:`psycopg.sql.Identifier` (never interpolated). A table that
     does not exist or errors is treated as empty (it just will not be flagged).
+    ``on_table`` is called before each table, for a caller that shows how far it is.
     """
     from psycopg import sql
 
@@ -621,6 +623,8 @@ def tables_with_rows(
     connection = connection_factory()
     try:
         for name in table_names:
+            if on_table is not None:
+                on_table()
             identifier = _table_identifier(name)
             statement = sql.SQL("SELECT 1 FROM {table} LIMIT 1").format(
                 table=identifier
@@ -643,6 +647,7 @@ def tables_present(
     table_names: Sequence[str],
     *,
     connection_factory: Callable[[], Any],
+    on_table: Optional[Callable[[], None]] = None,
 ) -> set[str]:
     """Return which of ``table_names`` EXIST on the target (regardless of row count).
 
@@ -654,7 +659,7 @@ def tables_present(
     identifier quoting the load uses (so it resolves the table exactly as the load
     would). A table that errors (does not exist) is simply absent from the result; the
     transaction is rolled back after each check so one missing table cannot abort the
-    checks for the rest.
+    checks for the rest. ``on_table``: as in :func:`tables_with_rows`.
     """
     from psycopg import sql
 
@@ -662,6 +667,8 @@ def tables_present(
     connection = connection_factory()
     try:
         for name in table_names:
+            if on_table is not None:
+                on_table()
             identifier = _table_identifier(name)
             statement = sql.SQL("SELECT 1 FROM {table} LIMIT 0").format(
                 table=identifier
@@ -1441,6 +1448,7 @@ def target_primary_keys(
     table_names: Sequence[str],
     *,
     connection_factory: Callable[[], Any],
+    on_table: Optional[Callable[[], None]] = None,
 ) -> dict[str, Optional[list[str]]]:
     """Return each table's ACTUAL primary-key columns, over ONE connection.
 
@@ -1456,7 +1464,7 @@ def target_primary_keys(
 
     A connection failure maps every table to ``None`` (all unknown); a per-table
     query error maps just that table to ``None``, so one bad relation never hides
-    the rest.
+    the rest. ``on_table``: as in :func:`tables_with_rows`.
     """
     result: dict[str, Optional[list[str]]] = {}
     try:
@@ -1465,6 +1473,8 @@ def target_primary_keys(
         return {name: None for name in table_names}
     try:
         for table_name in table_names:
+            if on_table is not None:
+                on_table()
             parts = table_name.split(".", 1)
             if len(parts) == 2:
                 schema, relname = parts

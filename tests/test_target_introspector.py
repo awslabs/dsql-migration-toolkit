@@ -402,6 +402,18 @@ def test_tables_with_rows_returns_only_non_empty_tables() -> None:
     assert connection.closed is True
 
 
+def test_the_reads_table_by_table_say_which_one_they_are_at() -> None:
+    # Hundreds of tables take a while; one that fails counts as well.
+    from dsql_migrator.core.target_introspector import target_primary_keys, tables_present
+
+    names = ["app.gone", "app.orders", "app.customers"]
+    for read in (tables_with_rows, tables_present, target_primary_keys):
+        calls: list[int] = []
+        connection = _RowProbeConnection(nonempty=set(), missing={"app.gone"})
+        read(names, connection_factory=lambda: connection, on_table=lambda: calls.append(1))
+        assert len(calls) == 3, read.__name__
+
+
 def test_tables_with_rows_treats_missing_table_as_empty() -> None:
     # A table that does not exist (probe raises) is simply not flagged; the
     # connection is still closed and other tables are still checked.
