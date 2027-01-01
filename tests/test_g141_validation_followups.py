@@ -623,7 +623,7 @@ def test_readiness_says_the_orphan_check_could_not_run_not_that_data_mismatched(
     assert detail.startswith("1/2 tables matched (mode: Row count + checksum). The comparison "
                              "of 1 more table matched too: it is not matched only because the orphan "
                              "check could not run (below).")
-    assert "mismatched" not in detail
+    assert "differ" not in detail
     status, detail = _check_status(ui, "Orphan check ran")
     assert status == "Failed"
     assert detail.startswith("The orphan check could not run for 1 table(s): app.order_items.")
@@ -634,7 +634,7 @@ def test_readiness_says_the_orphan_check_could_not_run_not_that_data_mismatched(
 def test_a_real_mismatch_with_a_failed_orphan_check_still_reads_as_a_mismatch() -> None:
     ui = _render(_failed_orphan_report(missing_row=True))
     status, detail = _check_status(ui, "Data identical")
-    assert status == "Failed" and "1 mismatched" in detail and "The comparison of" not in detail
+    assert status == "Failed" and ", 1 differs (" in detail and "The comparison of" not in detail
     assert _check_status(ui, "Orphan check ran")[0] == "Failed"
 
 

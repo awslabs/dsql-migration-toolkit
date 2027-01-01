@@ -822,8 +822,10 @@ class ValidationSummary:
 
     @property
     def differing_tables(self) -> tuple[str, ...]:
-        """Failed tables in which the comparison found a difference."""
-        return tuple(t for t in self.failed_tables if t not in self.uncompared_tables)
+        """Failed tables in which the comparison found a difference that the load did not
+        report: those with "Differs" in the result table (:func:`_table_result`)."""
+        others = {*self.uncompared_tables, *self.quarantine_explained_tables}
+        return tuple(t for t in self.failed_tables if t not in others)
 
     @property
     def reconcile_inapplicable_for_all(self) -> bool:
@@ -6490,9 +6492,7 @@ def report_verdict(
     differing = len(summary.differing_tables)
     # Nothing unexplained was found: what is left is to compare the rest.
     only_uncompared = (
-        bool(summary.uncompared_tables)
-        and not summary.orphan_count
-        and set(summary.differing_tables) <= set(explained_tables)
+        bool(summary.uncompared_tables) and not summary.orphan_count and not differing
     )
     if only_uncompared:
         label = (
@@ -7297,12 +7297,23 @@ def _render_readiness_checks(
     # below is the one that fails for it.
     orphan_only = len(summary.orphan_check_only_tables)
     data_mismatched = summary.mismatched_tables - orphan_only
+    differing = len(summary.differing_tables)
     _check(
         passed=data_mismatched == 0,
         label=_match_label,
         detail=(
             f"{summary.matched_tables}/{summary.total_tables} tables matched"
-            + (f", {data_mismatched} mismatched" if data_mismatched else "")
+            + (f", {differing} {'differs' if differing == 1 else 'differ'}" if differing else "")
+            + (
+                f", {summary.errored_tables} could not be compared"
+                if summary.errored_tables
+                else ""
+            )
+            + (
+                f", {len(explained_tables)} with missing rows explained"
+                if explained_tables
+                else ""
+            )
             + f" (mode: {_mode_title(summary.mode)})."
             + (
                 f" The comparison of {orphan_only} more "
@@ -7774,8 +7785,9 @@ def _render_failing_table(
     Aurora DSQL triggers on a table whose CHECKSUM differs) follows the reasons, in
     their style: a likely cause, not a verdict.
     """
+    icon, color, _ = STATE_TONES[_table_result(item)[1]]
     with ui.row().classes("items-start gap-2 no-wrap w-full"):  # type: ignore[attr-defined]
-        ui.icon("cancel", color="red-6").classes("text-base mt-0.5")  # type: ignore[attr-defined]
+        ui.icon(icon, color=color).classes("text-base mt-0.5")  # type: ignore[attr-defined]
         with ui.column().classes("gap-0 min-w-0 flex-1"):  # type: ignore[attr-defined]
             with ui.row().classes("items-center gap-2 no-wrap w-full"):  # type: ignore[attr-defined]
                 ui.label(item.table).classes(  # type: ignore[attr-defined]

@@ -3245,6 +3245,11 @@ def blocked_header(summary: "Optional[ValidationSummary]") -> str:
             "tables it could not compare completely",
         ),
         (
+            summary.quarantine_explained_tables,
+            "table with missing rows explained",
+            "tables with missing rows explained",
+        ),
+        (
             summary.orphan_keys,
             "foreign key with orphan rows",
             "foreign keys with orphan rows",
