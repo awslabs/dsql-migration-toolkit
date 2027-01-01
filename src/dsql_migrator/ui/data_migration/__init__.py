@@ -822,7 +822,7 @@ def build_data_migration_screen(
         except TargetInUseError as refused:
             migration_state.before_load = before
             ui.notify(
-                in_use_by(refused.running, names).text,
+                in_use_by(refused.running, names, own_job_id=migration_state.job_id).text,
                 type="warning", position="top", multi_line=True,
             )
             return False

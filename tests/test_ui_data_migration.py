@@ -23449,7 +23449,7 @@ def test_a_confirmed_schema_replace_forgets_the_applied_foreign_keys() -> None:
 
     screen = inspect.getsource(sc.build_schema_conversion_screen)
     assert "_invalidate_applied_foreign_keys(replace_table_names(objects))" in screen
-    assert "_invalidate_applied_foreign_keys(replace_table_names(one))" in screen, (
+    assert screen.count("_invalidate_applied_foreign_keys(replaced)") == 2, (
         "both apply paths (bulk and per-object) must invalidate"
     )
     guard = "confirmed and replace_table_names("

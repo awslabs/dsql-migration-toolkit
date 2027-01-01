@@ -1763,8 +1763,10 @@ def _build_reload_dialog(ui, ctx: ExclusionDialogContext, *, insert_lines=(), hi
                 ui.notify("The rules changed since the tables to drop were listed: check the "
                           "list and click again.", type="warning")
                 return
-            # Nor are rules saved whose reload another browser session's load refuses.
-            in_use = tables_in_use(ctx.job_manager, ctx.session, tables)
+            # Nor are rules saved whose reload a running load would refuse.
+            in_use = tables_in_use(
+                ctx.job_manager, ctx.session, tables, own_job_id=ctx.migration_state.job_id
+            )
             if in_use is not None:
                 ui.notify(f"Nothing was saved. {in_use.text}", type="warning", multi_line=True)
                 return

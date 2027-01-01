@@ -23,7 +23,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from dsql_migrator.core.job_manager import JobManager
+from dsql_migrator.core.job_manager import JobManager, TargetInUseError
 from dsql_migrator.core.models import (
     SourceType,
     StepStatus,
@@ -215,13 +215,13 @@ def test_change_and_reload_saves_no_rule_while_another_load_writes_the_table(
 # ---------------------------------------------------------------------------
 
 
-def _replace(monkeypatch, jobs, *, mode=ApplyMode.REPLACE, own_job_id=None):
+def _replace(monkeypatch, jobs, *, mode=ApplyMode.REPLACE, own_job_id=None, **kwargs):
     state = DataMigrationState()
     state.migration_type, state.job_id = FLO, own_job_id
     monkeypatch.setattr(sc, "build_schema_conversion_screen", functools.partial(
         sc.build_schema_conversion_screen, data_migration_state=lambda: state))
     monkeypatch.setattr(replace_screen, "_Jobs", lambda: jobs)
-    return replace_screen._screen(monkeypatch, mode=mode)
+    return replace_screen._screen(monkeypatch, mode=mode, **kwargs)
 
 
 def _apply_all(s):
@@ -264,14 +264,17 @@ def test_the_choice_for_one_existing_object_only_offers_skip(monkeypatch, jobs) 
 def test_a_load_that_started_while_the_confirmation_was_open_stops_the_replace(
     monkeypatch, jobs, go
 ) -> None:
-    s = _replace(monkeypatch, jobs)
+    replaced: list = []
+    s = _replace(monkeypatch, jobs, on_replaced=replaced.append)
     step = WorkflowStep.SCHEMA_CONVERSION
     s.session.set_workflow(with_status(s.session.workflow, step, StepStatus.DONE))
+    s.session.set_schema_conversion_skipped(True)
     go(s)
     _load_elsewhere(jobs, "shop.items")
     s.ui.click("Confirm REPLACE")
     assert s.applier.calls == [] and len(jobs.list_jobs()) == 1
     assert get_status(s.session.workflow, step) is StepStatus.DONE
+    assert replaced == [] and s.session.schema_conversion_skipped
     said = "\n".join([*s.ui.texts, *(text for text, _kw in s.ui.notified)])
     assert "Another browser session has been loading" in said
 
@@ -302,22 +305,30 @@ def test_a_replace_that_lost_the_tables_at_the_last_moment_changes_nothing(
     assert "Nothing was dropped. Another browser session" in s.ui.notified[-1][0]
 
 
-def test_a_running_replace_holds_its_tables_against_a_load(monkeypatch, jobs) -> None:
+@pytest.mark.parametrize("go", [_apply_all, _one_object])
+def test_a_running_replace_holds_its_tables_against_a_load(monkeypatch, jobs, go) -> None:
+    # FAILS WITHOUT THE FIX for one object: a load confirmed while its table was dropped and
+    # re-created started, and the rows it had written went with the old table.
     s = _replace(monkeypatch, jobs)
-    dropping = threading.Event()
+    asked, done = [], threading.Event()
 
-    def _slow(*_a, **_k):
-        dropping.set()
-        jobs.release.wait(20)
+    def _dropping(*_a, **_k):
+        with pytest.raises(TargetInUseError):
+            _load_elsewhere(jobs, "shop.items")
+        asked.append(live.tables_in_use(
+            jobs, s.session, ["shop.items", "shop.other"], own_job_id=None))
+        done.set()
         return []
 
-    monkeypatch.setattr(sc, "run_schema_apply", _slow)
-    _apply_all(s)
+    monkeypatch.setattr(sc, "run_schema_apply", _dropping)
+    go(s)
     s.ui.click("Confirm REPLACE")
-    assert dropping.wait(5)
-    found = live.tables_in_use(jobs, s.session, ["shop.items", "shop.other"])
-    assert found.header == "Schema Conversion is replacing these tables now"
-    assert "dropping and re-creating 1 of these tables since" in found.text
+    assert done.wait(5)
+    assert asked[0].header == "Schema Conversion is replacing these tables now"
+    assert "dropping and re-creating 1 of these tables since" in asked[0].text
+    for job in jobs.list_jobs():
+        jobs.wait(job.job_id, timeout=5)
+    _load_elsewhere(jobs, "shop.items")  # free again
 
 
 def test_a_second_confirm_leaves_the_running_replace_and_its_progress_alone(
@@ -353,6 +364,19 @@ def test_this_sessions_own_load_is_named_as_such(monkeypatch, jobs) -> None:
     assert "choose Stop Full Load in Data Migration" in texts and "browser" not in texts
 
 
+def test_a_load_started_in_another_tab_of_this_browser_is_this_sessions_own(
+    monkeypatch, jobs
+) -> None:
+    # FAILS WITHOUT THE FIX: "Another browser session is loading these tables now".
+    s = _session(monkeypatch, jobs, job=_loaded(), status=StepStatus.DONE)
+    other_tab = wire._open_header_dialog(monkeypatch, s)  # drew the finished load
+    _start(monkeypatch, s)
+    _click(other_tab, "Re-run Full Load")
+    text = _text(other_tab)
+    assert "The Full Load of this session has been loading these tables since" in text
+    assert "Another browser" not in text and other_tab.start().enabled is False
+
+
 # ---------------------------------------------------------------------------
 # What it says
 # ---------------------------------------------------------------------------
@@ -368,18 +392,22 @@ def _at(monkeypatch, jobs, started):
     )
 
 
+def _in_use(jobs, session, *tables):
+    return live.tables_in_use(jobs, session, tables, own_job_id=None)
+
+
 def test_the_start_time_has_its_date_when_it_is_not_today(monkeypatch, jobs) -> None:
     now = datetime.now(timezone.utc)
     job_id, session = _at(monkeypatch, jobs, now)
-    assert f"since {now:%H:%M} UTC: app.a." in live.tables_in_use(jobs, session, ["app.a"]).text
+    assert f"since {now:%H:%M} UTC: app.a." in _in_use(jobs, session, "app.a").text
     jobs._records[job_id].started_at = old = now - timedelta(days=2)
-    assert f"since {old:%Y-%m-%d %H:%M} UTC" in live.tables_in_use(jobs, session, ["app.a"]).text
+    assert f"since {old:%Y-%m-%d %H:%M} UTC" in _in_use(jobs, session, "app.a").text
 
 
 def test_a_stopped_load_that_still_writes_asks_for_a_minute(monkeypatch, jobs) -> None:
     job_id, session = _at(monkeypatch, jobs, datetime.now(timezone.utc))
     jobs.request_cancel(job_id)
-    found = live.tables_in_use(jobs, session, ["app.a"])
+    found = _in_use(jobs, session, "app.a")
     assert found.header == "A stopped Full Load is still writing to these tables"
     assert found.text.endswith("to this table: app.a. Try again in a minute.")
 
@@ -388,7 +416,7 @@ def test_a_name_longer_than_aurora_dsql_stores_matches_its_cut_form(monkeypatch,
     _job_id, session = _at(monkeypatch, jobs, datetime.now(timezone.utc))
     long = "app." + "x" * 63
     _load_elsewhere(jobs, long + "_tail")
-    assert live.tables_in_use(jobs, session, [long]) is not None
+    assert _in_use(jobs, session, long) is not None
 
 
 # ---------------------------------------------------------------------------

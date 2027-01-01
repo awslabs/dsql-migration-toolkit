@@ -855,3 +855,25 @@ def test_a_job_read_back_after_a_restart_holds_no_table() -> None:
     manager = JobManager(store=store)
     assert manager.get_status("old").status == "FAILED"
     assert manager.running_writes("c1") == []
+
+
+def test_work_its_caller_waits_for_holds_its_tables_while_it_writes() -> None:
+    manager = JobManager(stall_timeout_seconds=0)
+    with pytest.raises(RuntimeError, match="boom"):
+        with manager.holding(_writes("app.a", replaces=True)):
+            assert manager.reap_stalled_jobs() == []  # no worker of it can hang unseen
+            with pytest.raises(TargetInUseError) as refused:
+                manager.submit(_ends_done, writes=_writes("app.a"))
+            assert refused.value.running[0].writes.replaces
+            manager.submit(_ends_done, writes=_writes("app.b"))
+            raise RuntimeError("boom")
+    assert manager.running_writes("c1") == []  # free again, however it ended
+    release = threading.Event()
+    manager.submit(lambda _h: release.wait(10), writes=_writes("app.a"))
+    with pytest.raises(TargetInUseError):
+        with manager.holding(_writes("app.a")):
+            pytest.fail("it wrote to a table that a job is filling")
+    with manager.holding(None):
+        assert len(manager.running_writes("c1")) == 1
+    assert len(manager.list_jobs()) == 2  # the two jobs, and nothing of the callers
+    release.set()

@@ -2222,10 +2222,11 @@ def build_schema_conversion_screen(
     def _tables_in_use(tables: Sequence[str]) -> "Optional[TablesInUse]":
         """Why a REPLACE cannot drop ``tables`` now: a Full Load, of this or another browser
         session, or another REPLACE writes to one of them."""
+        return tables_in_use(job_manager, session, tables, own_job_id=_own_load_id())
+
+    def _own_load_id() -> Optional[str]:
         state = data_migration_state() if data_migration_state is not None else None
-        return tables_in_use(
-            job_manager, session, tables, own_job_id=getattr(state, "job_id", None)
-        )
+        return getattr(state, "job_id", None)
 
     def _say_tables_in_use(in_use: "TablesInUse") -> None:
         ui.notify(  # type: ignore[attr-defined]
@@ -2397,7 +2398,9 @@ def build_schema_conversion_screen(
             session.set_schema_conversion_skipped(skipped)
             if results is not None:
                 conv_state.set_apply_results(results)
-            _say_tables_in_use(in_use_by(refused.running, replaced))
+            _say_tables_in_use(
+                in_use_by(refused.running, replaced, own_job_id=_own_load_id())
+            )
 
     def _selected_apply_names() -> set[str]:
         """Object names in the user's current apply scope (Requirement 10.1/10.4).
@@ -2973,26 +2976,39 @@ def build_schema_conversion_screen(
             )
             return None
 
-        if mode is ApplyMode.REPLACE and confirmed and replace_table_names(one):
-            # The dialog's check again: a CDC pipeline can start while it is open.
-            writers = await _cdc_writers(replace_table_names(one))
-            in_use = _tables_in_use(replace_table_names(one))
-            if writers.found or in_use is not None:
-                _safe_post_await_ui(client, lambda: _open_block_dialog(writers, in_use))
-                return None
-            _invalidate_applied_foreign_keys(replace_table_names(one))
-        # Applying converted DDL means the step is no longer "skipped".
-        session.set_schema_conversion_skipped(False)
-        results = await _run.io_bound(
-            run_schema_apply, one, applier=applier, mode=mode, confirmed=confirmed,
-            # The single-object path forces REPLACE for any EDITED object even in global
-            # SKIP mode, so it is the likeliest route straight after a key edit -- and it
-            # reproduced the recreate failure verbatim until it was given the pre-drop too.
-            predrop_foreign_keys=_predrop_replace_blocking_foreign_keys,
-        )
-        if mode is ApplyMode.REPLACE and confirmed and replace_table_names(one):
+        replaced = replace_table_names(one) if mode is ApplyMode.REPLACE and confirmed else []
+        # The dialog's checks again: a CDC pipeline or a Full Load can start while it is open.
+        writers = await _cdc_writers(replaced) if replaced else CdcWriters()
+        if writers.found:
+            _safe_post_await_ui(client, lambda: _open_block_dialog(writers))
+            return None
+
+        def _apply_one() -> "list[ObjectApplyResult]":
+            # Held by the thread that drops the table, so until it has finished even when this
+            # page is closed: a load confirmed meanwhile would lose the rows it had written.
+            with job_manager.holding(target_writes(session, replaced, replaces=True)):
+                if replaced:
+                    _invalidate_applied_foreign_keys(replaced)
+                # Applying converted DDL means the step is no longer "skipped".
+                session.set_schema_conversion_skipped(False)
+                return run_schema_apply(
+                    one, applier=applier, mode=mode, confirmed=confirmed,
+                    # The single-object path forces REPLACE for any EDITED object even in
+                    # global SKIP mode, so it is the likeliest route straight after a key edit
+                    # -- and it reproduced the recreate failure verbatim until it was given
+                    # the pre-drop too.
+                    predrop_foreign_keys=_predrop_replace_blocking_foreign_keys,
+                )
+
+        try:
+            results = await _run.io_bound(_apply_one)
+        except TargetInUseError as refused:
+            in_use = in_use_by(refused.running, replaced, own_job_id=_own_load_id())
+            _safe_post_await_ui(client, lambda: _open_block_dialog(writers, in_use))
+            return None
+        if replaced:
             # Again at the end, as the bulk apply does.
-            _invalidate_applied_foreign_keys(replace_table_names(one))
+            _invalidate_applied_foreign_keys(replaced)
         _invalidate_applier_cache_if_target_changed(results)
         conv_state.merge_apply_results(results)
         # The same per-object audit line the bulk path writes. Without it this button --

@@ -1912,7 +1912,9 @@ def _render_full_load_step(
                 view_drops=view_drops,
                 cdc_writers=cdc_writers,
                 open_cdc_deploy=open_cdc_deploy() if open_cdc_deploy is not None else None,
-                in_use=lambda names: tables_in_use(job_manager, session, names),
+                in_use=lambda names: tables_in_use(
+                    job_manager, session, names, own_job_id=migration_state.job_id
+                ),
             )
         finally:
             _confirm_busy["value"] = False

@@ -72,10 +72,10 @@ def _of_these(count: int, asked: int) -> str:
 
 
 def tables_in_use(
-    job_manager, session, tables: "Iterable[str]", *, own_job_id: Optional[str] = None
+    job_manager, session, tables: "Iterable[str]", *, own_job_id: Optional[str]
 ) -> Optional[TablesInUse]:
     """Why ``tables`` cannot be loaded or replaced on the connected cluster now, or ``None``.
-    Memory only."""
+    ``own_job_id``: see :func:`in_use_by`. Memory only."""
     asked = list(tables)
     running = _running(job_manager, _target_of(session), [_stored(name) for name in asked])
     return in_use_by(running, asked, own_job_id=own_job_id) if running else None
@@ -85,11 +85,12 @@ def in_use_by(
     running: "Iterable[RunningWrites]",
     tables: "Iterable[str]",
     *,
-    own_job_id: Optional[str] = None,
+    own_job_id: Optional[str],
 ) -> TablesInUse:
     """What the jobs in ``running`` do to ``tables``, and what to do about it. Pure.
 
-    ``own_job_id`` is this session's own Full Load: its owner can stop it here."""
+    ``own_job_id`` is this session's own Full Load, which its owner can stop here. Two tabs
+    of one browser are one session: the other tab can have started it."""
     asked = list(dict.fromkeys(tables))
     stored = {name: _stored(name) for name in asked}
     header, sentences = "", []

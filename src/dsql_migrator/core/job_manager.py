@@ -50,9 +50,10 @@ from __future__ import annotations
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Callable, Iterable, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Optional
 
 from dsql_migrator.core.models import MigrationJob
 
@@ -451,10 +452,7 @@ class JobManager:
         with self._lock:
             if new_id in self._records:
                 raise ValueError(f"job_id already exists: {new_id}")
-            if writes is not None:
-                held = self.running_writes(writes.target, writes.tables)
-                if held:
-                    raise TargetInUseError(held)
+            self._refuse_held(writes)
             record = _JobRecord(
                 job=MigrationJob(job_id=new_id),
                 thread=thread,
@@ -473,6 +471,37 @@ class JobManager:
             self._mark_failed(new_id, exc)
             raise
         return new_id
+
+    def _refuse_held(self, writes: Optional[TargetWrites]) -> None:
+        """Raise :class:`TargetInUseError` while a job writes to one of the tables. Must hold
+        the lock, until the caller's own ``writes`` are registered."""
+        held = self.running_writes(writes.target, writes.tables) if writes is not None else []
+        if held:
+            raise TargetInUseError(held)
+
+    @contextmanager
+    def holding(self, writes: Optional[TargetWrites]) -> "Iterator[None]":
+        """Hold the tables of ``writes`` while the calling thread itself writes to them.
+
+        For work whose caller waits for it, so that it is no job to follow or to stop. The
+        check and the registration are one step, as in :meth:`submit`:
+        :class:`TargetInUseError` while a job writes to one of them. ``None`` holds nothing.
+        """
+        hold_id = uuid.uuid4().hex
+        with self._lock:
+            self._refuse_held(writes)
+            self._records[hold_id] = _JobRecord(
+                job=MigrationJob(job_id=hold_id, status="RUNNING"),
+                thread=threading.current_thread(),
+                durable=False,
+                writes=writes,
+                started_at=datetime.now(timezone.utc),
+            )
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._records.pop(hold_id, None)
 
     def running_writes(
         self, target: str, tables: "Optional[Iterable[str]]" = None
