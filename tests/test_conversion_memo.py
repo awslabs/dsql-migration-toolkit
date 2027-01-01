@@ -989,6 +989,7 @@ def test_the_run_buttons_wait_for_the_conversion(monkeypatch, conversions) -> No
     )
     conv = app_module.SCHEMA_CONVERSION_STORE.get_or_create("s1")
     conv.ticked_node_ids = ["table:app.users"]
+    conv.selection_touched = True  # the user ticked it
     guard = guards["run_guards"]
     schema, data = guard[WorkflowStep.SCHEMA_CONVERSION], guard[WorkflowStep.FULL_LOAD]
     assert schema() == data() == cm.CONVERSION_PREPARING_REASON
@@ -996,3 +997,8 @@ def test_the_run_buttons_wait_for_the_conversion(monkeypatch, conversions) -> No
     conv.conversion_memo.conversion(inventory, MYSQL)
     assert schema() is None
     assert data() != cm.CONVERSION_PREPARING_REASON
+    # Selected because the page was opened, not by the user: Run would apply DDL nobody saw.
+    conv.selection_touched = False
+    assert schema() == 'Choose "Generate DDL for selected" in the step first.'
+    conv.generated_node_ids = ["table:app.users"]
+    assert schema() is None

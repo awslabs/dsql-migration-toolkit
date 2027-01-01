@@ -236,9 +236,12 @@ def capture_session_snapshot(
             if conv_state.generated_node_ids is not None  # type: ignore[attr-defined]
             else None
         ),
+        # [] is a selection the user emptied; None, that they never chose one: the screen
+        # selects everything for None only.
         ticked_node_ids=(
             list(conv_state.ticked_node_ids)  # type: ignore[attr-defined]
             if conv_state.ticked_node_ids  # type: ignore[attr-defined]
+            or getattr(conv_state, "selection_touched", False)
             else None
         ),
         edited_target_ddls=dict(conv_state.edited_target_ddls),  # type: ignore[attr-defined]
@@ -761,6 +764,8 @@ def apply_session_snapshot(
         conv_state.generated_node_ids = list(snapshot.generated_node_ids)  # type: ignore[attr-defined]
     if snapshot.ticked_node_ids is not None:
         conv_state.ticked_node_ids = list(snapshot.ticked_node_ids)  # type: ignore[attr-defined]
+    if snapshot.generated_node_ids is not None or snapshot.ticked_node_ids is not None:
+        conv_state.selection_touched = True  # type: ignore[attr-defined]
     if snapshot.edited_target_ddls:
         from dsql_migrator.core.converter import without_composite_placeholder
 
@@ -1106,12 +1111,13 @@ def _conversion_edit_sig(conv_state: object) -> tuple:
         return (0,)
     edited = getattr(conv_state, "edited_target_ddls", None) or {}
     ticked = getattr(conv_state, "ticked_node_ids", None)
+    touched = getattr(conv_state, "selection_touched", False)
     return (
         len(edited),
         tuple(sorted(edited)),
         hash(frozenset(edited.items())),
         bool(getattr(conv_state, "preserve_foreign_keys", True)),
-        tuple(ticked) if ticked else None,
+        tuple(ticked or ()) if ticked or touched else None,
     )
 
 

@@ -516,3 +516,109 @@ def test_a_retried_object_is_the_newest_result() -> None:
     for result in (*one, one[0]):
         state.record_apply_progress(result)
     assert [r.object_name for r in state.apply_results] == ["app.b", "app.a"]
+
+
+# ---------------------------------------------------------------------------
+# Everything is selected when the step is opened
+# ---------------------------------------------------------------------------
+
+
+def _opened(monkeypatch, *, tables: int = 3, status=None) -> _Screen:
+    """The step as it is when nothing was generated yet."""
+    from dsql_migrator.ui.workflow import WorkflowStep, with_status
+
+    s = _Screen(monkeypatch, tables=tables, views=1)
+    s.state.generated_node_ids = None
+    if status is not None:
+        s.session.set_workflow(
+            with_status(s.session.workflow, WorkflowStep.SCHEMA_CONVERSION, status)
+        )
+    s.render()
+    return s
+
+
+def _ticked(s: _Screen) -> "list[str]":
+    source_tree = s.of("Tree")[0]
+    assert sorted(source_tree.props["ticked"]) == sorted(s.state.ticked_node_ids)
+    return sorted(s.state.ticked_node_ids)
+
+
+def test_every_object_is_selected_when_the_step_is_opened(monkeypatch) -> None:
+    s = _opened(monkeypatch)
+    at_first = _ticked(s)
+    assert at_first == ["table:app.t0000", "table:app.t0001", "table:app.t0002", "view:app.v0000"]
+    assert s.state.generated_node_ids is None  # selected, not generated
+    s.click("Select all")
+    assert _ticked(s) == at_first  # exactly what the button selects
+
+
+def test_a_selection_the_user_emptied_or_changed_is_never_filled_again(monkeypatch) -> None:
+    s = _opened(monkeypatch)
+    s.click("Unselect all")
+    s.render()
+    assert _ticked(s) == []
+    # One object left ticked, as the browser reports it.
+    from nicegui.events import GenericEventArguments
+
+    other = _opened(monkeypatch)
+    tree = other.of("Tree")[0]
+    (listener,) = [e for e in tree._event_listeners.values() if e.type == "update:ticked"]
+    listener.handler(
+        GenericEventArguments(sender=tree, client=other.client, args=["table:app.t0001"])
+    )
+    other.render()
+    assert _ticked(other) == ["table:app.t0001"]
+
+
+@pytest.mark.parametrize("how", ["DONE", "FAILED", "generated"])
+def test_nothing_is_selected_over_a_step_that_already_ran(monkeypatch, how) -> None:
+    if how == "generated":
+        s = _Screen(monkeypatch, tables=3)
+    else:
+        s = _opened(monkeypatch, status=sc.StepStatus[how])
+        # _Screen drew the step once before it had that status, with everything generated.
+    assert s.state.ticked_node_ids == []
+
+
+def test_all_objects_follow_a_refreshed_source_until_the_user_chooses(monkeypatch) -> None:
+    s = _opened(monkeypatch)
+    s.state.ticked_node_ids = ["table:app.dropped"]  # selected by the screen, now gone
+    s.render()
+    assert "table:app.dropped" not in _ticked(s) and len(_ticked(s)) == 4
+
+
+# ---------------------------------------------------------------------------
+# "Schema already prepared?" goes away once an apply finished the step
+# ---------------------------------------------------------------------------
+
+_SKIP = "Skip conversion & continue to Data Migration"
+
+
+def _offers_skip(s: _Screen) -> bool:
+    return _SKIP in [e.text for e in s.of("Button")]
+
+
+def test_skip_conversion_is_offered_until_an_apply_finished_the_step(monkeypatch) -> None:
+    for status in ("NOT_STARTED", "IN_PROGRESS", "FAILED"):
+        s = _opened(monkeypatch, status=sc.StepStatus[status])
+        assert _offers_skip(s) and "Schema already prepared?" in s.texts, status
+    done = _opened(monkeypatch, status=sc.StepStatus.DONE)
+    assert not _offers_skip(done) and "Schema already prepared?" not in done.texts
+    # A skipped step was not applied: it can still be skipped through to Data Migration.
+    done.session.set_schema_conversion_skipped(True)
+    done.render()
+    assert _offers_skip(done)
+
+
+@pytest.mark.parametrize("check,header", [
+    ("cdc_active_check", "CDC_APPLY_BLOCK_HEADER"),
+    ("cdc_unverified_check", "CDC_APPLY_UNVERIFIED_HEADER"),
+])
+def test_the_cdc_warnings_stay_when_the_step_is_done(monkeypatch, check, header) -> None:
+    build = sc.build_schema_conversion_screen
+    monkeypatch.setattr(
+        sc, "build_schema_conversion_screen",
+        lambda *a, **k: build(*a, **{**k, check: lambda: True}),
+    )
+    s = _opened(monkeypatch, status=sc.StepStatus.DONE)
+    assert getattr(sc, header) in s.texts and _offers_skip(s)

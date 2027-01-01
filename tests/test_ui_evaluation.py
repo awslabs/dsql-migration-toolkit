@@ -1612,7 +1612,7 @@ def test_effort_summary_states_how_many_objects_need_work() -> None:
 
     ui = _ItemUi()
     _render_assessment(ui, report)
-    assert f"({needing} of {len(report.items)} objects need work)" in ui.texts
+    assert f"({needing} of {len(report.items)} objects need a review or work)" in ui.texts
 
 
 def test_effort_summary_is_omitted_when_no_object_needs_work() -> None:
@@ -3120,3 +3120,358 @@ def test_the_search_matches_a_rule_and_the_conflict_badges_are_bounded() -> None
     _render_target(ui, result)
     assert "app.t0" in ui.texts and f"app.t{TARGET_CONFLICT_BADGES}" not in ui.texts
     assert any("and 5 more" in text for text in ui.texts)
+
+
+# -- The evaluation starts by itself the first time its page is opened --------------------------
+
+
+class _EvaluationPage:
+    """The real Evaluation screen of one session, drawn through the recording double."""
+
+    def __init__(self, monkeypatch, introspect) -> None:
+        import sys
+        import types
+
+        from dsql_migrator.ui.evaluation import EvaluationStore
+        from dsql_migrator.ui.session import SessionStore
+
+        self.ui = _ItemUi()
+        fake = types.ModuleType("nicegui")
+        fake.ui = self.ui  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "nicegui", fake)
+        self.reads = 0
+        page = self
+
+        class _Source:
+            def introspect(self, conn, *, progress=None):
+                page.reads += 1
+                return introspect(progress)
+
+        self._source = _Source()
+        self.sessions, self.evaluations = SessionStore(), EvaluationStore()
+        self.manager = JobManager()
+        self.connect()
+        self.content, self.runner = self.tab()
+
+    def connect(self, *, tested: bool = True) -> None:
+        session = self.session
+        session.set_source(SourceConnectionConfig(host="db", database="shop"), None)
+        session.set_target(_target_config())
+        session.set_source_verified(tested)
+        session.set_target_verified(tested)
+
+    def tab(self):
+        """The screen's builder, as each browser tab of the session gets its own."""
+        from dsql_migrator.ui.evaluation import build_evaluation_screen
+
+        target, _ = _target_factory(_empty_target())
+        return build_evaluation_screen(
+            self.sessions, "s1", job_manager=self.manager, eval_store=self.evaluations,
+            introspector_factory=lambda _password: self._source, target_browser_factory=target,
+        )
+
+    @property
+    def session(self):
+        return self.sessions.get_or_create("s1")
+
+    @property
+    def state(self) -> EvaluationState:
+        return self.evaluations.get_or_create("s1")
+
+    @property
+    def status(self) -> StepStatus:
+        from dsql_migrator.ui.workflow import WorkflowStep, get_status
+
+        return get_status(self.session.workflow, WorkflowStep.EVALUATION)
+
+    def draw(self, content=None) -> "list[str]":
+        """Draw the page again; the texts of this drawing."""
+        mark = len(self.ui.texts)
+        (content or self.content)(lambda: None)
+        return self.ui.texts[mark:]
+
+    def finish(self) -> None:
+        assert self.manager.wait(self.state.job_id, timeout=5.0)
+
+
+def test_the_evaluation_starts_once_when_its_page_is_first_opened(monkeypatch) -> None:
+    import threading
+
+    release = threading.Event()
+    page = _EvaluationPage(monkeypatch, lambda _p: release.wait(5) and _inventory_with_fk())
+    drawn = page.draw()
+    first = page.state.job_id
+    # The same drawing already shows the run, not a page that asks for it.
+    assert page.status is StepStatus.IN_PROGRESS and "Ready to evaluate" not in drawn
+    assert "Starting evaluation..." in drawn or "Introspecting source schema..." in drawn
+    page.draw()
+    page.draw(page.tab()[0])  # a second tab of the session
+    release.set()
+    page.finish()
+    assert page.status is StepStatus.DONE and page.state.result is not None
+    page.draw()
+    assert (page.reads, page.state.job_id) == (1, first)
+
+
+def test_a_failed_automatic_evaluation_is_not_started_again(monkeypatch) -> None:
+    import threading
+
+    drawn_once = threading.Event()
+
+    def _down(_progress):
+        drawn_once.wait(5)
+        raise RuntimeError("source unreachable")
+
+    page = _EvaluationPage(monkeypatch, _down)
+    page.draw()
+    drawn_once.set()
+    page.finish()
+    assert page.status is StepStatus.FAILED
+    for _ in range(2):
+        drawn = page.draw()
+        assert "Evaluation failed" in drawn and any("source unreachable" in t for t in drawn)
+    page.connect()  # tested again: still the user's to start
+    page.draw()
+    assert page.reads == 1
+    page.runner()
+    page.finish()
+    assert page.reads == 2
+
+
+def test_an_evaluation_the_user_stopped_is_not_started_again(monkeypatch) -> None:
+    import threading
+
+    reading, release = threading.Event(), threading.Event()
+
+    def _slow(progress):
+        reading.set()
+        release.wait(5)
+        progress(1, 2)
+        raise AssertionError("not reached: the cancel lands at the table boundary")
+
+    page = _EvaluationPage(monkeypatch, _slow)
+    page.draw()
+    assert reading.wait(5)
+    page.ui.buttons["Cancel evaluation"][-1]()
+    release.set()
+    page.finish()
+    drawn = page.draw()
+    assert page.status is StepStatus.NOT_STARTED
+    assert "Evaluation cancelled" in drawn and "Ready to evaluate" in drawn
+    assert page.reads == 1
+
+
+def test_the_evaluation_waits_for_tested_connections_also_after_start_over(monkeypatch) -> None:
+    page = _EvaluationPage(monkeypatch, lambda _p: _inventory_with_fk())
+    page.connect(tested=False)
+    assert "Ready to evaluate" in page.draw() and page.reads == 0
+    page.connect()
+    page.draw()
+    page.finish()
+    assert page.reads == 1
+    page.sessions.reset_in_place("s1")
+    page.evaluations.reset_in_place("s1")
+    page.draw()
+    assert (page.reads, page.status) == (1, StepStatus.NOT_STARTED)
+    page.connect()
+    page.draw()
+    page.finish()
+    assert page.reads == 2
+
+
+def test_no_evaluation_starts_over_a_restored_report_or_a_restored_failure(monkeypatch) -> None:
+    from dsql_migrator.ui.workflow import WorkflowStep, with_status
+
+    page = _EvaluationPage(monkeypatch, lambda _p: _inventory_with_fk())
+    page.state.set_result(_bulk_result(_bulk_items(2)))
+    page.draw()
+    page.evaluations.reset_in_place("s1")
+    page.session.set_workflow(
+        with_status(page.session.workflow, WorkflowStep.EVALUATION, StepStatus.FAILED)
+    )
+    page.draw()
+    assert page.reads == 0
+
+
+# -- The verdict says what a review is, and what is really made by hand ---------------------------
+
+
+def _ci_table(name: str) -> TableDef:
+    return TableDef(
+        name=name,
+        columns=[
+            ColumnDef(name="id", mysql_type="int", nullable=False),
+            ColumnDef(name="label", mysql_type="varchar(50)", collation="utf8mb4_0900_ai_ci"),
+        ],
+        primary_key=["id"],
+    )
+
+
+def test_a_schema_that_converts_without_an_edit_is_not_called_manual_conversion() -> None:
+    """Every MySQL table with a case-insensitive text column is "Review needed": it converts,
+    and the application may need a change. The verdict called that manual conversion."""
+    from dsql_migrator.core.assessor import CompatibilityAssessor
+    from dsql_migrator.ui.evaluation import _SCORE_BANDS, compute_migration_score
+
+    inventory = SourceInventory(tables=[_ci_table(f"app.t{i}") for i in range(6)])
+    score = compute_migration_score(CompatibilityAssessor().assess(inventory))
+    assert (score.band, score.score, score.tone) == ("Moderate effort", 57, "warning")
+    assert score.summary == (
+        "Several objects need a review: after the conversion, your application may see "
+        "different behavior."
+    )
+    assert not [text for *_rest, text in _SCORE_BANDS if "manual" in text]
+
+
+def test_the_verdict_counts_what_must_be_re_created_by_hand() -> None:
+    from dsql_migrator.core.assessor import CompatibilityAssessor
+    from dsql_migrator.core.models import ObjectRef, ObjectType, SourceType
+    from dsql_migrator.ui.evaluation import compute_migration_score
+
+    tables = [_ci_table(f"app.t{i}") for i in range(20)]
+    report = CompatibilityAssessor().assess(
+        SourceInventory(
+            tables=tables,
+            triggers=[
+                ObjectRef(name=f"app.trg_{x}", object_type=ObjectType.TRIGGER) for x in "ab"
+            ],
+            routines=[ObjectRef(name="app.pay", object_type=ObjectType.PROCEDURE)],
+        )
+    )
+    assert compute_migration_score(report).summary.endswith(
+        " 2 triggers and 1 stored procedure must be re-created by hand: the tool does not "
+        "convert them."
+    )
+    # An event has no Aurora DSQL form to re-create: it is Unsupported, which says so.
+    event = CompatibilityAssessor().assess(
+        SourceInventory(
+            tables=tables,
+            events=[ObjectRef(name="app.nightly", object_type=ObjectType.EVENT)],
+        )
+    )
+    assert "by hand" not in compute_migration_score(event).summary
+    # A PostgreSQL trigger that is off on the source is left out, not re-created.
+    postgres = CompatibilityAssessor(source_type=SourceType.POSTGRES).assess(
+        SourceInventory(
+            triggers=[
+                ObjectRef(name="app.t.on", object_type=ObjectType.TRIGGER),
+                ObjectRef(
+                    name="app.t.off", object_type=ObjectType.TRIGGER, source_state="disabled"
+                ),
+            ],
+        )
+    )
+    assert compute_migration_score(postgres).summary.endswith(
+        " 1 trigger must be re-created by hand: the tool does not convert it."
+    )
+
+
+def test_the_verdict_counts_the_standalone_sequences_to_create() -> None:
+    from dsql_migrator.core.assessor import PG_STANDALONE_SEQUENCE_RULE_ID
+    from dsql_migrator.core.models import AssessmentItem, AssessmentReport
+    from dsql_migrator.ui.evaluation import compute_migration_score
+
+    item = AssessmentItem(
+        object_name="app.ticket_seq", rule_id=PG_STANDALONE_SEQUENCE_RULE_ID,
+        classification=Classification.MANUAL, kind="SEQUENCE", effort=EffortLevel.SIMPLE,
+    )
+    score = compute_migration_score(AssessmentReport.from_items([item]))
+    assert score.summary.endswith(
+        " 1 sequence must be re-created by hand: the tool does not convert it."
+    )
+
+
+# -- The list of findings above the objects ------------------------------------------------------
+
+
+def _with_findings(name: str, *rules: str, kind: str = "TABLE", advice: tuple = ()):
+    from dsql_migrator.core.models import (
+        AssessmentConcern,
+        AssessmentItem,
+        ConversionNoteKind,
+    )
+
+    concerns = [
+        AssessmentConcern(rule_id=rule, classification=Classification.MANUAL) for rule in rules
+    ] + [
+        AssessmentConcern(
+            rule_id=rule, classification=Classification.MANUAL,
+            note_kind=ConversionNoteKind.RECOMMENDATION,
+        )
+        for rule in advice
+    ]
+    return AssessmentItem(
+        object_name=name,
+        rule_id=concerns[0].rule_id if concerns else "COMPATIBLE",
+        classification=Classification.MANUAL if rules else Classification.AUTO,
+        kind=kind,
+        concerns=concerns,
+    )
+
+
+def test_the_findings_say_how_many_objects_have_each_most_first() -> None:
+    from dsql_migrator.ui.evaluation import assessment_findings
+
+    items = [
+        _with_findings("app.a", "CI_COLLATION", "ENUM_SET_TYPE", advice=("AUTO_INCREMENT",)),
+        _with_findings("app.b", "CI_COLLATION", "CI_COLLATION", advice=("AUTO_INCREMENT",)),
+        _with_findings("app.c", advice=("AUTO_INCREMENT",)),
+        _with_findings("app.v", "CI_COLLATION", kind="VIEW"),
+        _with_findings("UTC+9", "SOURCE_TIME_ZONE", kind="DATABASE"),
+        _with_findings("app.clean"),
+    ]
+    # Advice last: nearly every table has one, and nothing has to be decided for it.
+    assert [(f.rule_id, f.objects, f.classification) for f in assessment_findings(items)] == [
+        ("CI_COLLATION", "3 objects", "MANUAL"),
+        ("ENUM_SET_TYPE", "1 table", "MANUAL"),
+        ("SOURCE_TIME_ZONE", "1 database-level item", "MANUAL"),
+        ("AUTO_INCREMENT", "3 tables", "RECOMMENDED"),
+    ]
+
+
+def test_a_finding_filters_the_objects_and_a_second_click_lists_them_all() -> None:
+    from dsql_migrator.core.models import AssessmentReport
+    from dsql_migrator.ui.evaluation import _render_assessment
+
+    report = AssessmentReport.from_items(
+        [
+            _with_findings("app.a", "CI_COLLATION"),
+            _with_findings("app.b", "CI_COLLATION", advice=("AUTO_INCREMENT",)),
+            # Its id holds the one above: choosing that one must not list this.
+            _with_findings("step 2", "AUTO_INCREMENT_STEP", kind="DATABASE"),
+        ]
+    )
+    state = EvaluationState()
+    ui = _ItemUi()
+    _render_assessment(ui, report, eval_state=state)
+    (choose,) = ui.buttons["CI_COLLATION - 2 tables"]
+    choose()
+    assert state.name_filter == "CI_COLLATION" == ui.inputs[0][0].value
+    assert ui.texts[-1] != "" and "2 of 3 objects match" in ui.texts
+    choose()
+    assert state.name_filter == "" == ui.inputs[0][0].value
+    assert len(ui.inputs) == 1 and ui.refreshes == 2  # the object list alone, once a click
+    ui.buttons["AUTO_INCREMENT - 1 table"][-1]()
+    assert "1 of 3 objects match" in ui.texts
+
+
+def test_many_findings_show_the_first_ones_and_show_all_survives_a_redraw() -> None:
+    from dsql_migrator.core.models import AssessmentReport
+    from dsql_migrator.ui.evaluation import FINDINGS_SHOWN, _render_assessment
+
+    report = AssessmentReport.from_items(
+        [_with_findings(f"app.t{i}", *(f"RULE_{k}" for k in range(i, 8))) for i in range(8)]
+    )
+    state = EvaluationState()
+
+    def shown(ui) -> list:
+        return [text.split(" - ")[0] for text in ui.buttons if text.startswith("RULE_")]
+
+    ui = _ItemUi()
+    _render_assessment(ui, report, eval_state=state)
+    assert shown(ui) == ["RULE_7", "RULE_6", "RULE_5", "RULE_4", "RULE_3"]
+    assert len(shown(ui)) == FINDINGS_SHOWN
+    ui.buttons["Show all 8 findings"][-1]()
+    again = _ItemUi()
+    _render_assessment(again, report, eval_state=state)
+    assert len(shown(again)) == 8 and "Show fewer" in again.buttons

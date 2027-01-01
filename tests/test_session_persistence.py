@@ -2629,3 +2629,32 @@ def test_a_flush_that_times_out_names_the_unwritten_sessions(caplog) -> None:
     assert "s9" in caplog.text and "not uploaded" in caplog.text
     gate.set()
     assert store.flush(timeout=5)
+
+
+def test_an_emptied_object_selection_stays_empty_after_a_restart() -> None:
+    """Schema Conversion selects everything when nobody has chosen yet, so a restart must
+    tell a selection the user emptied from one never made."""
+    from dsql_migrator.ui.session_persistence import _conversion_edit_sig
+
+    def _fresh():
+        return (
+            SessionConnectionState(), EvaluationState(), SchemaConversionState(),
+            DataMigrationState(),
+        )
+
+    session, ev, conv, mig = _fresh()
+    untouched = capture_session_snapshot("s1", session, ev, conv, mig)
+    before = _conversion_edit_sig(conv)
+    conv.selection_touched = True
+    assert _conversion_edit_sig(conv) != before  # or the change would not be saved
+    emptied = capture_session_snapshot("s1", session, ev, conv, mig)
+    assert (untouched.ticked_node_ids, emptied.ticked_node_ids) == (None, [])
+    for snapshot, touched in ((untouched, False), (emptied, True)):
+        s2, e2, c2, m2 = _fresh()
+        apply_session_snapshot(snapshot, s2, e2, c2, m2)
+        assert (c2.ticked_node_ids, c2.selection_touched) == ([], touched)
+    # A session saved with generated DDL by an earlier version has no selection of its own.
+    older = untouched.model_copy(update={"generated_node_ids": ["table:orders"]})
+    s3, e3, c3, m3 = _fresh()
+    apply_session_snapshot(older, s3, e3, c3, m3)
+    assert c3.selection_touched is True

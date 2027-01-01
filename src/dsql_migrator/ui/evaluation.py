@@ -57,6 +57,7 @@ from dsql_migrator.core.assessor import (
     KIND_LABELS,
     PG_CATALOG_CHECKED_RULE_ID,
     PG_CATALOG_UNREAD_RULE_ID,
+    PG_STANDALONE_SEQUENCE_RULE_ID,
     CompatibilityAssessor,
     carry_probe_results,
     source_visibility_items,
@@ -81,6 +82,7 @@ from dsql_migrator.core.models import (
 from dsql_migrator.core.target_introspector import TargetIntrospector
 from dsql_migrator.ui.ai_assist import ai_is_usable
 from dsql_migrator.ui.connect import make_source_engine_factory
+from dsql_migrator.ui.cutover_objects import cutover_source_objects
 from dsql_migrator.ui.design import (
     EXPANSION_PANEL_CLASSES,
     definition_row,
@@ -549,6 +551,12 @@ _NO_EFFORT_PENALTY: dict[str, float] = {
 # "how ready is this migration", reusing the shared notice tones so the score
 # card matches the rest of the AWS-style UI.
 #
+# A "Review needed" object converts and its data migrates; what it may need is a change in
+# the application. So the texts say "review": "manual conversion" told the owner of a schema
+# that converts without one edit (every MySQL table with a case-insensitive text column is
+# Review needed) to plan for work there is not. What really is made by hand is said, with its
+# number, by :func:`_recreate_by_hand_text`.
+#
 # The ratio alone does not pick the band when something BLOCKS the migration, because an
 # average dilutes a blocker into nothing: one cluster-level quota item among 1,001
 # otherwise-clean tables is 1/1002 of the worst case, so the card read a green "Ready --
@@ -561,13 +569,15 @@ _SCORE_BANDS: tuple[tuple[int, str, str, str], ...] = (
     (90, "Ready", "success",
      "Almost everything converts automatically — a straightforward migration."),
     (70, "Low effort", "success",
-     "Mostly automatic with a little manual work on a few objects."),
+     "Most objects convert automatically or need only a short review."),
     (45, "Moderate effort", "warning",
-     "A meaningful share of objects need manual conversion — plan for it."),
+     "Several objects need a review: after the conversion, your application may see "
+     "different behavior."),
     (1, "Significant effort", "warning",
-     "Many objects need manual work or are unsupported — budget time and review."),
+     "Many objects need a review or cannot move as they are — plan time for them."),
     (0, "High effort", "error",
-     "Most objects need manual work or cannot move as-is — expect substantial rework."),
+     "Almost every object needs a lot of work or cannot move as it is — expect "
+     "substantial rework."),
 )
 
 # A database-level Aurora DSQL limit the source exceeds (tables / schemas / views per
@@ -702,6 +712,8 @@ def compute_migration_score(report: AssessmentReport) -> Optional[MigrationScore
             plural="" if unsupported == 1 else "s",
             verb="needs" if unsupported == 1 else "need",
         )
+    if not blockers:
+        summary += _recreate_by_hand_text(report)
 
     return MigrationScore(
         score=score,
@@ -713,6 +725,35 @@ def compute_migration_score(report: AssessmentReport) -> Optional[MigrationScore
         manual=manual,
         unsupported=unsupported,
     )
+
+
+def _kind_count(kind: str, count: int) -> str:
+    """``count`` objects of an assessment ``kind`` in words: "6 tables", "1 view"."""
+    if kind == KIND_DATABASE.upper():
+        noun = "database-level items"
+    else:
+        noun = KIND_LABELS.get(kind, "objects").lower()
+    return f"{count:,} {noun[:-1] if count == 1 else noun}"
+
+
+def _recreate_by_hand_text(report: AssessmentReport) -> str:
+    """The verdict's sentence on what the tool does not convert, or ``""``: the triggers,
+    functions and procedures Cut over lists to re-create, and the PostgreSQL sequences no
+    column owns. An event or a materialized view is not among them: it has no Aurora DSQL
+    form to re-create, and is Unsupported."""
+    counts: dict[str, int] = {}
+    for group in cutover_source_objects(report, is_postgres=False):
+        if group.to_create:
+            counts[group.kind] = counts.get(group.kind, 0) + len(group.names)
+    for item in report.items:
+        if item.rule_id == PG_STANDALONE_SEQUENCE_RULE_ID:
+            counts[item.kind] = counts.get(item.kind, 0) + 1
+    if not counts:
+        return ""
+    parts = [_kind_count(kind, counts[kind]) for kind in _KIND_DISPLAY_ORDER if kind in counts]
+    listed = " and ".join([", ".join(parts[:-1]), parts[-1]] if len(parts) > 1 else parts)
+    them = "it" if sum(counts.values()) == 1 else "them"
+    return f" {listed} must be re-created by hand: the tool does not convert {them}."
 
 
 def _blocked_summary(blockers: list) -> str:
@@ -800,6 +841,70 @@ def sort_assessment_items(items: list) -> list:
     return importance_order(items)
 
 
+def _finding_rule_ids(item: AssessmentItem) -> list[str]:
+    """The rule ids of an object's findings; its own for a report saved before findings were
+    kept one by one."""
+    return [concern.rule_id for concern in (item.concerns or ())] + [item.rule_id]
+
+
+@dataclass(frozen=True)
+class AssessmentFinding:
+    """One finding across the schema: its rule id (the name the objects, the search and the
+    manual use), the most severe class it has, and how many objects have it ("6 tables")."""
+
+    rule_id: str
+    classification: str
+    objects: str
+
+
+def assessment_findings(items: list) -> list[AssessmentFinding]:
+    """The report's findings, the one most objects have first.
+
+    Advice ("Recommended") and notes on what converts by itself come after the findings to
+    decide on, as they do on one object: nearly every table has an advice, which would
+    otherwise fill the top of the list. An object that has a finding twice counts once.
+    """
+    order = ("UNSUPPORTED", "MANUAL", "RECOMMENDED", "AUTO")
+    kinds: dict[str, dict[str, int]] = {}
+    worst: dict[str, int] = {}
+    for item in items:
+        found: dict[str, int] = {}
+        for concern in item.concerns or ():
+            value = "RECOMMENDED" if concern.is_advisory else concern.classification.value
+            rank = order.index(value)
+            found[concern.rule_id] = min(rank, found.get(concern.rule_id, rank))
+        if not item.concerns and item.rule_id != "COMPATIBLE":
+            found[item.rule_id] = order.index(item.classification.value)
+        for rule_id, rank in found.items():
+            by_kind = kinds.setdefault(rule_id, {})
+            by_kind[item.kind] = by_kind.get(item.kind, 0) + 1
+            worst[rule_id] = min(rank, worst.get(rule_id, rank))
+    ranked = sorted(
+        kinds,
+        key=lambda rule_id: (
+            order[worst[rule_id]] in ("RECOMMENDED", "AUTO"),
+            -sum(kinds[rule_id].values()),
+            worst[rule_id],
+            rule_id,
+        ),
+    )
+    return [
+        AssessmentFinding(
+            rule_id=rule_id,
+            classification=order[worst[rule_id]],
+            objects=_kind_count(
+                next(iter(kinds[rule_id])) if len(kinds[rule_id]) == 1 else "",
+                sum(kinds[rule_id].values()),
+            ),
+        )
+        for rule_id in ranked
+    ]
+
+
+# Findings listed above the objects before "Show all".
+FINDINGS_SHOWN = 5
+
+
 def filter_assessment_items(
     items: list, *, classification: str = "ALL", effort: str = "ALL", name: str = ""
 ) -> list:
@@ -813,9 +918,10 @@ def filter_assessment_items(
     ``AUTO`` objects carry no effort, selecting a specific effort naturally
     excludes them. ``name`` keeps the objects whose name contains it, ignoring case and
     surrounding spaces -- the rule Schema Conversion's "Filter objects by name" box
-    applies to its tree -- or that carry a finding whose rule id is it, holds it with its
-    underscores, or has it as a word (BYTEA_KEY, bytea, collation): one fix often applies
-    across many tables. Order is preserved, so callers can sort first and filter after.
+    applies to its tree -- or that carry a finding whose rule id is it or, when no finding
+    has exactly that id, holds it with its underscores or has it as a word (BYTEA_KEY,
+    bytea, collation): one fix often applies across many tables. Order is preserved, so
+    callers can sort first and filter after.
     """
     from dsql_migrator.core.models import Classification, EffortLevel
 
@@ -830,6 +936,13 @@ def filter_assessment_items(
         "SIGNIFICANT": EffortLevel.SIGNIFICANT,
     }.get(effort)
     needle = (name or "").strip().lower()
+    # A whole rule id means that finding alone: AUTO_INCREMENT is not AUTO_INCREMENT_STEP,
+    # and the list of findings above the objects says how many have it.
+    whole_rule = "_" in needle and any(
+        (rule_id or "").lower() == needle
+        for item in items
+        for rule_id in _finding_rule_ids(item)
+    )
 
     def _rule_matches(rule_id: Optional[str]) -> bool:
         # A rule id is searched as one: whole (or a part with '_'), or one of its words --
@@ -838,6 +951,8 @@ def filter_assessment_items(
         rule = (rule_id or "").lower()
         if not rule or rule == "compatible":
             return False
+        if whole_rule:
+            return needle == rule
         return needle in rule if "_" in needle else needle in rule.split("_")
 
     def _keep(item) -> bool:
@@ -846,8 +961,8 @@ def filter_assessment_items(
         if effort_target is not None and item.effort != effort_target:
             return False
         if needle and needle not in item.object_name.lower() and not any(
-            _rule_matches(concern.rule_id) for concern in (item.concerns or ())
-        ) and not _rule_matches(item.rule_id):
+            _rule_matches(rule_id) for rule_id in _finding_rule_ids(item)
+        ):
             return False
         return True
 
@@ -1601,6 +1716,12 @@ class EvaluationState:
         # UI-thread only and never persisted, like the filters above).
         self.name_filter: str = ""
         self.list_pages: dict[str, int] = {}
+        # Whether the list of findings shows all of them or the first ones.
+        self.show_all_findings: bool = False
+        # No run has started in this session yet: opening the page then starts one (see
+        # build_evaluation_screen). Any run ends that, whoever started it and however it
+        # ends; Start over brings it back, with connections to test again first.
+        self.auto_start_pending: bool = True
         self._result: Optional[EvaluationResult] = None
         self._error: Optional[str] = None
         # Coarse progress for the in-progress UI, updated by the background
@@ -1612,6 +1733,7 @@ class EvaluationState:
         """Start a run: a new token, cleared progress/error/notice. The previous result is
         KEPT until the new run succeeds -- later steps read it, and a failed or cancelled
         re-run must not leave them with nothing."""
+        self.auto_start_pending = False
         with self._lock:
             self._run_token = next(_RUN_TOKENS)
             self._error = None
@@ -1809,7 +1931,8 @@ def build_evaluation_screen(
     connections, marks the step ``IN_PROGRESS``, and submits the evaluation to
     ``job_manager`` (returning immediately so the UI never blocks). Both are
     wired into :func:`~dsql_migrator.ui.workflow.build_workflow_sidebar` via its
-    ``step_content``/``runners`` hooks.
+    ``step_content``/``runners`` hooks. The first time the screen is opened with both
+    connections tested and no report, it calls ``runner`` itself.
     """
     from nicegui import ui
 
@@ -2032,6 +2155,22 @@ def build_evaluation_screen(
             )
             status = reconciled
             interrupted = True
+
+        # The first look at this page needs no decision, and the run only reads the catalogs:
+        # start it. The state is the session's, so a redraw or a second tab finds the run
+        # started; the shell redraws its header when a step changes while it is drawn.
+        if (
+            eval_state.auto_start_pending
+            and status is StepStatus.NOT_STARTED
+            and not interrupted
+            and eval_state.result is None
+            and session.has_source()
+            and session.has_target()
+            and not untested_connections(session)
+        ):
+            eval_state.auto_start_pending = False
+            runner()
+            status = get_status(session.workflow, WorkflowStep.EVALUATION)
 
         def run_now() -> None:
             # In-screen Run so the action is discoverable on the empty screen
@@ -2804,8 +2943,8 @@ def _render_assessment(
         "text-base font-semibold"
     )
     # Effort distribution, beside the list and the effort filter it describes. The count
-    # is spelled out as "objects needing work" because it is NOT the object total: an
-    # object with no required work (all-AUTO, or only a recommendation) carries no effort
+    # is spelled out as "objects need a review or work" because it is NOT the object total:
+    # an object with no required work (all-AUTO, or only a recommendation) carries no effort
     # estimate and so appears in none of these buckets.
     if any(item.effort is not None for item in report.assessed_items):
         with ui.row().classes("items-center gap-2 flex-wrap"):  # type: ignore[attr-defined]
@@ -2816,7 +2955,7 @@ def _render_assessment(
                 render_tag(ui, f"{effort_label(level.value)}: {count:,}")
             needing = sum(report.effort_summary.values())
             ui.label(  # type: ignore[attr-defined]
-                f"({needing:,} of {len(report.assessed_items):,} objects need work)"
+                f"({needing:,} of {len(report.assessed_items):,} objects need a review or work)"
             ).classes("text-xs text-gray-500")
 
     # The list's filters, search and pages. A non-UI caller (no eval_state) gets the list
@@ -2853,6 +2992,7 @@ def _render_assessment(
         if clearing:
             return
         _sync_controls()
+        _mark_finding()
         # A different set of objects, so every group starts again at its first page.
         view.list_pages.clear()
         object_list.refresh()  # type: ignore[attr-defined]
@@ -2871,6 +3011,49 @@ def _render_assessment(
         finally:
             clearing = False
         _list_changed()
+
+    # What was found, before the objects it was found on. Without the list's filter (no
+    # eval_state) there is nothing to choose a finding for.
+    findings = assessment_findings(report.assessed_items) if eval_state is not None else []
+    finding_buttons: dict[str, object] = {}
+
+    def _finding_chosen(rule_id: str) -> bool:
+        # The list's search text is the one place that says what it is filtered by.
+        return rule_id.lower() == view.name_filter.lower()
+
+    def _mark_finding() -> None:
+        # In place: a redraw would take the keyboard focus from the button just pressed.
+        for rule_id, button in finding_buttons.items():
+            chosen = _finding_chosen(rule_id)
+            button.props(  # type: ignore[attr-defined]
+                f"{'outline' if chosen else 'flat'} aria-pressed={'true' if chosen else 'false'}",
+                remove="flat" if chosen else "outline",
+            )
+
+    def on_finding(rule_id: str) -> None:
+        view.name_filter = "" if _finding_chosen(rule_id) else rule_id
+        _list_changed()
+
+    def on_show_all() -> None:
+        view.show_all_findings = not view.show_all_findings
+        finding_list.refresh()  # type: ignore[attr-defined]
+
+    @ui.refreshable  # type: ignore[attr-defined]
+    def finding_list() -> None:
+        finding_buttons.clear()
+        finding_buttons.update(
+            _render_findings(
+                ui,
+                findings,
+                show_all=view.show_all_findings,
+                on_finding=on_finding,
+                on_show_all=on_show_all,
+            )
+        )
+        _mark_finding()
+
+    if findings:
+        finding_list()
 
     if eval_state is not None:
         # A handler fires only when THIS control's value changed, so it always redraws:
@@ -2939,6 +3122,38 @@ def _render_assessment(
         )
 
     object_list()
+
+
+def _render_findings(
+    ui: object,
+    findings: "list[AssessmentFinding]",
+    *,
+    show_all: bool,
+    on_finding: Callable[[str], None],
+    on_show_all: Callable[[], None],
+) -> "dict[str, object]":
+    """The findings with how many objects have each, as buttons that filter the object list;
+    the buttons by rule id.
+
+    The first :data:`FINDINGS_SHOWN` of them, and "Show all" when there are more.
+    """
+    buttons: dict[str, object] = {}
+    ui.label("Findings").classes("text-sm font-semibold text-gray-700")  # type: ignore[attr-defined]
+    inline_hint(ui, "Choose a finding to list its objects. Choose it again to list them all.")
+    with ui.column().classes("gap-0 w-full"):  # type: ignore[attr-defined]
+        for finding in findings if show_all else findings[:FINDINGS_SHOWN]:
+            with ui.row().classes("items-center gap-2"):  # type: ignore[attr-defined]
+                buttons[finding.rule_id] = ui.button(  # type: ignore[attr-defined]
+                    f"{finding.rule_id} - {finding.objects}",
+                    on_click=lambda _event=None, rule_id=finding.rule_id: on_finding(rule_id),
+                ).props("dense no-caps size=sm color=primary")
+                render_classification(ui, finding.classification)
+        if len(findings) > FINDINGS_SHOWN:
+            ui.button(  # type: ignore[attr-defined]
+                "Show fewer" if show_all else f"Show all {len(findings):,} findings",
+                on_click=on_show_all,
+            ).props("dense no-caps size=sm flat color=grey-7")
+    return buttons
 
 
 def _render_object_list(
