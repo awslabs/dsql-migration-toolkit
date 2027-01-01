@@ -544,9 +544,13 @@ def build_page(
             pass
         # --- Validation: latest verdict (counts only) ---
         try:
-            from dsql_migrator.ui.validation import summarize_validation
+            from dsql_migrator.ui.validation import (
+                identity_sync_sentence,
+                summarize_validation,
+            )
 
-            _vr = VALIDATION_STORE.get_or_create(session_id).result
+            _vstate = VALIDATION_STORE.get_or_create(session_id)
+            _vr = _vstate.result
             if _vr is not None:
                 _vs = summarize_validation(_vr)
                 _line = (
@@ -557,7 +561,8 @@ def build_page(
                     _line += (
                         f" [missing {_vs.missing_on_target}, extra {_vs.extra_on_target}]"
                     )
-                facts.append(_line)
+                _open = identity_sync_sentence(_vstate)
+                facts.append(f"{_line}. {_open}" if _open else _line)
         except Exception:  # noqa: BLE001
             pass
         return MigrationContext(

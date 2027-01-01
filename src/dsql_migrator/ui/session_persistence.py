@@ -425,6 +425,9 @@ def capture_session_snapshot(
             snapshot.validation_completed_at = getattr(
                 validation_state, "completed_at", None
             )
+            snapshot.validation_identity_sync = str(
+                getattr(validation_state, "identity_sync_open", "") or ""
+            )
             # Keep the per-table re-check marks with the report, so a reconnected
             # merged report still says which rows are newer than the run.
             snapshot.validation_rechecked_tables = list(
@@ -618,6 +621,7 @@ def apply_session_snapshot(
                 compared_run_start=snapshot.validation_run_started_at,
                 compared_overrides=dict(snapshot.validation_compared_from or {}),
                 tables_recreated_at=dict(recreated_at),
+                identity_sync=snapshot.validation_identity_sync,
                 cdc_dlq_waiver=snapshot.validation_cdc_dlq_waiver,
                 replica_identity_waiver=getattr(
                     snapshot, "validation_cdc_replica_identity_waiver", None
@@ -1297,6 +1301,8 @@ def _validation_sig(validation_state: object) -> tuple:
         # ...and a source-schema CHECKSUM-proof waiver.
         g4_waived_at.isoformat() if g4_waived_at is not None else None,
         last_recreated,
+        # ...and where the identity sequences of this report stand.
+        getattr(validation_state, "identity_sync_open", ""),
     )
 
 

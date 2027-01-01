@@ -814,9 +814,13 @@ def build_ai_tool_executor(
                      "note": unsupported_objects_note(is_postgres=_pg)}
                 )
             if name == "get_validation_summary":
-                from dsql_migrator.ui.validation import summarize_validation
+                from dsql_migrator.ui.validation import (
+                    identity_sync_sentence,
+                    summarize_validation,
+                )
 
-                _rep = VALIDATION_STORE.get_or_create(session_id).result
+                _vstate = VALIDATION_STORE.get_or_create(session_id)
+                _rep = _vstate.result
                 if _rep is None:
                     return _json.dumps({"status": "not_run"})
                 _s = summarize_validation(_rep)
@@ -825,7 +829,9 @@ def build_ai_tool_executor(
                      "matched_tables": _s.matched_tables, "total_tables": _s.total_tables,
                      "mismatched_tables": _s.mismatched_tables,
                      "missing_on_target": _s.missing_on_target,
-                     "extra_on_target": _s.extra_on_target, "mode": _s.mode}
+                     "extra_on_target": _s.extra_on_target, "mode": _s.mode,
+                     # A match is not ready for cut over while this is not null.
+                     "identity_sequences": identity_sync_sentence(_vstate) or None}
                 )
             if name == "list_validation_mismatches":
                 _rep = VALIDATION_STORE.get_or_create(session_id).result
