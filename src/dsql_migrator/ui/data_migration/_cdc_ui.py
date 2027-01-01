@@ -302,6 +302,7 @@ from dsql_migrator.ui.data_migration._cdc_source_check import (
     stack_click_block,
     stack_of_another_cluster,
 )
+from dsql_migrator.ui.data_migration._cdc_start_tables import CdcTablesHold, cdc_tables_hold
 
 _LOGGER = logging.getLogger(__package__)
 _render_notice = render_notice
@@ -4144,6 +4145,29 @@ def cdc_start_point_ready(migration_state, session, *, watermark, resumes: bool)
     )
 
 
+def _start_tables_hold(
+    migration_state, job_manager, *, session, inventory, job=None
+) -> Optional[CdcTablesHold]:
+    """:func:`cdc_tables_hold` of the tables that Start CDC would stream now. ``job``: the
+    Full Load's record, when the caller has just read it. Memory only."""
+    if job_manager is None:
+        return None
+    job = job or _current_job(job_manager, migration_state.job_id)
+    watermark = _cdc_watermark(job, migration_state)
+    source_type = _cdc_source_type(session)
+    return cdc_tables_hold(
+        migration_state, job_manager, session,
+        [table.name for table in _cdc_tables_for_config(migration_state, inventory, watermark)],
+        job=job,
+        recopied=source_type is SourceType.POSTGRES
+        and pg_start_resnapshots(
+            watermark, source_type=source_type, start_mode=migration_state.cdc_start_mode()
+        )
+        # A stack that was started before continues from its slot, whatever this Start sends.
+        and not _pg_stack_started(migration_state),
+    )
+
+
 def _render_cdc_start_button(
     ui, migration_state, job_manager, refresh, *, inventory=None, session=None
 ) -> None:
@@ -4228,6 +4252,14 @@ def _render_cdc_start_button(
     # The stack reads another source than this session's, or may: the card says so above.
     _source_block = own_cdc_source_block(migration_state, session)
     _older = _older_stack_refusal(migration_state, session, inventory, watermark, _chain.seed)
+
+    def _tables_block(read=None) -> Optional[CdcTablesHold]:
+        hold = _start_tables_hold(
+            migration_state, job_manager, session=session, inventory=inventory, job=read
+        )
+        return hold if hold is not None and hold.blocks else None
+
+    _tables_held = _tables_block(job)
     # A restart is a materially different operation from a first start -- it resumes an
     # existing position rather than establishing one -- so it must not be described with
     # the first-start copy. Saying only "begins streaming" left the operator to guess
@@ -4243,6 +4275,15 @@ def _render_cdc_start_button(
             )
     elif _source_block is not None:
         pass  # no "Ready to start CDC" for a start that is held
+    elif _tables_held is not None:
+        render_notice(
+            ui, tone=_tables_held.tone, header=_tables_held.header, body=_tables_held.body
+        )
+        # The job that writes to them can be another browser's: nothing else redraws this page.
+        ui.timer(
+            _CDC_POLL_INTERVAL_SECONDS,
+            lambda: refresh() if _tables_block() != _tables_held else None,
+        )
     elif _empty_capture:
         # Nothing would stream (G16; G17: or only tables still to load are selected): the
         # source config card above says why, once -- the Will stream line below and the
@@ -4524,6 +4565,12 @@ def _render_cdc_start_button(
             ui.notify(_blocked.header, type="negative", position="top")
             refresh()
             return
+        # ...or another browser may load these tables since.
+        _held = _tables_block()
+        if _held is not None:
+            ui.notify(_held.header, type="warning", position="top")
+            refresh()
+            return
         await _open_cdc_start_dialog(
             ui, migration_state,
             lambda: _start_cdc_deploy(
@@ -4711,6 +4758,9 @@ def _render_cdc_start_button(
         # G129: the notice above says why; Start comes back when the load ends.
         start_btn.props("disable")
         start_btn.tooltip(START_LOAD_RUNNING_BODY)
+    elif _tables_held is not None:
+        start_btn.props("disable")
+        start_btn.tooltip(_tables_held.body)
     elif _starts_by_itself:
         # Its checks run now, and end in a start or in the reason why not.
         start_btn.props("disable")
@@ -7296,11 +7346,14 @@ def _captured_tables_loaded(job, migration_state, watermark) -> bool:
         return False
     names = cdc_capture_names(migration_state, watermark) or ()
     return capture_load_complete(
-        job,
-        names,
-        accepted=dropped_rows_accepted(
-            migration_state, sum(rows for _name, rows in _dropped_rows(job, names))
-        ),
+        job, names, accepted=_drops_accepted(migration_state, _dropped_rows(job, names))
+    )
+
+
+def _drops_accepted(migration_state, dropped: "list[tuple[str, int]]") -> bool:
+    """:func:`dropped_rows_accepted` for what :func:`_dropped_rows` found. Pure."""
+    return dropped_rows_accepted(
+        migration_state, sum(rows for _name, rows in dropped), [name for name, _rows in dropped]
     )
 
 
@@ -8937,9 +8990,9 @@ def _dropped_rows_hold(migration_state, job, captured) -> Optional[tuple[str, st
     """A captured table lost rows in the load, and the operator has not accepted that. A retry
     made while that table was not selected ends DONE, so the load's status does not say it."""
     dropped = _dropped_rows(job, {table.name for table in captured})
-    rows = sum(rows for _name, rows in dropped)
-    if not dropped or dropped_rows_accepted(migration_state, rows):
+    if not dropped or _drops_accepted(migration_state, dropped):
         return None
+    rows = sum(rows for _name, rows in dropped)
     tables = ", ".join(name for name, _rows in dropped[:5]) + (
         f" and {len(dropped) - 5} more" if len(dropped) > 5 else ""
     )
@@ -8989,6 +9042,11 @@ async def cdc_start_hold(
         return pg_resnapshot_notice(
             resnapshot, brief=True, recopied=drop_reload_condition_due(migration_state, job)
         )[:2]
+    tables_hold = _start_tables_hold(
+        migration_state, job_manager, session=session, inventory=inventory, job=job
+    )
+    if tables_hold is not None:
+        return tables_hold.header, tables_hold.body
     captured = _cdc_tables_for_config(migration_state, inventory, watermark)
     hold = _dropped_rows_hold(migration_state, job, captured)
     if hold is not None:
@@ -9108,6 +9166,15 @@ async def _open_cdc_start_dialog(
                 body=start_uncovered_body(
                     _uncovered, getattr(migration_state, "migration_type", None)
                 ),
+            )
+        tables_hold = _start_tables_hold(
+            migration_state, job_manager, session=session, inventory=inventory
+        )
+        if tables_hold is not None:
+            # Start stays enabled: the page's button holds what blocks, and a job that began
+            # since is refused at the click.
+            _render_notice(
+                ui, tone=tables_hold.tone, header=tables_hold.header, body=tables_hold.body
             )
         if binlog_gap:
             _render_notice(
@@ -10595,6 +10662,12 @@ def _start_cdc_deploy(
                 _uncovered, getattr(migration_state, "migration_type", None)
             ),
         )
+    # A load or a Replace that began since the page was drawn, or that Retry CDC comes past.
+    _tables_held = _start_tables_hold(
+        migration_state, job_manager, session=session, inventory=inventory, job=job
+    )
+    if _tables_held is not None and _tables_held.blocks:
+        return _refuse(tone="error", header=_tables_held.header, body=_tables_held.body)
     # The JOB watermark: it decides the table set, the FK probe, the PostgreSQL gates and
     # the ops window. What the source connector is OFFERED is the seed below (MySQL: a Manual binlog
     # point beats it -- the card and the preview already show that point as the start).
@@ -11559,6 +11632,7 @@ def _start_cdc_deploy(
     migration_state.set_cdc_ops_window_start(
         watermark.snapshot_timestamp if watermark is not None else None
     )
+    migration_state.cdc_last_start_at = datetime.now(timezone.utc)
     _log_cdc_event(_action, detail=_detail)
     auto_start_of(migration_state).disarm()
     if on_refused is None:

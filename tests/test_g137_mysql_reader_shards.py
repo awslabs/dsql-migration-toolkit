@@ -20,7 +20,9 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import json
+from contextlib import nullcontext
 from datetime import datetime, timezone
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -51,6 +53,7 @@ from dsql_migrator.ui.data_migration import DataMigrationState, MigrationType
 from dsql_migrator.ui.data_migration._full_load_engine import (
     BatchedTableMigrator,
     DataMigrationInputs,
+    FullLoadIncompleteError,
     _TableWorkerResult,
 )
 from dsql_migrator.ui.data_migration._models import (
@@ -734,6 +737,34 @@ def test_a_recreate_that_aborts_the_run_clears_only_the_tables_it_recreated(rig)
     assert {c.chunk_id: c.reader_shards for c in handle.job.chunks} == {EVENTS: None, other: 4}
 
 
+@pytest.mark.parametrize(
+    ("error", "dropped"),
+    [
+        (None, [EVENTS]),
+        (RuntimeError("the connection is lost"), [EVENTS]),  # after the DROP, or before
+        (RuntimeError("cannot drop table events because other objects depend on it"), []),
+        (FullLoadIncompleteError("Table 'app.events' was NOT reloaded"), []),
+    ],
+    ids=["recreated", "unknown", "refused by Aurora DSQL", "refused by the tool"],
+)
+def test_a_drop_and_reload_tells_the_other_sessions_what_it_dropped(rig, error, dropped) -> None:
+    # A load that then stops leaves such a table empty, and CDC must not start over it.
+    def _recreate(_table):
+        if error is not None:
+            raise error
+        return []
+
+    handle, told = _marked(), []
+    handle.mark_dropped = told.extend
+    run = partial(rig, [_table()], handle=handle, recreator=_recreate)
+    run()  # an append drops nothing
+    assert told == []
+    rig.reset()
+    with pytest.raises(type(error)) if error is not None else nullcontext():
+        run(replace=[EVENTS])
+    assert told == dropped
+
+
 def test_a_split_whose_parts_wrote_no_row_is_not_recorded(rig, monkeypatch) -> None:
     # FAILS WITHOUT THE FIX: the plan was recorded before any part ran, so a table no part of
     # which wrote a row was refused with "copied twice or not at all" -- nothing was copied.
@@ -783,10 +814,17 @@ def test_a_thread_path_load_clears_the_record_only_when_it_recreated_the_table(
     monkeypatch.setattr(engine, "log_activity", lambda *a, **k: None)
     tables = [_table(), _table("app.kept"), _table("app.failed")]
     inputs = _inputs(tables, replace=[EVENTS, "app.failed"])
-    handle = _marked(EVENTS, "app.kept", "app.failed")
-    engine._migrate_tables_in_parallel(
-        handle, "j", tables, _ThreadMigrator(inputs, fail=["app.failed"]), ErrorLogStore(),
-        watermark=_wm())
+    handle, told = _marked(EVENTS, "app.kept", "app.failed"), []
+    handle.mark_dropped = told.extend
+    handle.cancelled = True
+    load = partial(
+        engine._migrate_tables_in_parallel, handle, "j", tables,
+        _ThreadMigrator(inputs, fail=["app.failed"]), ErrorLogStore(), watermark=_wm())
+    load()
+    assert told == []                         # stopped before its first table
+    handle.cancelled = False
+    load()
+    assert told == [EVENTS, "app.failed"]     # the failed one may have reached its recreate
     assert {c.chunk_id: (c.status, c.reader_shards) for c in handle.job.chunks} == {
         EVENTS: ("DONE", None),               # a finished Drop & reload: recreated
         "app.kept": ("DONE", 4),              # an append: its rows read in parts stay

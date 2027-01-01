@@ -56,6 +56,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Callable, Iterable, Iterator, Optional
 
 from dsql_migrator.core.models import MigrationJob
+from dsql_migrator.core.pg_names import pg_stored_table
 
 if TYPE_CHECKING:
     from dsql_migrator.core.job_store import JobStore
@@ -157,6 +158,16 @@ class RunningWrites:
     stopping: bool = False
 
 
+@dataclass(frozen=True)
+class TableRewrite:
+    """The last time that a job of this app dropped and re-created a target table, or loaded
+    it completely (``loaded``). ``at`` (UTC): when the load of the table ended, or when the job
+    that dropped it began."""
+
+    at: datetime
+    loaded: bool
+
+
 class TargetInUseError(RuntimeError):
     """Another job already writes to one of the tables; nothing was started."""
 
@@ -194,6 +205,13 @@ class _JobRecord:
     # the store has no worker any more, so it holds nothing.
     writes: Optional[TargetWrites] = None
     started_at: Optional[datetime] = None
+    # The tables of ``writes`` that it dropped and re-created, or may have
+    # (JobHandle.mark_dropped). A schema REPLACE drops all of them unless it says otherwise.
+    dropped: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        if self.writes is not None and self.writes.replaces:
+            self.dropped = self.writes.tables
 
     def is_writing(self) -> bool:
         """Whether the job holds its tables now. Read from the job and its worker, so every
@@ -278,6 +296,12 @@ class JobHandle:
         """
         self._manager.apply_update(self._job_id, mutator)
 
+    def mark_dropped(self, tables: "Iterable[str]", dropped: bool = True) -> None:
+        """Tell every session that this job drops and re-creates these of its target tables,
+        or with ``dropped=False`` that they were not dropped after all. Until a load fills
+        such a table, it is empty (:meth:`JobManager.last_rewrites`)."""
+        self._manager.mark_dropped(self._job_id, tables, dropped)
+
 
 class JobManager:
     """Runs background jobs and exposes their status by ``job_id`` (Req 9.3).
@@ -310,6 +334,8 @@ class JobManager:
         :func:`time.monotonic`.
         """
         self._records: dict[str, _JobRecord] = {}
+        # What ended in :meth:`holding` and dropped a table: no job, so not in the records.
+        self._past_holds: list[_JobRecord] = []
         self._lock = threading.RLock()
         self._store: "Optional[JobStore]" = store
         self._clock: Clock = clock or time.monotonic
@@ -480,7 +506,7 @@ class JobManager:
             raise TargetInUseError(held)
 
     @contextmanager
-    def holding(self, writes: Optional[TargetWrites]) -> "Iterator[None]":
+    def holding(self, writes: Optional[TargetWrites]) -> "Iterator[JobHandle]":
         """Hold the tables of ``writes`` while the calling thread itself writes to them.
 
         For work whose caller waits for it, so that it is no job to follow or to stop. The
@@ -498,10 +524,52 @@ class JobManager:
                 started_at=datetime.now(timezone.utc),
             )
         try:
-            yield
+            yield JobHandle(self, hold_id)
         finally:
             with self._lock:
-                self._records.pop(hold_id, None)
+                record = self._records.pop(hold_id, None)
+                if record is not None and record.dropped:
+                    self._past_holds.append(record)
+
+    def mark_dropped(self, job_id: str, tables: "Iterable[str]", dropped: bool) -> None:
+        """See :meth:`JobHandle.mark_dropped`."""
+        names = frozenset(pg_stored_table(table) for table in tables)
+        with self._lock:
+            record = self._require(job_id)
+            record.dropped = record.dropped | names if dropped else record.dropped - names
+
+    def last_rewrites(self, target: str, tables: "Iterable[str]") -> "dict[str, TableRewrite]":
+        """For each of ``tables`` on ``target`` that a job of any session re-created or loaded
+        completely: the last time, and which of the two it was.
+
+        A load that did not finish a table it had dropped leaves it dropped; one that only adds
+        rows leaves it as it was. Of this process only, and memory only: a page may ask while it
+        is drawn."""
+        asked = frozenset(tables)
+        found: dict[str, TableRewrite] = {}
+        with self._lock:
+            records = [
+                record
+                for record in (*self._records.values(), *self._past_holds)
+                if record.writes is not None
+                and record.writes.target == target
+                and record.writes.tables & asked
+            ]
+            for record in sorted(records, key=lambda record: record.started_at):
+                # A retry carries the tables that it leaves alone with their earlier times.
+                loaded = {
+                    pg_stored_table(chunk.chunk_id): chunk.finished_at
+                    for chunk in record.job.chunks
+                    if chunk.status == "DONE"
+                    and chunk.finished_at is not None
+                    and chunk.finished_at >= record.started_at
+                }
+                for table in record.writes.tables & asked:
+                    if table in loaded:
+                        found[table] = TableRewrite(loaded[table], loaded=True)
+                    elif table in record.dropped:
+                        found[table] = TableRewrite(record.started_at, loaded=False)
+        return found
 
     def running_writes(
         self, target: str, tables: "Optional[Iterable[str]]" = None
@@ -852,6 +920,7 @@ __all__ = [
     "JobHandle",
     "JobManager",
     "RunningWrites",
+    "TableRewrite",
     "TargetInUseError",
     "TargetWrites",
     "INTERRUPTED_BY_RESTART_MESSAGE",

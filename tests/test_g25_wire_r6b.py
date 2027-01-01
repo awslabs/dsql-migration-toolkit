@@ -13,8 +13,7 @@ watermark: on PostgreSQL its capture replaced the replication slot, and the next
 re-applied the old sink tail over the reload while the source skipped the changes in between.
 
 * ``runner()`` -- the one place a new-watermark run is submitted (the Start dialog's Confirm
-  for Start / Re-run Full Load / Re-run all tables, and the header's direct Run) -- refuses it
-  before anything changes, with the toast a click on the step's disabled action gets.
+  for Start / Re-run Full Load / Re-run all tables) -- refuses it before anything changes, with the toast a click on the step's disabled action gets.
 * The engine re-reads the same gate on the job thread before it seeds a chunk or captures the
   watermark, so a stack that streamed after the click is refused there too.
 * Retry unfinished tables, Reload specific tables and the per-table Reload keep the original

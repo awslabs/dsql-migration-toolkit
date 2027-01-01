@@ -686,6 +686,7 @@ class SchemaApplier:
                 status=ApplyStatus.FAILED,
                 detail=f"Apply failed: {exc}" + (f" {note}" if note else ""),
                 note=note,
+                drop_refused=drop_was_refused(exc),
             )
 
         detail = (
@@ -1615,6 +1616,17 @@ def _is_dependent_objects_error(exc: BaseException) -> bool:
     return "depend on it" in str(exc).lower()
 
 
+def drop_was_refused(exc: BaseException) -> bool:
+    """Did a DROP + CREATE fail because Aurora DSQL refused the DROP (other objects depend on
+    the object)? It is then still there, with its rows. Also for the
+    :class:`SchemaApplyError` that :func:`_execute_single_ddl` raises from it."""
+    return any(
+        _is_dependent_objects_error(error)
+        for error in (exc, exc.__cause__)
+        if error is not None
+    )
+
+
 def dependent_objects_hint(error_text: str) -> str:
     """Turn a raw ``dependent_objects_still_exist`` error into actionable guidance.
 
@@ -1751,6 +1763,7 @@ __all__ = [
     "SchemaApplier",
     "SchemaApplyError",
     "ConnectionFactory",
+    "drop_was_refused",
     "parse_create_object",
     "recreate_table",
     "apply_foreign_key",

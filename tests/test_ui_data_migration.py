@@ -23286,12 +23286,9 @@ def test_a_confirmed_schema_replace_forgets_the_applied_foreign_keys() -> None:
     import dsql_migrator.ui.schema_conversion as sc
 
     screen = inspect.getsource(sc.build_schema_conversion_screen)
-    assert "_invalidate_applied_foreign_keys(replace_table_names(objects))" in screen
-    assert screen.count("_invalidate_applied_foreign_keys(replaced)") == 2, (
-        "both apply paths (bulk and per-object) must invalidate"
-    )
-    guard = "confirmed and replace_table_names("
-    assert guard in screen, screen[:0] or "not gated on a table replace"
+    assert "_invalidate_applied_foreign_keys(replaced) if replaced else None" in screen
+    assert "with _replacing(_handle, objects, replaced)" in screen, "the bulk apply"
+    assert "_replacing(handle, one, replaced)" in screen, "one object's apply"
     body = screen[screen.index("def _invalidate_applied_foreign_keys"):]
     body = body[:body.index("def _predrop_replace_blocking_foreign_keys")]
     assert "foreign_keys_blocking_replace" not in body, (
@@ -25946,11 +25943,20 @@ def test_accepting_a_quarantine_gap_does_not_auto_accept_a_bigger_one_later() ->
     # without a number keeps covering the gap rather than blocking a finished run.
     from dsql_migrator.ui.data_migration._models import dropped_rows_accepted
 
-    assert dropped_rows_accepted(state, 0) is False
+    assert dropped_rows_accepted(state, 0, []) is False
     state.set_accept_quarantined_rows(True, gap=3)
-    assert [dropped_rows_accepted(state, n) for n in (1, 3, 4)] == [True, True, False]
+    assert [dropped_rows_accepted(state, n, ["a"]) for n in (1, 3, 4)] == [True, True, False]
     state.set_accept_quarantined_rows(True)
-    assert dropped_rows_accepted(state, 4) is True
+    assert dropped_rows_accepted(state, 4, ["a"]) is True
+
+    # Nor are the rows of another table covered, however few. An acceptance saved before the
+    # tables were recorded keeps going by the number.
+    state.set_accept_quarantined_rows(True, gap=3, tables=["a", "b"])
+    assert [dropped_rows_accepted(state, 2, t) for t in (["a"], ["b", "a"], ["b", "c"])] == [
+        True, True, False]
+    assert dropped_rows_accepted(state, 4, ["a"]) is False
+    state.set_accept_quarantined_rows(False)
+    assert state.accepted_quarantine_tables is None
 
 
 def test_only_the_shared_rule_reads_the_acceptance() -> None:
@@ -25972,7 +25978,7 @@ def test_only_the_shared_rule_reads_the_acceptance() -> None:
     assert {line for _name, line in readers} == {
         "accept_quarantined = migration_state.accept_quarantined_rows",
         "migration_state.set_accept_quarantined_rows(False)",
-        "migration_state.set_accept_quarantined_rows(True, gap=quarantined)",
+        "migration_state.set_accept_quarantined_rows(",
     }
 
 

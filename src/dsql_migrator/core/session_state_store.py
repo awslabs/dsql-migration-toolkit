@@ -196,6 +196,10 @@ class SessionSnapshot(BaseModel):
     # falling back to the metric's fixed trailing window (which includes prior CDC runs
     # on the same stack). Optional/defaulted so older snapshots restore cleanly.
     cdc_ops_window_start: Optional[datetime] = None
+    # When Start CDC was last submitted.
+    cdc_last_start_at: Optional[datetime] = Field(
+        default=None, exclude_if=lambda v: not v
+    )
     # CDC infrastructure identity + inputs so a reconnecting session knows which
     # cdc-stack it owns and the VpcId/subnet inputs it deployed with. With these
     # restored, re-probing AWS (describe_stacks) recovers the live phase (Infra
@@ -265,6 +269,11 @@ class SessionSnapshot(BaseModel):
     # sync the accepted path performs.
     full_load_quarantine_accepted: bool = False
     full_load_accepted_quarantine_rows: Optional[int] = None
+    # The tables those rows belong to. None (also in a snapshot written before this field):
+    # the acceptance is limited by the number alone.
+    full_load_accepted_quarantine_tables: Optional[list[str]] = Field(
+        default=None, exclude_if=lambda v: not v
+    )
     # Aurora DSQL's validation of each foreign key "Apply foreign keys" put in place (G142):
     # the VALIDATE job id, the job status and failure details last seen, and the orphan count
     # explaining a failure. The verdict is read back from the target by these ids, so it

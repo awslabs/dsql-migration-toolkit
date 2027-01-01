@@ -9,16 +9,13 @@ step's Start dialog, and a Drop & reload counts only for the run its dialog conf
   first run included: the same Append / Drop & reload choice (Append the default), the forced
   reload of a table the last Full Load read in parts, the "CDC from this run's new start point
   needs 'Drop & reload'" line, and the trigger lists. It used to run directly unless a column
-  exclusion was in play, and so skipped all of them. In CDC only (no Full Load step) the click
-  never asks for the dialog: it runs directly as before, but refuses with a toast naming the
-  route through Full load + CDC while a table the last Full Load read in parts awaits CDC's
-  replay or column exclusions are in play (it ran over the first and asked, in vain, for a
-  dialog CDC only never renders for the second).
+  exclusion was in play, and so skipped all of them. CDC only has no Full Load step, and its
+  header starts no load (tests/test_cdc_only_header.py).
 * The Drop & reload choice the dialog's radio records counts only when that dialog's confirm
   hands it over, and only for that run: a cancelled dialog, one lost without a close event (a
   tab reload or a disconnect), and a run no dialog confirmed append. It used to stay armed
-  until the next dialog, so the header's direct run dropped the tables an earlier, even a
-  cancelled, dialog had chosen to drop.
+  until the next dialog, so a run without one dropped the tables an earlier, even a cancelled,
+  dialog had chosen to drop.
 
 Doubles only: no Aurora DSQL, no source, no AWS.
 """
@@ -39,13 +36,13 @@ from tests.test_g25_wire_r6b import (
     _record_new_start_point_runs,
     _RunningJobs,
     _screen,
+    _step_callbacks,
     _toasts,
 )
 
 A, B = NAMES
 FLO = MigrationType.FULL_LOAD_ONLY
 FLC = MigrationType.FULL_LOAD_AND_CDC
-CDC = MigrationType.CDC_ONLY
 
 
 def _replace_tables(runs) -> "frozenset[str]":
@@ -121,145 +118,6 @@ def test_the_header_re_run_drops_and_reloads_a_table_read_in_parts(monkeypatch) 
     assert _replace_tables(runs) == frozenset({B})
 
 
-@pytest.mark.parametrize("record", ["first run", "a Full Load record, step done"])
-def test_a_cdc_only_header_click_runs_directly_and_never_asks_for_the_dialog(
-    monkeypatch, record
-) -> None:
-    # Guard: CDC only has no Full Load step to open the dialog on. A Full Load record (from
-    # before a switch to CDC only) or a step a streaming CDC only run promoted to DONE (the
-    # button then reads Re-run migration) does not change that.
-    job = _loaded() if record != "first run" else None
-    s = _screen_of(monkeypatch, CDC, job=job,
-                   status=StepStatus.DONE if job is not None else StepStatus.NOT_STARTED)
-    runs = _record_new_start_point_runs(monkeypatch)
-    s.header_run()
-    assert s.state.pending_full_load_confirm is False
-    assert [tables for tables, _kw in runs] == [NAMES]
-    assert _replace_tables(runs) == frozenset()
-
-
-def _warning_toasts(ui) -> "list[str]":
-    assert all(kw.get("type") == "warning" for _text, kw in ui.notified), ui.notified
-    return _toasts(ui)
-
-
-def test_a_cdc_only_header_click_refuses_a_run_over_a_table_read_in_parts(monkeypatch) -> None:
-    # FAILS WITHOUT THE FIX: the click ran a Full Load of every table directly and appended to
-    # app.b, which the last MySQL Full Load read in parts, under a new start point. CDC from it
-    # never replays the changes before it, and the new record no longer marks app.b, so its rows
-    # from several snapshots stayed for good; only the Start dialog drops and reloads it.
-    from tests.test_g137_mysql_reader_shards import _split_record
-
-    s = _screen_of(monkeypatch, CDC, job=_split_record(NAMES, split=B), status=StepStatus.DONE)
-    runs = _record_new_start_point_runs(monkeypatch)
-    s.header_run()
-    assert runs == [] and s.built == [] and s.jobs.submitted == []
-    assert s.state.pending_full_load_confirm is False
-    (toast,) = _warning_toasts(s.ui)
-    assert "The Full Load read app.b in parts" in toast
-    assert "Switch the migration type to Full load + CDC and re-run the migration there." in toast
-    from dsql_migrator.ui.data_migration import cdc_only_header_split_refusal
-
-    assert toast == cdc_only_header_split_refusal([B])
-
-
-def test_a_cdc_only_header_click_with_column_exclusions_in_play_refuses(monkeypatch) -> None:
-    # FAILS WITHOUT THE FIX: the click asked for the Full Load step's Start dialog, which CDC only
-    # never renders: nothing happened, no word said why, and the request stayed armed, so a later
-    # switch to Full load + CDC opened the dialog unasked.
-    s = _screen_of(monkeypatch, CDC, job=_loaded(), status=StepStatus.DONE)
-    s.state.mark_overlay_ledger_in_use()  # an earlier run excluded a column
-    active = s.state.active_substep
-    runs = _record_new_start_point_runs(monkeypatch)
-    s.header_run()
-    assert runs == [] and s.built == [] and s.jobs.submitted == []
-    assert s.state.pending_full_load_confirm is False and s.state.active_substep == active
-    (toast,) = _warning_toasts(s.ui)
-    assert "Switch the migration type to Full load + CDC and start the run there." in toast
-    from dsql_migrator.ui.data_migration import CDC_ONLY_HEADER_OVERLAY_REFUSAL
-
-    assert toast == CDC_ONLY_HEADER_OVERLAY_REFUSAL
-    s.state.migration_type = FLC
-    assert _open_header_dialog(monkeypatch, s).opened == 0
-
-
-@pytest.mark.parametrize("stack", ["stopped", "rolled back"])
-@pytest.mark.parametrize("why", ["a table read in parts", "column exclusions"])
-def test_on_a_stack_that_has_streamed_the_cdc_only_route_redeploys_first(
-    monkeypatch, stack, why
-) -> None:
-    # FAILS WITHOUT THE FIX: the toast said only to switch to Full load + CDC and re-run there,
-    # which that type's new-start-point gate then refused on this stack: the user learned of
-    # Delete CDC infrastructure and deploy it again only from a second refusal.
-    from dsql_migrator.ui.data_migration import (
-        cdc_only_header_overlay_refusal,
-        cdc_only_header_split_refusal,
-    )
-    from dsql_migrator.ui.data_migration._full_load_engine import new_start_point_block
-
-    from tests.test_g25_fl_r6 import STREAMED
-    from tests.test_g25_wire_r6b import _screen
-    from tests.test_g137_mysql_reader_shards import _split_record
-
-    job = _split_record(NAMES, split=B) if why == "a table read in parts" else _loaded()
-    s = _screen(monkeypatch, SourceType.MYSQL, job=job, status=StepStatus.DONE,
-                stack=STREAMED[stack], jobs=_RunningJobs({"job-1": job}))
-    s.state.migration_type = CDC
-    if why == "column exclusions":
-        s.state.mark_overlay_ledger_in_use()
-    runs = _record_new_start_point_runs(monkeypatch)
-    s.header_run()
-    assert runs == [] and s.jobs.submitted == []
-    (toast,) = _warning_toasts(s.ui)
-    assert (
-        "This CDC stack has streamed, so a new start point needs new CDC topics: Delete CDC "
-        "infrastructure and deploy it again, then switch the migration type to Full load + CDC "
-        "and " in toast
-    )
-    assert toast == (
-        cdc_only_header_split_refusal([B], streamed=True) if why == "a table read in parts"
-        else cdc_only_header_overlay_refusal(streamed=True)
-    )
-    # Why the step comes first: Full load + CDC refuses the run on this stack until then.
-    s.state.migration_type = FLC
-    assert new_start_point_block(s.state, SourceType.MYSQL) is not None
-
-
-_REDEPLOY_FIRST = {
-    "en": "If the CDC stack has streamed, delete the CDC infrastructure and deploy it again first.",
-    "ko": "CDC 스택이 스트리밍한 적이 있으면 먼저 CDC 인프라를 삭제하고 다시 배포합니다.",
-    "ja": "CDC スタックがストリーミングしたことがある場合は、先に CDC インフラを削除して、もう一度"
-          "デプロイします。",
-}
-
-
-@pytest.mark.parametrize("lang", list(_REDEPLOY_FIRST))
-def test_section_3_8_says_the_cdc_only_route_redeploys_a_stack_that_has_streamed(lang) -> None:
-    # The fact: test_on_a_stack_that_has_streamed_the_cdc_only_route_redeploys_first.
-    from tests.test_g25_docs import _flat, _has, _page
-
-    section = _page(lang, "03-full-load.md").split(_flat(lang, "## 3.8"), 1)[1]
-    assert _has(lang, section, _REDEPLOY_FIRST[lang]), lang
-
-
-def test_a_cdc_only_header_click_while_cdc_holds_every_full_load_names_that_wait(
-    monkeypatch,
-) -> None:
-    # Guard: while a CDC Start runs (or CDC streams), every Full Load waits (G129, G132), and the
-    # click says so first, not the route through Full load + CDC that the CDC lock holds anyway.
-    from dsql_migrator.core.models import MigrationJob
-    from dsql_migrator.ui.data_migration import _full_load_ui as fl
-
-    s = _screen_of(monkeypatch, CDC, job=_loaded(), status=StepStatus.DONE)
-    s.state.mark_overlay_ledger_in_use()
-    s.jobs.jobs["cdc-1"] = MigrationJob(job_id="cdc-1", status="RUNNING")
-    s.state.set_cdc_deploy_job_id("cdc-1", kind="start")
-    runs = _record_new_start_point_runs(monkeypatch)
-    s.header_run()
-    assert runs == [] and s.state.pending_full_load_confirm is False
-    assert _warning_toasts(s.ui) == [fl._CDC_OP_WAIT_START["start"]]
-
-
 # ---------------------------------------------------------------------------
 # 2. A Drop & reload counts once, for the run whose dialog confirmed it
 # ---------------------------------------------------------------------------
@@ -296,8 +154,7 @@ def test_the_dialogs_confirmed_drop_is_its_runs_replace_set_and_only_its(monkeyp
 @pytest.mark.parametrize("ending", ["Cancel", "lost without a close event"])
 def test_an_unconfirmed_drop_and_reload_never_reaches_a_later_run(monkeypatch, ending) -> None:
     # FAILS WITHOUT THE FIX: the radio wrote "drop" into the session's state and only the next
-    # dialog reset it, so a run no dialog confirmed -- here the header's direct run after a
-    # switch to CDC only -- dropped app.a.
+    # dialog reset it, so a run no dialog confirmed dropped app.a.
     s = _screen_of(monkeypatch, FLC)
     runs = _record_new_start_point_runs(monkeypatch)
     s.header_run()
@@ -305,8 +162,6 @@ def test_an_unconfirmed_drop_and_reload_never_reaches_a_later_run(monkeypatch, e
     ui.radios[0].pick("drop")
     if ending == "Cancel":
         ui.dialogs[-1].close()  # Cancel / Esc / a backdrop click
-    assert runs == []
-    s.state.migration_type = CDC
-    s.header_run()
+    _step_callbacks(monkeypatch, s)["start_full_load"]()
     assert [tables for tables, _kw in runs] == [NAMES]
     assert _replace_tables(runs) == frozenset()

@@ -142,6 +142,9 @@ class DataMigrationState:
         # How many rows that acceptance covered, so a LARGER later gap re-asks
         # instead of being waved through by a stale flag. None = no count recorded.
         self.accepted_quarantine_rows: Optional[int] = None
+        # The tables those rows belong to, so the acceptance does not cover another table.
+        # None = not recorded.
+        self.accepted_quarantine_tables: Optional[frozenset[str]] = None
         # Provenance of a VpcId derived from the source DB's own DBSubnetGroup, e.g.
         # "the source cluster pgtest-ecommerce (subnet group ...)". Shown beside the
         # field so a prefilled value is never a SILENT substitution: the operator can
@@ -245,6 +248,9 @@ class DataMigrationState:
         # What the Full Load section last offered as Retry unfinished tables: the header shows
         # the same button, so it also shows the same reason when that is disabled.
         self.retry_offer: "Optional[RetryOffer]" = None
+        # Whether the page last let the operator go on from Prerequisites. In CDC only the
+        # header shows the same "Continue to CDC".
+        self.prereqs_passed: bool = False
         # When the header's dialog began to read the target (``time.monotonic``), or None.
         self.load_dialog_opening_since: Optional[float] = None
         # Oversized-LOB columns the user opted to EXCLUDE from the migration (H13),
@@ -669,6 +675,8 @@ class DataMigrationState:
         # non-zero I/U/D. Windowing from here counts only post-Full-Load events. ``None``
         # -> the reader's default window (no watermark known yet).
         self.cdc_ops_window_start: Optional[datetime] = None
+        # When Start CDC was last submitted. The window above can begin long before it.
+        self.cdc_last_start_at: Optional[datetime] = None
         # Per-table end-to-end replication lag (milliseconds) from the sink's
         # ``ReplicationLagMs`` CloudWatch metric (apply time minus source commit time).
         # Refreshed every CDC poll; drives the time-based "Stream lag" column (a far
@@ -2022,7 +2030,7 @@ class DataMigrationState:
             self.cdc_applied_ops_by_table = {}
             self.cdc_applied_logged_totals = None
             self.cdc_applied_logged_at = None
-            self.cdc_ops_window_start = None
+            self.cdc_ops_window_start = self.cdc_last_start_at = None
             self.cdc_replication_lag_by_table = {}
             self.cdc_lag_last = {}
             self.cdc_lag_read_failed = False
@@ -3294,7 +3302,11 @@ class DataMigrationState:
             return True
 
     def set_accept_quarantined_rows(
-        self, accepted: bool, *, gap: "Optional[int]" = None
+        self,
+        accepted: bool,
+        *,
+        gap: "Optional[int]" = None,
+        tables: "Optional[Iterable[str]]" = None,
     ) -> None:
         """Record whether permanently-quarantined rows are accepted (UI thread).
 
@@ -3303,11 +3315,15 @@ class DataMigrationState:
         every later run's gap, of any size and in any table, so a second load that dropped
         thousands completed as a success the operator had never seen -- and the banner still
         said "you accepted that gap". Recording the number lets the finaliser re-ask when
-        the gap GREW. Clearing the flag clears the number with it.
+        the gap GREW, and recording its ``tables`` when the rows are another table's. Clearing
+        the flag clears both with it.
         """
         with self._lock:
             self.accept_quarantined_rows = accepted
             self.accepted_quarantine_rows = int(gap) if accepted and gap is not None else None
+            self.accepted_quarantine_tables = (
+                frozenset(tables) if accepted and tables else None
+            )
 
     def set_active_substep(self, substep: Optional[str]) -> None:
         """Record the active Prerequisites/Full Load/CDC sub-step (UI thread).

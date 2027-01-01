@@ -44,34 +44,51 @@ _DIALOG_OPENING_SECONDS = 60.0
 
 def data_migration_step_view(session, migration_state, job_manager) -> Optional[StepView]:
     """The view of the Data Migration step, or ``None`` to show its status."""
-    return cdc_step_view(session, migration_state, job_manager) or load_step_view(
+    view = cdc_step_view(session, migration_state, job_manager) or load_step_view(
         session, migration_state, job_manager
     )
+    if migration_state.migration_type is not MigrationType.CDC_ONLY:
+        return view
+    # CDC only has no Full Load, and a run from the header would be one.
+    status = get_status(session.workflow, WorkflowStep.FULL_LOAD)
+    return replace(view or status_view(status), can_run=False)
 
 
 def cdc_step_view(session, migration_state, job_manager) -> Optional[StepView]:
     """The part that CDC decides; ``None`` when the Full Load is the news."""
-    migration_type = migration_state.migration_type
-    if migration_type is MigrationType.CDC_ONLY:
-        shown = cdc_shown_state(migration_state, job_manager)
-        return StepView(shown.label, shown.tone)
-    if migration_type is not MigrationType.FULL_LOAD_AND_CDC:
+    cdc_only = migration_state.migration_type is MigrationType.CDC_ONLY
+    if not cdc_only and migration_state.migration_type is not MigrationType.FULL_LOAD_AND_CDC:
         return None
     full_load_ran = migration_state.job_id is not None
-    loaded = (
-        full_load_phase_status(
-            get_status(session.workflow, WorkflowStep.FULL_LOAD), full_load_ran=full_load_ran
-        )
-        is StepStatus.DONE
+    status = get_status(session.workflow, WorkflowStep.FULL_LOAD)
+    loaded = full_load_phase_status(status, full_load_ran=full_load_ran) is StepStatus.DONE
+    shown = cdc_shown_state(migration_state, job_manager)
+    action = (
+        None
+        if not shown.before_start
+        or shown is CdcShown.STARTS_BY_ITSELF
+        or (cdc_only and not migration_state.prereqs_passed)
+        else _continue_to_cdc(migration_state)
     )
     if full_load_ran and not loaded:
-        return None
-    shown = cdc_shown_state(migration_state, job_manager)
+        if not cdc_only or status is not StepStatus.FAILED:
+            return None
+        # A load from before the type was changed. CDC can run without it, so say both; its
+        # Start dialog names the tables that are not loaded.
+        load = load_step_view(session, migration_state, job_manager) or StepView(
+            "Full Load failed", "bad"
+        )
+        return StepView(
+            f"{load.label} - {shown.label}",
+            "bad" if shown.tone == "bad" else load.tone,
+            action,
+        )
     if not shown.before_start:
         return StepView(shown.label, shown.tone)
-    if not loaded:
+    if not loaded and not cdc_only:
         return None
-    action = None if shown is CdcShown.STARTS_BY_ITSELF else _continue_to_cdc(migration_state)
+    if not loaded:
+        return StepView(shown.label, shown.tone, action)
     # What the load left open stands where "Full Load done" would until CDC starts: dropped
     # rows are still missing on the target.
     load = load_step_view(session, migration_state, job_manager)
@@ -81,7 +98,8 @@ def cdc_step_view(session, migration_state, job_manager) -> Optional[StepView]:
 
 
 def _continue_to_cdc(migration_state) -> StepAction:
-    """The "Continue to CDC" below the finished Full Load, as the step's main button."""
+    """The page's own "Continue to CDC" -- below the finished Full Load, in CDC only below the
+    prerequisites -- as the step's main button."""
 
     def _open() -> None:
         migration_state.close_prereq_review()
@@ -100,8 +118,6 @@ def _continue_to_cdc(migration_state) -> StepAction:
 
 def load_step_view(session, migration_state, job_manager) -> Optional[StepView]:
     """The part that the Full Load decides; ``None`` to show the step's status."""
-    if migration_state.migration_type is MigrationType.CDC_ONLY:
-        return None
     status = get_status(session.workflow, WorkflowStep.FULL_LOAD)
     view = _finished_load_view(status, migration_state, job_manager)
     since = migration_state.load_dialog_opening_since

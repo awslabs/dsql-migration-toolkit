@@ -227,6 +227,8 @@ class StepView:
     tone: str
     # Shown as the filled button instead of Run / Re-run and of "Next", which is outlined then.
     action: Optional[StepAction] = None
+    # False: the step has nothing that Run / Re-run could start, so it has no such button.
+    can_run: bool = True
 
 
 # A run that ended while another page was open: its own page records the result when it opens.
@@ -2129,7 +2131,7 @@ def build_workflow_sidebar(
                             if shown.action.disabled_reason:
                                 main.disable()
                                 main.tooltip(shown.action.disabled_reason)
-                        elif not hide_top_run:
+                        elif shown.can_run and not hide_top_run:
                             run_button = ui.button(
                                 run_label, on_click=_make_runner(step)
                             # One filled button: after a finished step that is "Next"; while

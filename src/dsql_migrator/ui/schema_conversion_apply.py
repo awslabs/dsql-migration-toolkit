@@ -189,12 +189,16 @@ class ObjectApplyResult:
     can tell an object edited AFTER it was applied: an edit leaves the result in place,
     and the unit's digest then differs. It is not part of the result's value
     (``compare=False``): two results that say the same thing about an object are equal.
+
+    ``nothing_dropped``: FAILED before the object's table was dropped, so what the target held
+    is still there, with its rows. False also when that is not known.
     """
 
     object_name: str
     status: ObjectApplyStatus
     detail: str = ""
     ddl_digest: str = field(default="", compare=False)
+    nothing_dropped: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -261,13 +265,19 @@ class ObjectApplyError(RuntimeError):
         object_name: str,
         statements: Sequence[StatementApplyResult],
         notes: Sequence[str] = (),
+        *,
+        nothing_dropped: bool = False,
     ) -> None:
         self.object_name = object_name
         self.statements: tuple[StatementApplyResult, ...] = tuple(statements)
+        # See ObjectApplyResult.
+        self.nothing_dropped = nothing_dropped
         # Notes of the statements that did not fail (an earlier version's copy) still have
         # to reach the operator: the summary shows only failures' details.
         summary = format_statement_summary(statements)
-        super().__init__(summary + "".join(f" {note}" for note in notes if note not in summary))
+        super().__init__(
+            " ".join([summary, *(note for note in notes if note not in summary)]).strip()
+        )
 
 
 def _clean_detail(detail: str) -> str:
@@ -1014,6 +1024,14 @@ def replace_view_names(objects: Sequence[ApplyObject]) -> list[str]:
     ))
 
 
+def tables_not_dropped(
+    objects: Sequence[ApplyObject], results: "Sequence[ObjectApplyResult]"
+) -> set[str]:
+    """The TABLES of a REPLACE over ``objects`` that it left as they were. Pure."""
+    kept = {result.object_name for result in results if result.nothing_dropped}
+    return set(replace_table_names([obj for obj in objects if obj.object_name in kept]))
+
+
 def _replace_names(objects: Sequence[ApplyObject], kind_wanted: str) -> list[str]:
     from dsql_migrator.core.schema_applier import (
         SchemaApplyError,
@@ -1150,6 +1168,8 @@ def run_schema_apply(
     live progress to the UI instead of only the final list. Both run on the apply
     worker thread; they must be thread-safe relative to any UI reader.
     """
+    from dsql_migrator.core.schema_applier import drop_was_refused
+
     require_confirmation = mode is ApplyMode.REPLACE and not confirmed
     results: list[ObjectApplyResult] = []
     # Confirmed REPLACE pre-pass: a view that an earlier apply created selects
@@ -1202,12 +1222,14 @@ def run_schema_apply(
                     object_name=obj.object_name,
                     status=ObjectApplyStatus.FAILED,
                     detail=str(exc),
+                    nothing_dropped=exc.nothing_dropped,
                 )
             except Exception as exc:  # noqa: BLE001 - reported as a per-object failure
                 result = ObjectApplyResult(
                     object_name=obj.object_name,
                     status=ObjectApplyStatus.FAILED,
                     detail=f"{type(exc).__name__}: {exc}",
+                    nothing_dropped=drop_was_refused(exc),
                 )
             else:
                 note = None
@@ -1447,9 +1469,17 @@ class DsqlSchemaApplier:
         """
         from dsql_migrator.core.models import ApplyStatus
 
-        core = self._ensure_core()
+        try:
+            core = self._ensure_core()
+        except Exception as exc:
+            # Reading the target's catalog failed (an expired login, a lost connection),
+            # before any statement.
+            raise ObjectApplyError(
+                object_name, [], [f"{type(exc).__name__}: {exc}"], nothing_dropped=True
+            ) from exc
 
         statements: list[StatementApplyResult] = []
+        nothing_dropped = True
         notes: list[str] = []
         outcome = ApplyOutcome.SKIPPED
         kept_table = False
@@ -1474,6 +1504,8 @@ class DsqlSchemaApplier:
                     _clean_detail(result.detail),
                 )
             )
+            if kind != _SCHEMA_KIND:
+                nothing_dropped = nothing_dropped and getattr(result, "drop_refused", False)
             if result.status is ApplyStatus.FAILED:
                 if kind != _INDEX_KIND:
                     prerequisite_failed = True
@@ -1492,7 +1524,9 @@ class DsqlSchemaApplier:
                 kept_table = True
 
         if any(s.status is ObjectApplyStatus.FAILED for s in statements):
-            raise ObjectApplyError(object_name, statements, notes)
+            raise ObjectApplyError(
+                object_name, statements, notes, nothing_dropped=nothing_dropped
+            )
         if (
             on_conflict is ApplyMode.SKIP_IF_EXISTS
             and kept_table

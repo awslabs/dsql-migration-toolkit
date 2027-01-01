@@ -7,7 +7,7 @@ A table is replaced only when the user confirmed loading it fresh (``replace_tab
 CDC is not streaming into the target (``cdc_coexisting``): a DROP+recreate would race the
 live sink. The rule used to be hand-written at seven sites of the Full Load engine; one
 forgotten copy would re-open that race. Every site now asks ``inputs.replaces(name)``,
-except ``_thread_load_recreated``, which keeps a getattr spelling for the thread path's
+except ``_thread_load_replaces``, which keeps a getattr spelling for the thread path's
 test doubles (they carry only the two fields).
 
 Doubles only: no source, no target.
@@ -83,7 +83,7 @@ def _reads_cdc_coexisting(node: ast.AST) -> bool:
 
 def test_the_rule_is_spelled_out_only_in_replaces_and_the_thread_double_guard() -> None:
     """A membership test of ``replace_tables`` ANDed with a ``cdc_coexisting`` read is the
-    rule itself; it may appear only in ``replaces`` and ``_thread_load_recreated``. (The
+    rule itself; it may appear only in ``replaces`` and ``_thread_load_replaces``. (The
     run-level ``cdc_coexisting or not replace_tables`` check is not a per-table copy: it
     has no membership test.)"""
     tree = ast.parse(_ENGINE.read_text(encoding="utf-8"))
@@ -109,4 +109,4 @@ def test_the_rule_is_spelled_out_only_in_replaces_and_the_thread_double_guard() 
             if has_member and has_cdc:
                 sites.append(func.name)
     # Nested functions are walked by their parents too: compare the set.
-    assert set(sites) == {"replaces", "_thread_load_recreated"}, sites
+    assert set(sites) == {"replaces", "_thread_load_replaces"}, sites

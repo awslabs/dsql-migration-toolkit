@@ -294,6 +294,7 @@ def capture_session_snapshot(
         cdc_deploy_job_id=getattr(migration_state, "cdc_deploy_job_id", None),
         cdc_action_kind=getattr(migration_state, "cdc_action_kind", None),
         cdc_ops_window_start=getattr(migration_state, "cdc_ops_window_start", None),
+        cdc_last_start_at=getattr(migration_state, "cdc_last_start_at", None),
         cdc_stack_name=getattr(migration_state, "cdc_stack_name", None),
         cdc_infra_inputs=dict(migration_state.cdc_infra_inputs()),  # type: ignore[attr-defined]
         cdc_cleanup_records={
@@ -309,6 +310,10 @@ def capture_session_snapshot(
         full_load_accepted_quarantine_rows=getattr(
             migration_state, "accepted_quarantine_rows", None
         ),
+        full_load_accepted_quarantine_tables=sorted(
+            getattr(migration_state, "accepted_quarantine_tables", None) or ()
+        )
+        or None,
         # Aurora DSQL's validation of each foreign key in place (G142): the job ids it is
         # read back by, and what the watch last saw (see SessionSnapshot).
         foreign_key_validation=_fk_validation_records(migration_state),
@@ -410,6 +415,10 @@ def capture_session_snapshot(
     # Step 4 (Validation): persist the last completed report so a reconnect reopens
     # the result page (credential-free; mirrors the Evaluation result restore).
     if validation_state is not None:
+        # Also without a report: Start CDC waits for a load of a table that was re-created.
+        snapshot.validation_tables_recreated_at = dict(
+            getattr(validation_state, "tables_recreated_at", None) or {}
+        )
         v_report = getattr(validation_state, "result", None)
         if v_report is not None:
             snapshot.validation_report = v_report
@@ -431,9 +440,6 @@ def capture_session_snapshot(
             )
             snapshot.validation_compared_from = dict(
                 getattr(validation_state, "compared_overrides", None) or {}
-            )
-            snapshot.validation_tables_recreated_at = dict(
-                getattr(validation_state, "tables_recreated_at", None) or {}
             )
             snapshot.validation_cdc_dlq_waiver = getattr(
                 validation_state, "cutover_dlq_waiver", None
@@ -592,6 +598,12 @@ def apply_session_snapshot(
             session.set_restored_source_type(SourceType(snapshot.source_type))  # type: ignore[attr-defined]
         except ValueError:
             pass
+    # When Schema Conversion last re-created each table: with the report below, or on its own.
+    recreated_at = snapshot.validation_tables_recreated_at or {}
+    note_recreated = getattr(validation_state, "note_tables_recreated", None)
+    if snapshot.validation_report is None and callable(note_recreated):
+        for table, at in recreated_at.items():
+            note_recreated([table], at=at)
     # Step 4 (Validation): re-hydrate the last report so a reconnect reopens the
     # result page instead of resetting to "Re-run". Marked restored so the UI can
     # note it is as-of the saved time (re-validate if the source has since changed).
@@ -605,7 +617,7 @@ def apply_session_snapshot(
                 rechecked_at=snapshot.validation_rechecked_at,
                 compared_run_start=snapshot.validation_run_started_at,
                 compared_overrides=dict(snapshot.validation_compared_from or {}),
-                tables_recreated_at=dict(snapshot.validation_tables_recreated_at or {}),
+                tables_recreated_at=dict(recreated_at),
                 cdc_dlq_waiver=snapshot.validation_cdc_dlq_waiver,
                 replica_identity_waiver=getattr(
                     snapshot, "validation_cdc_replica_identity_waiver", None
@@ -868,6 +880,7 @@ def apply_session_snapshot(
         migration_state.set_cdc_ops_window_start(  # type: ignore[attr-defined]
             snapshot.cdc_ops_window_start
         )
+    migration_state.cdc_last_start_at = snapshot.cdc_last_start_at  # type: ignore[attr-defined]
 
     # Restore the CDC infrastructure identity + inputs so the lifecycle card knows
     # which cdc-stack this session owns and the VpcId/subnet it deployed with. On
@@ -885,7 +898,9 @@ def apply_session_snapshot(
         migration_state, "set_accept_quarantined_rows"
     ):
         migration_state.set_accept_quarantined_rows(  # type: ignore[attr-defined]
-            True, gap=snapshot.full_load_accepted_quarantine_rows
+            True,
+            gap=snapshot.full_load_accepted_quarantine_rows,
+            tables=snapshot.full_load_accepted_quarantine_tables,
         )
     # The foreign-key validation record (G142): the screens read each key's verdict back from
     # Aurora DSQL by these job ids, so a restart does not forget a validation in flight or a
@@ -1167,6 +1182,7 @@ def session_signature(
         getattr(session, "source_secret_id", None),  # type: ignore[attr-defined]
         bool(getattr(migration_state, "accept_quarantined_rows", False)),
         getattr(migration_state, "accepted_quarantine_rows", None),
+        getattr(migration_state, "accepted_quarantine_tables", None),
     )
     infra = migration_state.cdc_infra_inputs()  # type: ignore[attr-defined]
     infra_sig = tuple(sorted(infra.items()))
@@ -1205,6 +1221,7 @@ def session_signature(
         # start, so neither is saved only when some neighbouring field happens to move.
         tuple(getattr(migration_state, "cdc_connector_names", None) or ()),
         getattr(migration_state, "cdc_ops_window_start", None),
+        getattr(migration_state, "cdc_last_start_at", None),
         # A step of a CDC delete that is cleaned up, or left, on the job thread.
         repr(getattr(migration_state, "cdc_cleanup_records", None) or {}),
         # AI Assist preference, so toggling it (or changing the model/region)
@@ -1255,9 +1272,12 @@ def _validation_sig(validation_state: object) -> tuple:
     """
     if validation_state is None:
         return (False,)
+    recreated = getattr(validation_state, "tables_recreated_at", None) or {}
+    # A schema REPLACE since: the restored session must keep holding Start CDC and Cut over.
+    last_recreated = max((at.isoformat() for at in recreated.values()), default=None)
     report = getattr(validation_state, "result", None)
     if report is None:
-        return (False,)
+        return (False, last_recreated)
     completed = getattr(validation_state, "completed_at", None)
     rechecked = getattr(validation_state, "rechecked_at", None)
     waiver = getattr(validation_state, "cutover_dlq_waiver", None)
@@ -1266,7 +1286,6 @@ def _validation_sig(validation_state: object) -> tuple:
     ri_waived_at = getattr(ri_waiver, "waived_at", None)
     g4_waiver = getattr(validation_state, "cutover_catalog_drift_waiver", None)
     g4_waived_at = getattr(g4_waiver, "waived_at", None)
-    recreated = getattr(validation_state, "tables_recreated_at", None) or {}
     return (
         True,
         completed.isoformat() if completed is not None else None,
@@ -1277,8 +1296,7 @@ def _validation_sig(validation_state: object) -> tuple:
         ri_waived_at.isoformat() if ri_waived_at is not None else None,
         # ...and a source-schema CHECKSUM-proof waiver.
         g4_waived_at.isoformat() if g4_waived_at is not None else None,
-        # A schema REPLACE since: the restored result must keep holding Cut over.
-        max((at.isoformat() for at in recreated.values()), default=None),
+        last_recreated,
     )
 
 

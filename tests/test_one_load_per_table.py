@@ -331,6 +331,31 @@ def test_a_running_replace_holds_its_tables_against_a_load(monkeypatch, jobs, go
     _load_elsewhere(jobs, "shop.items")  # free again
 
 
+@pytest.mark.parametrize("go", [_apply_all, _one_object])
+@pytest.mark.parametrize("refused", [False, True])
+def test_every_session_knows_which_tables_a_replace_emptied(
+    monkeypatch, jobs, go, refused
+) -> None:
+    s = _replace(monkeypatch, jobs)
+    real = s.applier.apply_object
+
+    def _apply(name, *rest):
+        if refused and name == "shop.items":
+            raise RuntimeError("cannot drop table because other objects depend on it")
+        return real(name, *rest)
+
+    monkeypatch.setattr(s.applier, "apply_object", _apply)
+    go(s)
+    s.ui.click("Confirm replace")
+    for job in jobs.list_jobs():
+        jobs.wait(job.job_id, timeout=5)
+    other = SimpleNamespace(target_config=s.session.target_config)
+    found = live.last_rewrites(jobs, other, ["shop.orders", "shop.items"])
+    assert set(found) == ({"shop.orders"} if go is _apply_all else set()) | (
+        set() if refused else {"shop.items"})
+    assert not any(rewrite.loaded for rewrite in found.values())
+
+
 def test_a_second_confirm_leaves_the_running_replace_and_its_progress_alone(
     monkeypatch, jobs
 ) -> None:

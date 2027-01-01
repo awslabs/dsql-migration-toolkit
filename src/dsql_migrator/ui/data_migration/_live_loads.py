@@ -19,13 +19,18 @@ from datetime import datetime, timezone
 from typing import Callable, Iterable, Optional
 
 from dsql_migrator.core.dsql_metadata import parse_dsql_cluster_id
-from dsql_migrator.core.job_manager import RunningWrites, TargetWrites
-from dsql_migrator.core.pg_names import pg_stored_name
+from dsql_migrator.core.job_manager import RunningWrites, TableRewrite, TargetWrites
+from dsql_migrator.core.pg_names import pg_stored_table
 from dsql_migrator.ui.cdc_dlq_gate import bounded_table_names
 from dsql_migrator.ui.design import render_notice
 
 # How often an open page looks for a load that another session started or ended.
 _POLL_SECONDS = 5.0
+
+_UNFINISHED_BEFORE_CDC = (
+    "Wait until that load ends. A table that it does not finish must be loaded again before CDC "
+    "starts."
+)
 
 
 @dataclass(frozen=True)
@@ -41,23 +46,29 @@ def _target_of(session) -> str:
     return (parse_dsql_cluster_id(endpoint or "") or "").lower()
 
 
-def _stored(table: str) -> str:
-    """``schema.table`` as Aurora DSQL stores it, so a long name matches its cut form."""
-    return ".".join(pg_stored_name(part) for part in str(table).split(".", 1))
-
-
 def target_writes(
     session, tables: "Iterable[str]", *, replaces: bool = False
 ) -> Optional[TargetWrites]:
     """What a job over ``tables`` tells the job manager it writes. ``None`` without a target
     or a table. Pure."""
-    target, names = _target_of(session), frozenset(_stored(t) for t in tables)
+    target, names = _target_of(session), frozenset(pg_stored_table(t) for t in tables)
     return TargetWrites(target, names, replaces) if target and names else None
 
 
 def _running(job_manager, target: str, tables=None) -> "list[RunningWrites]":
     ask = getattr(job_manager, "running_writes", None)
     return ask(target, tables) if ask is not None and target else []
+
+
+def last_rewrites(
+    job_manager, session, tables: "Iterable[str]"
+) -> "dict[str, TableRewrite]":
+    """What the jobs of every session last did to ``tables`` on the connected cluster
+    (``JobManager.last_rewrites``), by the names asked for. Memory only."""
+    ask = getattr(job_manager, "last_rewrites", None)
+    target, stored = _target_of(session), {name: pg_stored_table(name) for name in tables}
+    found = ask(target, stored.values()) if ask is not None and target else {}
+    return {name: found[key] for name, key in stored.items() if key in found}
 
 
 def _since(when: datetime) -> str:
@@ -72,13 +83,22 @@ def _of_these(count: int, asked: int) -> str:
 
 
 def tables_in_use(
-    job_manager, session, tables: "Iterable[str]", *, own_job_id: Optional[str]
+    job_manager,
+    session,
+    tables: "Iterable[str]",
+    *,
+    own_job_id: Optional[str],
+    before_cdc: bool = False,
 ) -> Optional[TablesInUse]:
     """Why ``tables`` cannot be loaded or replaced on the connected cluster now, or ``None``.
-    ``own_job_id``: see :func:`in_use_by`. Memory only."""
+    ``own_job_id``, ``before_cdc``: see :func:`in_use_by`. Memory only."""
     asked = list(tables)
-    running = _running(job_manager, _target_of(session), [_stored(name) for name in asked])
-    return in_use_by(running, asked, own_job_id=own_job_id) if running else None
+    running = _running(
+        job_manager, _target_of(session), [pg_stored_table(name) for name in asked]
+    )
+    if not running:
+        return None
+    return in_use_by(running, asked, own_job_id=own_job_id, before_cdc=before_cdc)
 
 
 def in_use_by(
@@ -86,13 +106,16 @@ def in_use_by(
     tables: "Iterable[str]",
     *,
     own_job_id: Optional[str],
+    before_cdc: bool = False,
 ) -> TablesInUse:
     """What the jobs in ``running`` do to ``tables``, and what to do about it. Pure.
 
     ``own_job_id`` is this session's own Full Load, which its owner can stop here. Two tabs
-    of one browser are one session: the other tab can have started it."""
+    of one browser are one session: the other tab can have started it. ``before_cdc``: it is
+    Start CDC that waits. When the job ends, or is stopped, its tables can be empty or half
+    loaded, so "then try again" would be wrong there."""
     asked = list(dict.fromkeys(tables))
-    stored = {name: _stored(name) for name in asked}
+    stored = {name: pg_stored_table(name) for name in asked}
     header, sentences = "", []
     for job in running:
         common = [name for name in asked if stored[name] in job.writes.tables]
@@ -102,30 +125,37 @@ def in_use_by(
             title = "Schema Conversion is replacing these tables now"
             said = (
                 f"Schema Conversion has been dropping and re-creating {which} {since}: "
-                f"{names}. Wait until it ends, then try again."
+                f"{names}."
+            )
+            then = (
+                "Wait until it ends, then load the re-created tables before you start CDC."
+                if before_cdc
+                else "Wait until it ends, then try again."
             )
         elif job.stopping:
             title = "A stopped Full Load is still writing to these tables"
-            said = (
-                f"A stopped Full Load is still writing its last rows to {which}: {names}. "
-                "Try again in a minute."
-            )
+            said = f"A stopped Full Load is still writing its last rows to {which}: {names}."
+            then = _UNFINISHED_BEFORE_CDC if before_cdc else "Try again in a minute."
         elif job.job_id == own_job_id:
             title = "The Full Load is writing to these tables now"
-            said = (
-                f"The Full Load of this session has been loading {which} {since}: {names}. "
-                "Wait until it ends, or choose Stop Full Load in Data Migration. Then try "
+            said = f"The Full Load of this session has been loading {which} {since}: {names}."
+            then = (
+                _UNFINISHED_BEFORE_CDC
+                if before_cdc
+                else "Wait until it ends, or choose Stop Full Load in Data Migration. Then try "
                 "again."
             )
         else:
             title = "Another browser session is loading these tables now"
-            said = (
-                f"Another browser session has been loading {which} {since}: {names}. Wait "
-                "until that load ends, or choose Stop Full Load in that browser. Then try "
-                "again."
+            said = f"Another browser session has been loading {which} {since}: {names}."
+            then = (
+                _UNFINISHED_BEFORE_CDC
+                if before_cdc
+                else "Wait until that load ends, or choose Stop Full Load in that browser. "
+                "Then try again."
             )
         header = header or title
-        sentences.append(said)
+        sentences.append(f"{said} {then}")
     return TablesInUse(header, " ".join(sentences))
 
 
@@ -194,6 +224,7 @@ def render_running_load(ui, read: "Callable[[], Optional[str]]") -> None:
 __all__ = [
     "TablesInUse",
     "in_use_by",
+    "last_rewrites",
     "render_running_load",
     "running_load_text",
     "tables_in_use",

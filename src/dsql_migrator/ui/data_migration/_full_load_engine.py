@@ -112,7 +112,7 @@ from dsql_migrator.core.column_exclusion import views_referencing as _views_refe
 from dsql_migrator.core.exclusion_overlay import (
     OverlayRefusedError, build_overlay_statements,
 )
-from dsql_migrator.core.schema_applier import recreate_table
+from dsql_migrator.core.schema_applier import drop_was_refused, recreate_table
 from dsql_migrator.core.overlay_ledger import (
     LedgerDecision,
     LedgerRead,
@@ -4227,15 +4227,28 @@ def _thread_load_recreated(
     """Did a thread-path load recreate ``name``? A replace table is recreated before its first
     row (``migrate_table``), so one that finished was (G137: its earlier copy is gone). A
     failed or stopped one may not have been, so it keeps its record."""
+    return outcome in (
+        _TableLoadOutcome.LOADED, _TableLoadOutcome.QUARANTINED
+    ) and _thread_load_replaces(migrator, name)
+
+
+def _thread_load_replaces(migrator: "DataMigrator", name: str) -> bool:
     inputs = getattr(migrator, "_inputs", None)
     # DataMigrationInputs.replaces, spelled with getattr: the thread path's test doubles
     # carry only the two fields (or no inputs at all).
     return (
-        outcome in (_TableLoadOutcome.LOADED, _TableLoadOutcome.QUARANTINED)
-        and inputs is not None
+        inputs is not None
         and not getattr(inputs, "cdc_coexisting", False)
         and name in (getattr(inputs, "replace_tables", None) or ())
     )
+
+
+def _mark_dropped(handle: JobHandle, name: str) -> None:
+    """Tell every session that the run dropped this table, or may have: until a load fills it
+    again, CDC must not start over it."""
+    mark = getattr(handle, "mark_dropped", None)
+    if callable(mark):
+        mark([name])
 
 
 # The activity details of the run's index pass (P4a): counts and table counts only.
@@ -5126,6 +5139,8 @@ def _migrate_tables_in_parallel(
         )
 
         def _load(table: TableDef) -> _TableLoadOutcome:
+            if not handle.cancelled and _thread_load_replaces(migrator, table.name):
+                _mark_dropped(handle, table.name)
             outcome = _migrate_one_table(
                 handle, job_id, table, migrator, error_log, load_stats=load_stats,
                 deferred_indexes=deferred_indexes, before_load_indexes=index_hook,
@@ -5394,9 +5409,14 @@ def _migrate_tables_in_parallel(
                 if is_replace:
                     if prepass is not None and handle.cancelled:
                         break  # the rest stay PENDING and are settled as unfinished
+                    dropped = True
                     try:
                         replace_index_ddls[tbl.name] = table_recreator(tbl)
                     except Exception as exc:  # noqa: BLE001 - see below
+                        # Refused, by Aurora DSQL or by the recreator itself: it has its rows.
+                        dropped = not (
+                            drop_was_refused(exc) or isinstance(exc, FullLoadIncompleteError)
+                        )
                         if reused is not None:
                             reused.discard()  # the next table starts on a fresh connection
                         # A run with the overlay pre-pass fails only this table; any other run
@@ -5422,6 +5442,8 @@ def _migrate_tables_in_parallel(
                         # row loaded and the watchdog failed a healthy run. A recreated table is
                         # a real unit of work, so stamping here cannot mask a wedged connect.
                         handle.heartbeat()
+                        if dropped:
+                            _mark_dropped(handle, tbl.name)
                     recreated_names.add(tbl.name)
                     if prepass is not None:
                         prepass.recreated(tbl.name)
@@ -6105,8 +6127,9 @@ def _finalize_run(
     error_log: ErrorLogStore,
     *,
     accept_quarantined_rows: bool,
-    # How many rows that acceptance covered (gap_within_acceptance).
+    # How many rows that acceptance covered, and of which tables (gap_within_acceptance).
     accepted_quarantine_rows: "Optional[int]" = None,
+    accepted_quarantine_tables: "Optional[Collection[str]]" = None,
     inputs: "Optional[DataMigrationInputs]" = None,
     sync_sequences: "Optional[Callable[..., dict]]" = None,
     # Foreign keys the run did NOT apply because they are now an explicit operator action
@@ -6207,14 +6230,23 @@ def _finalize_run(
     # app restart it no longer lists the rows that a table this retry left alone had dropped,
     # so a retry that dropped more passed for the gap the operator had accepted. A record
     # without counts is read from the log's dropped-row entries.
-    quarantined_rows = sum(
-        getattr(c, "rows_quarantined", 0) or 0
+    dropped = {
+        c.chunk_id: c.rows_quarantined
         for c in chunks
-        if c.status == "DONE" and c.chunk_id in table_names
-    ) or _count_quarantined_rows(error_log, job_id, error_job_ids, failed_tables)
+        if c.status == "DONE"
+        and c.chunk_id in table_names
+        and (getattr(c, "rows_quarantined", 0) or 0) > 0
+    }
+    quarantined_rows = sum(dropped.values()) or _count_quarantined_rows(
+        error_log, job_id, error_job_ids, failed_tables
+    )
     quarantine_only = counts.real_failed == 0 and counts.quarantined > 0
     accepted = gap_within_acceptance(
-        accept_quarantined_rows, accepted_quarantine_rows, quarantined_rows
+        accept_quarantined_rows,
+        accepted_quarantine_rows,
+        accepted_quarantine_tables,
+        quarantined_rows,
+        dropped,
     )
     if accepted and quarantine_only:
         if index_pending:
@@ -6766,11 +6798,9 @@ def _log_full_load_triggers(
     one on the tables it drops and recreates, which the DROP TABLE takes with nothing to
     re-create it -- and on the views it drops and re-creates with them (the migrator's
     ``_dependent_view_ddls_for_replace``), which the DROP VIEW takes. Every run logs it, a
-    run confirmed in the Start dialog after the dialog showed them (the page header's Start
-    migration / Re-run migration opens that dialog on a type with a Full Load step), and a
-    retry (:func:`run_full_load_retry`: Retry unfinished tables, Reload, Change & reload)
-    over the tables it reloads; for a CDC only header run, which opens none, it is the only
-    warning.
+    run confirmed in the Start dialog after the dialog showed them, and a retry
+    (:func:`run_full_load_retry`: Retry unfinished tables, Reload, Change & reload) over the
+    tables it reloads.
 
     Which tables are dropped (``replaces``) is read from the inputs the migrator is bound
     to, so a table the ledger step took out of ``replace_tables`` counts as appended to. A
@@ -7431,9 +7461,9 @@ def run_full_load(
         # overlay tables out of replace_tables, so nothing of theirs is dropped.
         _open_run_ledger_view(migrator, tables, handle=handle)
         # Only a run that passed its gate and its watermark writes rows, so only it names
-        # the enabled target triggers those rows fire and the ones its drops take (a CDC
-        # only header run opens no dialog). Read here, after the ledger step settled what is
-        # replaced and before the pre-drops below drop a dependent view (and its triggers).
+        # the enabled target triggers those rows fire and the ones its drops take. Read here,
+        # after the ledger step settled what is replaced and before the pre-drops below drop a
+        # dependent view (and its triggers).
         _log_full_load_triggers(inputs, migrator, table_names)
 
         # On a "drop & reload" run, drop views that depend on the replaced tables
@@ -7987,6 +8017,7 @@ def run_full_load_retry(
     watermark: Optional[Watermark] = None,
     accept_quarantined_rows: bool = False,
     accepted_quarantine_rows: "Optional[int]" = None,
+    accepted_quarantine_tables: "Optional[Collection[str]]" = None,
     # The PRIOR run's identity, so the error-log lineage survives the new job id (see
     # _seed_retry_chunks). Defaulted: an omitting caller just gets the old behavior.
     prior_job_id: Optional[str] = None,
@@ -8284,6 +8315,7 @@ def run_full_load_retry(
         foreign_keys_pending=_fk_pending,
         accept_quarantined_rows=accept_quarantined_rows,
         accepted_quarantine_rows=accepted_quarantine_rows,
+        accepted_quarantine_tables=accepted_quarantine_tables,
         # Not the dropped rows of a table no longer selected: they are no part of the gap
         # that was accepted.
         error_job_ids={t: owner for t, owner in error_job_ids.items() if t in _run_tables},

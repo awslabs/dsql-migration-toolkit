@@ -214,6 +214,21 @@ def test_dropped_rows_of_a_table_no_longer_selected_do_not_hold_the_retry(
                       accepted_quarantine_rows=1) == "DONE"
 
 
+def test_an_accepted_gap_of_one_table_does_not_complete_a_retry_that_drops_rows_of_another(
+    monkeypatch,
+) -> None:
+    runs = _Runs(monkeypatch)
+    runs.load(docs=_failed_result("docs"), plain=_loaded_result("plain", dropped=3))
+    runs.outcomes["docs"] = _loaded_result("docs", dropped=2)
+    agreed = dict(accept_quarantined_rows=True, accepted_quarantine_rows=3)
+    # plain, whose rows were accepted, is not selected any more.
+    assert runs.retry([DOCS], run_table_names=["docs"], **agreed,
+                      accepted_quarantine_tables=["plain"]) == "FAILED"
+    assert "'Accept quarantined rows & continue'" in runs.error
+    assert runs.retry([DOCS], run_table_names=["docs"], **agreed,
+                      accepted_quarantine_tables=["docs", "plain"]) == "DONE"
+
+
 def test_a_retry_after_an_app_restart_still_counts_the_rows_dropped_before_it(
     monkeypatch,
 ) -> None:

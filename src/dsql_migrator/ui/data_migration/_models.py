@@ -679,42 +679,6 @@ def split_read_refusal(
     )
 
 
-def cdc_only_header_route(streamed: bool) -> str:
-    """The way from CDC only's page header run to Full load + CDC, up to "and": on a CDC stack
-    that has ``streamed`` (or rolled back a Start), a Full Load that takes a new start point
-    waits there for new CDC topics (the Full Load step's ``new_start_point_block``), so the
-    route redeploys the CDC infrastructure first. Pure."""
-    if streamed:
-        return (
-            "This CDC stack has streamed, so a new start point needs new CDC topics: Delete CDC "
-            "infrastructure and deploy it again, then switch the migration type to Full load + "
-            "CDC"
-        )
-    return "Switch the migration type to Full load + CDC"
-
-
-def cdc_only_header_split_refusal(names: "Sequence[str]", *, streamed: bool = False) -> str:
-    """The refusal of the page header's Start migration / Re-run migration in CDC only while
-    the Full Load record marks ``names`` as read in parts (G137). A run of every table takes a
-    new start point, from which CDC never replays the changes before it, so it must drop and
-    reload such a table -- an append keeps its rows from several snapshots for good -- and
-    only the Full Load step's Start dialog forces that; CDC only has no Full Load step. The
-    route goes through Full load + CDC (:func:`cdc_only_header_route`, ``streamed``: the CDC
-    stack has streamed); a CHECKSUM match ends the refusal too. Pure."""
-    names = list(names)
-    one = len(names) == 1
-    it = "it" if one else "them"
-    return (
-        f"The Full Load read {_names_text(names)} in parts, each part from its own snapshot "
-        f"(Reader shards per large table), so {'its' if one else 'their'} copy on Aurora "
-        f"DSQL is consistent only once CDC replays {it} from the start point taken before "
-        f"the load. A new Full Load takes a new start point, so it must drop and reload {it}, "
-        "and only the Full Load step's Start dialog does that: CDC only has no Full Load "
-        f"step. {cdc_only_header_route(streamed)} and re-run the migration there. "
-        + split_checksum_route(names)
-    )
-
-
 def split_table_list_remedy(
     names: "Sequence[str]", job: Optional[MigrationJob] = None, *, cdc_only: bool = False
 ) -> str:
@@ -931,25 +895,40 @@ def whole_record_selected(migration_state, job) -> bool:
 
 
 def gap_within_acceptance(
-    accepted: bool, accepted_rows: Optional[int], dropped_rows: int
+    accepted: bool,
+    accepted_rows: Optional[int],
+    accepted_tables: "Optional[Iterable[str]]",
+    dropped_rows: int,
+    dropped_tables: "Iterable[str]",
 ) -> bool:
-    """Are ``dropped_rows`` rows covered by what the operator accepted? Pure.
+    """Are ``dropped_rows`` rows of ``dropped_tables`` covered by what the operator accepted?
+    Pure.
 
-    THE rule, for the run's verdict and for every screen: they agreed to lose a number of rows,
-    so a larger gap asks again. An acceptance without a number (no release saved one) covers
-    any gap, so that nothing that is finished opens again.
+    THE rule, for the run's verdict and for every screen: they agreed to lose a number of rows
+    of the tables they were shown, so a larger gap asks again, and so does a gap in another
+    table. The number alone took 3 accepted rows of one table for 2 rows of another once the
+    first was no longer selected. An acceptance without a number or without tables (saved
+    before they were recorded) is not limited by it, so that nothing that is finished opens
+    again.
     """
-    return bool(accepted) and (accepted_rows is None or dropped_rows <= accepted_rows)
+    return (
+        bool(accepted)
+        and (accepted_rows is None or dropped_rows <= accepted_rows)
+        and (accepted_tables is None or set(dropped_tables) <= set(accepted_tables))
+    )
 
 
-def dropped_rows_accepted(migration_state, dropped_rows: int) -> bool:
-    """:func:`gap_within_acceptance` for this session. ``dropped_rows`` is the count over the
-    table set that is judged: what was accepted for one table does not cover the rows that a
-    table selected later dropped. Pure."""
+def dropped_rows_accepted(
+    migration_state, dropped_rows: int, dropped_tables: "Iterable[str]"
+) -> bool:
+    """:func:`gap_within_acceptance` for this session, over the table set that is judged.
+    Pure."""
     return gap_within_acceptance(
         getattr(migration_state, "accept_quarantined_rows", False),
         getattr(migration_state, "accepted_quarantine_rows", None),
+        getattr(migration_state, "accepted_quarantine_tables", None),
         dropped_rows,
+        dropped_tables,
     )
 
 
