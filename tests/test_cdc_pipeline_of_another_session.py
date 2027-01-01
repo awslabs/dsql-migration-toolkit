@@ -346,7 +346,7 @@ def test_a_pipeline_that_does_not_write_them_leaves_the_dialog_alone(monkeypatch
     assert [names for names, _kw in runs] == [wire.NAMES]
 
 
-@pytest.mark.parametrize("mtype,tone", [(FLO, "text-sky"), (FLC, "text-amber")])
+@pytest.mark.parametrize("mtype,tone", [(FLO, "text-gray"), (FLC, "text-amber")])
 def test_an_unreadable_account_adds_one_line_and_blocks_nothing(
     monkeypatch, mtype, tone
 ) -> None:

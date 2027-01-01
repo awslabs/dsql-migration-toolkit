@@ -411,7 +411,7 @@ def render_segmented_bar(ui, *, segments, show_legend: bool = True) -> None:
 # amber (never orange), an error always the same red, etc. "neutral" is the calm
 # gray for non-status guidance.
 INLINE_HINT_TEXT: dict[str, str] = {
-    "info": "text-sky-700",
+    "info": "text-gray-700",
     "success": "text-green-700",
     "warning": "text-amber-700",
     "error": "text-red-700",
@@ -425,7 +425,7 @@ def inline_hint(ui, text: str, *, tone: str = "neutral", classes: str = "text-xs
     The lightweight counterpart to :func:`render_notice`: for short messages that
     sit under an input or beside a button, where a bordered box would be visually
     too heavy. Routing them through here keeps the severity color consistent with
-    the notices (amber warnings, one red, one sky info) instead of ad-hoc shades.
+    the notices (amber warnings, one red) instead of ad-hoc shades.
     ``classes`` tunes size/spacing (default ``text-xs``); the color is appended.
     Returns the created label so the caller can chain (e.g. ``.tooltip(...)``).
     """
