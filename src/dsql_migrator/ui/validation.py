@@ -192,6 +192,7 @@ from dsql_migrator.ui.workflow import (
     StepView,
     WorkflowStep,
     get_status,
+    is_prerequisite_met,
     with_status,
 )
 
@@ -527,11 +528,18 @@ _IDENTITY_SYNC_AGAIN = (
 def identity_sync_sentence(validation_state: "ValidationState") -> str:
     """What is left of the last run's identity-sequence sync, in one line for a reader that
     sees only the verdict (the AI tools); ``""`` when nothing is. Pure."""
-    phase = validation_state.identity_sync_open
+    return _identity_open_sentence(
+        validation_state.identity_sync_open, validation_state.identity_sync_progress
+    )
+
+
+def _identity_open_sentence(
+    phase: str, progress: "Optional[tuple[int, int]]" = None
+) -> str:
+    """:func:`identity_sync_sentence` for a ``phase`` (``ValidationState.identity_sync_open``)."""
     if phase == IDENTITY_SYNC_RUNNING:
         return (
-            _identity_sync_label(validation_state.identity_sync_progress)
-            + ". Not ready for cut over until this is done."
+            _identity_sync_label(progress) + ". Not ready for cut over until this is done."
         )
     return {
         IDENTITY_SYNC_DEFERRED: "The identity sequences are not updated yet. ",
@@ -4688,8 +4696,11 @@ def build_validation_screen(
             )
             refresh()
             return
-        migration_state.set_active_substep("full_load")
-        migration_state.pending_reload_confirm = (offer.tables, offer.drop)
+        # A step that cannot be opened now says why itself; the dialog must not open later,
+        # when the user goes there for another reason.
+        if is_prerequisite_met(session.workflow, WorkflowStep.FULL_LOAD):  # type: ignore[attr-defined]
+            migration_state.set_active_substep("full_load")
+            migration_state.pending_reload_confirm = (offer.tables, offer.drop)
         open_step(WorkflowStep.FULL_LOAD)
 
     def _schedule_dlq_check(refresh: Callable[[], None]) -> None:
@@ -6352,6 +6363,7 @@ def _render_result(
             ui, summary, drift, diagnose_provider=diagnose_provider,
             excluded_values_remedy=excluded_values_remedy,
             legacy_context=legacy_context,
+            identity_open=identity_open,
         )
     with _section(ui, icon="download", title="Export report"):
         _render_downloads(ui, report)
@@ -7762,6 +7774,7 @@ def _render_readiness_checks(
     diagnose_provider=None,
     excluded_values_remedy: str = "",
     legacy_context: "tuple[str, frozenset]" = ("", frozenset()),
+    identity_open: str = "",
 ) -> None:
     """Render the pre-cut-over checks as a compact, uniform pass/fail panel.
 
@@ -7784,7 +7797,8 @@ def _render_readiness_checks(
         _render_check_row(
             ui,
             on_explain=_readiness_explainer(
-                diagnose_provider, summary, drift, kwargs["label"], kwargs["detail"]
+                diagnose_provider, summary, drift, kwargs["label"], kwargs["detail"],
+                identity_open=identity_open,
             ),
             **kwargs,
         )
@@ -8135,7 +8149,9 @@ def _render_null_proof_notice(
     )
 
 
-def _readiness_explainer(diagnose_provider, summary, drift, label: str, detail: str):
+def _readiness_explainer(
+    diagnose_provider, summary, drift, label: str, detail: str, *, identity_open: str = ""
+):
     """The "Explain with AI" opener for ONE cut-over readiness check, or ``None``.
 
     ``None`` when AI Assist is off (no provider), so the row renders no action. The chat
@@ -8156,7 +8172,9 @@ def _readiness_explainer(diagnose_provider, summary, drift, label: str, detail: 
                 f'The cut-over readiness check "{label}" is {status}. Why, does it '
                 "block cut-over, and exactly what should I do about it?"
             ),
-            facts=_readiness_check_facts(label, status, detail, summary, drift),
+            facts=_readiness_check_facts(
+                label, status, detail, summary, drift, identity_open=identity_open
+            ),
             # Its own scope, not "run": a check can be amber on a run where every table
             # matched, and the "run" prompt presumes a mismatch to resolve.
             scope="readiness",
@@ -8173,7 +8191,7 @@ def _readiness_slug(label: str) -> str:
 
 
 def _readiness_check_facts(
-    label: str, status: str, detail: str, summary, drift
+    label: str, status: str, detail: str, summary, drift, *, identity_open: str = ""
 ) -> str:
     """Credential-free facts for one readiness check's AI chat.
 
@@ -8191,8 +8209,11 @@ def _readiness_check_facts(
         f"Status: {status} ({meaning})",
         f"What the report states for this check: {detail}",
         "Overall cut-over readiness for this run: "
-        + ("READY" if summary.ready_for_cutover else "NOT ready"),
+        + ("READY" if summary.ready_for_cutover and not identity_open else "NOT ready"),
     ]
+    if identity_open:
+        # The tables can match and the run still not be ready, as the verdict above says.
+        lines.append(_identity_open_sentence(identity_open))
     # When the whole difference is rows the migration already dropped, the per-check detail
     # omits that cause (a lead-in above the checks states it once), so the chat would get
     # an amber check with no reason. Carry it explicitly.

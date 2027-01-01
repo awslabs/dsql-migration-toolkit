@@ -153,7 +153,7 @@ def default_migration_selection(
     inventory: SourceInventory,
     generated_node_ids: Optional[Sequence[str]],
     target: Optional[TargetInventory],
-    ticked_node_ids: Optional[Sequence[str]] = None,
+    chosen_node_ids: Optional[Sequence[str]] = None,
 ) -> list[str]:
     """Return the tables to pre-tick in the picker before the user touches it.
 
@@ -166,7 +166,8 @@ def default_migration_selection(
 
     Resolves the Step 2 scope exactly the way Schema Conversion's own apply does
     (``_selected_apply_names``): the committed ``generated_node_ids`` when DDL was
-    generated, **else the live ``ticked_node_ids``**. Both are persisted, so this holds
+    generated, **else the objects the user ticked** (``chosen_node_ids``: ``None`` while the
+    selection is the one that screen made by itself). Both are persisted, so this holds
     across a restart. Using only the generated ids (the first cut of this fix) still
     over-ticked every real flow that applies without pressing "Generate DDL for
     selected", or that pressed Clear afterwards -- ``generated_node_ids`` is empty there
@@ -181,7 +182,7 @@ def default_migration_selection(
     generated = generated_table_names(inventory, generated_node_ids)
     if generated:
         return generated
-    ticked = generated_table_names(inventory, ticked_node_ids)
+    ticked = generated_table_names(inventory, chosen_node_ids)
     if ticked:
         return ticked
     return target_existing_table_names(inventory, target)

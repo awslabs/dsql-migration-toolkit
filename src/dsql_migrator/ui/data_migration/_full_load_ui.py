@@ -1206,6 +1206,7 @@ def _open_confirm_dialog_now(
             # let the user choose the run-wide behavior: append (keep existing
             # rows, load only the missing ones -- the non-destructive default)
             # or drop & reload (DROP+recreate each first, for a clean load).
+            reload_choice = None
             if radio_tables and not cdc_live_now:
                 # G27 (rule E): a new start point in a CDC migration type is CDC's new
                 # watermark, so Append is not "recommended" there and a line names Drop &
@@ -1315,6 +1316,10 @@ def _open_confirm_dialog_now(
                 auto = auto_start_of(migration_state)
                 if cdc_choice is not None:
                     auto.arm(bool(cdc_choice.value))
+                # What THIS dialog shows: one in another tab writes the same state.
+                migration_state.set_reload_mode(
+                    "append" if reload_choice is None else str(reload_choice.value)
+                )
                 # Hand the forced set and the disclosed overlay to the run being built.
                 migration_state.confirm_exclusion_forced_replace()
                 confirm_dialog.close()

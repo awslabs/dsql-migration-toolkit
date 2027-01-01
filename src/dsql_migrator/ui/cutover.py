@@ -3411,16 +3411,21 @@ def _render_cutover_section(
     # With CDC the source still takes writes: the switch waits for the drain and the final
     # validation below. Row counts alone prove no value, and a result from before a restart
     # says nothing of now.
+    # A new row could still get the id of a migrated one (the block below has the button).
+    behind = identity_sync_behind and identity_pending_count > 0
     proven = summary.ready_for_cutover and not (
-        cdc_in_use or restored or summary.row_counts_only
+        cdc_in_use or restored or summary.row_counts_only or behind
     )
     with _section(ui, icon="rocket_launch", title="How to cut over"):  # type: ignore[misc]
         render_notice(
             ui,
-            tone="info" if restored else "success",
+            tone="warning" if behind else "info" if restored else "success",
             header=(
+                # Row counts alone ask for another run first; it updates the sequences again.
                 row_counts_only_header(summary, restored=restored)
                 if summary.ready_for_cutover and summary.row_counts_only
+                else f"{found} — update the identity sequences before you switch"
+                if behind
                 else f"{found} - now follow the steps below to switch"
                 if cdc_in_use or restored
                 else f"{found} — you're ready to switch your app to DSQL"

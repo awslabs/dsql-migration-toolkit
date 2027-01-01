@@ -185,6 +185,7 @@ class _Radio(_ConfirmDialogUi._El):
         return self
 
     def pick(self, value):
+        self.value = value
         self.on_change(SimpleNamespace(value=value))
         for handler in self.value_handlers:
             handler(SimpleNamespace(value=value))
@@ -212,6 +213,7 @@ class _DialogUi(_ConfirmDialogUi):
     def radio(self, options=None, *_a, on_change=None, **_k):
         super().radio(options)
         r = _Radio(self, on_change)
+        r.value = _k.get("value")
         self.radios.append(r)
         return r
 

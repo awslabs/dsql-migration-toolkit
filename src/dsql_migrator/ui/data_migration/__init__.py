@@ -1977,7 +1977,7 @@ def build_data_migration_screen(
                         inventory,
                         conv_state.generated_node_ids,
                         _target_inventory(),
-                        conv_state.ticked_node_ids,
+                        conv_state.chosen_node_ids,
                     ),
                     # Refresh objects stays hidden once a Full Load job exists, as it
                     # always was: Full load only can now change the set after a load
@@ -4062,7 +4062,7 @@ def resolve_migration_selection(
             inventory,
             conv_state.generated_node_ids,
             target_inventory,
-            conv_state.ticked_node_ids,
+            conv_state.chosen_node_ids,
         ),
     )
 

@@ -480,7 +480,7 @@ def build_connect_page(
     instance_info_fetcher: InstanceInfoFetcher = _default_instance_info_fetcher,
     cluster_name_fetcher: ClusterNameFetcher = _default_cluster_name_fetcher,
     on_next: Optional[Callable[[], None]] = None,
-    back_to: Optional[str] = None,
+    back_to: Optional[Callable[[], Optional[str]]] = None,
     on_connection_change: Optional[Callable[[], None]] = None,
     defaults: Optional[ConnectDefaults] = None,
     open_ai_scope: Optional[Callable[..., object]] = None,
@@ -783,6 +783,10 @@ def build_connect_page(
                 with ui.expansion("Details").classes("w-full text-sm").props("dense"):
                     render_code(ui, failure.driver_text, language="text")
 
+    def next_label() -> str:
+        title = back_to() if back_to is not None else None
+        return f"Back to {title}" if title else "Next: Evaluation"
+
     def update_next_state() -> None:
         """Enable Next only when both connections are verified; else lock it."""
         ready = state.connection_ready()
@@ -797,6 +801,7 @@ def build_connect_page(
                 badge.props(f"color={color}")
             show_failure(side, failure)
         if next_button is not None and next_hint is not None:
+            next_button.set_text(next_label())
             next_button.set_enabled(ready)
             next_hint.set_text(
                 "Source and target connections verified. You can continue."
@@ -1988,7 +1993,7 @@ def build_connect_page(
 
         with ui.row().classes("w-full justify-end"):
             next_button = ui.button(
-                f"Back to {back_to}" if back_to else "Next: Evaluation",
+                next_label(),
                 on_click=on_next_click,
             )
         update_next_state()

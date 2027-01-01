@@ -404,6 +404,44 @@ def test_cut_over_asks_for_the_sync_that_validation_did_not_finish(phase, ran, s
     assert ("Validation did not update every identity sequence" in ui.texts) is shown
 
 
+@pytest.mark.parametrize("phase, pending, header, tone", [
+    ("", 1, "Validation passed — you're ready to switch your app to DSQL", "green"),
+    (v.IDENTITY_SYNC_UNFINISHED, 1,
+     "Validation passed — update the identity sequences before you switch", "amber"),
+    # No migrated table has an identity key: nothing to update, and no button to do it with.
+    (v.IDENTITY_SYNC_UNFINISHED, 0,
+     "Validation passed — you're ready to switch your app to DSQL", "green"),
+])
+def test_cut_over_does_not_say_ready_while_the_sequences_are_behind(
+    phase, pending, header, tone
+) -> None:
+    from tests.test_ui_validation import _cutover_summary, _CutoverUi
+
+    ui = _CutoverUi()
+    v._render_cutover_section(
+        ui, _cutover_summary(), v.format_drift(_report("a")),
+        identity_sync_provider=lambda: None, identity_pending_count=pending,
+        identity_sync_behind=bool(phase), identity_sync_result=None,
+    )
+    assert header in ui.texts
+    proven = any("The tool has proven the target is consistent" in text for text in ui.texts)
+    assert proven is (tone == "green")
+
+
+@pytest.mark.parametrize("phase", ["", v.IDENTITY_SYNC_RUNNING, v.IDENTITY_SYNC_UNFINISHED])
+def test_the_ai_reads_a_readiness_check_with_what_is_open(phase) -> None:
+    summary = v.summarize_validation(_report("a"))
+    asked: dict = {}
+    explain = v._readiness_explainer(
+        lambda **kw: asked.update(kw), summary, v.format_drift(_report("a")),
+        "No source drift", "d", identity_open=phase,
+    )
+    explain("Heads-up")
+    ready = "Overall cut-over readiness for this run: "
+    assert (ready + ("NOT ready" if phase else "READY")) in asked["facts"]
+    assert ("identity sequences" in asked["facts"]) is bool(phase)
+
+
 def test_the_ai_tools_read_a_match_with_what_is_open() -> None:
     state = ValidationState()
     state.set_result(_report("a"), syncing=True)

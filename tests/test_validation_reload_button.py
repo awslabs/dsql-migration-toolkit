@@ -33,6 +33,7 @@ from dsql_migrator.ui.validation import ValidationState
 from dsql_migrator.ui.workflow import WorkflowStep, with_status
 from tests.test_full_load_step_view import DONE, FAILED, FLC, FLO, _failed_b, _page
 from tests.test_g12_table_set_after_load import _c, _job, _loaded
+from tests.test_g25_fl import _tick
 from tests.test_g25_fl_r6 import RUNNING, _click
 from tests.test_g25_wire_r6b import NAMES, _confirm_dialog, _open_header_dialog
 from tests.test_ui_validation import _ScreenUi
@@ -76,8 +77,9 @@ def _both(monkeypatch, report=CHANGED, *, job=None, status=DONE, **kw):
 
     s = _page(monkeypatch, job or _loaded(), status, **kw)
     s.session.set_migration_type(s.state.migration_type)
-    s.session.set_workflow(
-        with_status(s.session.workflow, WorkflowStep.VALIDATION, StepStatus.DONE))
+    for step in (WorkflowStep.EVALUATION, WorkflowStep.SCHEMA_CONVERSION,
+                 WorkflowStep.VALIDATION):
+        s.session.set_workflow(with_status(s.session.workflow, step, StepStatus.DONE))
     s.vstate = ValidationState()
     s.vstate.set_result(report)
     s.opened = []
@@ -144,6 +146,37 @@ def test_the_choice_is_used_once(monkeypatch) -> None:
     assert own.opened == 1
     assert [value for _text, value in own.checkboxes] == [False, False]
     assert s.state.reload_mode == "append"
+
+
+def test_nothing_waits_when_data_migration_cannot_be_opened(monkeypatch) -> None:
+    # The apply of the schema is running again: the shell refuses to open Data Migration and
+    # says why. The dialog must not open later, when the user goes there for another reason.
+    s = _both(monkeypatch)
+    (click,) = _buttons(s)
+    s.session.set_workflow(
+        with_status(s.session.workflow, WorkflowStep.SCHEMA_CONVERSION, StepStatus.IN_PROGRESS))
+    click()
+    assert s.opened == [WorkflowStep.FULL_LOAD] and s.state.pending_reload_confirm is None
+
+
+def test_a_dialog_of_another_tab_runs_what_it_shows(monkeypatch) -> None:
+    from dsql_migrator.ui import data_migration as dm
+
+    taken: list = []
+    monkeypatch.setattr(dm, "run_full_load_retry", lambda *_a, **_kw: None)
+    s = _both(monkeypatch)
+    own = _open_header_dialog(monkeypatch, s, rows=NAMES)
+    _click(own, "Reload specific tables")
+    for name in NAMES:
+        _tick(own, name, True)
+    assert "Append and load" in own.buttons
+    # Validation in another tab opens its dialog with Drop & reload chosen.
+    s.state.set_reload_mode("drop")
+    real = s.state.confirm_exclusion_forced_replace
+    monkeypatch.setattr(s.state, "confirm_exclusion_forced_replace",
+                        lambda: (taken.append(s.state.reload_mode), real()))
+    _confirm_dialog(own)
+    assert taken == ["append"]
 
 
 def _untested(s):

@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from dsql_migrator.core.models import StepStatus
+from dsql_migrator.core.models import SourceConnectionConfig, SourceType, StepStatus
 from dsql_migrator.ui import workflow as wf
 from dsql_migrator.ui.evaluation import EvaluationState
 from dsql_migrator.ui.schema_conversion import SchemaConversionState
@@ -106,10 +106,12 @@ def test_the_step_header_has_one_filled_button(monkeypatch, status, view, button
 # --- after a restart -------------------------------------------------------------------------
 
 
-def _restarted(view: str, *done: WorkflowStep) -> SessionStore:
+def _restarted(view: str, *done: WorkflowStep, source=None) -> SessionStore:
     """The sessions of a new process, with the saved session of an operator who was on ``view``."""
     old = _session(*done).get_or_create("s1")
     old.set_active_view(view)
+    if source is not None:
+        old.set_source(source, None)
     migration = DataMigrationState()
     migration.bind_session(old)
     saved = capture_session_snapshot(
@@ -158,6 +160,39 @@ def test_the_way_back_follows_the_operator() -> None:
     assert session.resume_view is None and _back_to(session) is None
 
 
+def _source(**changes) -> SourceConnectionConfig:
+    return SourceConnectionConfig(**{"host": "db.a.example", "database": "shop", **changes})
+
+
+@pytest.mark.parametrize("changed, back", [
+    ({}, "Data Migration"),
+    ({"host": "DB.A.example"}, "Data Migration"),  # DNS ignores the case
+    ({"username": "other"}, "Data Migration"),
+    ({"host": "db.b.example"}, None),
+    ({"database": "shop_staging"}, None),
+    ({"source_type": SourceType.POSTGRES}, None),
+])
+def test_another_source_goes_to_evaluation_first(changed, back) -> None:
+    # The steps of the restored session show the source it was saved with.
+    session = _restarted(
+        "full_load", *_BEFORE, source=_source()).get_or_create("s1")
+    assert _back_to(session) == "Data Migration"
+    session.set_source(_source(**changed), None)
+    assert _back_to(session) == back
+
+
+def test_connects_last_button_follows_a_change_of_the_source() -> None:
+    title = ["Data Migration"]
+    ui, state = _render(lambda _s: None, back_to=lambda: title[0])
+    button = ui.find_button("Back to Data Migration")
+    title[0] = None
+    state.source_verified = state.target_verified = True
+    for field in (el for el in ui.els if el.kind == "input"):  # any change, or a test
+        for changed in field.value_handlers:
+            changed(SimpleNamespace(value="db.b.example"))
+    assert button.text == "Next: Evaluation"
+
+
 def test_a_session_that_was_not_restored_goes_on_to_evaluation(monkeypatch) -> None:
     sessions = _session(*_BEFORE)
     session = sessions.get_or_create("s1")
@@ -172,7 +207,8 @@ def test_a_session_that_was_not_restored_goes_on_to_evaluation(monkeypatch) -> N
 )
 def test_connects_last_button_says_where_it_goes(back_to, label) -> None:
     went: list = []
-    ui, state = _render(lambda _s: None, back_to=back_to, on_next=lambda: went.append(1))
+    ui, state = _render(
+        lambda _s: None, back_to=lambda: back_to, on_next=lambda: went.append(1))
     button = ui.find_button(label)
     assert not button.enabled
     button.click()

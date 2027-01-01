@@ -34,6 +34,11 @@ from dsql_migrator.core.models import (
 )
 
 
+def _source_of(config: SourceConnectionConfig) -> tuple:
+    """What makes two configs the same source: the engine and the address."""
+    return (config.source_type, config.host.strip().lower(), config.port, config.database)
+
+
 class SessionConnectionState:
     """In-memory source/target connection and workflow state for one UI session.
 
@@ -220,6 +225,11 @@ class SessionConnectionState:
         secret it was read from: a reference of an earlier source never stays beside a new
         host, because CDC gives the pair to the connector.
         """
+        previous = self.source_config
+        if previous is not None and _source_of(previous) != _source_of(config):
+            # The steps of the restored session show the earlier source: Evaluation is next,
+            # which says so.
+            self.resume_view = None
         self.source_config = config
         self._source_password = (
             SourcePassword(password.reveal(), (config.host, config.port))

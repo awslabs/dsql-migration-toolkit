@@ -2653,6 +2653,17 @@ def test_an_emptied_object_selection_stays_empty_after_a_restart() -> None:
         s2, e2, c2, m2 = _fresh()
         apply_session_snapshot(snapshot, s2, e2, c2, m2)
         assert (c2.ticked_node_ids, c2.selection_touched) == ([], touched)
+    # The selection the screen makes by itself is not one the user made: restored as theirs,
+    # the header's Apply would be open and the list would not follow the source any more.
+    conv = SchemaConversionState()
+    conv.ticked_node_ids = ["table:orders", "table:users"]
+    assert conv.chosen_node_ids is None and _conversion_edit_sig(conv) == before
+    assert capture_session_snapshot("s1", session, ev, conv, mig).ticked_node_ids is None
+    conv.generated_node_ids = ["table:orders", "table:users"]  # they chose Generate
+    generated = capture_session_snapshot("s1", session, ev, conv, mig)
+    s4, e4, c4, m4 = _fresh()
+    apply_session_snapshot(generated, s4, e4, c4, m4)
+    assert c4.chosen_node_ids == c4.generated_node_ids == ["table:orders", "table:users"]
     # A session saved with generated DDL by an earlier version has no selection of its own.
     older = untouched.model_copy(update={"generated_node_ids": ["table:orders"]})
     s3, e3, c3, m3 = _fresh()

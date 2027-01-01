@@ -1677,6 +1677,16 @@ class SchemaConversionState:
             self._apply_done = 0
             self._apply_current = None
 
+    @property
+    def chosen_node_ids(self) -> Optional[list[str]]:
+        """The ticked objects when the user chose them: they changed the selection or
+        generated DDL for it. ``None`` while it is the one the screen made by itself, which is
+        not saved and decides nothing in a later step: it is made again from the source as it
+        is then."""
+        if self.selection_touched or self.generated_node_ids is not None:
+            return list(self.ticked_node_ids)
+        return None
+
     def reset_generation(self) -> None:
         """Discard a prior generation/apply so the next run starts fresh.
 

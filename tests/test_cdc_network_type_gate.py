@@ -281,7 +281,7 @@ def test_the_screens_live_inputs_carry_the_catalog_column_types(monkeypatch) -> 
     monkeypatch.setattr(dm, "default_migration_selection", lambda *_a: [])
     inv = dm.SourceInventory(tables=[_t("app.hosts", ["id", "ip"])])
     targets = [None]
-    conv_state = SimpleNamespace(generated_node_ids=None, ticked_node_ids=None,
+    conv_state = SimpleNamespace(generated_node_ids=None, chosen_node_ids=None,
                                  edited_target_ddls={}, preserve_foreign_keys=True)
     state = _plain_state()
     state.set_exclusion_inputs_resolver(dm.make_exclusion_inputs_resolver(

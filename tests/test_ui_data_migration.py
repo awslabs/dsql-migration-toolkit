@@ -1386,7 +1386,9 @@ class _ConfirmDialogUi:
     def radio(self, options=None, *_a, **_k):
         if isinstance(options, dict):
             self.texts.extend(str(v) for v in options.values())
-        return self._El(self)
+        radio = self._El(self)
+        radio.value = _k.get("value")
+        return radio
 
     def code(self, content="", *_a, language=None, **_k):
         # ui.code(text, language=...): recorded apart from the texts, with its language,
@@ -14199,7 +14201,7 @@ def test_default_selection_falls_back_only_when_neither_scope_is_known() -> None
 
 
 def test_all_default_selection_call_sites_pass_the_ticked_scope() -> None:
-    """Every call site must thread ``ticked_node_ids``, not just the generated ids.
+    """Every call site must thread ``chosen_node_ids``, not just the generated ids.
 
     The helper can be perfectly correct and the UI still over-tick if a call site omits
     the argument -- which is exactly how this shipped broken once: the pure function was
@@ -14226,7 +14228,7 @@ def test_all_default_selection_call_sites_pass_the_ticked_scope() -> None:
             ast.unparse(arg) for arg in call.args
         ] + [f"{kw.arg}={ast.unparse(kw.value)}" for kw in call.keywords]
         joined = " ".join(passed)
-        assert "ticked_node_ids" in joined, (
+        assert "conv_state.chosen_node_ids" in joined, (
             "a default_migration_selection() call omits the ticked scope, so a restored "
             f"session would re-tick every target table: {joined}"
         )

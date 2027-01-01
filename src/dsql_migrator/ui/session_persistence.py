@@ -238,12 +238,7 @@ def capture_session_snapshot(
         ),
         # [] is a selection the user emptied; None, that they never chose one: the screen
         # selects everything for None only.
-        ticked_node_ids=(
-            list(conv_state.ticked_node_ids)  # type: ignore[attr-defined]
-            if conv_state.ticked_node_ids  # type: ignore[attr-defined]
-            or getattr(conv_state, "selection_touched", False)
-            else None
-        ),
+        ticked_node_ids=conv_state.chosen_node_ids,  # type: ignore[attr-defined]
         edited_target_ddls=dict(conv_state.edited_target_ddls),  # type: ignore[attr-defined]
         preserve_foreign_keys=bool(
             getattr(conv_state, "preserve_foreign_keys", True)  # type: ignore[attr-defined]
@@ -1112,14 +1107,13 @@ def _conversion_edit_sig(conv_state: object) -> tuple:
     if conv_state is None:
         return (0,)
     edited = getattr(conv_state, "edited_target_ddls", None) or {}
-    ticked = getattr(conv_state, "ticked_node_ids", None)
-    touched = getattr(conv_state, "selection_touched", False)
+    chosen = getattr(conv_state, "chosen_node_ids", None)
     return (
         len(edited),
         tuple(sorted(edited)),
         hash(frozenset(edited.items())),
         bool(getattr(conv_state, "preserve_foreign_keys", True)),
-        tuple(ticked or ()) if ticked or touched else None,
+        None if chosen is None else tuple(chosen),
     )
 
 
