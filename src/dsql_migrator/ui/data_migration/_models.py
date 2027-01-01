@@ -3838,6 +3838,7 @@ def connector_health_rows(
     lag_seconds: Optional[float] = None,
     lag_warn_seconds: float = 30.0,
     diagnoses: Optional[Mapping[str, str]] = None,
+    unread: Sequence[str] = (),
 ) -> list[ConnectorHealthRow]:
     """Map connector states (+ worst lag) to display health rows, name-sorted.
 
@@ -3849,8 +3850,9 @@ def connector_health_rows(
     and rows are ordered Source-then-Sink (data-flow order), not by raw name.
     ``diagnoses`` (connector name -> short cause headline, matched from its worker log)
     turns a FAILED row's detail into "Stopped — <cause>." instead of the generic restart
-    text; it is ignored for every other state. Returns ``[]`` when no connector states
-    are reported.
+    text; it is ignored for every other state. MSK reports a connector as RUNNING also when
+    its task has stopped, so one in ``unread`` (its task health is not known) is never ok.
+    Returns ``[]`` when no connector states are reported.
     """
     # Order by data flow: Source (-> Kafka) before Sink (Kafka -> DSQL), then
     # by name for any extra/unknown connectors.
@@ -3872,6 +3874,8 @@ def connector_health_rows(
             )
         elif upper not in _HEALTHY_CONNECTOR_STATES:
             tone, detail = "warn", "Starting up — not streaming yet."
+        elif name in unread:
+            tone, detail = "neutral", "CloudWatch has not reported the state of its task yet."
         elif lag_seconds is not None and lag_seconds >= lag_warn_seconds:
             tone, detail = "warn", f"Streaming — {lag_seconds:.1f}s behind source (elevated)."
         else:
@@ -4070,66 +4074,6 @@ def substeps_for_type(migration_type: MigrationType) -> tuple[str, ...]:
     if migration_type is MigrationType.CDC_ONLY:
         return ("prerequisites", "cdc")
     return ("prerequisites", "full_load", "cdc")
-
-
-def migration_status_label(
-    migration_type: MigrationType, *, cdc_streaming: bool = False
-) -> str:
-    """Return what the Data Migration status badge is describing, e.g. "Full Load".
-
-    A bare "DONE" is ambiguous the moment the type selector moves. After a finished
-    Full Load the user can switch to CDC only, and the badge -- still backed by the
-    same underlying step -- then reads as "CDC: DONE" when no CDC has run at all.
-    Naming the phase the status belongs to keeps it honest without changing the value.
-
-    ``cdc_streaming`` matters for the combined type: the step is promoted to DONE once
-    CDC is genuinely live, so before that the status still describes the Full Load.
-    """
-    if migration_type is MigrationType.FULL_LOAD_ONLY:
-        return "Full Load"
-    if migration_type is MigrationType.CDC_ONLY:
-        return "CDC"
-    return "CDC" if cdc_streaming else "Full Load"
-
-
-def migration_status_badge(
-    migration_type: MigrationType,
-    *,
-    full_load_status,
-    cdc_status,
-    cdc_streaming: bool = False,
-) -> tuple:
-    """Return ``(label, status)`` for the Data Migration status badge.
-
-    The label alone was not enough. The badge's status has always come from the single
-    ``full_load`` workflow step that every migration type shares, so a CDC-only session
-    labelled it "CDC" while showing a value that belonged to a Full Load -- and because
-    the whole workflow is persisted and restored, a session that once ran a Full Load
-    came back reading "CDC: DONE" without CDC ever having run. Naming a phase and then
-    showing another phase's value is worse than the bare "DONE" this replaced.
-
-    So for CDC only the status is read from the ``cdc`` workflow step instead, which is
-    maintained independently (set to IN_PROGRESS when connectors are detected). That step
-    never reaches DONE by design -- CDC is continuous replication with no completion, and
-    it ends only through an explicit Stop/Delete -- so this badge moves between
-    NOT_STARTED and IN_PROGRESS, which is what CDC actually does. Both directions are
-    real: ``_sync_cdc_step_status`` tracks the step to whether the connectors currently
-    exist, so a Stop CDC / infrastructure Delete drops it back to NOT_STARTED instead of
-    leaving "CDC: IN_PROGRESS" pinned on a pipeline that no longer has any connectors.
-
-    Full load only, and the combined type before CDC goes live, keep reading the
-    ``full_load`` step: there the label and the value describe the same phase.
-
-    Both statuses are passed in (not read off a session) to keep this pure, and the
-    chosen one is returned as-is -- the caller renders its value AND picks its colour
-    from the same object, so the text and the colour cannot disagree. This decides
-    DISPLAY only: the ``full_load`` step remains the Validation gate, so changing what
-    the badge shows must not change what is reachable.
-    """
-    label = migration_status_label(migration_type, cdc_streaming=cdc_streaming)
-    if migration_type is MigrationType.CDC_ONLY:
-        return label, cdc_status
-    return label, full_load_status
 
 
 def stale_error_notice(
@@ -4377,9 +4321,10 @@ _MIGRATION_TYPE_META: dict[MigrationType, _MigrationTypeMeta] = {
         label="Full load + CDC",
         icon="merge",
         blurb=(
-            "Full Load then CDC, end to end: run the Full Load, and when it finishes "
-            "the CDC step opens automatically -- seeded from the Full Load "
-            "watermark for a gapless hand-off (no manual seed point)."
+            "Full Load, then CDC. With \"Start CDC when the load is done\" ticked, CDC "
+            "starts by itself after the load; otherwise you start it on the CDC step. It "
+            "continues from the point that the Full Load read, so no change is lost and "
+            "there is no start point to set."
         ),
         when="Choose for near-zero-downtime cutover (snapshot, then stay in sync).",
         requirements=(

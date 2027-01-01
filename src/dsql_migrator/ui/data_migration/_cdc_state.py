@@ -6,16 +6,28 @@
 Side-effect-free duck-typed predicates over the migration state + job manager that
 gate the CDC UI: whether the pipeline is live / streaming-started, whether an infra
 deploy or a teardown is in flight, whether the monitoring surfaces should render, and
-the shared poll-interval constant. Pure (only ``getattr`` + ``_current_job``), so they
-are unit-tested directly and importable by both ``_cdc_ui`` and ``_cdc_monitoring``
-without a cycle. One-directional: imports only stdlib + ``_status`` (never ``_cdc_ui``).
+the shared poll-interval constant; and :func:`cdc_shown_state`, the state of CDC that every
+screen shows. Pure (only ``getattr`` + ``_current_job``), so they are unit-tested directly
+and importable by ``_cdc_ui``, ``_cdc_monitoring`` and the later steps' screens without a
+cycle. One-directional: never imports ``_cdc_ui``.
 """
 
 from __future__ import annotations
 
-from typing import Optional
+from enum import Enum
+from typing import NamedTuple, Optional
 
-from dsql_migrator.ui.data_migration._cdc_status import _current_job
+from dsql_migrator.core.cdc import CDC_DEFAULT_STACK_NAME, cdc_expected_connector_names
+from dsql_migrator.ui.data_migration._cdc_auto_start import auto_start_of, held_of
+from dsql_migrator.ui.data_migration._cdc_status import (
+    _CDC_UPDATE_IN_PROGRESS,
+    _cdc_status_view,
+    _current_job,
+    _is_inflight_stack_status,
+    cdc_has_committed_offset,
+    is_infra_create_stack_status,
+    is_stack_teardown_status,
+)
 
 # How often the CDC step polls MSK Connect + the DSQL target for live status.
 # Slower than the Full Load poll: these are network round-trips to AWS/DSQL, and
@@ -221,3 +233,280 @@ def cdc_monitoring_visible(migration_state, job_manager) -> bool:
     if not cdc_streaming_started(migration_state, job_manager):
         return False
     return cdc_teardown_badge(migration_state, job_manager) is None
+
+
+def classify_cdc_card_phase(
+    detected_names,
+    stack_name: str,
+    probed_phase: Optional[str],
+    running_names=None,
+    failed_names=None,
+) -> Optional[str]:
+    """Resolve the CDC lifecycle card's phase from detected connectors + probe.
+
+    Connector detection is authoritative when it finds connectors; otherwise the
+    probed CloudFormation phase (``absent`` / ``infra`` / ``unstable``) is used.
+
+    Both expected connectors (source AND sink) present:
+
+    - any of them ``FAILED`` (per ``failed_names`` -- task stopped/errored, needs a
+      restart) -> ``"partial"`` (NOT streaming, recovery required) -- this is
+      checked first so a dead task is never mistaken for "still provisioning";
+    - else all ``RUNNING`` (per ``running_names``) -> ``"running"`` (streaming);
+    - else some still coming up (``CREATING``/``UPDATING``) -> ``"provisioning"`` --
+      MSK takes ~10-20 min to bring a connector up, so this avoids the misleading
+      "Streaming" label while a sink is still being created.
+
+    A non-empty but incomplete set is ``"partial"`` -- the post-failed-Start /
+    post-rollback state where (typically) only the source survived: changes are
+    captured into Kafka but never written to DSQL, so it is NOT streaming.
+
+    ``running_names`` (optional) is the subset of detected connectors that are
+    genuinely RUNNING; ``failed_names`` (optional) is the subset the live status
+    view reports FAILED (task dead). When both are omitted the legacy behavior
+    holds -- both present is treated as ``"running"``. NiceGUI-agnostic so the
+    classification is unit-testable. Pure.
+    """
+    names = set(detected_names or [])
+    if not names:
+        return probed_phase
+    expected = set(cdc_expected_connector_names(stack_name))
+    if not expected.issubset(names):
+        return "partial"
+    # Both expected connectors exist. A FAILED connector (task stopped/errored)
+    # needs a restart, NOT more waiting -- treat it as partial (recovery), never
+    # provisioning. Checked before the running/provisioning split below.
+    if failed_names and (set(failed_names) & expected):
+        return "partial"
+    # If we know which are RUNNING, require ALL of them to be RUNNING for
+    # "streaming"; otherwise it is still provisioning (coming up).
+    if running_names is not None and not expected.issubset(set(running_names)):
+        return "provisioning"
+    return "running"
+
+
+def cdc_live_running_names(discovery_running, connector_states) -> list:
+    """Narrow the discovery "running" set to connectors LIVE-reported RUNNING.
+
+    ``discovery_running`` is the set of connectors whose MSK ``connectorState`` was
+    RUNNING at the last stack/connector discovery -- but a connector can report
+    ``connectorState=RUNNING`` while its TASK has stopped/errored (not actually
+    streaming). The live status view (``connector_states``, built from CloudWatch
+    task health) flips such a connector to a non-RUNNING state. Intersecting the
+    two yields the connectors that are genuinely streaming, so the lifecycle card's
+    phase matches the Pipeline-health rows (a task-dead source → "Incomplete", not
+    a misleading "Streaming").
+
+    A connector without a live state (no poll has asked for it yet) counts as the discovery
+    read it: a poll that finds one gone takes it out of that set itself
+    (``_apply_cdc_status``). Pure.
+    """
+    states = connector_states or {}
+    return [
+        n for n in discovery_running or []
+        if str(states.get(n, "RUNNING")).upper() == "RUNNING"
+    ]
+
+
+def cdc_running_connectors(migration_state) -> list:
+    """The connectors that stream, by the last read of their tasks. Pure."""
+    return cdc_live_running_names(
+        getattr(migration_state, "cdc_connector_running_names", None),
+        getattr(_cdc_status_view(migration_state, None), "connector_states", None),
+    )
+
+
+def cdc_unread_tasks(migration_state) -> list:
+    """The connectors MSK reports as running whose task health was not read. Pure."""
+    read = getattr(migration_state, "cdc_tasks_read", None) or ()
+    return [n for n in cdc_running_connectors(migration_state) if n not in read]
+
+
+class CdcCardState(NamedTuple):
+    """What the CDC pipeline card shows: its phase, and the connectors that decide it."""
+
+    phase: Optional[str]
+    running: list
+    failed: list
+
+
+def cdc_card_state(migration_state) -> CdcCardState:
+    """The state of the CDC pipeline card. Pure.
+
+    The monitoring poll compares it with the one the card was drawn with. A connector MSK
+    reports as running can have a stopped task: the poll's own read of it wins over the
+    connector list, so that the card says the same as the Pipeline health rows.
+
+    While CloudFormation stops, deletes, rolls back or has not finished a start, the connectors
+    that are still listed do not say what the pipeline is: the phase is then the stack's.
+    """
+    running, failed, names = [], [], []
+    if getattr(migration_state, "cdc_controller", None) is not None:
+        names = getattr(migration_state, "cdc_connector_names", None) or []
+        running = cdc_running_connectors(migration_state)
+        states = getattr(_cdc_status_view(migration_state, None), "connector_states", None)
+        # A stopped connector needs a restart, not more waiting: never "provisioning".
+        failed = [n for n, s in (states or {}).items() if str(s).upper() == "FAILED"]
+    phase = classify_cdc_card_phase(
+        names,
+        getattr(migration_state, "cdc_stack_name", CDC_DEFAULT_STACK_NAME),
+        getattr(migration_state, "cdc_stack_phase", None),
+        running_names=running,
+        failed_names=failed,
+    )
+    operation = _stack_operation(migration_state)
+    if operation is not None and not (
+        operation is CdcShown.STARTING and phase in ("running", "provisioning")
+    ):
+        phase = "unstable"
+    return CdcCardState(phase, running, failed)
+
+
+class CdcShown(Enum):
+    """The state of CDC as the screens name it: ``(label, tone)``.
+
+    One source for the Data Migration header, its status box, the sidebar, and the pages
+    that come after it. Display only: the gates of the later steps do not read it.
+    """
+
+    NOT_STARTED = ("CDC not started", "neutral")
+    STARTS_BY_ITSELF = ("CDC starts by itself", "active")
+    DID_NOT_START_BY_ITSELF = ("CDC did not start by itself", "warning")
+    STARTING = ("CDC is starting", "active")
+    START_FAILED = ("CDC did not start - action needed", "bad")
+    STREAMING = ("CDC is streaming", "ok")
+    BROKEN = ("CDC stopped - action needed", "bad")
+    STOPPING = ("CDC is stopping", "active")
+    STOPPED = ("CDC is stopped", "neutral")
+    DELETING = ("CDC infrastructure is being deleted", "active")
+    DELETED = ("CDC infrastructure deleted", "neutral")
+    STACK_BUSY = ("CDC infrastructure is changing", "active")
+    STACK_FAILED = ("CDC infrastructure failed - action needed", "bad")
+    UNREAD = ("CDC state not read yet", "neutral")
+
+    @property
+    def label(self) -> str:
+        return self.value[0]
+
+    @property
+    def tone(self) -> str:
+        return self.value[1]
+
+    @property
+    def before_start(self) -> bool:
+        """CDC was never started, and nothing else happened to it."""
+        return self in (
+            CdcShown.NOT_STARTED,
+            CdcShown.STARTS_BY_ITSELF,
+            CdcShown.DID_NOT_START_BY_ITSELF,
+        )
+
+
+def _stack_operation(migration_state) -> Optional[CdcShown]:
+    """What CloudFormation is doing to this session's cdc-stack, by the last read of the stack.
+
+    ``None``: nothing, or its first deploy, which starts no CDC. A job of this process does not
+    decide it: the app can have been restarted, or Start over can have launched the operation.
+    Which way an update goes is in the stack's new parameters: a Start's carries the MSK
+    brokers, a Stop's blanks them on a stack that was started. Pure.
+    """
+    status = getattr(migration_state, "cdc_stack_phase_status", None)
+    if is_stack_teardown_status(status):
+        return CdcShown.DELETING
+    if not _is_inflight_stack_status(status) or is_infra_create_stack_status(status):
+        return None
+    if str(status).upper() in _CDC_UPDATE_IN_PROGRESS:
+        parameters = getattr(migration_state, "cdc_deployed_parameters", None) or {}
+        if parameters.get("MskBootstrapServers"):
+            return CdcShown.STARTING
+        if cdc_has_committed_offset(parameters):
+            return CdcShown.STOPPING
+    return CdcShown.STACK_BUSY
+
+
+def _running_job_kind(migration_state, job_manager) -> Optional[str]:
+    """``"start"`` / ``"stop"`` / ``"delete"``: what a running job does to this session's CDC.
+
+    The CDC step's own job, or a teardown that Start over launched before it reset the session:
+    that one still works on the stack when the operator has connected to it again. Pure.
+    """
+
+    def _runs(job_id) -> bool:
+        job = _current_job(job_manager, job_id)
+        return getattr(job, "status", None) in ("PENDING", "RUNNING")
+
+    kind = getattr(migration_state, "cdc_action_kind", None)
+    if kind in ("start", "stop", "delete") and _runs(
+        getattr(migration_state, "cdc_deploy_job_id", None)
+    ):
+        return kind
+    mine = getattr(migration_state, "cdc_stack_name", CDC_DEFAULT_STACK_NAME)
+    tracked = (
+        getattr(migration_state, "cdc_teardown_job_id", None),
+        getattr(migration_state, "cdc_teardown_stack", None),
+    )
+    for job_id, stack in (tracked, *(getattr(migration_state, "cdc_teardown_queue", None) or [])):
+        if stack == mine and _runs(job_id):
+            kinds = getattr(migration_state, "cdc_teardown_kinds", None) or {}
+            return kinds.get(stack, getattr(migration_state, "cdc_teardown_kind", None))
+    return None
+
+
+def cdc_shown_state(migration_state, job_manager) -> CdcShown:
+    """What to say about CDC now, from what this process has read. Pure: no AWS call.
+
+    A restored session knows that CDC ran, not that it still does: until the connectors and
+    their tasks are read again that is :attr:`CdcShown.UNREAD`, never a healthy state.
+    """
+    by_job = {
+        "start": CdcShown.STARTING,
+        "stop": CdcShown.STOPPING,
+        "delete": CdcShown.DELETING,
+    }.get(_running_job_kind(migration_state, job_manager))
+    if by_job is not None:
+        return by_job
+    operation = _stack_operation(migration_state)
+    if operation not in (None, CdcShown.STARTING):
+        return operation
+
+    phase = cdc_card_state(migration_state).phase
+    read = getattr(migration_state, "cdc_connectors_read", False)
+    names = getattr(migration_state, "cdc_connector_names", None) or []
+    if names:
+        if not read or getattr(migration_state, "cdc_controller", None) is None:
+            return CdcShown.UNREAD
+        if phase == "running" and not cdc_unread_tasks(migration_state):
+            return CdcShown.STREAMING
+        if operation is not None or phase == "provisioning":
+            return CdcShown.STARTING
+        return CdcShown.UNREAD if phase == "running" else CdcShown.BROKEN
+    if operation is not None:
+        return operation
+    if phase == "running":  # the stack has connectors, and the account shows none
+        return CdcShown.BROKEN if read else CdcShown.UNREAD
+    if phase == "unstable" and not is_infra_create_stack_status(
+        getattr(migration_state, "cdc_stack_phase_status", None)
+    ):
+        return CdcShown.STACK_FAILED
+
+    # Without infrastructure, there or on its way, the operator still has to deploy it.
+    if auto_start_of(migration_state).armed and (
+        phase != "absent" or cdc_infra_deploy_in_flight(migration_state, job_manager)
+    ):
+        return CdcShown.STARTS_BY_ITSELF
+    if held_of(migration_state) is not None:
+        return CdcShown.DID_NOT_START_BY_ITSELF
+    kind = getattr(migration_state, "cdc_action_kind", None)
+    started = (
+        getattr(migration_state, "cdc_ops_window_start", None) is not None
+        or getattr(migration_state, "cdc_has_committed_offset", False)
+        or kind == "stop"
+    )
+    if not started:
+        return CdcShown.NOT_STARTED
+    if phase is None or not read:
+        return CdcShown.UNREAD
+    job = _current_job(job_manager, getattr(migration_state, "cdc_deploy_job_id", None))
+    if kind == "start" and getattr(job, "status", None) in ("FAILED", "CANCELLED"):
+        return CdcShown.START_FAILED
+    return CdcShown.DELETED if phase == "absent" else CdcShown.STOPPED

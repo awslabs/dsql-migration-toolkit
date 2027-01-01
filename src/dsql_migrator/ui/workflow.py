@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 import os
 import re
-from typing import TYPE_CHECKING, Callable, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Mapping, Optional, Sequence
 
 from dsql_migrator.core.dsql_metadata import parse_dsql_cluster_id
 from dsql_migrator.core.models import (
@@ -1393,10 +1393,10 @@ def build_workflow_sidebar(
     nav_export: Optional[Callable[[Callable[[object], None]], None]] = None,
     footer_extra: Optional[Callable[[], None]] = None,
     on_reset: Optional[Callable[[], None]] = None,
-    on_reset_cdc: Optional[Callable[[str], None]] = None,
+    on_reset_cdc: Optional[Callable[[Mapping[str, str]], None]] = None,
     cdc_deployed_getter: Optional[Callable[[], bool]] = None,
     cdc_stack_name_getter: Optional[Callable[[], Optional[str]]] = None,
-    cdc_stack_names_getter: Optional[Callable[[], Sequence[str]]] = None,
+    cdc_stacks_getter: Optional[Callable[[], Sequence[object]]] = None,
     cdc_teardown_in_flight_getter: Optional[Callable[[], bool]] = None,
     cdc_teardown_banner_getter: Optional[Callable[[], Optional[dict]]] = None,
     cdc_teardown_retry: Optional[Callable[[], None]] = None,
@@ -1952,9 +1952,7 @@ def build_workflow_sidebar(
                     cdc_stack_name=(
                         cdc_stack_name_getter() if cdc_stack_name_getter else None
                     ),
-                    cdc_stack_names=(
-                        cdc_stack_names_getter() if cdc_stack_names_getter else None
-                    ),
+                    cdc_stacks=cdc_stacks_getter() if cdc_stacks_getter else (),
                     cdc_teardown_in_flight=(
                         bool(cdc_teardown_in_flight_getter())
                         if cdc_teardown_in_flight_getter

@@ -221,7 +221,8 @@ _HINT = (
                     "table(s) is below FULL"),
           ("error", "Tables match — cut over is held: the source schema changed on 2 "
                     "table(s)")]),
-        ((), (), (), ((), (), (), ""), [("success", "Ready for cut-over")]),
+        ((), (), (), ((), (), (), ""),
+         [("success", "Row counts match - run Row count + checksum before you cut over")]),
     ],
 )
 def test_the_screen_builds_its_gates_and_lists_as_before(
@@ -247,7 +248,7 @@ def test_the_screen_builds_its_gates_and_lists_as_before(
         ("ri", 3, True, "clean", True, False),
         ("g4", 3, True, "clean", True, False),
     ]
-    tones = [n for n in seen["notices"] if n[1].startswith(("Tables match", "Ready"))]
+    tones = [n for n in seen["notices"] if n[1].startswith(("Tables match", "Row counts match"))]
     assert tones == held
 
 

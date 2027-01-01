@@ -41,8 +41,11 @@ from dsql_migrator.core.msk_connect_controller import LAG_BUCKET_SECONDS
 from dsql_migrator.ui.data_migration._cdc_state import (
     _CDC_POLL_INTERVAL_SECONDS,
     _cdc_is_streaming,
+    cdc_card_state,
     cdc_monitoring_visible,
     cdc_pipeline_live,
+    cdc_shown_state,
+    cdc_unread_tasks,
 )
 from dsql_migrator.ui.data_migration._models import (
     assess_dlq_health,
@@ -71,6 +74,7 @@ from dsql_migrator.ui.data_migration._cdc_status import (
     cdc_dlq_summary,
     cdc_error_log_key,
     is_cdc_error_record,
+    land_detached,
     sink_not_applying,
 )
 # The column-exclusion and table-set locks moved to _table_set_lock.py (cdcui-5); every name
@@ -245,12 +249,47 @@ _CONSISTENCY_LEGEND_HELP = (
 )
 
 
-def _lag_span(ms: int) -> str:
+async def read_cdc_status(migration_state, tables, *, logs: bool = True) -> None:
+    """One reading of the connectors, on a worker thread, and its result on the session.
+
+    The poll of the CDC step and of the box on Cut over. ``logs`` off: without the dead-letter
+    and value-conversion logs, for a page that reads the dead letters itself.
+    """
+    from nicegui import run
+
+    async def _fetch_and_land() -> None:
+        # Detached from the caller's timer (see land_detached): the worker has already moved
+        # the DLQ cursor past the dead letters it read, so a poll cancelled by a refresh
+        # or a step change must still fold them -- the cut-over gate counts on it.
+        try:
+            fetched = await run.io_bound(_fetch_cdc_status, migration_state, tables, logs)
+        except Exception:  # noqa: BLE001 - keep the last good view on any error
+            fetched = None
+        if fetched is not None:
+            _apply_cdc_status(migration_state, fetched, logs)
+        elif _cdc_is_streaming(migration_state):
+            migration_state.record_cdc_lag_read(None)  # nothing was read at all
+
+    await land_detached(_fetch_and_land)
+
+
+def lag_span_text(ms: int) -> str:
     """A replication lag as text: ``"under 1s"``, ``"2.5s"``, ``"12m 3s"``, ``"1h 2m"``."""
     secs = ms / 1000.0
     if secs < 1:
         return "under 1s"
     return f"{secs:.1f}s" if secs < 60 else format_duration(int(secs))
+
+
+def lag_age_text(at: datetime, now: datetime) -> str:
+    """How long ago the sink applied the change of a lag datapoint (``at``: when its bucket
+    starts): ``"under 1 min"``, ``"12 min"``, ``"1h 2m"``."""
+    idle = (now - at).total_seconds() - LAG_BUCKET_SECONDS
+    return (
+        "under 1 min" if idle < 60
+        else f"{int(idle // 60)} min" if idle < 3600
+        else format_duration(idle)
+    )
 
 
 def _stream_lag_text(row, *, now: datetime, read_failed: bool, stopped: bool) -> str:
@@ -267,7 +306,7 @@ def _stream_lag_text(row, *, now: datetime, read_failed: bool, stopped: bool) ->
         return "unknown"
     lag = row.replication_lag_ms
     if lag is not None and not stopped:
-        return "caught up" if lag < 1000 else f"{_lag_span(lag)} behind"
+        return "caught up" if lag < 1000 else f"{lag_span_text(lag)} behind"
     gap = row.pk_gap if row.marks_current else None
     if gap is not None and gap > 0:
         return f"{gap:,} behind (PK)"
@@ -275,13 +314,8 @@ def _stream_lag_text(row, *, now: datetime, read_failed: bool, stopped: bool) ->
         return "caught up"
     if row.last_lag is None:
         return "—"
-    idle = (now - row.last_lag.at).total_seconds() - LAG_BUCKET_SECONDS
-    age = (
-        "under 1 min" if idle < 60
-        else f"{int(idle // 60)} min" if idle < 3600
-        else format_duration(idle)
-    )
-    return f"no change applied for {age} (last one was {_lag_span(row.last_lag.ms)} late)"
+    age = lag_age_text(row.last_lag.at, now)
+    return f"no change applied for {age} (last one was {lag_span_text(row.last_lag.ms)} late)"
 
 
 def _source_estimate_header_tip(source_type) -> str:
@@ -1307,6 +1341,8 @@ def _render_cdc_value_conversion_notice(ui, migration_state, session=None) -> No
 def _render_cdc_live_monitoring(
     ui, migration_state, job_manager, session=None, cdc_ai_opener=None,
     ai_post_event=None,
+    # Redraws the whole page: only for a change of the CDC pipeline card, which is drawn once.
+    refresh=None,
     # The DLQ panel rendered INSIDE this section owns the in-app recovery for rows CDC
     # dropped over DSQL's per-value limit, and both hooks come from the caller (the
     # candidate lookup needs the inventory; the exclusion writes migration-wide state).
@@ -1338,6 +1374,12 @@ def _render_cdc_live_monitoring(
     """
     if not cdc_monitoring_visible(migration_state, job_manager):
         return
+
+    def _shown() -> tuple:
+        """What the page around this region shows of the connectors."""
+        return cdc_card_state(migration_state), cdc_shown_state(migration_state, job_manager)
+
+    drawn = _shown()
     ui.label("Live status").classes("text-sm font-semibold")  # type: ignore[attr-defined]
 
     # --- Live "Stream lag" chart -------------------------------------------------
@@ -1459,8 +1501,8 @@ def _render_cdc_live_monitoring(
             # Mirror CDC transitions (started / drift / DLQ growing / sink stalled) into
             # the AI feed, once each, so the assistant is aware of silent-loss risks.
             _announce_cdc_events(migration_state, view, ai_post_event)
-            # Stop causes only for the connectors wired NOW: the status view is not cleared
-            # on Stop CDC, and a cause kept for the Start card must not resurface here.
+            # Stop causes only for the connectors wired NOW: a cause kept for the Start card
+            # must not resurface here.
             _wired = set(getattr(migration_state, "cdc_connector_names", None) or [])
             _stack = getattr(migration_state, "cdc_stack_name", None)
             _render_cdc_pipeline_health(
@@ -1473,6 +1515,7 @@ def _render_cdc_live_monitoring(
                     if n in _wired
                 },
                 log_group=f"/msk-connect/{_stack}-cdc" if _stack else None,
+                unread=cdc_unread_tasks(migration_state),
             )
             # PostgreSQL CDC: warn about source WAL pressure (the logical slot pinning
             # WAL) before the source disk fills. No-op for a MySQL source (no slot).
@@ -1537,26 +1580,23 @@ def _render_cdc_live_monitoring(
         # happens back on the loop after the fetch returns.
         from nicegui import run
 
-        from dsql_migrator.ui.data_migration._cdc_status import land_detached
+        from dsql_migrator.ui.data_migration._cdc_status import _ensure_cdc_controller
 
         # Scope the scan-free applied-ops metric read (InsertsApplied / UpdatesApplied /
         # DeletesApplied, from which the panel derives net rows) to the migrated table set.
         tables = _migration_status_tables(migration_state, job_manager)
 
-        async def _fetch_and_land() -> None:
-            # Detached from this timer (see land_detached): the worker has already moved
-            # the DLQ cursor past the dead letters it read, so a poll cancelled by a refresh
-            # or a step change must still fold them -- the cut-over gate counts on it.
-            try:
-                fetched = await run.io_bound(_fetch_cdc_status, migration_state, tables)
-            except Exception:  # noqa: BLE001 - keep the last good view on any error
-                fetched = None
-            if fetched is not None:
-                _apply_cdc_status(migration_state, fetched)
-            elif _cdc_is_streaming(migration_state):
-                migration_state.record_cdc_lag_read(None)  # nothing was read at all
-
-        await land_detached(_fetch_and_land)
+        await read_cdc_status(migration_state, tables)
+        # A connector stopped, or runs again: the pipeline card, its actions and the step's
+        # header show the state they were drawn with. Redraw the page once, and not on every
+        # poll: a redraw loses a click that lands during it. The connectors are read again
+        # first: which of them exist is not part of this poll's read.
+        if refresh is not None and _shown() != drawn:
+            migration_state._cdc_discovery_monotonic = None  # read now, not from the cache
+            await run.io_bound(_ensure_cdc_controller, migration_state, session)
+            if _shown() != drawn:
+                refresh()
+                return
         # PostgreSQL re-keyed tables: start the throttled REPLICA IDENTITY re-read (at most
         # every 2 minutes per session, single flight). Spawned, never awaited, so it cannot
         # delay this poll; the next tick renders what it found. No-op for MySQL.
@@ -1627,6 +1667,7 @@ def _render_cdc_pipeline_health(
     *,
     diagnoses: "Optional[Mapping[str, object]]" = None,
     log_group: Optional[str] = None,
+    unread: "Sequence[str]" = (),
 ) -> None:
     """Render the combined "Pipeline health" card: connector health + change flow.
 
@@ -1640,8 +1681,9 @@ def _render_cdc_pipeline_health(
     ``diagnoses`` (connector name -> ``ConnectorLogDiagnosis``, matched by the poll from
     the worker log) names a stopped connector's cause on its row, and its runbook in an
     error notice under the connectors: the row's detail is one truncated line, and a
-    stopped connector blocks progress. ``log_group`` is where the full error is. Reads
-    only what the poll already stored (no AWS call on render).
+    stopped connector blocks progress. ``log_group`` is where the full error is.
+    ``unread``: the connectors whose task health is not known yet. Reads only what the
+    poll already stored (no AWS call on render).
     """
     held = dict(diagnoses or {})
     rows = connector_health_rows(
@@ -1651,6 +1693,7 @@ def _render_cdc_pipeline_health(
             name: getattr(d, "headline", "") for name, d in held.items()
             if getattr(d, "headline", "")
         },
+        unread=unread,
     )
     if not rows:
         return

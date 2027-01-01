@@ -691,7 +691,7 @@ def build_page(
     # Data Migration is a single step with an inner migration-type selector
     # (Full load only / CDC only / Full load + CDC). One builder serves it; the
     # Full Load phase drives the snapshot run, and in the combined type CDC
-    # CDC step opens automatically from the Full Load watermark.
+    # continues from the Full Load watermark.
     data_migration_content, data_migration_runner = build_data_migration_screen(
         SESSION_STORE,
         session_id,
@@ -750,6 +750,7 @@ def build_page(
         # overlay ledger (the record of the DEFAULTs the overlay dropped).
         migration_store=DATA_MIGRATION_STORE,
         overlay_ledger=OVERLAY_LEDGER,
+        open_step=lambda step: _nav["select"](step),
     )
     # Optional tool (not a workflow step): the Query Playground — convert a MySQL
     # statement to DSQL and non-destructively test whether it runs on the target.
@@ -975,7 +976,7 @@ def build_page(
     # session's state when it is called.
     (
         _cdc_deployed,
-        _cdc_teardown_stack_names,
+        _cdc_stacks,
         _cdc_stack_name,
         _cdc_teardown_in_flight,
         _cdc_teardown_banner,
@@ -1047,6 +1048,9 @@ def build_page(
             WorkflowStep.VALIDATION: lambda: validation_step_view(
                 SESSION_STORE.get_or_create(session_id),
                 VALIDATION_STORE.get_or_create(session_id),
+                DATA_MIGRATION_STORE.get_or_create(session_id),
+                JOB_MANAGER,
+                getattr(EVALUATION_STORE.get_or_create(session_id).result, "inventory", None),
             ),
         },
         on_state_change=_persist_session,
@@ -1056,7 +1060,7 @@ def build_page(
         on_reset_cdc=_cdc_teardown_on_reset,
         cdc_deployed_getter=_cdc_deployed,
         cdc_stack_name_getter=_cdc_stack_name,
-        cdc_stack_names_getter=_cdc_teardown_stack_names,
+        cdc_stacks_getter=_cdc_stacks,
         cdc_teardown_in_flight_getter=_cdc_teardown_in_flight,
         cdc_teardown_banner_getter=_cdc_teardown_banner,
         cdc_teardown_retry=_cdc_teardown_retry,

@@ -29,7 +29,7 @@ import logging
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Mapping, Optional, Sequence
+from typing import Mapping, NamedTuple, Optional, Sequence
 
 _logger = logging.getLogger(__name__)
 
@@ -726,21 +726,18 @@ def cdc_teardown_stack_names(
     connector_names: "Sequence[str]" = (),
     other_stacks: "Sequence[tuple[str, str]]" = (),
 ) -> "list[str]":
-    """The cdc-stack name(s) a Start-over teardown would act on, in order.
+    """The names of the cdc-stacks that exist, as Start over lists them, in order.
 
-    One list, used by BOTH the offer and the teardown, so the two can never disagree
-    about which stacks exist. Start over previously resolved a SINGLE name and adopted a
-    discovered stack only when there was exactly one: with two or more it fell back to
-    this session's own name, which in that branch does not exist -- so the dialog offered
-    "Delete all CDC infrastructure", the delete found nothing, and the operator was left
-    with MSK / NAT billing and a success toast. Returning every name it would really
-    touch removes that whole class of mismatch and lets the tiles NAME them, which is
-    the only way an operator can tell a pipeline they must not delete from one they can.
+    Start over previously resolved a SINGLE name and adopted a discovered stack only when
+    there was exactly one: with two or more it fell back to this session's own name, which in
+    that branch does not exist -- so the delete found nothing, and the operator was left with
+    MSK / NAT billing and a success toast. Which of them a teardown acts on is the
+    operator's choice (:func:`listed_cdc_stacks` says whose each one is).
 
     ``own_stack_name`` is included when this session actually targets a live stack --
     i.e. the probe found a non-``absent`` phase, or connectors exist under that name.
     Discovered stacks under other names (``other_stacks``) follow, de-duplicated and
-    order-stable so the UI listing and the teardown iterate identically. Pure.
+    order-stable. Pure.
     """
     names: list[str] = []
     own = (own_stack_name or "").strip()
@@ -754,6 +751,43 @@ def cdc_teardown_stack_names(
         if candidate and candidate not in names:
             names.append(candidate)
     return names
+
+
+class ListedCdcStack(NamedTuple):
+    """A cdc-stack of the Region, as Start over lists it."""
+
+    name: str
+    cluster: str  # the id of the Aurora DSQL cluster it writes to; "" when not read
+    source: str  # the source database it reads; "" when not known
+    ours: bool  # it writes to the cluster this session is connected to
+
+
+def listed_cdc_stacks(
+    names: "Sequence[str]",
+    *,
+    clusters: "Mapping[str, str]",
+    sources: "Mapping[str, object]",
+    cluster_id: "Optional[str]",
+) -> "list[ListedCdcStack]":
+    """``names`` with what each stack replicates, and whether it is this session's.
+
+    The target cluster decides that, not the name: the default stack name is the same in
+    every copy of the app, so a stack with this session's name can belong to another
+    migration. A stack that was not read, and every stack while no target is connected
+    (``cluster_id`` ``None``), is not this session's. Pure."""
+    connected = (cluster_id or "").strip().lower()
+    listed: list[ListedCdcStack] = []
+    for name in names:
+        cluster = clusters.get(name, "")
+        listed.append(
+            ListedCdcStack(
+                name=name,
+                cluster=cluster,
+                source=getattr(sources.get(name), "label", ""),
+                ours=bool(cluster) and cluster == connected,
+            )
+        )
+    return listed
 
 
 def next_unfinished_teardown(
@@ -825,8 +859,7 @@ def cdc_teardown_plan(
 ) -> "list[tuple[str, bool]]":
     """Per-stack teardown plan: ``[(stack_name, cleanup_secret), ...]``.
 
-    One entry per stack the offer covered -- tearing down only the first would contradict
-    the dialog, which now LISTS the stacks by name for the operator to confirm.
+    One entry per stack the operator chose.
 
     ``cleanup_secret`` applies to every stack: the source-credentials secret is named for its
     stack (``core.secrets.cdc_source_secret_name``), and CloudFormation does not own it.
@@ -1048,6 +1081,13 @@ def cdc_stack_tables(parameters: "Optional[Mapping[str, str]]") -> "list[str]":
     return [unescape_include_entry(n.strip()) for n in raw.split(",") if n.strip()]
 
 
+def cdc_stack_cluster(parameters: "Optional[Mapping[str, str]]") -> str:
+    """The id of the Aurora DSQL cluster a described cdc-stack was deployed for (its
+    ``DsqlClusterArn``), ``""`` when its parameters do not say. Pure."""
+    arn = str((parameters or {}).get("DsqlClusterArn") or "").strip()
+    return arn.rsplit("/", 1)[-1].lower()
+
+
 def cdc_stack_writes_to(discovery, cluster_id: "Optional[str]") -> "Optional[bool]":
     """Does this described cdc-stack write to the Aurora DSQL cluster ``cluster_id`` now?
 
@@ -1060,8 +1100,7 @@ def cdc_stack_writes_to(discovery, cluster_id: "Optional[str]") -> "Optional[boo
     if discovery is None or not cluster_id:
         return False
     params = getattr(discovery, "current_parameters", None) or {}
-    arn = str(params.get("DsqlClusterArn") or "").strip()
-    if arn.rsplit("/", 1)[-1].lower() != cluster_id.lower():
+    if cdc_stack_cluster(params) != cluster_id.lower():
         return False
     phase, status = _classify_cdc_stack_phase(discovery)
     brokers = bool(params.get("MskBootstrapServers"))
@@ -1618,6 +1657,7 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
     candidate_sources: "dict[str, tuple]" = {}
     candidate_writers: "set[str]" = set()
     lambda_stacks = {mine} if stack_has_seeder_lambda(_deployed_params) else set()
+    clusters = {mine: cdc_stack_cluster(_deployed_params)}
     cluster_id = parse_dsql_cluster_id(getattr(target, "cluster_endpoint", None) or "")
     for name, _status in others:
         try:
@@ -1629,6 +1669,7 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
         if candidate_source is not None:
             candidate_sources[name] = candidate_source
         candidate_tables[name] = cdc_stack_tables(candidate_params)
+        clusters[name] = cdc_stack_cluster(candidate_params)
         if cdc_stack_writes_to(candidate, cluster_id):
             candidate_writers.add(name)
         if stack_has_seeder_lambda(candidate_params):
@@ -1643,6 +1684,9 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
     _set_lambda_stacks = getattr(migration_state, "set_cdc_lambda_stacks", None)
     if callable(_set_lambda_stacks):
         _set_lambda_stacks(lambda_stacks)
+    _set_clusters = getattr(migration_state, "set_cdc_stack_clusters", None)
+    if callable(_set_clusters):
+        _set_clusters(clusters)
 
 
 def _list_connectors_checked(controller) -> "tuple[bool, list]":
@@ -2090,12 +2134,8 @@ def _discover_cdc_controller(migration_state, session) -> None:
 def _sync_cdc_step_status(session, *, streaming: bool) -> None:
     """Track the CDC workflow step to whether MY connectors currently exist.
 
-    Promotion used to be one-way: detected connectors moved the step
-    NOT_STARTED -> IN_PROGRESS and nothing ever moved it back, so after a Stop CDC (or
-    a full infrastructure Delete) the Data Migration badge kept reading "CDC:
-    IN_PROGRESS" for a pipeline with no connectors at all -- and because the workflow
-    is persisted, that stale value came back on every restore. The badge's own contract
-    is that it moves BETWEEN NOT_STARTED and IN_PROGRESS, which needs both directions.
+    The workflow is persisted, and a step in it counts as work to resume. What the screens
+    say about CDC is not read from here (``_cdc_state.cdc_shown_state``).
 
     CDC has no terminal DONE (it is continuous replication that ends only by an
     explicit Stop/Delete), so the honest resting state after a teardown is NOT_STARTED:
@@ -2303,15 +2343,32 @@ def cdc_activity_summary(
 _CDC_DIAGNOSIS_READ_INTERVAL_SECONDS = 60.0
 
 
-def _folded_connector_state(state, health_entry):
+def _last_connector_states(migration_state) -> "dict[str, str]":
+    """The state of each connector as it was last read: by the poll, or by the discovery
+    when no poll has read them since the last Start, Stop or Delete. Pure."""
+    view = getattr(migration_state, "cdc_status_view", None)
+    if view is not None:
+        return dict(getattr(view, "connector_states", None) or {})
+    running = set(getattr(migration_state, "cdc_connector_running_names", None) or [])
+    return {
+        name: (ConnectorState.RUNNING if name in running else ConnectorState.UNASSIGNED).value
+        for name in getattr(migration_state, "cdc_connector_names", None) or []
+    }
+
+
+def _folded_connector_state(state, health_entry, last=None):
     """A connector's display state with its CloudWatch task health folded in. Pure.
 
     MSK reports the CONNECTOR resource, not its task: a connector that is RUNNING while
     ``ErroredTaskCount > 0`` is not streaming, so it reads FAILED. FAILED stays FAILED and
-    every other state is unchanged. ONE rule for the status view and the log read below.
+    every other state is unchanged. Without a count (the read failed, or CloudWatch has no
+    datapoint) nothing says that a stopped task runs again: a connector that was ``last``
+    read as FAILED stays FAILED. ONE rule for the status view and the log read below.
     """
     errored = getattr(health_entry, "errored_tasks", None) if health_entry else None
-    if state is ConnectorState.RUNNING and errored and errored > 0:
+    if state is ConnectorState.RUNNING and (
+        last == ConnectorState.FAILED.value if errored is None else errored > 0
+    ):
         return ConnectorState.FAILED
     return state
 
@@ -2338,11 +2395,14 @@ def _read_connector_diagnoses(migration_state, controller, statuses, health, *, 
 
     secret = getattr(getattr(migration_state, "cdc_deployed_source", None), "secret", "")
     when = _time.monotonic() if now is None else now
+    last = _last_connector_states(migration_state)
     for status in statuses or []:
         name = getattr(status, "name", None)
         if not name:
             continue
-        state = _folded_connector_state(status.state, (health or {}).get(name))
+        state = _folded_connector_state(
+            status.state, (health or {}).get(name), last.get(name)
+        )
         if state is not ConnectorState.FAILED:
             continue
         epoch = claim(name, now=when, interval=_CDC_DIAGNOSIS_READ_INTERVAL_SECONDS)
@@ -2418,12 +2478,13 @@ def _settle_cdc_connector_diagnoses(migration_state, adjusted, health) -> None:
             note(True)
 
 
-def _fetch_cdc_status(migration_state, tables=None):
+def _fetch_cdc_status(migration_state, tables=None, logs=True):
     """Read connector state + CloudWatch task health (BLOCKING network I/O).
 
     Returns ``(statuses, health, dlq_errors, applied_ops, lag_points, lag_series)`` from
     the duck-typed ``MskConnectController``, or ``None`` when there is nothing to read
-    or the read fails. This is the only part of the CDC poll that touches the network,
+    or the read fails. ``statuses`` is ``None`` when only the connectors could not be listed:
+    the other reads still count. This is the only part of the CDC poll that touches the network,
     so the live poller runs it on a worker thread (``run.io_bound``) -- keeping the
     blocking calls off the NiceGUI event loop so the browser's WebSocket keep-alive
     is never starved. It builds no view (the apply step does that on the loop), but it
@@ -2435,6 +2496,9 @@ def _fetch_cdc_status(migration_state, tables=None):
     ``tables`` (the migrated table set) scopes the scan-free per-table applied-ops
     metrics read; omitted (non-UI callers) -> skipped. The value-conversion read uses
     it to tell a table name holding a '.' from its column, else the reconciled tables.
+    ``logs`` off skips the dead-letter and the value-conversion read: a page with its own
+    dead-letter check would count a record twice. Whether the connectors and their tasks could
+    be read, and when, goes to ``note_cdc_status_read``.
     """
     controller = getattr(migration_state, "cdc_controller", None)
     names = list(getattr(migration_state, "cdc_connector_names", []) or [])
@@ -2443,7 +2507,10 @@ def _fetch_cdc_status(migration_state, tables=None):
     try:
         statuses = controller.connector_statuses(names)
         health = controller.connector_health(names)
-    except Exception:  # noqa: BLE001 - keep the last good view on any error
+    except Exception as exc:  # noqa: BLE001 - keep the last good view on any error
+        migration_state.note_cdc_status_read(
+            datetime.now(timezone.utc), (str(exc).splitlines() or [type(exc).__name__])[0][:300]
+        )
         return None
     # Best-effort: why a connector stopped, from its worker log -- only for a stopped one,
     # throttled and sticky, so a healthy pipeline makes no log call at all. Never fatal.
@@ -2505,7 +2572,7 @@ def _fetch_cdc_status(migration_state, tables=None):
     dlq_errors: list = []
     stack_name = getattr(migration_state, "cdc_stack_name", None)
     reader = getattr(controller, "dlq_errors", None)
-    if callable(reader) and stack_name:
+    if callable(reader) and stack_name and logs:
         _group = cdc_dlq_log_group(stack_name)
         # Stamped BEFORE the read: the cut-over gate compares it with the validation
         # finish time, so it must never claim more than the read can have seen.
@@ -2561,7 +2628,7 @@ def _fetch_cdc_status(migration_state, tables=None):
     # poll which read nothing new and a controller rebuild; re-reading is idempotent, so
     # unlike the DLQ count it needs no cursor seeding.
     conv_reader = getattr(controller, "value_conversion_failures", None)
-    if callable(conv_reader) and stack_name:
+    if callable(conv_reader) and stack_name and logs:
         from dsql_migrator.core.cdc_value_conversion import VALUE_CONVERSION_MAX_TRACKED
 
         # The streamed names tell a logged "<table>.<column>" apart where a table name
@@ -2589,6 +2656,12 @@ def _fetch_cdc_status(migration_state, tables=None):
                 seen_columns.add(key)
                 known.append(failure)
             migration_state.cdc_value_conversion_failures = known
+    migration_state.note_cdc_status_read(
+        datetime.now(timezone.utc),
+        getattr(controller, "health_error", None)
+        if statuses is not None
+        else getattr(controller, "list_error", None) or "The connectors could not be listed.",
+    )
     return statuses, health, dlq_errors, applied_ops, lag_points, lag_series
 
 
@@ -3200,7 +3273,7 @@ def _fold_cdc_dlq_errors(migration_state, dlq_errors) -> str:
     return job_id
 
 
-def _apply_cdc_status(migration_state, fetched) -> None:
+def _apply_cdc_status(migration_state, fetched, logs=True) -> None:
     """Build the CDC status view from a fetched ``(statuses, health)`` and store it.
 
     Pure/in-memory (no network): folds CloudWatch errored-task counts into the
@@ -3208,11 +3281,24 @@ def _apply_cdc_status(migration_state, fetched) -> None:
     degraded -> FAILED, :func:`_folded_connector_state`), settles the held connector stop
     causes (:func:`_settle_cdc_connector_diagnoses`) and writes the view + throughput onto
     ``migration_state``. Safe to call on the event loop after :func:`_fetch_cdc_status`
-    returns.
+    returns; ``logs`` as it was given there.
     """
     if fetched is None:
         return
     statuses, health, *rest = fetched
+    last_states = _last_connector_states(migration_state)
+    if statuses is None:  # not listed: what the last read said stands
+        statuses = [
+            ConnectorStatus(name=name, state=ConnectorState(state))
+            for name, state in last_states.items()
+        ]
+    else:  # a connector that the account no longer lists does not run
+        listed = {status.name for status in statuses}
+        running = list(getattr(migration_state, "cdc_connector_running_names", None) or [])
+        if not listed.issuperset(running):
+            migration_state.set_cdc_connector_running_names(
+                [name for name in running if name in listed]
+            )
     dlq_errors = rest[0] if rest else []
     applied_ops = rest[1] if len(rest) > 1 else {}
     lag_points = rest[2] if len(rest) > 2 else {}
@@ -3282,7 +3368,7 @@ def _apply_cdc_status(migration_state, fetched) -> None:
     adjusted = []
     for status in statuses:
         h = health.get(status.name)
-        state = _folded_connector_state(status.state, h)
+        state = _folded_connector_state(status.state, h, last_states.get(status.name))
         tasks_failed = 0
         if h is not None and h.errored_tasks:
             tasks_failed = h.errored_tasks
@@ -3302,8 +3388,10 @@ def _apply_cdc_status(migration_state, fetched) -> None:
     job_id = _fold_cdc_dlq_errors(migration_state, dlq_errors)
     # The read's outcome becomes visible only NOW, after its records are folded: a render
     # in between would otherwise see an "ok" read whose dead letters are not counted yet.
+    # A poll without the logs leaves it: it is then the outcome of another page's poll, which
+    # still reads and has not folded its records.
     _pending = getattr(migration_state, "cdc_dlq_pending_read", None)
-    if _pending is not None:
+    if _pending is not None and logs:
         _promote = getattr(migration_state, "promote_cdc_dlq_read", None)
         if callable(_promote):
             _promote(_pending)
@@ -3382,6 +3470,13 @@ def _apply_cdc_status(migration_state, fetched) -> None:
         adjusted, error_summary, dlq_depth=dlq_depth, schema_drift=schema_drift
     )
     migration_state.set_cdc_status_view(view)
+    note_tasks = getattr(migration_state, "note_cdc_tasks_read", None)
+    if callable(note_tasks):
+        note_tasks(
+            name
+            for name, h in health.items()
+            if h.errored_tasks is not None or h.running_tasks
+        )
     # Aggregate throughput so the UI can show "no changes flowing" (cutover
     # signal) without re-deriving it on every render. The prior summary is passed in
     # so the start of the divergence behind sink_stall_confirmed carries over.
@@ -3497,8 +3592,8 @@ def read_cdc_dlq_once(migration_state, session) -> tuple:
     the event loop. Reuses the session's controller when it was built for the current
     identity (so its cursor and seen ids carry on); otherwise builds one seeded from the
     session's cursor and keeps it only in ``cdc_dlq_gate_reader`` -- never as the
-    session's ``cdc_controller``, so Cut over and Validation have no discovery side
-    effects -- so a page-capped read is CONTINUED by the next one rather than restarted.
+    session's ``cdc_controller``, so this read has no discovery side effects -- and a
+    page-capped read is CONTINUED by the next one rather than restarted.
     One ``dlq_errors`` call, bounded by its page cap. A failure becomes a record with
     ``ok=False`` and a value-free code, never an exception: the gate must tell "could not
     read" from "nothing there".
@@ -3923,6 +4018,7 @@ def read_source_version_once(session) -> Optional[str]:
 _CDC_TONE_STYLE = {
     "ok": ("border-green-200", "bg-green-50", "positive", "check_circle"),
     "warn": ("border-amber-300", "bg-amber-50", "warning", "warning"),
+    "neutral": ("border-gray-200", "bg-gray-50", "grey", "help_outline"),
     "bad": ("border-red-300", "bg-red-50", "negative", "error"),
     "alarm": ("border-red-300", "bg-red-50", "negative", "error"),
 }

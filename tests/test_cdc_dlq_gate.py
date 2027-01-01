@@ -385,7 +385,8 @@ class _Cutover:
                 self.timers, self.notes, self.buttons = [], [], []
 
             def timer(self, _interval, callback, once=False):
-                self.timers.append(callback)
+                if "render_cdc_now" not in callback.__qualname__:  # the box's own poll
+                    self.timers.append(callback)
                 return self._El(self)
 
             def notify(self, message, **k):
@@ -535,7 +536,7 @@ def test_the_render_never_reads_and_one_background_read_releases_the_runbook(mon
     assert s.ms.cdc_dlq_last_read is s.next_read
     s.render()
     assert "I've cut over to DSQL" in s.ui.texts
-    assert "Validation passed — you're ready to switch your app to DSQL" in s.body()
+    assert "Validation passed - now follow the steps below to switch" in s.body()
     assert s.ui.timers == []  # fresh: nothing to read again yet
 
 
@@ -586,7 +587,7 @@ def test_the_release_gate_still_decides_first(monkeypatch, kind):
     s.dead_letter("app.t")
     if kind == "blocked":
         s.validate(_item(matched=False, checksum=False), mode=ValidationMode.CHECKSUM)
-        expect = "Get a clean validation before you cut over"
+        expect = "The last validation found 1 table that differs: app.t"
     elif kind == "unverified":
         s.validate(_item(checksum=None), reconcile_requested=True)
         expect = "Row counts match, but records were never reconciled"

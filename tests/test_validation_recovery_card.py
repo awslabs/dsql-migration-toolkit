@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import pytest
 
+from dsql_migrator.core.cdc import cdc_expected_connector_names
 from dsql_migrator.core.models import (
     OrphanFinding,
     TableValidationResult,
@@ -354,7 +355,13 @@ def test_the_screen_never_says_lag_and_not_lag_at_once(monkeypatch, running) -> 
     report = _report(_item("orders", target=4, missing=1), _ok("customers"))
     ui = _ScreenUi()
     s = _g1_screen(monkeypatch, _Fixed(report), ledger_tables=(), ui=ui, cdc=True)
-    s.mstate.set_cdc_connector_running_names(["dbz", "sink"] if running else [])
+    if running:
+        names = list(cdc_expected_connector_names(s.mstate.cdc_stack_name))
+        s.mstate.set_cdc_connector_names(names)
+        s.mstate.set_cdc_controller(object())
+        s.mstate.set_cdc_stack_phase("running")
+        s.mstate.note_cdc_tasks_read(names)
+    s.mstate.set_cdc_connector_running_names(names if running else [])
     s.run()
     ui.texts.clear()
     s.content(lambda: None)

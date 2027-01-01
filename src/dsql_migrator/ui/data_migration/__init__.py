@@ -52,7 +52,8 @@ schema drift) -- and a per-LAYER split for Full Load and the shared parts:
   and the notice both screens show). Core: :mod:`~dsql_migrator.core.exporter` +
   :mod:`~dsql_migrator.core.batched_import`.
 - CDC: ``_cdc_ui`` (control render), ``_cdc_monitoring`` (post-start monitoring / DLQ
-  render), ``_cdc_state`` (pure phase predicates), ``_cdc_status`` (status / controller /
+  render), ``_cdc_state`` (pure: the phase predicates, and the state of CDC the screens
+  show), ``_cdc_status`` (status / controller /
   teardown + a couple of shared job/error-log helpers that co-locate by cohesion),
   ``_cdc_overlay`` (the column-exclusion overlay at Start CDC), ``_cdc_teardown`` (Start
   over's CDC teardown and the cross-view teardown banner: the hooks the page hands the
@@ -137,6 +138,7 @@ from dsql_migrator.ui.design import (
     NOTICE_STYLE,
     inline_hint,
     render_notice,
+    render_state,
 )
 from dsql_migrator.ui.evaluation import EvaluationStore, target_inventory_is_stale
 from dsql_migrator.ui.prerequisite_probes import build_prerequisite_checker
@@ -146,7 +148,12 @@ from dsql_migrator.ui.schema_conversion import (
     applied_view_ddls,
 )
 from dsql_migrator.ui.session import SessionStore
-from dsql_migrator.ui.workflow import WorkflowStep, get_status, with_status
+from dsql_migrator.ui.workflow import (
+    WorkflowStep,
+    get_status,
+    status_view,
+    with_status,
+)
 
 # Full Load backend run engine (NiceGUI-free). Each submodule name this module imports
 # is used by the screen code below or re-exported for a reader that reaches it through
@@ -201,8 +208,6 @@ from dsql_migrator.ui.data_migration._models import (
     _CDC_MIGRATION_TYPES,
     source_supports_cdc,
     prereq_mode_for_type,
-    migration_status_label,
-    migration_status_badge,
     stale_error_notice,
     prereq_connection_block,
     substeps_for_type,
@@ -377,14 +382,6 @@ from dsql_migrator.ui.data_migration._state import (
 # ---------------------------------------------------------------------------
 # NiceGUI screen
 # ---------------------------------------------------------------------------
-
-# Quasar color names reused for the inline status badge.
-_STATUS_COLORS: dict[StepStatus, str] = {
-    StepStatus.NOT_STARTED: "grey",
-    StepStatus.IN_PROGRESS: "primary",
-    StepStatus.DONE: "positive",
-    StepStatus.FAILED: "negative",
-}
 
 def build_data_migration_screen(
     store: SessionStore,
@@ -1691,26 +1688,12 @@ def build_data_migration_screen(
                 ui.label("Data Migration status:").classes(
                     "text-sm text-gray-500"
                 )
-                # Outline chip to match the CDC table's status badges (Full Load /
-                # Consistency / DLQ are all outline) — one consistent status-chip style
-                # across both stats tables, per the design system.
-                # Name the phase AND read that phase's own status. A bare "DONE" was
-                # ambiguous once the type selector moved; labelling it while still
-                # showing the shared full_load value was worse -- a restored session
-                # that had once run a Full Load came back reading "CDC: DONE" with CDC
-                # never having run, because the whole workflow is persisted.
-                _cdc_live = cdc_pipeline_live(migration_state)
-                _badge_label, _badge_status = migration_status_badge(
-                    migration_type,
-                    # While CDC streams the combined type's badge reads "CDC" and shows
-                    # the (promoted) step; otherwise it names the Full Load phase.
-                    full_load_status=status if _cdc_live else full_load_phase,
-                    cdc_status=get_status(session.workflow, WorkflowStep.CDC),
-                    cdc_streaming=_cdc_live,
-                )
-                ui.badge(
-                    "{}: {}".format(_badge_label, _badge_status.value)
-                ).props(f"color={_STATUS_COLORS[_badge_status]} outline")
+                # The words of the step's header. Without a view of its own the step shows
+                # the Full Load PHASE: the step's status is also DONE when only CDC ran.
+                _shown = data_migration_step_view(
+                    session, migration_state, job_manager
+                ) or status_view(full_load_phase)
+                render_state(ui, _shown.label, tone=_shown.tone)
 
             if inventory is None:
                 render_notice(
@@ -2154,8 +2137,8 @@ def build_data_migration_screen(
                 active = "cdc"
                 migration_state.set_active_substep("cdc")
             # Keep the stepper in view across a *real* sub-step transition (e.g.
-            # Full Load finishing auto-opens CDC, which collapses the sections
-            # above it and would otherwise leave the retained scroll position
+            # "Continue to CDC", or connectors that were found, which collapses the
+            # sections above and would otherwise leave the retained scroll position
             # stranded near the page bottom). Only fire on an actual change of the
             # active sub-step -- never on the routine progress-poll re-renders that
             # keep the same active sub-step -- so the page is never yanked while
@@ -2829,7 +2812,7 @@ def build_data_migration_screen(
             # The Prerequisites "Continue" button targets the first phase step.
             # For the combined type the immediate next phase is Full Load, but the
             # label says "(then CDC)" so the user knows the whole Full load + CDC
-            # flow starts here (CDC opens automatically once the snapshot finishes),
+            # flow starts here (CDC follows the load, by itself or with Start CDC),
             # not just a stand-alone Full Load.
             first_phase = "full_load" if has_full_load else "cdc"
             if has_full_load and has_cdc and full_load_done:
@@ -2884,6 +2867,9 @@ def build_data_migration_screen(
                         # second press. On a revisit discovery usually finds the same
                         # stack and connectors, so the rebuild bought nothing.
                         _before = cdc_discovery_fingerprint(migration_state)
+                        # What the screens say of CDC, too: the read can settle that without
+                        # finding anything new, as after a Start that was refused.
+                        _said = cdc_shown_state(migration_state, job_manager)
                         try:
                             await _disc_run.io_bound(
                                 _ensure_cdc_controller, migration_state, session
@@ -2939,6 +2925,7 @@ def build_data_migration_screen(
                         # duplicate-MSK adopt guard shows up as soon as it is known.
                         if _adopted or _vpc_derived or _tables_adopted or (
                             cdc_discovery_fingerprint(migration_state) != _before
+                            or cdc_shown_state(migration_state, job_manager) is not _said
                         ):
                             refresh()
 
@@ -5907,9 +5894,7 @@ from dsql_migrator.ui.data_migration._cdc_ui import (  # noqa: E402
     _start_cdc_infra_deploy,
     cdc_deploy_card_superseded,
     cdc_deploy_connection_blocker,
-    cdc_live_running_names,
     cdc_unstable_message,
-    classify_cdc_card_phase,
     render_stacks_to_undo,
 )
 # cdcui-10: the CDC phase predicates, the dead-letter-queue panel and the column-exclusion /
@@ -5918,11 +5903,15 @@ from dsql_migrator.ui.data_migration._cdc_state import (  # noqa: E402
     _cdc_is_streaming,
     cdc_delete_in_flight,
     cdc_evidence_unverified,
+    cdc_live_running_names,
     cdc_pipeline_live,
     cdc_infra_deploy_in_flight,
+    cdc_shown_state,
     cdc_streaming_started,
+    classify_cdc_card_phase,
 )
 from dsql_migrator.ui.data_migration._cdc_auto_start import follow_job  # noqa: E402
+from dsql_migrator.ui.data_migration._step_view import data_migration_step_view  # noqa: E402
 from dsql_migrator.ui.data_migration._cdc_monitoring import _render_cdc_dlq_panel  # noqa: E402
 from dsql_migrator.ui.data_migration._table_set_lock import (  # noqa: E402
     exclusion_lock_state,

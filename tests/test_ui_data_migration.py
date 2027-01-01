@@ -7598,136 +7598,6 @@ def test_prereq_mode_for_type() -> None:
     )
 
 
-def test_status_badge_names_the_phase_its_status_belongs_to() -> None:
-    """A bare "DONE" lies once the type selector moves.
-
-    The badge is backed by one underlying step for every migration type, so after a
-    finished Full Load a switch to CDC only left it reading as though CDC had completed
-    when none had run. Naming the phase keeps the value honest.
-    """
-    from dsql_migrator.ui.data_migration import MigrationType, migration_status_label
-
-    assert migration_status_label(MigrationType.FULL_LOAD_ONLY) == "Full Load"
-    assert migration_status_label(MigrationType.CDC_ONLY) == "CDC"
-    # Combined: the step is promoted to DONE only once CDC is genuinely live, so before
-    # that the status is still describing the Full Load.
-    assert migration_status_label(MigrationType.FULL_LOAD_AND_CDC) == "Full Load"
-    assert (
-        migration_status_label(MigrationType.FULL_LOAD_AND_CDC, cdc_streaming=True)
-        == "CDC"
-    )
-    # CDC-only never describes the Full Load, streaming or not.
-    assert (
-        migration_status_label(MigrationType.CDC_ONLY, cdc_streaming=True) == "CDC"
-    )
-
-
-def test_cdc_only_badge_reads_the_cdc_step_not_the_shared_full_load_step() -> None:
-    """The reported bug: "CDC: DONE" in a restored session where CDC never ran.
-
-    The badge's status came from the single `full_load` workflow step every type shares,
-    and the whole workflow is persisted -- so a session that had once completed a Full
-    Load came back labelled "CDC" with that Full Load's DONE. Naming one phase while
-    showing another's value is worse than the bare "DONE" the label replaced.
-    """
-    from dsql_migrator.ui.data_migration import MigrationType, migration_status_badge
-    from dsql_migrator.ui.workflow import StepStatus
-
-    label, status = migration_status_badge(
-        MigrationType.CDC_ONLY,
-        full_load_status=StepStatus.DONE,  # restored from an earlier Full Load
-        cdc_status=StepStatus.NOT_STARTED,  # CDC genuinely never ran
-    )
-
-    assert label == "CDC"
-    assert status is StepStatus.NOT_STARTED, (
-        "CDC only must show the cdc step's status, not the restored full_load DONE"
-    )
-
-
-def test_cdc_only_badge_follows_the_cdc_step_once_streaming() -> None:
-    # The other half: when CDC is actually live the badge must say so, or the fix would
-    # just pin it to NOT_STARTED forever.
-    from dsql_migrator.ui.data_migration import MigrationType, migration_status_badge
-    from dsql_migrator.ui.workflow import StepStatus
-
-    label, status = migration_status_badge(
-        MigrationType.CDC_ONLY,
-        full_load_status=StepStatus.DONE,
-        cdc_status=StepStatus.IN_PROGRESS,
-        cdc_streaming=True,
-    )
-
-    assert (label, status) == ("CDC", StepStatus.IN_PROGRESS)
-
-
-def test_other_types_keep_reading_the_full_load_step() -> None:
-    """Regression guard: only CDC only changes source.
-
-    For Full load only, and for the combined type before CDC goes live, the label and
-    the value describe the same phase -- so they must keep reading `full_load`. Reading
-    the cdc step there would show NOT_STARTED for a finished Full Load.
-    """
-    from dsql_migrator.ui.data_migration import MigrationType, migration_status_badge
-    from dsql_migrator.ui.workflow import StepStatus
-
-    for mtype in (MigrationType.FULL_LOAD_ONLY, MigrationType.FULL_LOAD_AND_CDC):
-        label, status = migration_status_badge(
-            mtype,
-            full_load_status=StepStatus.DONE,
-            cdc_status=StepStatus.NOT_STARTED,
-        )
-        assert status is StepStatus.DONE, f"{mtype} must read the full_load step"
-        assert label == "Full Load"
-
-
-def test_badge_returns_the_status_object_so_text_and_colour_cannot_disagree() -> None:
-    # The caller renders `.value` and indexes _STATUS_COLORS with the SAME object. If
-    # this returned a bare string the colour would have to be derived separately and
-    # could drift (green "NOT STARTED").
-    from dsql_migrator.ui.data_migration import (
-        _STATUS_COLORS,
-        MigrationType,
-        migration_status_badge,
-    )
-    from dsql_migrator.ui.workflow import StepStatus
-
-    _, status = migration_status_badge(
-        MigrationType.CDC_ONLY,
-        full_load_status=StepStatus.DONE,
-        cdc_status=StepStatus.NOT_STARTED,
-    )
-    assert status in _STATUS_COLORS, "the returned status must key the colour map"
-    assert _STATUS_COLORS[status] != _STATUS_COLORS[StepStatus.DONE]
-
-
-def test_render_path_feeds_the_badge_both_workflow_steps() -> None:
-    """The fix only reaches users if the screen passes the cdc step in.
-
-    Pinned on the parse tree: passing only full_load_status would silently restore the
-    old behaviour with the helper in place.
-    """
-    import ast
-    import inspect
-
-    from dsql_migrator.ui import data_migration as dm
-
-    tree = ast.parse(inspect.getsource(dm.build_data_migration_screen))
-    calls = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "migration_status_badge"
-    ]
-    assert calls, "the screen must build the badge via migration_status_badge"
-    kwargs = {kw.arg: ast.unparse(kw.value) for kw in calls[0].keywords}
-    assert "full_load_status" in kwargs and "cdc_status" in kwargs
-    assert "WorkflowStep.CDC" in kwargs["cdc_status"], (
-        f"cdc_status must come from the cdc workflow step, got {kwargs['cdc_status']}"
-    )
-
-
 def test_stale_error_is_demoted_not_deleted_after_a_type_switch() -> None:
     """The reported bug: a red "Migration failed" banner beside a "Success" header.
 
@@ -16472,15 +16342,10 @@ def test_start_over_offers_teardown_for_a_stack_under_another_name() -> None:
     assert "cdc_stack_phase" in body
 
 
-def test_start_over_teardown_acts_on_every_stack_it_offered() -> None:
-    """The offer, the tile listing, and the teardown must resolve the SAME stacks.
-
-    The previous resolver returned a SINGLE name and adopted a discovered stack only when
-    there was exactly one. With two or more it fell back to this session's own name --
-    which, in that branch, is precisely the name that does NOT exist (the branch is
-    reached only when the probe found no stack under it). So Start over offered "Delete
-    all CDC infrastructure", the delete found nothing, and the operator was left paying
-    for MSK / NAT behind a success toast.
+def test_start_over_lists_every_stack_that_exists() -> None:
+    """The resolver once returned a SINGLE name: with two or more discovered stacks it fell
+    back to this session's own name, which in that branch does NOT exist, so the delete found
+    nothing and the operator kept paying for MSK / NAT behind a success toast.
     """
     from dsql_migrator.ui.data_migration._cdc_status import cdc_teardown_stack_names
 
@@ -16491,7 +16356,7 @@ def test_start_over_teardown_acts_on_every_stack_it_offered() -> None:
         connector_names=[],
         other_stacks=[("cdc-a", "CREATE_COMPLETE"), ("cdc-b", "CREATE_COMPLETE")],
     )
-    assert two == ["cdc-a", "cdc-b"], "both discovered stacks must be torn down"
+    assert two == ["cdc-a", "cdc-b"], "both discovered stacks must be listed"
     assert "mysql-dsql-cdc-stack" not in two, (
         "must not target a name the probe did not find"
     )
@@ -16548,56 +16413,25 @@ def test_cdc_teardown_plan_covers_every_stack_and_its_secret() -> None:
     assert cdc_teardown_plan([], cleanup_secret=True) == []
 
 
-def test_start_over_offer_and_teardown_share_one_resolver() -> None:
-    """Structural guard: both paths must call the shared resolver.
-
-    The offer (``_cdc_deployed``) and the teardown are in different functions, so a change
-    to one can silently desynchronise them -- which is how the no-op delete arose. The
-    teardown must also iterate ALL names, since the dialog now lists them by name and the
-    operator confirmed that list.
-    """
+def test_start_over_lists_what_makes_it_offer_a_teardown() -> None:
+    """Structural guard: the offer (``_cdc_deployed``) and the list (``_cdc_stacks``) are
+    different functions, so a change to one can silently desynchronise them -- which is how
+    an offer with nothing to delete arose. The list reads all three signals the offer reads."""
     import ast
     import inspect
 
     from dsql_migrator.ui.data_migration import _cdc_teardown
 
-    tree = ast.parse(inspect.getsource(_cdc_teardown))
     by_name = {
         node.name: node
-        for node in ast.walk(tree)
+        for node in ast.walk(ast.parse(inspect.getsource(_cdc_teardown)))
         if isinstance(node, ast.FunctionDef)
     }
-
     resolver = ast.unparse(by_name["_cdc_teardown_stack_names"])
-    # It reads all three signals the offer reads, and delegates to the pure helper.
     for signal in ("cdc_stack_phase", "cdc_connector_names", "cdc_other_stacks"):
         assert signal in resolver, signal
     assert "cdc_teardown_stack_names(" in resolver
-
-    teardown = ast.unparse(by_name["_cdc_teardown_on_reset"])
-    assert "_cdc_teardown_stack_names()" in teardown, (
-        "the teardown must resolve stacks the same way the offer did"
-    )
-    # It must hand the WHOLE resolved list to the plan builder. The failure mode is silent
-    # (extra stacks keep billing behind a success toast), so the call shape is pinned as
-    # well: cdc_teardown_plan(stack_names, ...) with stack_names passed unsliced
-    # (tests/test_rr_as1_cdc_teardown_hooks.py runs the hook over two stacks).
-    plan_calls = [
-        node
-        for node in ast.walk(by_name["_cdc_teardown_on_reset"])
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "cdc_teardown_plan"
-    ]
-    assert len(plan_calls) == 1, "expected exactly one cdc_teardown_plan call"
-    first_arg = plan_calls[0].args[0]
-    assert isinstance(first_arg, ast.Name) and first_arg.id == "stack_names", (
-        "the teardown must pass every resolved stack to the plan, unsliced "
-        f"(got {ast.unparse(first_arg)})"
-    )
-    assert "getattr(migration_state, 'cdc_stack_name', None)" not in teardown, (
-        "the teardown must not fall back to the session's own name directly"
-    )
+    assert "_cdc_teardown_stack_names()" in ast.unparse(by_name["_cdc_stacks"])
 
 
 # ---------------------------------------------------------------------------
@@ -17314,10 +17148,8 @@ def test_start_cdc_button_only_renders_when_the_picker_is_already_locked() -> No
     pointed at them.
     """
     from dsql_migrator.ui.data_migration import selection_lock_reason
-    from dsql_migrator.ui.data_migration._cdc_ui import (
-        cdc_infra_prep_state,
-        classify_cdc_card_phase,
-    )
+    from dsql_migrator.ui.data_migration._cdc_state import classify_cdc_card_phase
+    from dsql_migrator.ui.data_migration._cdc_ui import cdc_infra_prep_state
     from dsql_migrator.ui.data_migration._models import MigrationType, substeps_for_type
     from dsql_migrator.ui.workflow import StepStatus
 
@@ -18373,26 +18205,6 @@ def test_cdc_step_downgrade_does_not_clobber_a_recorded_failure() -> None:
     sess, _ = _discover_with_connectors([], cdc_status=StepStatus.FAILED)
 
     assert get_status(sess.workflow, WorkflowStep.CDC) is StepStatus.FAILED
-
-
-def test_cdc_only_badge_follows_the_step_back_down_after_a_teardown() -> None:
-    """End-to-end on the badge itself: CDC only must not read IN_PROGRESS post-Stop.
-
-    The badge is what the user actually sees, so pin the pairing of label and value
-    rather than only the underlying step.
-    """
-    from dsql_migrator.ui.data_migration._models import migration_status_badge
-
-    label, status = migration_status_badge(
-        MigrationType.CDC_ONLY,
-        # A Full Load ran earlier in this session and is DONE; that must not leak in.
-        full_load_status=StepStatus.DONE,
-        cdc_status=StepStatus.NOT_STARTED,
-        cdc_streaming=False,
-    )
-
-    assert label == "CDC"
-    assert status is StepStatus.NOT_STARTED
 
 
 def test_cdc_step_drops_back_on_a_freshly_built_controller_too() -> None:
@@ -19654,39 +19466,24 @@ def test_non_teardown_jobs_do_not_claim_the_badge() -> None:
         )
 
 
-def test_teardown_badge_is_checked_before_the_running_phase() -> None:
+def test_teardown_badge_is_checked_before_the_running_phase(monkeypatch) -> None:
     """Wiring: the ORDER is the bug. The teardown must outrank phase == "running".
 
     The helper can be correct while the badge chain still tests "running" first --
     which is exactly the state the card was in.
     """
-    import ast
-    import inspect
-
     from dsql_migrator.ui.data_migration import _cdc_ui
 
-    src = inspect.getsource(_cdc_ui._render_cdc_start_action)
-    tree = ast.parse(src.strip())
-    # Locate the badge tuple assignment and read its conditional chain in order.
-    chain = None
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Tuple)
-            and any(
-                isinstance(e, ast.Name) and e.id == "badge_text" for e in t.elts
-            )
-            for t in node.targets
-        ):
-            chain = ast.unparse(node.value)
-    assert chain is not None, "the badge chain assignment must exist"
-    teardown_at = chain.find("_teardown")
-    streaming_at = chain.find("'Streaming'")
-    assert teardown_at != -1, "the badge chain must consult the teardown state"
-    assert streaming_at != -1, "the Streaming badge must still exist"
-    assert teardown_at < streaming_at, (
-        "the teardown check must come BEFORE phase == 'running', or a live delete "
-        "keeps showing a green Streaming badge"
-    )
+    monkeypatch.setattr(_cdc_ui, "_render_cdc_deploy_live", lambda *_a, **_k: None)
+    for kind, badge in (("delete", "Deleting…"), ("stop", "Stopping…")):
+        state = _live_cdc_state(kind=kind)
+        state.set_cdc_connector_running_names(state.cdc_connector_names)
+        state.note_cdc_tasks_read(state.cdc_connector_names)
+        jobs = _TeardownJobManager("RUNNING")
+        jobs.get_error = lambda _job_id: None
+        ui = _RecordingUi()
+        _cdc_ui._render_cdc_start_action(ui, state, jobs, lambda: None)
+        assert badge in ui.texts and "Streaming" not in ui.texts
 
 
 def _live_cdc_state(*, kind=None):
@@ -30259,7 +30056,7 @@ def test_full_load_phase_status_is_identity_whenever_a_full_load_ran() -> None:
 
 
 def test_cdc_only_stream_stop_then_combined_reports_no_full_load() -> None:
-    from dsql_migrator.ui.data_migration import MigrationType, migration_status_badge
+    from dsql_migrator.ui.data_migration import MigrationType
     from dsql_migrator.ui.data_migration._full_load_engine import (
         data_migration_step_after_cdc,
         full_load_phase_status,
@@ -30271,9 +30068,7 @@ def test_cdc_only_stream_stop_then_combined_reports_no_full_load() -> None:
     assert promoted is StepStatus.DONE
     assert data_migration_step_after_cdc(promoted, cdc_streaming=False) is None  # sticky
     phase = full_load_phase_status(promoted, full_load_ran=False)
-    assert migration_status_badge(
-        MigrationType.FULL_LOAD_AND_CDC, full_load_status=phase, cdc_status=StepStatus.NOT_STARTED
-    ) == ("Full Load", StepStatus.NOT_STARTED)
+    assert phase is StepStatus.NOT_STARTED
     assert resolve_active_substep_for_type(
         None, migration_type=MigrationType.FULL_LOAD_AND_CDC, has_job=False,
         full_load_done=phase is StepStatus.DONE,
@@ -30290,18 +30085,15 @@ def _screen_builder_source():
 
 
 def test_full_load_surfaces_read_the_full_load_phase_not_the_shared_step() -> None:
-    """The badge, the sub-step resolver and check, the 'Full Load complete' hint and the
+    """The status box, the sub-step resolver and check, the 'Full Load complete' hint and the
     Full-load-only 'CDC next?' notice read the Full Load PHASE; the step itself (the
     Validation gate, the write-backs) keeps reading ``status``."""
     import ast
 
     tree = _screen_builder_source()
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
-    badge = [c for c in calls if getattr(c.func, "id", None) == "migration_status_badge"]
-    assert badge and all(
-        ast.unparse(k.value) == "status if _cdc_live else full_load_phase"
-        for c in badge for k in c.keywords if k.arg == "full_load_status"
-    )
+    shown = [c for c in calls if getattr(c.func, "id", None) == "status_view"]
+    assert [ast.unparse(c) for c in shown] == ["status_view(full_load_phase)"]
     resolver = [c for c in calls if getattr(c.func, "id", None) == "resolve_active_substep_for_type"]
     assert resolver and all(
         "full_load_phase" in ast.unparse(k.value) for c in resolver for k in c.keywords if k.arg == "full_load_done"
@@ -30504,21 +30296,6 @@ def test_thread_path_source_reread_line_is_unchanged(monkeypatch) -> None:
         "source connection lost (attempt 1/3) — likely an Aurora failover; re-reading this "
         "table from a fresh snapshot in 15s. Already-written rows are skipped (idempotent), "
         "so no duplicates.")
-
-
-def test_a_streaming_combined_session_without_a_full_load_reads_cdc_done() -> None:
-    """Review of f4e1e36: while CDC streams, the combined badge is labelled CDC and must show
-    the promoted step (CDC: DONE), not the Full Load phase (NOT_STARTED)."""
-    from dsql_migrator.ui.data_migration import MigrationType, migration_status_badge
-    from dsql_migrator.ui.data_migration._full_load_engine import full_load_phase_status
-    from dsql_migrator.ui.workflow import StepStatus
-
-    status = StepStatus.DONE  # promoted by the stream
-    phase = full_load_phase_status(status, full_load_ran=False)
-    live = True
-    assert migration_status_badge(
-        MigrationType.FULL_LOAD_AND_CDC, full_load_status=status if live else phase,
-        cdc_status=StepStatus.NOT_STARTED, cdc_streaming=live) == ("CDC", StepStatus.DONE)
 
 
 def test_probe_binlog_resume_gap_is_silent_on_a_real_resume(monkeypatch) -> None:

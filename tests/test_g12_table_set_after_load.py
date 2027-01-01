@@ -967,7 +967,7 @@ def test_a_matching_report_that_misses_a_selected_table_is_not_ready() -> None:
 
 
 def _cutover(monkeypatch, *, selected, report_tables, mtype=MigrationType.FULL_LOAD_ONLY,
-             full_load=StepStatus.DONE, jobs=None, table_exclude=()):
+             full_load=StepStatus.DONE, jobs=None, table_exclude=(), open_step=None):
     import sys
     import types
 
@@ -1010,7 +1010,7 @@ def _cutover(monkeypatch, *, selected, report_tables, mtype=MigrationType.FULL_L
     state.selection_touched = True
     content, runner = build_cutover_screen(
         sessions, "s1", validation_store=vstore, migration_store=mstore, eval_store=evals,
-        job_manager=jobs)
+        job_manager=jobs, open_step=open_step)
     vstate = vstore.get_or_create("s1")
     vstate.set_result(_report(*report_tables))
     vstate.table_exclude = set(table_exclude)

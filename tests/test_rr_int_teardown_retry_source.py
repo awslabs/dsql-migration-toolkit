@@ -40,6 +40,7 @@ from tests.test_rr_a1_cdc_teardown_paths import (
     _connect,
     _reconnect,
     _stub_teardown,
+    every_stack,
 )
 
 SOURCE_A = ("source.example.internal", 5432, "app")
@@ -106,6 +107,7 @@ def page(monkeypatch, request):
     state = app_module.DATA_MIGRATION_STORE.get_or_create(session_id)
     assert state.set_cdc_stack_name(OWN)
     state.set_cdc_stack_phase("running", status="UPDATE_COMPLETE")
+    state.set_cdc_stack_clusters({OWN: "abc"})  # it writes to the connected cluster
     try:
         yield SimpleNamespace(hooks=hooks, jm=jm, calls=calls, session=session, state=state)
     finally:
@@ -131,7 +133,7 @@ def test_a_retry_of_the_stack_the_banner_moved_on_to_passes_no_credentials(page)
     from dsql_migrator.core.cdc import CDC_DEFAULT_STACK_NAME
 
     page.state.set_cdc_other_stacks([(CDC_DEFAULT_STACK_NAME, "UPDATE_COMPLETE")])
-    page.hooks["on_reset_cdc"]("delete")
+    page.hooks["on_reset_cdc"](every_stack(page.hooks["cdc_stacks_getter"], "delete"))
     page.hooks["on_reset"]()
     own_job, other_job = list(page.jm.works)
     assert page.state.cdc_teardown_stack == OWN
@@ -188,7 +190,7 @@ def test_a_retry_of_a_renamed_own_stack_after_start_over_uses_the_same_sources_c
 ) -> None:
     from dsql_migrator.core.cdc import CDC_DEFAULT_STACK_NAME
 
-    page.hooks["on_reset_cdc"]("delete")
+    page.hooks["on_reset_cdc"](every_stack(page.hooks["cdc_stacks_getter"], "delete"))
     page.hooks["on_reset"]()  # the job is left unrun: the stack delete failed
     assert page.state.cdc_teardown_stack == OWN
     assert page.state.cdc_stack_name == CDC_DEFAULT_STACK_NAME
@@ -207,7 +209,7 @@ def test_a_retry_of_a_renamed_own_stack_after_start_over_uses_the_same_sources_c
 def test_a_retry_of_a_renamed_own_stack_after_a_reconnect_to_another_source_passes_none(
     page,
 ) -> None:
-    page.hooks["on_reset_cdc"]("delete")
+    page.hooks["on_reset_cdc"](every_stack(page.hooks["cdc_stacks_getter"], "delete"))
     page.hooks["on_reset"]()
     _reconnect(page.session, host="other-source-b.example.internal", user="bob",
                password=OTHER_PW)

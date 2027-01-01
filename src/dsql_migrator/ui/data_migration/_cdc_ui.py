@@ -249,6 +249,7 @@ from dsql_migrator.ui.design import (
     quasar_color,
     render_code,
     render_notice,
+    render_state,
     section_header,
 )
 # The target-trigger warning texts (NiceGUI-free, imports only core: no cycle).
@@ -303,7 +304,10 @@ _render_notice = render_notice
 # the ones it reads, and relays none: import them from _cdc_state.
 from dsql_migrator.ui.data_migration._cdc_state import (
     _CDC_POLL_INTERVAL_SECONDS,
+    CdcShown,
+    cdc_card_state,
     cdc_infra_deploy_in_flight,
+    cdc_shown_state,
     cdc_streaming_started,
     cdc_teardown_badge,
 )
@@ -712,7 +716,7 @@ def _render_cdc_step(
     # session is threaded through so the drift banner can offer the opt-in
     # ADD COLUMN fix (it needs the source + target connections).
     _render_cdc_live_monitoring(
-        ui, migration_state, job_manager, session=session,
+        ui, migration_state, job_manager, session=session, refresh=refresh,
         cdc_ai_opener=cdc_ai_opener, ai_post_event=ai_post_event,
         # The in-app recovery for rows CDC dropped over DSQL's per-value limit. Threaded from
         # the caller because the candidate lookup needs the INVENTORY and the exclusion writes
@@ -844,6 +848,18 @@ def _render_cdc_source_config_card(
     # button beneath it: "Action needed" / "needs a Full Load watermark" while Start CDC
     # was enabled and would have worked.
     resumes_from_offset = cdc_start_resumes(migration_state, seed, source_type)
+    # The CAUSE of a re-snapshot, derived from the RAW job (the card only sees the
+    # watermark, whose slot has already been suppressed for an unfinished load, so it
+    # cannot tell "never provisioned" from "not honoured yet" on its own).
+    resnapshot_reason = pg_resnapshot_reason(
+        job, source_type=source_type, start_mode=mode, migration_state=migration_state
+    )
+    # A load that still runs is not one that did not finish: CDC waits for it, and then uses
+    # its slot -- unless the operator chose a fresh copy.
+    waits_for_load = False
+    if full_load_running(job) and resnapshot_reason in ("unfinished_load", "no_watermark"):
+        waits_for_load = mode != "manual"
+        resnapshot_reason = None if waits_for_load else "manual"
     _render_cdc_start_point_card(
         ui,
         migration_state,
@@ -866,12 +882,8 @@ def _render_cdc_source_config_card(
         is not None,
         # G147: a binlog position no commit fence made exact (Full load only, or older).
         unfenced_start_point=start_point_unfenced(watermark),
-        # The CAUSE of a re-snapshot, derived from the RAW job (the card only sees the
-        # watermark, whose slot has already been suppressed for an unfinished load, so it
-        # cannot tell "never provisioned" from "not honoured yet" on its own).
-        resnapshot_reason=pg_resnapshot_reason(
-            job, source_type=source_type, start_mode=mode, migration_state=migration_state
-        ),
+        resnapshot_reason=resnapshot_reason,
+        waits_for_load=waits_for_load,
         # Evaluated when Fetch current position is clicked: the tables a Start captures
         # then, whose definitions are recorded with the fetched position.
         captured_names=lambda: [
@@ -906,6 +918,8 @@ def _render_cdc_source_config_card(
         and not (is_pg and (mode == "manual" or not wm_usable))
     ):
         return
+    if waits_for_load:
+        return  # the preview would show the snapshot of a start without the load's slot
 
     # Build the connector config (pure -- no AWS calls). Restrict the table list
     # to what the watermark covered when inventory + watermark exist; otherwise
@@ -1732,6 +1746,8 @@ def _render_cdc_start_point_card(
     # Why a PostgreSQL start re-snapshots (see :func:`pg_resnapshot_reason`), or None when
     # it does not. Passed in because the cause is only visible on the RAW job.
     resnapshot_reason: Optional[str] = None,
+    # PostgreSQL: the Full Load still runs, and CDC starts from its slot after it.
+    waits_for_load: bool = False,
     # MySQL Manual: the names of the tables a Start would capture, called when Fetch
     # current position is clicked so their definitions are recorded with the position.
     captured_names: Optional[Callable[[], Sequence[str]]] = None,
@@ -1860,7 +1876,7 @@ def _render_cdc_start_point_card(
                 if unfenced_start_point and wm_usable
                 else "Where change streaming begins. Automatic resumes exactly where the "
                 "Full Load snapshot ended (no gap, no overlap)."
-                if wm_usable or not is_pg
+                if wm_usable or not is_pg or waits_for_load
                 else "Where change streaming begins. This load left no replication slot "
                 "to resume from, so streaming begins with a fresh snapshot of every "
                 "selected table -- nothing is lost, but the source is read again."
@@ -1877,6 +1893,8 @@ def _render_cdc_start_point_card(
                     "(earlier or later) needs Delete CDC infrastructure and deploy it again "
                     "first."
                 )
+            elif waits_for_load and not resumes_from_offset:
+                render_state(ui, "Waits for the Full Load", tone="active")
             elif ready:
                 ui.badge("Ready", color="positive").props("outline")  # type: ignore[attr-defined]
             else:
@@ -2102,6 +2120,17 @@ def _render_cdc_start_point_card(
         # start while the connector was configured `initial`. ``resnapshot_reason`` comes from
         # the RAW job and is None exactly when the start is gapless, so it is the predicate.
         _pg_resnap = is_pg and resnapshot_reason is not None
+        if waits_for_load and not locked:
+            render_notice(
+                ui,
+                tone="info",
+                header="The Full Load is running",
+                body=(
+                    "When it is done, CDC starts from the replication slot of this load and "
+                    "reads no table again. If a table does not load, retry it on the Full "
+                    "Load step before you start CDC."
+                ),
+            )
         if _pg_resnap and not locked:
             # G27 repair: a resume from this load's slot -- the way back the notice names --
             # is gapless only if a Full Load that is not this migration's first copy did not
@@ -2676,56 +2705,6 @@ def _render_cdc_runs_on_banner(ui, phase=None) -> None:
                 "(deployed separately) does the streaming."
             ).classes("text-xs text-gray-500")
 
-def classify_cdc_card_phase(
-    detected_names,
-    stack_name: str,
-    probed_phase: Optional[str],
-    running_names=None,
-    failed_names=None,
-) -> Optional[str]:
-    """Resolve the CDC lifecycle card's phase from detected connectors + probe.
-
-    Connector detection is authoritative when it finds connectors; otherwise the
-    probed CloudFormation phase (``absent`` / ``infra`` / ``unstable``) is used.
-
-    Both expected connectors (source AND sink) present:
-
-    - any of them ``FAILED`` (per ``failed_names`` -- task stopped/errored, needs a
-      restart) -> ``"partial"`` (NOT streaming, recovery required) -- this is
-      checked first so a dead task is never mistaken for "still provisioning";
-    - else all ``RUNNING`` (per ``running_names``) -> ``"running"`` (streaming);
-    - else some still coming up (``CREATING``/``UPDATING``) -> ``"provisioning"`` --
-      MSK takes ~10-20 min to bring a connector up, so this avoids the misleading
-      "Streaming" label while a sink is still being created.
-
-    A non-empty but incomplete set is ``"partial"`` -- the post-failed-Start /
-    post-rollback state where (typically) only the source survived: changes are
-    captured into Kafka but never written to DSQL, so it is NOT streaming.
-
-    ``running_names`` (optional) is the subset of detected connectors that are
-    genuinely RUNNING; ``failed_names`` (optional) is the subset the live status
-    view reports FAILED (task dead). When both are omitted the legacy behavior
-    holds -- both present is treated as ``"running"``. NiceGUI-agnostic so the
-    classification is unit-testable. Pure.
-    """
-    names = set(detected_names or [])
-    if not names:
-        return probed_phase
-    expected = set(cdc_expected_connector_names(stack_name))
-    if not expected.issubset(names):
-        return "partial"
-    # Both expected connectors exist. A FAILED connector (task stopped/errored)
-    # needs a restart, NOT more waiting -- treat it as partial (recovery), never
-    # provisioning. Checked before the running/provisioning split below.
-    if failed_names and (set(failed_names) & expected):
-        return "partial"
-    # If we know which are RUNNING, require ALL of them to be RUNNING for
-    # "streaming"; otherwise it is still provisioning (coming up).
-    if running_names is not None and not expected.issubset(set(running_names)):
-        return "provisioning"
-    return "running"
-
-
 def cdc_dead_task_names(expected, names, failed_names) -> list:
     """The expected connectors whose TASK stopped while every expected one exists. Pure.
 
@@ -3059,29 +3038,6 @@ def _session_region(session) -> Optional[str]:
     return getattr(getattr(session, "target_config", None), "region", None)
 
 
-def cdc_live_running_names(discovery_running, connector_states) -> list:
-    """Narrow the discovery "running" set to connectors LIVE-reported RUNNING.
-
-    ``discovery_running`` is the set of connectors whose MSK ``connectorState`` was
-    RUNNING at the last stack/connector discovery -- but a connector can report
-    ``connectorState=RUNNING`` while its TASK has stopped/errored (not actually
-    streaming). The live status view (``connector_states``, built from CloudWatch
-    task health) flips such a connector to a non-RUNNING state. Intersecting the
-    two yields the connectors that are genuinely streaming, so the lifecycle card's
-    phase matches the Pipeline-health rows (a task-dead source → "Incomplete", not
-    a misleading "Streaming").
-
-    When no live states are available yet (no poll has run), the discovery set is
-    used as-is (best signal we have). Pure.
-    """
-    running = [n for n in (discovery_running or [])]
-    if not connector_states:
-        return running
-    return [
-        n for n in running
-        if str(connector_states.get(n, "")).upper() == "RUNNING"
-    ]
-
 def cdc_deploy_card_superseded(
     has_deploy_job: bool, deploying: bool, deploy_job_error, phase
 ) -> bool:
@@ -3268,44 +3224,9 @@ def _render_cdc_start_action(
     )
     deploying = deploy_job is not None and deploy_job.status in ("PENDING", "RUNNING")
 
-    controller = getattr(migration_state, "cdc_controller", None)
     names = getattr(migration_state, "cdc_connector_names", []) or []
     stack_name = getattr(migration_state, "cdc_stack_name", CDC_DEFAULT_STACK_NAME)
-    expected = set(cdc_expected_connector_names(stack_name))
-    detected_names = names if controller is not None else []
-    # "Running" must mean a connector whose TASK is actually streaming, not merely
-    # that the connector resource exists. The live status view folds CloudWatch
-    # task health into per-connector state (a connector MSK reports RUNNING but
-    # whose task stopped/errored becomes FAILED), so intersect the discovery
-    # running-set with the status view's RUNNING connectors. This keeps the top
-    # card's phase in lockstep with the Pipeline-health rows -- so a source whose
-    # task died shows "Incomplete", not a misleading "Streaming".
-    live_states = (
-        getattr(
-            _cdc_status_view(migration_state, job_manager), "connector_states", None
-        )
-        if controller is not None
-        else None
-    )
-    running_names = cdc_live_running_names(
-        getattr(migration_state, "cdc_connector_running_names", []) or [],
-        live_states,
-    ) if controller is not None else []
-    # Connectors the live status view reports FAILED (task stopped/errored). A
-    # FAILED connector needs a RESTART, not more waiting -- so it must classify as
-    # "partial" (recovery), never "provisioning". Without this a dead source task
-    # is mislabeled "Provisioning… (streaming begins once both reach RUNNING)",
-    # telling the user to wait when the fix is to restart.
-    failed_names = (
-        [n for n, s in (live_states or {}).items() if str(s).upper() == "FAILED"]
-    )
-    phase = classify_cdc_card_phase(
-        detected_names,
-        stack_name,
-        getattr(migration_state, "cdc_stack_phase", None),
-        running_names=running_names,
-        failed_names=failed_names,
-    )
+    phase, running_names, failed_names = cdc_card_state(migration_state)
 
     with ui.card().classes("w-full"):  # type: ignore[attr-defined]
         with ui.row().classes("items-center gap-2 no-wrap w-full"):  # type: ignore[attr-defined]
@@ -3326,9 +3247,18 @@ def _render_cdc_start_action(
             # badge read a green "Streaming" beside a body saying "Deleting
             # infrastructure". See cdc_teardown_badge.
             _teardown = cdc_teardown_badge(migration_state, job_manager)
+            # Connectors that MSK reports as running: whether they stream is what the step's
+            # header says about them.
+            _shown = cdc_shown_state(migration_state, job_manager)
+            _running = {
+                CdcShown.STREAMING: ("Streaming", "positive", "positive"),
+                CdcShown.BROKEN: ("Not streaming", "negative", "negative"),
+                CdcShown.STOPPING: ("Stopping…", "primary", "primary"),
+                CdcShown.DELETING: ("Deleting…", "primary", "primary"),
+            }.get(_shown, ("Not read yet", "grey", "grey"))
             badge_text, badge_color, icon_color = (
                 (_teardown[0], _teardown[1], _teardown[1]) if _teardown is not None
-                else ("Streaming", "positive", "positive") if phase == "running"
+                else _running if phase == "running" and not deploying
                 else ("Provisioning…", "primary", "primary") if phase == "provisioning"
                 else ("Working…", "primary", "primary") if deploying
                 else ("Incomplete", "warning", "warning") if phase == "partial"
@@ -3398,6 +3328,17 @@ def _render_cdc_start_action(
                 _CDC_POLL_INTERVAL_SECONDS, refresh, once=True
             )
         elif phase == "running":
+            if not names and _shown is CdcShown.BROKEN:
+                render_notice(
+                    ui,
+                    tone="error",
+                    header="CDC is not streaming — its connectors are gone",
+                    body=(
+                        "The cdc-stack has both connectors, but MSK Connect lists neither, so "
+                        "changes are not reaching Aurora DSQL. Stop CDC, then Start CDC "
+                        "creates them again."
+                    ),
+                )
             _render_cdc_running_actions(
                 ui, migration_state, job_manager, refresh, session=session
             )

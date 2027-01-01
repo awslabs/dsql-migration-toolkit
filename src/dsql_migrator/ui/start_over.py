@@ -15,7 +15,7 @@ are pure (side-effect free) so they stay unit-testable in isolation.
 from __future__ import annotations
 
 import re
-from typing import Callable, Optional, Sequence
+from typing import Callable, Mapping, Optional, Sequence
 
 from dsql_migrator.core.activity_log import ActivityCategory, ActivityStatus, log_activity
 from dsql_migrator.core.cdc import CDC_DEPLOY_TIME, cdc_teardown_estimate
@@ -124,6 +124,47 @@ def _render_leftover_slot(ui: object, found: Optional[dict]) -> dict:
     return choice
 
 
+def _render_other_cdc_stacks(
+    ui: object, stacks: Sequence[object], *, ours: bool
+) -> "set[str]":
+    """The cdc-stacks that are not known to write to the connected cluster, each with its own
+    check box (off). Returns the names of the ticked ones, which the boxes keep current.
+
+    Another migration may be streaming through one, so none is ever part of the choice for
+    this session's CDC. A box deletes the stack: the one reason to touch it from here is that
+    nobody uses it any more and it still bills.
+    """
+    render_notice(
+        ui,
+        tone="info",
+        header="Other CDC stacks in this Region"
+        if ours
+        else "Leave CDC untouched: no CDC stack is known to write to this cluster",
+        body=(
+            "Start over does not change the stacks below. Another migration may be using "
+            "them. Tick one only if you know that nobody needs it: the tool then deletes the "
+            "whole stack, and its MSK / NAT billing stops."
+        ),
+    )
+    ticked: set[str] = set()
+    with ui.column().classes("w-full gap-1"):  # type: ignore[attr-defined]
+        for stack in stacks:
+            ui.checkbox(  # type: ignore[attr-defined]
+                f"Also delete {stack.name}",
+                value=False,
+                on_change=lambda e, name=stack.name: (
+                    ticked.add(name) if e.value else ticked.discard(name)
+                ),
+            )
+            ui.label(  # type: ignore[attr-defined]
+                f"From {stack.source or 'an unknown source'} to Aurora DSQL cluster "
+                f"{stack.cluster}"
+                if stack.cluster
+                else "Could not be read, so it is not known what this stack replicates."
+            ).classes("text-xs text-gray-600 pl-8")
+    return ticked
+
+
 def _report_not_started(ui: object, action: str, exc: Exception, text: str) -> None:
     """Say that a clean-up the operator chose did not start: the reset goes on, and then
     nothing else on screen names what is left. Kept open until it is read."""
@@ -154,9 +195,9 @@ def _open_start_over_dialog(
     connect_view: object,
     *,
     cdc_deployed: bool = False,
-    on_reset_cdc: Optional[Callable[[str], None]] = None,
+    on_reset_cdc: Optional[Callable[[Mapping[str, str]], None]] = None,
     cdc_stack_name: Optional[str] = None,
-    cdc_stack_names: Optional[Sequence[str]] = None,
+    cdc_stacks: Sequence[object] = (),
     cdc_teardown_in_flight: bool = False,
     cdc_op_in_flight: Optional[str] = None,
     running_jobs: Sequence[str] = (),
@@ -170,6 +211,11 @@ def _open_start_over_dialog(
     any AWS resource. Shows the CDC-orphan caution when relevant. ``cdc_stack_name``
     (the session's current stack name) lets the warning name a custom stack a fresh
     session would not re-discover.
+
+    ``cdc_stacks`` are the cdc-stacks of the Region (``ListedCdcStack``). Stop / delete /
+    leave is asked for those that write to the connected cluster (``ours``) only; every other
+    one has its own check box, off, because it can be another migration's. ``on_reset_cdc``
+    receives exactly the chosen stacks: ``{stack name: "stop" | "delete"}``.
 
     ``cdc_teardown_in_flight`` BLOCKS the reset: when a CDC stop/delete is currently
     running (freshly probed), resetting would fire a second background teardown and
@@ -273,128 +319,94 @@ def _open_start_over_dialog(
                 ),
             )
         cdc_choice = {"mode": "none"}
-        if cdc_deployed and on_reset_cdc is not None:
-            cdc_choice["mode"] = "stop"
-            # NAME the stack, and do not imply this session deployed it. The pipeline may
-            # equally have been left by an earlier session or be in use by another window
-            # onto the same account (e.g. a local UI beside the deployed app) -- the stack
-            # carries no owner tag, so the tool genuinely cannot tell. "A CDC pipeline is
-            # currently deployed" read as "yours", which makes "Leave CDC untouched" feel
-            # like the wrong answer even when it is the right one. Naming it lets the
-            # operator recognise a pipeline something else is using and leave it alone
-            # deliberately.
-            # Resolve the stack name(s) the teardown will really act on. The caller
-            # passes the full list; fall back to the single name for older callers.
-            targets = [str(n) for n in (cdc_stack_names or []) if str(n).strip()]
-            if not targets and cdc_stack_name:
-                targets = [cdc_stack_name]
-            plural = len(targets) > 1
-            named = f" ({', '.join(targets)})" if targets else ""
-            noun = "cdc-stacks" if plural else "cdc-stack"
-            render_notice(
-                ui,
-                tone="warning",
-                header=(
-                    f"{len(targets)} CDC pipelines are running on this account — what "
-                    "should happen to them?"
-                    if plural
-                    else "A CDC pipeline is running on this account — what should happen "
-                    "to it?"
-                ),
-                body=(
-                    f"Start over only wipes this tool's session, but the {noun}"
-                    f"{named} keep{'' if plural else 's'} running on AWS (and billing). "
-                    + (
-                        "They may include the one this session deployed, plus others left "
-                        "by an earlier session or in use by another window onto this "
-                        "account"
-                        if plural
-                        else "It may be the one this session deployed, or one left by an "
-                        "earlier session or in use by another window onto this account"
-                    )
-                    + " — the stack carries no owner, so the tool cannot tell. Leave "
-                    + ("them" if plural else "it")
-                    + " untouched if something else is using "
-                    + ("them." if plural else "it.")
-                ),
-            )
-            # NAME the stacks in the destructive tiles, not just in the notice above.
-            # "Delete all CDC infrastructure" does not say WHAT it deletes, and the one
-            # thing an operator needs in order to answer safely is which pipeline is
-            # about to be torn down -- especially when the account holds one they must
-            # not touch. The notice's name alone is easy to read as context for the
-            # question rather than as the delete target.
-            listed = ", ".join(targets)
-            scope = f" ({listed})" if targets else ""
-            cdc_tiles_def = {
-                # Not "Recommended" (G25): these connectors streamed, so a fresh Full load +
-                # CDC run on the kept stack -- the usual next step after Start over -- needs new
-                # CDC topics (the Full Load step refuses a new start point there).
-                "stop": (
-                    "Remove connectors, keep infrastructure",
-                    f"Deletes only the MSK connectors on {listed or 'the cdc-stack'}; "
-                    "MSK / VPC / IAM stay so Start CDC can continue this stream from where "
-                    "it stopped (idle billing continues). A fresh Full load + CDC run needs "
-                    "new CDC topics: choose Delete instead.",
-                ),
-                "delete": (
-                    (
-                        f"Delete all CDC infrastructure{scope}"
-                        if not plural
-                        else f"Delete all {len(targets)} CDC stacks{scope}"
-                    ),
-                    "Tears down "
-                    + ("every stack listed" if plural else "the whole stack")
-                    + " — stops MSK / NAT billing. Deploying CDC again later takes "
-                    f"{CDC_DEPLOY_TIME}, plus Start CDC.",
-                ),
-                "none": (
-                    "Leave CDC untouched",
-                    "Nothing on AWS changes — the right choice when another window (e.g. "
-                    "the deployed app) is using "
-                    + ("these pipelines" if plural else "this pipeline")
-                    + ". Billing continues, and the migration type stays locked until "
-                    "the connectors are removed.",
-                ),
-            }
-
-            @ui.refreshable  # type: ignore[misc]
-            def _cdc_tiles() -> None:
-                for value, (title, desc) in cdc_tiles_def.items():
-                    selected = cdc_choice["mode"] == value
-                    border = (
-                        "border-blue-500 bg-blue-50"
-                        if selected
-                        else "border-gray-300 bg-white"
-                    )
-                    card = ui.card().classes(  # type: ignore[attr-defined]
-                        f"w-full p-3 rounded-lg border {border} cursor-pointer "
-                        "hover:border-blue-400 transition-colors gap-1"
-                    )
-                    card.on(
-                        "click",
-                        lambda _e=None, v=value: (
-                            cdc_choice.__setitem__("mode", v),
-                            _cdc_tiles.refresh(),
-                        ),
-                    )
-                    with card:
-                        with ui.row().classes("items-center gap-2 no-wrap"):  # type: ignore[attr-defined]
-                            ui.icon(  # type: ignore[attr-defined]
-                                "radio_button_checked"
-                                if selected
-                                else "radio_button_unchecked",
-                                color="primary" if selected else "grey-6",
-                            ).classes("text-lg")
-                            ui.label(title).classes(  # type: ignore[attr-defined]
-                                "text-sm font-semibold"
-                            )
-                        ui.label(desc).classes(  # type: ignore[attr-defined]
-                            "text-xs text-gray-600 leading-snug"
+        ours = [stack for stack in cdc_stacks if stack.ours]
+        others = [stack for stack in cdc_stacks if not stack.ours]
+        also_delete: set[str] = set()  # the ticked stacks that are not this session's
+        if cdc_stacks and on_reset_cdc is not None:
+            if ours:
+                cdc_choice["mode"] = "stop"
+                # Named in the notice and in the tiles: what the operator needs in order to
+                # answer safely is which pipeline is about to be torn down.
+                listed = ", ".join(stack.name for stack in ours)
+                plural = len(ours) > 1
+                render_notice(
+                    ui,
+                    tone="warning",
+                    header="There is CDC for this Aurora DSQL cluster — what should happen to it?",
+                    body=(
+                        "Start over only clears this tool's session. "
+                        + (
+                            f"The cdc-stacks {listed} stay on AWS and keep billing until you "
+                            "remove them."
+                            if plural
+                            else f"The cdc-stack {listed} stays on AWS and keeps billing until "
+                            "you remove it."
                         )
+                    ),
+                )
+                cdc_tiles_def = {
+                    # Not "Recommended" (G25): these connectors streamed, so a fresh Full load +
+                    # CDC run on the kept stack -- the usual next step after Start over -- needs
+                    # new CDC topics (the Full Load step refuses a new start point there).
+                    "stop": (
+                        "Remove connectors, keep infrastructure",
+                        f"Deletes only the MSK connectors on {listed}; "
+                        "MSK / VPC / IAM stay so Start CDC can continue this stream from where "
+                        "it stopped (idle billing continues). A fresh Full load + CDC run needs "
+                        "new CDC topics: choose Delete instead.",
+                    ),
+                    "delete": (
+                        f"Delete all CDC infrastructure ({listed})",
+                        f"Tears down {listed} — stops MSK / NAT billing. Deploying CDC again "
+                        f"later takes {CDC_DEPLOY_TIME}, plus Start CDC.",
+                    ),
+                    "none": (
+                        "Leave CDC untouched",
+                        f"No change to {listed}. Choose this when another window uses it. "
+                        "Billing continues, and the migration type stays locked until the "
+                        "connectors are removed.",
+                    ),
+                }
 
-            with ui.column().classes("w-full gap-2 mt-1"):  # type: ignore[attr-defined]
-                _cdc_tiles()
+                @ui.refreshable  # type: ignore[misc]
+                def _cdc_tiles() -> None:
+                    for value, (title, desc) in cdc_tiles_def.items():
+                        selected = cdc_choice["mode"] == value
+                        border = (
+                            "border-blue-500 bg-blue-50"
+                            if selected
+                            else "border-gray-300 bg-white"
+                        )
+                        card = ui.card().classes(  # type: ignore[attr-defined]
+                            f"w-full p-3 rounded-lg border {border} cursor-pointer "
+                            "hover:border-blue-400 transition-colors gap-1"
+                        )
+                        card.on(
+                            "click",
+                            lambda _e=None, v=value: (
+                                cdc_choice.__setitem__("mode", v),
+                                _cdc_tiles.refresh(),
+                            ),
+                        )
+                        with card:
+                            with ui.row().classes("items-center gap-2 no-wrap"):  # type: ignore[attr-defined]
+                                ui.icon(  # type: ignore[attr-defined]
+                                    "radio_button_checked"
+                                    if selected
+                                    else "radio_button_unchecked",
+                                    color="primary" if selected else "grey-6",
+                                ).classes("text-lg")
+                                ui.label(title).classes(  # type: ignore[attr-defined]
+                                    "text-sm font-semibold"
+                                )
+                            ui.label(desc).classes(  # type: ignore[attr-defined]
+                                "text-xs text-gray-600 leading-snug"
+                            )
+
+                with ui.column().classes("w-full gap-2 mt-1"):  # type: ignore[attr-defined]
+                    _cdc_tiles()
+            if others:
+                also_delete = _render_other_cdc_stacks(ui, others, ours=bool(ours))
         elif warning:
             render_notice(
                 ui,
@@ -436,7 +448,13 @@ def _open_start_over_dialog(
                     return candidate.strip().upper()
             return ""
 
+        confirmed = {"value": False}
+
         def _go() -> None:
+            # A double click sends two clicks. The second one would act on the session that
+            # the first has reset, and report that CDC could not be stopped.
+            if confirmed["value"]:
+                return
             # Re-validate at CLICK time. The click is its own round-trip, so the value is
             # certainly synced by now -- and a button that was enabled and then edited back
             # to something else must not reset the session.
@@ -446,23 +464,27 @@ def _open_start_over_dialog(
                     type="warning",
                 )
                 return
+            confirmed["value"] = True
             dialog.close()
             # Tear down CDC per the user's choice BEFORE wiping the session, so the
             # teardown captures the (about-to-be-reset) stack/region config. "stop"
             # removes only the 2 connectors (keeps infra, fast restart); "delete"
             # tears the whole stack; "none" leaves CDC running.
-            mode = cdc_choice.get("mode", "none") if on_reset_cdc is not None else "none"
-            if mode in ("stop", "delete") and on_reset_cdc is not None:
+            choices = {}
+            if cdc_choice["mode"] != "none":
+                choices = {stack.name: cdc_choice["mode"] for stack in ours}
+            choices.update({stack.name: "delete" for stack in others if stack.name in also_delete})
+            if choices and on_reset_cdc is not None:
                 try:
-                    on_reset_cdc(mode)
+                    on_reset_cdc(choices)
                 except Exception as exc:  # noqa: BLE001 - never block the reset
                     _report_not_started(
                         ui,
                         "delete CDC infrastructure"
-                        if mode == "delete"
+                        if "delete" in choices.values()
                         else "stop CDC connectors",
                         exc,
-                        f"{', '.join(targets) or 'The cdc-stack'} may still be running and "
+                        f"{', '.join(choices)} may still be running and "
                         "billing. After you reconnect, choose Start over again, or delete "
                         "the stack in the AWS CloudFormation console.",
                     )
@@ -540,7 +562,13 @@ def _cdc_teardown_banner_copy(
                 "success",
                 "CDC infrastructure deleted",
                 f"Teardown of the cdc-{noun} ({listed}) finished — MSK / NAT billing has "
-                f"stopped. Deploying CDC again later takes {CDC_DEPLOY_TIME}, plus Start CDC.",
+                f"stopped. Deploying CDC again later takes {CDC_DEPLOY_TIME}, plus Start CDC."
+                + (
+                    f" The CDC connectors on {', '.join(info['stopped'])} are removed, and "
+                    "its infrastructure was kept."
+                    if info.get("stopped")
+                    else ""
+                ),
             )
         return (
             "success",

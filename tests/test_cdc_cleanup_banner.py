@@ -30,9 +30,10 @@ from dsql_migrator.core.models import (
 from dsql_migrator.ui.data_migration import _cdc_source_check as source_check
 from dsql_migrator.ui.data_migration._cdc_cleanup import cleanup_left, slot_is_left
 from dsql_migrator.ui.data_migration._cdc_source_check import cdc_stack_source
+from dsql_migrator.ui.data_migration._cdc_status import ListedCdcStack
 from dsql_migrator.ui.data_migration._models import MigrationType
 from dsql_migrator.ui.start_over import _cdc_teardown_banner_copy
-from tests.test_rr_a1_cdc_teardown_paths import PW, REGION, STACK, USER
+from tests.test_rr_a1_cdc_teardown_paths import PW, REGION, STACK, USER, every_stack
 from tests.test_rr_as1_cdc_teardown_hooks import OTHER, SESSION, _hooks
 
 SLOT = cdc_pg_slot.pg_slot_name(STACK)
@@ -111,7 +112,7 @@ def rig(monkeypatch):
     rig.run = _run
 
     def _start_delete():
-        rig.hooks.cdc_teardown_on_reset("delete")
+        rig.hooks.cdc_teardown_on_reset(every_stack(rig.hooks.cdc_stacks, "delete"))
         return list(rig.jm.works)[-1]
 
     rig.start_delete = _start_delete
@@ -173,7 +174,7 @@ def test_a_delete_starts_on_the_stacks_the_probe_has_read(rig, path) -> None:
     rig.state.set_cdc_other_stacks([(OTHER, "UPDATE_COMPLETE")])
     rig.state.set_cdc_other_stack_sources({OTHER: other})
     if path == "Start over":
-        rig.hooks.cdc_teardown_on_reset("delete")
+        rig.hooks.cdc_teardown_on_reset(every_stack(rig.hooks.cdc_stacks, "delete"))
         stacks = [STACK, OTHER]
     else:
         from dsql_migrator.ui.data_migration import _cdc_ui
@@ -615,7 +616,7 @@ def test_a_discovered_stacks_slot_is_dropped_once_its_source_is_connected(
 ) -> None:
     # Its delete had no login of this session; the banner says to connect to its source.
     rig.state.set_cdc_other_stacks([(OTHER, "UPDATE_COMPLETE")])
-    rig.hooks.cdc_teardown_on_reset("delete")
+    rig.hooks.cdc_teardown_on_reset(every_stack(rig.hooks.cdc_stacks, "delete"))
     first, second = rig.jm.works
     rig.run(first, ("captured", PG_PARAMS), ("slot", True), ("secret", True))
     params = {**PG_PARAMS, "SourceDbHostname": "pg.other.example", "SourceDbPort": "5432"}
@@ -969,6 +970,7 @@ def test_a_delete_keeps_the_slot_of_a_newer_full_load_on_its_own_source_only(
     slots = _Slots({OLD_HOST: {slot: "old"}, NEW_HOST: {}})
     slots.serve(monkeypatch)
     rig.state.set_cdc_stack_name(stack)
+    rig.state.set_cdc_stack_clusters({stack: "abc"})
     same_server = OLD_HOST if kept else host
 
     def _next_migration() -> None:
@@ -1155,7 +1157,7 @@ def test_resources_two_deletes_left_are_both_named(rig) -> None:
 
 def test_only_the_clean_stacks_of_a_multi_stack_delete_are_reported_deleted(rig) -> None:
     rig.state.set_cdc_other_stacks([(OTHER, "UPDATE_COMPLETE")])
-    rig.hooks.cdc_teardown_on_reset("delete")
+    rig.hooks.cdc_teardown_on_reset(every_stack(rig.hooks.cdc_stacks, "delete"))
     first, second = rig.jm.works
     rig.run(first, ("captured", PG_PARAMS), ("slot", False))
     rig.run(second, ("captured", {"EngineType": "mysql"}), ("secret", True))
@@ -1172,7 +1174,7 @@ def _delete_stacks(rig, *others) -> list:
     """Start over's delete of the session's own stack and ``others``: the job ids."""
     rig.session.set_source_secret_id("prod/source")  # no secret of the tool to clean up
     rig.state.set_cdc_other_stacks([(name, "UPDATE_COMPLETE") for name in others])
-    rig.hooks.cdc_teardown_on_reset("delete")
+    rig.hooks.cdc_teardown_on_reset(every_stack(rig.hooks.cdc_stacks, "delete"))
     return list(rig.jm.works)
 
 
@@ -1258,7 +1260,7 @@ def test_start_over_deletes_the_secret_of_every_stack(rig, own_secret) -> None:
     if own_secret:  # the session's source uses a secret of the user's
         rig.session.set_source_secret_id("prod/source")
     rig.state.set_cdc_other_stacks([(OTHER, "UPDATE_COMPLETE")])
-    rig.hooks.cdc_teardown_on_reset("delete")
+    rig.hooks.cdc_teardown_on_reset(every_stack(rig.hooks.cdc_stacks, "delete"))
     first, second = rig.jm.works
     rig.deployer.stack = EXISTS
     rig.run(first, ("slot", True), ("secret", True))
@@ -1657,7 +1659,7 @@ def test_the_dialog_says_when_a_clean_up_it_was_asked_for_did_not_start(monkeypa
     text, order, _boxes = _dialog(
         FOUND,
         cdc_deployed=True,
-        cdc_stack_names=[STACK],
+        cdc_stacks=[ListedCdcStack(STACK, "abc", "", ours=True)],
         on_reset_cdc=_fail,
         on_reset_slot=_fail,
     )

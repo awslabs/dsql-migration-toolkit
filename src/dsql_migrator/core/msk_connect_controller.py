@@ -192,6 +192,11 @@ class DlqReadState:
     started_ms: Optional[int] = None
 
 
+def _reason(exc: BaseException) -> str:
+    """Why a read failed, in one line for a screen: the first line of AWS's own message."""
+    return (str(exc).splitlines() or [type(exc).__name__])[0][:300]
+
+
 def _dlq_error_code(exc: BaseException) -> str:
     """A value-free class for a failed DLQ read: the AWS error code, else the exception class."""
     response = getattr(exc, "response", None)
@@ -295,6 +300,12 @@ class MskConnectController:
         # Serializes overlapping reads (the Data Migration poll and the cut-over check can
         # share one controller), so the cursor and seen-id set are never raced.
         self._dlq_lock = threading.Lock()
+        #: Why the latest list of the connectors failed (``None``: it did not), for a screen
+        #: that has to say why it cannot show them.
+        self.list_error: Optional[str] = None
+        #: The same for the latest read of their tasks. MSK lists a connector as running while
+        #: its task has stopped, so without this read a list alone says nothing healthy.
+        self.health_error: Optional[str] = None
         # SEPARATE read position for the value-conversion read (see
         # value_conversion_failures). It reads the SAME log group with a different
         # pattern, and sharing the DLQ cursor above would let the far more frequent
@@ -761,10 +772,12 @@ class MskConnectController:
         try:
             client = self._client("kafkaconnect")
             response = client.list_connectors()
+            self.list_error = None
             return True, list(response.get("connectors", []) or [])
-        except Exception:  # noqa: BLE001 - cannot see them != they do not exist
+        except Exception as exc:  # noqa: BLE001 - cannot see them != they do not exist
             import logging
 
+            self.list_error = _reason(exc)
             logging.getLogger(__name__).warning(
                 "kafkaconnect:ListConnectors failed", exc_info=True
             )
@@ -780,19 +793,23 @@ class MskConnectController:
 
     def connector_statuses(
         self, connector_names: Sequence[str]
-    ) -> list[ConnectorStatus]:
+    ) -> Optional[list[ConnectorStatus]]:
         """Return :class:`ConnectorStatus` for the named connectors.
 
         Lists all connectors once, filters by name, and maps each
         ``connectorState`` to a coarse :class:`ConnectorState`. Unknown states map
         to ``UNASSIGNED``. Returns ``[]`` when ``connector_names`` is empty (zero
-        AWS calls) or on any access error.
+        AWS calls), and ``None`` when the list could not be read: that says nothing about
+        the connectors, while a name missing from the result is a connector that is gone.
         """
         wanted = {name for name in connector_names if name}
         if not wanted:
             return []
+        read_ok, connectors = self.list_connectors_checked()
+        if not read_ok:
+            return None
         statuses: list[ConnectorStatus] = []
-        for connector in self.list_connectors():
+        for connector in connectors:
             name = connector.get("connectorName")
             if name not in wanted:
                 continue
@@ -812,7 +829,7 @@ class MskConnectController:
         signals MSK Connect actually publishes -- replication *lag* is measured
         separately against the DSQL target. Returns an empty :class:`ConnectorHealth`
         for every connector on any error or missing datapoint, so the UI renders
-        "unknown" rather than crashing.
+        "unknown" rather than crashing; :attr:`health_error` tells the two apart.
 
         ``now`` is the system clock (a live monitoring read, not a deterministic
         build step); tests inject a fake CloudWatch client with canned datapoints.
@@ -876,8 +893,10 @@ class MskConnectController:
                     health.send_rate = latest
                 elif field == "poll_rate":
                     health.poll_rate = latest
-        except Exception:  # noqa: BLE001 - treated as "health unknown"
+        except Exception as exc:  # noqa: BLE001 - treated as "health unknown"
+            self.health_error = _reason(exc)
             return {name: ConnectorHealth() for name in names}
+        self.health_error = None
         return result
 
     def applied_ops_by_table(

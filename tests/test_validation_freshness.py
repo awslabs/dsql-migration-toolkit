@@ -221,7 +221,8 @@ def test_an_unknown_compare_time_falls_back_to_the_finish_time(monkeypatch) -> N
     s.vstate.restore(_report("a", "b"), AFTER + timedelta(hours=1))
     s.ui.texts.clear()
     s.content(lambda: None)
-    assert PASSED in _body(s)
+    # Released, and not in the words of a validation of this process.
+    assert "Validation passed in the last session - now follow the steps" in _body(s)
 
 
 def test_a_schema_replace_holds_until_the_table_is_loaded_and_compared(monkeypatch) -> None:
@@ -676,7 +677,8 @@ def _matching(mode, *, reconcile=True):
 def test_a_row_count_verdict_says_the_values_were_not_compared() -> None:
     for reconcile in (True, False):
         ((tone, text),) = _verdict(_matching(ValidationMode.ROW_COUNT, reconcile=reconcile))
-        assert tone == "success" and "Ready for cut-over" in text  # a note, not a warning
+        assert tone == "success" and text.startswith("Row counts match - run ")
+        assert "Source and target are consistent" not in text
         assert "not the other values" in text and "Row count + checksum" in text
         assert ("primary keys were compared" in text) is reconcile
     ((tone, text),) = _verdict(_matching(ValidationMode.CHECKSUM))

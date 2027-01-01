@@ -176,8 +176,10 @@ def test_connector_statuses_empty_names_makes_no_call() -> None:
     assert client.calls == []  # zero AWS calls when nothing requested
 
 
-def test_connector_statuses_empty_on_error() -> None:
+def test_connector_statuses_tells_a_failed_read_from_a_connector_that_is_gone() -> None:
     client = _FakeClient({}, raise_on="list_connectors")
+    assert _controller(client).connector_statuses(["x"]) is None
+    client = _FakeClient({"list_connectors": {"connectors": []}})
     assert _controller(client).connector_statuses(["x"]) == []
 
 
