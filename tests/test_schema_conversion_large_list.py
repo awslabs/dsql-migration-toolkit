@@ -585,3 +585,40 @@ def test_all_objects_follow_a_refreshed_source_until_the_user_chooses(monkeypatc
     s.state.ticked_node_ids = ["table:app.dropped"]  # selected by the screen, now gone
     s.render()
     assert "table:app.dropped" not in _ticked(s) and len(_ticked(s)) == 4
+
+
+# ---------------------------------------------------------------------------
+# "Schema already prepared?" goes away once an apply finished the step
+# ---------------------------------------------------------------------------
+
+_SKIP = "Skip conversion & continue to Data Migration"
+
+
+def _offers_skip(s: _Screen) -> bool:
+    return _SKIP in [e.text for e in s.of("Button")]
+
+
+def test_skip_conversion_is_offered_until_an_apply_finished_the_step(monkeypatch) -> None:
+    for status in ("NOT_STARTED", "IN_PROGRESS", "FAILED"):
+        s = _opened(monkeypatch, status=sc.StepStatus[status])
+        assert _offers_skip(s) and "Schema already prepared?" in s.texts, status
+    done = _opened(monkeypatch, status=sc.StepStatus.DONE)
+    assert not _offers_skip(done) and "Schema already prepared?" not in done.texts
+    # A skipped step was not applied: it can still be skipped through to Data Migration.
+    done.session.set_schema_conversion_skipped(True)
+    done.render()
+    assert _offers_skip(done)
+
+
+@pytest.mark.parametrize("check,header", [
+    ("cdc_active_check", "CDC_APPLY_BLOCK_HEADER"),
+    ("cdc_unverified_check", "CDC_APPLY_UNVERIFIED_HEADER"),
+])
+def test_the_cdc_warnings_stay_when_the_step_is_done(monkeypatch, check, header) -> None:
+    build = sc.build_schema_conversion_screen
+    monkeypatch.setattr(
+        sc, "build_schema_conversion_screen",
+        lambda *a, **k: build(*a, **{**k, check: lambda: True}),
+    )
+    s = _opened(monkeypatch, status=sc.StepStatus.DONE)
+    assert getattr(sc, header) in s.texts and _offers_skip(s)

@@ -3519,39 +3519,42 @@ def build_schema_conversion_screen(
             cdc_unverified = (
                 not cdc_active and _cdc_apply_is_blocked(cdc_unverified_check)
             )
-            with ui.card().classes("w-full"):
-                if cdc_active:
-                    render_notice(
-                        ui,
-                        tone="warning",
-                        header=CDC_APPLY_BLOCK_HEADER,
-                        body=CDC_APPLY_BLOCK_BODY,
-                    )
-                elif cdc_unverified:
-                    render_notice(
-                        ui,
-                        tone="warning",
-                        header=CDC_APPLY_UNVERIFIED_HEADER,
-                        body=CDC_APPLY_UNVERIFIED_BODY,
-                    )
-                else:
-                    render_notice(
-                        ui,
-                        tone="info",
-                        header="Schema already prepared?",
-                        body=(
-                            "If the target tables already exist (conversion applied "
-                            "earlier or out of band), skip this step to unlock Data "
-                            "Migration. Data Migration loads only the tables that "
-                            "have a target table, so not every source table needs "
-                            "to exist."
-                        ),
-                    )
-                ui.button(
-                    "Skip conversion & continue to Data Migration",
-                    on_click=skip_schema_conversion,
-                    icon="skip_next",
-                ).props("outline")
+            # An apply that finished the step leaves nothing to skip; the two warnings stay.
+            applied = status is StepStatus.DONE and not session.schema_conversion_skipped
+            if cdc_active or cdc_unverified or not applied:
+                with ui.card().classes("w-full"):
+                    if cdc_active:
+                        render_notice(
+                            ui,
+                            tone="warning",
+                            header=CDC_APPLY_BLOCK_HEADER,
+                            body=CDC_APPLY_BLOCK_BODY,
+                        )
+                    elif cdc_unverified:
+                        render_notice(
+                            ui,
+                            tone="warning",
+                            header=CDC_APPLY_UNVERIFIED_HEADER,
+                            body=CDC_APPLY_UNVERIFIED_BODY,
+                        )
+                    else:
+                        render_notice(
+                            ui,
+                            tone="info",
+                            header="Schema already prepared?",
+                            body=(
+                                "If the target tables already exist (conversion applied "
+                                "earlier or out of band), skip this step to unlock Data "
+                                "Migration. Data Migration loads only the tables that "
+                                "have a target table, so not every source table needs "
+                                "to exist."
+                            ),
+                        )
+                    ui.button(
+                        "Skip conversion & continue to Data Migration",
+                        on_click=skip_schema_conversion,
+                        icon="skip_next",
+                    ).props("outline")
 
             def get_conversion() -> SchemaConversionResult:
                 return _conversion(inventory, noted=True)
