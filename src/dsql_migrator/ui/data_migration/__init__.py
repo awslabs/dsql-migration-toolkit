@@ -717,7 +717,7 @@ def build_data_migration_screen(
         derived = full_load_step_for_scope(
             record,
             view,
-            accepted=bool(migration_state.accept_quarantined_rows),
+            accepted=view_gap_accepted(migration_state, record, view),
             error_log=migration_state.error_log,
         )
         if derived is None or derived is status_now:
@@ -1776,7 +1776,14 @@ def build_data_migration_screen(
                     error_migration_type=migration_state.error_migration_type,
                     # Accepting the quarantine RESOLVES this error; the step's own
                     # "complete -- with an accepted gap" notice carries the facts.
-                    quarantine_accepted=migration_state.accept_quarantined_rows,
+                    quarantine_accepted=view_gap_accepted(
+                        migration_state,
+                        _current,
+                        scoped_full_load_view(
+                            migration_state, job_manager,
+                            migration_state.drawn_selection(), job=_current,
+                        ),
+                    ),
                 )
                 if notice is not None:
                     _tone, _header, shown_error = notice
@@ -2474,6 +2481,7 @@ def build_data_migration_screen(
                 # P4b: the earlier runs' index builds stay watched on the retry's job.
                 prior_index_builds = getattr(current, "index_builds", None)
                 accept_quarantined = migration_state.accept_quarantined_rows
+                accepted_rows = migration_state.accepted_quarantine_rows
                 migration_state.set_active_substep("full_load")
 
                 def _supersede_previous_run() -> None:
@@ -2508,7 +2516,7 @@ def build_data_migration_screen(
                         error_log=error_log,
                         watermark=watermark,
                         accept_quarantined_rows=accept_quarantined,
-                        accepted_quarantine_rows=getattr(migration_state, 'accepted_quarantine_rows', None),
+                        accepted_quarantine_rows=accepted_rows,
                         prior_job_id=prior_job_id,
                         prior_table_error_job_ids=prior_error_owners,
                         prior_recreated_tables=prior_recreated,
@@ -6004,6 +6012,7 @@ from dsql_migrator.ui.data_migration._full_load_ui import (  # noqa: E402,F401
     _quarantined_reason,
     _quarantined_row_count,
     _render_accept_quarantine_action,
+    view_gap_accepted,
     _render_completeness_banner,
     _render_error_log,
     _render_full_load_progress,

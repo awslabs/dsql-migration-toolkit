@@ -214,6 +214,25 @@ def test_dropped_rows_of_a_table_no_longer_selected_do_not_hold_the_retry(
                       accepted_quarantine_rows=1) == "DONE"
 
 
+def test_a_retry_after_an_app_restart_still_counts_the_rows_dropped_before_it(
+    monkeypatch,
+) -> None:
+    # FAILS WITHOUT THE FIX: the rows were counted in the error log, which an app restart
+    # empties. A retry that dropped 2 more then passed for the 2 rows the operator had accepted.
+    runs = _Runs(monkeypatch)
+    runs.load(docs=_failed_result("docs"), plain=_loaded_result("plain", dropped=2))
+    runs.log = ErrorLogStore()
+    runs.outcomes["docs"] = _loaded_result("docs", dropped=2)
+    agreed = dict(accept_quarantined_rows=True, accepted_quarantine_rows=2)
+    assert runs.retry([DOCS], **agreed) == "FAILED"
+    assert "4 row(s)" in runs.error
+    # Within what was agreed, the load is still complete.
+    runs.log = ErrorLogStore()
+    runs.outcomes["docs"] = _loaded_result("docs")
+    assert runs.retry([DOCS], **agreed) == "DONE"
+    assert "2 row(s) quarantined and ACCEPTED" in runs.ended()[1]
+
+
 @pytest.mark.parametrize("first_load", [True, False], ids=["first load", "after a retry"])
 def test_cdc_from_postgresql_resumes_from_the_slot_once_the_dropped_rows_are_accepted(
     monkeypatch, first_load
@@ -244,9 +263,11 @@ def test_cdc_from_postgresql_resumes_from_the_slot_once_the_dropped_rows_are_acc
         return _cdc_watermark(runs.job, state).slot_name, pg_resnapshot_reason(
             runs.job, source_type=SourceType.POSTGRES, start_mode="auto", migration_state=state)
 
-    assert _start() == (None, "unfinished_load")  # nobody accepted the missing rows yet
+    assert _start() == (None, "dropped_rows")  # nobody accepted the missing rows yet
     state.set_accept_quarantined_rows(True, gap=2)
     assert _start() == ("dsqlmig_s", None)
+    state.set_accept_quarantined_rows(True, gap=1)  # fewer than are missing now
+    assert _start() == (None, "dropped_rows")
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +296,34 @@ def test_the_step_stays_failed_after_a_retry_of_one_of_two_failed_tables(
         assert _status(s) is StepStatus.FAILED
         assert "1 of 2 table(s) did not fully load" in s.state.error
         assert "Retry unfinished tables (1)" in _buttons(ui)
+
+
+@pytest.mark.parametrize("narrowed", [False, True], ids=["every table", "one unticked"])
+@pytest.mark.parametrize("dropped, done", [(2, True), (3, False)])
+def test_more_dropped_rows_than_accepted_ask_the_operator_again(
+    monkeypatch, narrowed, dropped, done
+) -> None:
+    # FAILS WITHOUT THE FIX: the reload dropped more rows than the operator had accepted, its
+    # job ended Failed, and the page set the step to Done: Validation opened, and nothing asked.
+    s = _load_step(monkeypatch, record=True)
+    s.state.set_accept_quarantined_rows(True, gap=2)
+    if narrowed:
+        s.state.set_selection(TableSelection(selected_tables=["app.a"]))
+    ui = s.draw()
+    s.jobs.jobs["job-1"] = _job(
+        "FAILED", [_c("app.a", rows_quarantined=dropped), _c("app.b")],
+        counts={"app.a": 9, "app.b": 1})
+    s.jobs.errors["job-1"] = "the load left rows out"
+    expected = StepStatus.DONE if done else StepStatus.FAILED
+    _polls(ui)[0]()
+    assert _status(s) is expected  # by the poll itself, before the page is drawn again
+    ui = s.draw()
+    assert _status(s) is expected
+    accept = "Accept quarantined rows & continue"
+    assert (accept in _buttons(ui)) is not done
+    assert ("the load left rows out" == s.state.error) is not done
+    # The step's own error notice, which an accepted gap hides.
+    assert any("the load left rows out" in t for t in s.ui.texts) is not done
 
 
 @pytest.mark.parametrize("left_alone, offered", [

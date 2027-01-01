@@ -135,6 +135,7 @@ from dsql_migrator.ui.data_migration._models import (
     MigrationType,
     session_source_type,
     capture_load_complete,
+    dropped_rows_accepted,
     cdc_capture_names,
     classify_restored_exclusions,
     cutover_restore_block_reason,
@@ -7263,11 +7264,25 @@ def _cdc_watermark(job, migration_state=None):
 def _captured_tables_loaded(job, migration_state, watermark) -> bool:
     """Whether the tables CDC captures loaded although ``job`` did not end DONE: one answer
     for :func:`_cdc_watermark` and :func:`pg_resnapshot_reason`. Pure."""
-    return migration_state is not None and capture_load_complete(
+    if migration_state is None:
+        return False
+    names = cdc_capture_names(migration_state, watermark) or ()
+    return capture_load_complete(
         job,
-        cdc_capture_names(migration_state, watermark) or (),
-        accepted=bool(getattr(migration_state, "accept_quarantined_rows", False)),
+        names,
+        accepted=dropped_rows_accepted(
+            migration_state, sum(rows for _name, rows in _dropped_rows(job, names))
+        ),
     )
+
+
+def _dropped_rows(job, names) -> "list[tuple[str, int]]":
+    """``(table, rows)`` of each table of ``names`` that loaded without all its rows. Pure."""
+    return [
+        (chunk.chunk_id, chunk.rows_quarantined)
+        for chunk in getattr(job, "chunks", None) or ()
+        if chunk.chunk_id in names and (getattr(chunk, "rows_quarantined", 0) or 0) > 0
+    ]
 
 
 def seed_refused_by_an_earlier_offer(
@@ -7739,7 +7754,7 @@ def pg_start_resnapshots(watermark, *, source_type, start_mode: str) -> bool:
     this session also runs ``snapshot.mode=initial``, and keying the disclosure on the
     in-memory object would go SILENT in the one state the job record is gone (an app
     restart) -- the inverse of the bug this exists to fix. WHY the re-read happens is a
-    separate question with four different answers; ask :func:`pg_resnapshot_reason`, which
+    separate question with several answers; ask :func:`pg_resnapshot_reason`, which
     reads the RAW job because this watermark has already had its slot suppressed.
     """
     if source_type is not SourceType.POSTGRES:
@@ -7757,6 +7772,9 @@ def pg_resnapshot_reason(
 
     ``None`` when the start is gapless. Otherwise one of:
 
+    * ``"dropped_rows"`` -- every captured table loaded, and the rows that Aurora DSQL
+      refused are not accepted: the slot is suppressed as for an unfinished load, but there is
+      no failed table to retry. Remedy: accept the rows, or reload the table.
     * ``"unfinished_load"`` -- the slot EXISTS on the source but :func:`_cdc_watermark`
       suppressed it because the load did not reach ``DONE``. Remedy: retry the failed
       tables; the slot is honoured again on its own once the job is DONE. Telling this
@@ -7786,6 +7804,10 @@ def pg_resnapshot_reason(
     if getattr(job, "status", None) != "DONE" and not _captured_tables_loaded(
         job, migration_state, raw
     ):
+        if migration_state is not None and capture_load_complete(
+            job, cdc_capture_names(migration_state, raw) or (), accepted=True
+        ):
+            return "dropped_rows"
         return "unfinished_load"
     return "manual" if start_mode == "manual" else None
 
@@ -7813,6 +7835,13 @@ _PG_RESNAPSHOT_CAUSE: dict[str, tuple[str, str, str]] = {
         "Retry the failed tables first: once the load reaches DONE the slot is honoured "
         "again and the gapless resume comes back on its own, with no re-read.",
     ),
+    "dropped_rows": (
+        "Dropped rows are not accepted, so the replication slot is not used",
+        "Every table loaded, but Aurora DSQL refused some rows. Until you accept that, CDC "
+        "copies every selected table again instead of continuing from the slot.",
+        "On the Full Load step, accept the dropped rows or reload the table. CDC then resumes "
+        "from the slot, with no second read.",
+    ),
     "manual": (
         "Manual re-snapshots instead of resuming from this load's slot",
         "A gapless resume IS available here -- this Full Load created the replication "
@@ -7836,7 +7865,7 @@ _PG_RESNAPSHOT_CAUSE: dict[str, tuple[str, str, str]] = {
 # Whether a Full Load in THIS migration wrote rows to the target. Decides two sentences:
 # "read a SECOND time" and the deleted-row residue are claims about a preceding load, and
 # both would be false for a stand-alone CDC-only start.
-_PG_RESNAPSHOT_AFTER_LOAD = {"no_slot", "unfinished_load", "manual"}
+_PG_RESNAPSHOT_AFTER_LOAD = {"no_slot", "unfinished_load", "dropped_rows", "manual"}
 
 
 # The same disclosure, compressed to what a SPEND decision needs. Used only in the Deploy
@@ -7857,6 +7886,12 @@ _PG_RESNAPSHOT_BRIEF: dict[str, str] = {
         "table is re-snapshotted before any change flows. Retry the failed tables first — "
         "the gapless resume comes back on its own once the load reaches DONE."
     ),
+    "dropped_rows": (
+        "Aurora DSQL refused some rows of this load, and you have not accepted that: every "
+        "selected table is copied again before any change flows. To resume from the "
+        "replication slot instead, accept the dropped rows or reload the table on the Full "
+        "Load step."
+    ),
     "manual": (
         "This start re-snapshots instead of resuming from the slot this load created, so "
         "every selected table is read again. Switch the start point back to Automatic to "
@@ -7870,7 +7905,7 @@ _PG_RESNAPSHOT_BRIEF: dict[str, str] = {
     ),
 }
 
-# G27 repair: the two causes whose way back is a resume from this load's slot, when that Full
+# G27 repair: the causes whose way back is a resume from this load's slot, when that Full
 # Load is not this migration's first copy (``_cdc_status.drop_reload_condition_due``): the
 # resume is gapless only if it did not append to rows already on the target, as the card's
 # info tooltip says. ``(cause, remedy, brief)``, None keeping the default: the remedy names the
@@ -7888,6 +7923,17 @@ _PG_RESNAPSHOT_RECOPIED: dict[str, tuple[Optional[str], str, Optional[str]]] = {
         "table is re-snapshotted before any change flows. Retry the failed tables first — "
         "the resume from the slot comes back on its own once the load reaches DONE, gapless "
         "only if this Full Load did not append to rows already on the target.",
+    ),
+    "dropped_rows": (
+        None,
+        "On the Full Load step, accept the dropped rows or reload the table. CDC then resumes "
+        "from the slot, with no second read -- gapless only if this Full Load did not append "
+        "to rows already on the target. If it did, {rerun} instead{note}.",
+        "Aurora DSQL refused some rows of this load, and you have not accepted that: every "
+        "selected table is copied again before any change flows. To resume from the "
+        "replication slot instead, accept the dropped rows or reload the table on the Full "
+        "Load step -- gapless only if this Full Load did not append to rows already on the "
+        "target.",
     ),
     "manual": (
         "A resume from this load's slot is available here -- this Full Load created the "
@@ -7918,7 +7964,7 @@ def pg_resnapshot_notice(
 
     ``recopied`` (G27 repair, ``_cdc_status.drop_reload_condition_due``): the Full Load is not
     this migration's first copy, so the resume from its slot that the ``manual`` and
-    ``unfinished_load`` causes offer as the way back is worded as gapless only if it did not
+    unfinished-load causes offer as the way back is worded as gapless only if it did not
     append (:data:`_PG_RESNAPSHOT_RECOPIED`), the re-run named for ``migration_type``.
     """
     entry = _PG_RESNAPSHOT_CAUSE.get(reason or "")
@@ -8877,20 +8923,13 @@ def _other_cluster_hold(migration_state, session) -> Optional[tuple[str, str]]:
 def _dropped_rows_hold(migration_state, job, captured) -> Optional[tuple[str, str]]:
     """A captured table lost rows in the load, and the operator has not accepted that. A retry
     made while that table was not selected ends DONE, so the load's status does not say it."""
-    if getattr(migration_state, "accept_quarantined_rows", False):
-        return None
-    names = {table.name for table in captured}
-    dropped = [
-        (chunk.chunk_id, chunk.rows_quarantined)
-        for chunk in getattr(job, "chunks", None) or ()
-        if chunk.chunk_id in names and (getattr(chunk, "rows_quarantined", 0) or 0) > 0
-    ]
-    if not dropped:
+    dropped = _dropped_rows(job, {table.name for table in captured})
+    rows = sum(rows for _name, rows in dropped)
+    if not dropped or dropped_rows_accepted(migration_state, rows):
         return None
     tables = ", ".join(name for name, _rows in dropped[:5]) + (
         f" and {len(dropped) - 5} more" if len(dropped) > 5 else ""
     )
-    rows = sum(rows for _name, rows in dropped)
     return (
         "The Full Load did not load every row",
         f"Aurora DSQL rejected {rows:,} row(s) of {tables}. On the Full Load step, reload the "

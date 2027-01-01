@@ -214,6 +214,7 @@ from dsql_migrator.ui.data_migration._index_builds import (  # noqa: F401
     index_failure_record,
 )
 from dsql_migrator.ui.data_migration._models import (
+    gap_within_acceptance,
     is_quarantine_message,
     quarantine_message,
     schema_recreate_tables,
@@ -6104,8 +6105,7 @@ def _finalize_run(
     error_log: ErrorLogStore,
     *,
     accept_quarantined_rows: bool,
-    # The row count that acceptance covered, so a LARGER later gap re-asks instead of being
-    # waved through by a stale flag. None = not recorded (older acceptance): behave as before.
+    # How many rows that acceptance covered (gap_within_acceptance).
     accepted_quarantine_rows: "Optional[int]" = None,
     inputs: "Optional[DataMigrationInputs]" = None,
     sync_sequences: "Optional[Callable[..., dict]]" = None,
@@ -6201,21 +6201,21 @@ def _finalize_run(
     total = len(table_names)
     if not incomplete:
         _raise_indexes_pending(index_pending)
-    failed_tables = {c.chunk_id for c in _job_chunks(handle) if c.status == "FAILED"}
-    # Quarantine records are the error-log rows whose message marks an isolated
-    # dropped row (PK + reason), distinct from a table-level load failure.
-    quarantined_rows = _count_quarantined_rows(
-        error_log, job_id, error_job_ids, failed_tables
-    )
+    chunks = _job_chunks(handle)
+    failed_tables = {c.chunk_id for c in chunks if c.status == "FAILED"}
+    # Counted on the record, as the page counts them. The error log is in memory only: after an
+    # app restart it no longer lists the rows that a table this retry left alone had dropped,
+    # so a retry that dropped more passed for the gap the operator had accepted. A record
+    # without counts is read from the log's dropped-row entries.
+    quarantined_rows = sum(
+        getattr(c, "rows_quarantined", 0) or 0
+        for c in chunks
+        if c.status == "DONE" and c.chunk_id in table_names
+    ) or _count_quarantined_rows(error_log, job_id, error_job_ids, failed_tables)
     quarantine_only = counts.real_failed == 0 and counts.quarantined > 0
-    # Auto-accept only a gap NO LARGER than the one the operator actually consented to.
-    # ``accepted_quarantine_rows`` is None for an acceptance recorded before this was
-    # tracked (or by a caller that does not supply it), which keeps the old behaviour for
-    # that case rather than re-blocking a run retroactively.
-    gap_within_acceptance = (
-        accepted_quarantine_rows is None or quarantined_rows <= accepted_quarantine_rows
+    accepted = gap_within_acceptance(
+        accept_quarantined_rows, accepted_quarantine_rows, quarantined_rows
     )
-    accepted = accept_quarantined_rows and gap_within_acceptance
     if accepted and quarantine_only:
         if index_pending:
             # The accepted gap no longer blocks; the missing secondary indexes still do.
