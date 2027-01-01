@@ -270,6 +270,32 @@ def test_cdc_from_postgresql_resumes_from_the_slot_once_the_dropped_rows_are_acc
     assert _start() == (None, "dropped_rows")
 
 
+@pytest.mark.parametrize("selected, without_index, why", [
+    # FAILS WITHOUT THE FIX: "accept the dropped rows" named a button that was not there.
+    (["app.a", "app.b"], "app.a", "unfinished_load"),
+    (["app.a", "app.b"], "app.b", "unfinished_load"),
+    (["app.a"], "app.b", "dropped_rows"),  # not a table of this migration any more
+    (["app.a", "app.b"], None, "dropped_rows"),
+])
+def test_accepting_the_dropped_rows_is_advised_only_where_it_is_offered(
+    monkeypatch, selected, without_index, why
+) -> None:
+    from dsql_migrator.ui.data_migration._cdc_ui import pg_resnapshot_reason
+
+    s = _load_step(monkeypatch, record=True)
+    s.state.set_selection(TableSelection(selected_tables=selected))
+    job = s.jobs.jobs["job-1"] = _job("FAILED", [
+        _c("app.a", rows_quarantined=2, indexes_pending=without_index == "app.a"),
+        _c("app.b", indexes_pending=without_index == "app.b"),
+    ], counts={"app.a": 9, "app.b": 1})
+    job.watermark.slot_name = "dsqlmig_s"
+    s.jobs.errors["job-1"] = "the load left rows out"
+    assert pg_resnapshot_reason(
+        job, source_type=SourceType.POSTGRES, start_mode="auto", migration_state=s.state) == why
+    offered = "Accept quarantined rows & continue" in _buttons(s.draw())
+    assert offered is (why == "dropped_rows")
+
+
 # ---------------------------------------------------------------------------
 # The step
 # ---------------------------------------------------------------------------

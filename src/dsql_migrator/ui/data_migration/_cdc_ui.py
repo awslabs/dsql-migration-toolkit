@@ -137,6 +137,7 @@ from dsql_migrator.ui.data_migration._models import (
     capture_load_complete,
     dropped_rows_accepted,
     cdc_capture_names,
+    index_pending_tables,
     classify_restored_exclusions,
     cutover_restore_block_reason,
     _DSQL_VALUE_LIMIT_MIB,
@@ -7798,7 +7799,8 @@ def pg_resnapshot_reason(
 
     * ``"dropped_rows"`` -- every captured table loaded, and the rows that Aurora DSQL
       refused are not accepted: the slot is suppressed as for an unfinished load, but there is
-      no failed table to retry. Remedy: accept the rows, or reload the table.
+      no failed table to retry and no secondary index left to build. Remedy: accept the rows,
+      or reload the table.
     * ``"unfinished_load"`` -- the slot EXISTS on the source but :func:`_cdc_watermark`
       suppressed it because the load did not reach ``DONE``. Remedy: retry the failed
       tables; the slot is honoured again on its own once the job is DONE. Telling this
@@ -7828,8 +7830,10 @@ def pg_resnapshot_reason(
     if getattr(job, "status", None) != "DONE" and not _captured_tables_loaded(
         job, migration_state, raw
     ):
-        if migration_state is not None and capture_load_complete(
-            job, cdc_capture_names(migration_state, raw) or (), accepted=True
+        names = cdc_capture_names(migration_state, raw) if migration_state is not None else None
+        # The Full Load step offers to accept the rows once no secondary index is left to build.
+        if capture_load_complete(job, names, accepted=True) and not (
+            set(names) & set(index_pending_tables(job))
         ):
             return "dropped_rows"
         return "unfinished_load"
