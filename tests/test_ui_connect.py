@@ -964,7 +964,7 @@ def test_a_prefilled_credential_field_says_where_the_value_came_from() -> None:
     assert prefill_provenance("secret", "", "arn:a") is None
     assert prefill_provenance("endpoint", "c", "") is None
 
-    # ... and the page actually CALLS it for both fields (a rule nothing consults is dead).
+    # ... and the page actually CALLS it for each field (a rule nothing consults is dead).
     called = [
         node
         for node in ast.walk(tree)
@@ -979,7 +979,7 @@ def test_a_prefilled_credential_field_says_where_the_value_came_from() -> None:
         for node in called
         if node.args and isinstance(node.args[0], ast.Constant)
     }
-    assert keys == {"secret", "endpoint"}, keys
+    assert keys == {"secret", "endpoint", "source"}, keys
 
 
 def test_the_target_region_is_parsed_from_the_prefilled_granted_endpoint() -> None:

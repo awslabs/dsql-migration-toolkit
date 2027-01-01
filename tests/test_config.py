@@ -19,11 +19,13 @@ from dsql_migrator.config import (
     ENV_PREFIX,
     TUNABLE_KNOBS,
     ConnectDefaults,
+    DeploymentSource,
     SecretValue,
     TuningValueError,
     current_tuning_values,
     load_config,
     load_connect_defaults,
+    load_deployment_source,
     read_env_file,
     set_tuning_value,
 )
@@ -243,6 +245,20 @@ def test_load_connect_defaults_empty_env_is_all_none() -> None:
     assert defaults.source_host is None
     assert defaults.source_password is None
     assert defaults.target_endpoint is None
+
+
+def test_the_deployments_source_takes_an_engine_and_a_host() -> None:
+    def load(engine: str = "postgres", host: str = "db.example", port: str = "5433"):
+        return load_deployment_source({
+            "DSQL_MIGRATOR_SOURCE_DB_ENGINE": engine, "DSQL_MIGRATOR_SOURCE_DB_HOST": host,
+            "DSQL_MIGRATOR_SOURCE_DB_PORT": port})
+
+    assert load() == DeploymentSource("postgres", "db.example", 5433)
+    assert load(port="") == DeploymentSource("postgres", "db.example", None)
+    # What the templates write when the stack names no source, or only half of one.
+    for given in ({"engine": "", "host": ""}, {"engine": ""}, {"host": ""}, {"engine": "oracle"}):
+        assert load(**given) is None, given
+    assert load_deployment_source({}) is None
 
 
 def test_load_connect_defaults_reads_source_from_db_vars() -> None:
