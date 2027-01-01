@@ -814,11 +814,10 @@ def _render_migration_table_status(
             definition_row(
                 ui,
                 "Source / Target rows",
-                "Source = scan-free information_schema ESTIMATE (never a COUNT(*) on "
-                "your live source) · Target = exact count. The estimate comes from "
-                "InnoDB index sampling and often undercounts by a few percent, so a "
-                "target slightly above it is normal — the two numbers are not meant "
-                "to match exactly. Run Validation (step 4) for the exact comparison.",
+                "Source = scan-free ESTIMATE from the source's own statistics (never a "
+                "COUNT(*) on your live source) · Target = exact count. The estimate is often "
+                "off by a few percent, so the two numbers are not meant to match exactly. "
+                "Run Validation (step 4) for the exact comparison.",
             )
             definition_row(ui, "Stream lag", _STREAM_LAG_HELP)
             _consistency_desc = definition_row(ui, "Consistency")
