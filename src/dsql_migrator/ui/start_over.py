@@ -271,8 +271,13 @@ def _open_start_over_dialog(
         ui.label(  # type: ignore[attr-defined]
             "This clears your connections, migration plan, workflow progress, table "
             "selections and saved session state, returning you to a fresh Connect "
-            "screen, and stops a running evaluation, Full Load or validation. It does NOT "
-            "delete any AWS resource, and the data already in Aurora DSQL stays."
+            "screen, and stops a running evaluation, Full Load or validation. "
+            + (
+                "It changes AWS resources only as you choose below"
+                if cdc_stacks or leftover_slot
+                else "It does not delete any AWS resource"
+            )
+            + ", and the data already in Aurora DSQL stays."
         ).classes("text-sm text-gray-700")
         if "full_load" in running_jobs:
             render_notice(

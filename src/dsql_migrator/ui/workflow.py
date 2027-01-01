@@ -229,6 +229,9 @@ class StepView:
     action: Optional[StepAction] = None
 
 
+# A run that ended while another page was open: its own page records the result when it opens.
+FINISHED_UNSEEN = StepView("Finished - open this step", "neutral")
+
 _STATUS_TONES: dict[StepStatus, str] = {
     StepStatus.NOT_STARTED: "neutral",
     StepStatus.IN_PROGRESS: "active",

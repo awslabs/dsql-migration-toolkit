@@ -239,6 +239,13 @@ def test_cdc_is_left_untouched_when_no_stack_writes_to_this_cluster(rig) -> None
     assert any(line.startswith("Leave CDC untouched") for line in ui.texts)
 
 
+def test_the_dialog_does_not_deny_the_choice_it_offers(rig) -> None:
+    # It said "does NOT delete any AWS resource" above a tile that deletes them.
+    assert "It changes AWS resources only as you choose below" in " ".join(_start_over(rig).texts)
+    rig.deployer.stacks = {}
+    assert "It does not delete any AWS resource" in " ".join(_start_over(rig).texts)
+
+
 def test_a_stack_with_this_sessions_name_can_be_another_migrations(rig) -> None:
     """Every copy of the app uses the same default stack name."""
     rig.deployer.stacks = {STACK: _stack("xyz")}

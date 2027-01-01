@@ -181,6 +181,7 @@ def _default_strategist_factory(
 from dsql_migrator.ui.evaluation import EvaluationStore
 from dsql_migrator.ui.session import SessionStore
 from dsql_migrator.ui.workflow import (
+    FINISHED_UNSEEN,
     StepView,
     WorkflowStep,
     get_status,
@@ -975,6 +976,12 @@ def validation_step_view(
     so a finished run shows its verdict: the one in the box below the page title."""
     report = validation_state.result
     status = get_status(session.workflow, WorkflowStep.VALIDATION)  # type: ignore[attr-defined]
+    if (
+        status is StepStatus.IN_PROGRESS
+        and validation_state.job_id is not None
+        and not _running_job_alive(job_manager, validation_state)
+    ):
+        return FINISHED_UNSEEN
     if report is None or status is not StepStatus.DONE:
         return None
     rechecking = len(validation_state.recheck_tables)

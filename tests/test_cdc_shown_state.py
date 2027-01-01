@@ -322,6 +322,37 @@ def test_the_status_box_says_what_the_header_says(monkeypatch) -> None:
     assert _page_state(screen.ui) == "Full Load done - CDC not started"
 
 
+@pytest.mark.parametrize("shown, mark", [
+    (CdcShown.STREAMING, ("check_circle", "positive")),
+    (CdcShown.BROKEN, ("error", "negative")),
+    (CdcShown.START_FAILED, ("error", "negative")),
+    (CdcShown.UNREAD, ("radio_button_unchecked", "grey")),
+])
+def test_the_cdc_section_has_a_check_mark_only_while_cdc_streams(
+    monkeypatch, shown, mark
+) -> None:
+    from dsql_migrator.ui import data_migration as dm
+    from tests.test_g12_table_set_after_load import _loaded
+    from tests.test_g25_wire_r6b import _screen
+
+    screen = _screen(
+        monkeypatch, SourceType.MYSQL, job=_loaded(), status=StepStatus.DONE, stack="absent"
+    )
+    screen.state.migration_type = BOTH_PHASES
+    monkeypatch.setattr(dm, "cdc_shown_state", lambda *_a: shown)
+    icons, real = [], screen.ui.icon
+    monkeypatch.setattr(
+        screen.ui, "icon", lambda name, **k: icons.append((name, k.get("color"))) or real(name, **k)
+    )
+    titles, label = [], screen.ui.label
+    monkeypatch.setattr(
+        screen.ui, "label", lambda text="": titles.append((text, len(icons))) or label(text)
+    )
+    screen.content(lambda: None)
+    (drawn,) = {icons[count - 1] for text, count in titles if text == "CDC" and count}
+    assert drawn == mark
+
+
 def test_the_status_box_of_a_load_that_never_ran_is_not_success(monkeypatch) -> None:
     from tests.test_g25_wire_r6b import _screen
 

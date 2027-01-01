@@ -145,6 +145,17 @@ def test_a_run_that_is_not_done_shows_its_status(status) -> None:
     assert _shown(ValidationState()) is None
 
 
+def test_a_run_that_ended_on_another_page_is_not_in_progress() -> None:
+    # The page records the result only when it is open; the sidebar said "In progress" until then.
+    vstate = ValidationState()
+    vstate.job_id = "run"
+    running = _Jobs({"run": _load_job("RUNNING", [])})
+    assert _shown(vstate, status=StepStatus.IN_PROGRESS, jobs=running) is None
+    ended = _Jobs({"run": _load_job("DONE", [])})
+    assert _shown(vstate, status=StepStatus.IN_PROGRESS, jobs=ended) == StepView(
+        "Finished - open this step", "neutral")
+
+
 def test_a_recheck_shows_that_it_runs() -> None:
     vstate = _state(_report(_differs("a"), _differs("b")))
     vstate.job_id = "recheck"

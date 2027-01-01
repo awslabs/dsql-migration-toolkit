@@ -28,6 +28,7 @@ from dsql_migrator.ui.data_migration._models import (
     unsettled_table_names,
 )
 from dsql_migrator.ui.workflow import (
+    FINISHED_UNSEEN,
     StepAction,
     StepView,
     WorkflowStep,
@@ -153,7 +154,7 @@ def _finished_load_view(
         )
     if stopped and status is not StepStatus.DONE:
         return StepView("Stopped", "warning")
-    return None
+    return FINISHED_UNSEEN if status is StepStatus.IN_PROGRESS else None
 
 
 def _count(number: int, noun: str) -> str:

@@ -92,6 +92,7 @@ def _draw(s) -> None:
     (_job("RUNNING", [_c("app.a"), _c("app.b", status="PENDING")]), StepStatus.IN_PROGRESS, None),
     # It ended while another step was open: this page has not read it yet.
     (_failed_b(), StepStatus.IN_PROGRESS, ("1 table not loaded", "bad")),
+    (_loaded(), StepStatus.IN_PROGRESS, ("Finished - open this step", "neutral")),
     (_job("FAILED", [_c("app.a"), _c("app.b")]), FAILED, None),
 ])
 def test_the_step_shows_what_a_finished_load_left_open(monkeypatch, job, status, shown) -> None:

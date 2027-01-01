@@ -2194,10 +2194,10 @@ def build_data_migration_screen(
             # step collapses to a header with a ✓ (Quasar `done` prop) so the
             # downward flow shows progress at a glance. Prerequisites are done once
             # their checks pass (guard cleared); Full Load once its workflow step is
-            # DONE; CDC once the stream has started.
+            # DONE; CDC while it streams (a failed connector is marked as an error).
             prereq_done = guard_reason is None
             full_load_done = full_load_phase is StepStatus.DONE
-            cdc_started = cdc_streaming_started(migration_state, job_manager)
+            cdc_shown = cdc_shown_state(migration_state, job_manager)
 
             def go(substep: str) -> None:
                 migration_state.close_prereq_review()
@@ -2988,6 +2988,7 @@ def build_data_migration_screen(
                         "done": ("check_circle", "positive"),
                         "active": ("radio_button_checked", "primary"),
                         "upcoming": ("radio_button_unchecked", "grey"),
+                        "bad": ("error", "negative"),
                     }.get(state, ("radio_button_unchecked", "grey"))
                     # Connector line between sections (skipped before the first), so
                     # the column still reads as an ordered Prereq → Full Load → CDC flow.
@@ -3652,7 +3653,8 @@ def build_data_migration_screen(
                         "cdc",
                         "CDC",
                         state=(
-                            "done" if cdc_started
+                            "done" if cdc_shown is CdcShown.STREAMING
+                            else "bad" if cdc_shown.tone == "bad"
                             else "active" if active == "cdc"
                             else "upcoming"
                         ),
@@ -5943,6 +5945,7 @@ from dsql_migrator.ui.data_migration._cdc_ui import (  # noqa: E402
 # cdcui-10: the CDC phase predicates, the dead-letter-queue panel and the column-exclusion /
 # table-set locks come from the modules that define them, not relayed through _cdc_ui.
 from dsql_migrator.ui.data_migration._cdc_state import (  # noqa: E402
+    CdcShown,
     _cdc_is_streaming,
     cdc_delete_in_flight,
     cdc_evidence_unverified,
