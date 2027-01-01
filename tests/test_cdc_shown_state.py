@@ -615,6 +615,35 @@ def test_a_stopped_connector_redraws_the_page_once_and_so_does_its_repair(
     assert cdc_active_connector_names(page.state) == (SOURCE, SINK)
 
 
+def test_a_poll_of_a_step_that_was_left_redraws_nothing(monkeypatch) -> None:
+    """NiceGUI cancels the poll of a page that is left, and its ``io_bound`` then returns as if
+    the read were done. Going on, the poll would redraw the page that is open now."""
+    page = _LivePage(monkeypatch)
+    page.account.stopped_tasks = {SINK}  # what the poll redraws this page for
+
+    async def _leave_during_the_stack_read() -> None:
+        reads = asyncio.Event()
+
+        async def io_bound(fn, *args):
+            if fn is not _cdc_status._ensure_cdc_controller:
+                return fn(*args)
+            reads.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return None
+
+        monkeypatch.setattr(sys.modules["nicegui"].run, "io_bound", io_bound)
+        poll = asyncio.create_task(page.poll_once())
+        await reads.wait()
+        poll.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await poll
+
+    asyncio.run(_leave_during_the_stack_read())
+    assert page.redrawn == 0
+
+
 @pytest.mark.parametrize("call", ["ListConnectors", "GetMetricData"])
 @pytest.mark.parametrize("stopped", [True, False])
 def test_a_read_that_fails_changes_nothing_on_the_page(monkeypatch, call, stopped) -> None:

@@ -294,7 +294,7 @@ class _Run:
             SimpleNamespace(target_config=None, aws_profile=None), inventory=None,
         )
         (row,) = self.table_ui.rows
-        return row["stream"], row["consistency"]
+        return row["stream"], row["consistency"]["text"]
 
     def last_sample_age(self) -> int:
         return _Clock.now - self.state.cdc_replication_lag_series[-1][0]

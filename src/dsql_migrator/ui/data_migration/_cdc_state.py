@@ -185,13 +185,13 @@ def cdc_streaming_started(migration_state, job_manager) -> bool:
 
 
 def cdc_teardown_badge(migration_state, job_manager) -> Optional[tuple[str, str]]:
-    """``(badge_text, color)`` while a teardown is in flight, else ``None``.
+    """``(text, tone)`` while a teardown is in flight, else ``None``.
 
-    The CDC pipeline card derives its badge from the live connector phase, and a
+    The CDC pipeline card derives its state from the live connector phase, and a
     teardown does not remove the connectors instantly: CloudFormation is still
     deleting them, so discovery keeps reporting both as RUNNING and
-    :func:`classify_cdc_card_phase` keeps returning ``"running"``. Because the badge
-    chain tested ``phase == "running"`` FIRST, pressing "Delete CDC infrastructure"
+    :func:`classify_cdc_card_phase` keeps returning ``"running"``. Because that chain
+    tested ``phase == "running"`` FIRST, pressing "Delete CDC infrastructure"
     left a green **"Streaming"** pinned next to a card whose body already said
     "Deleting infrastructure" -- two contradictory verdicts, and the reassuring one
     was the wrong one (nothing will be streaming shortly).
@@ -209,9 +209,8 @@ def cdc_teardown_badge(migration_state, job_manager) -> Optional[tuple[str, str]
     job = _current_job(job_manager, getattr(migration_state, "cdc_deploy_job_id", None))
     if job is None or job.status not in ("PENDING", "RUNNING"):
         return None
-    # "primary" (not positive/warning): a teardown the operator asked for is a normal
-    # in-progress operation, not a fault.
-    return ("Deleting…", "primary") if kind == "delete" else ("Stopping…", "primary")
+    # A teardown the operator asked for is a normal in-progress operation, not a fault.
+    return ("Deleting…", "active") if kind == "delete" else ("Stopping…", "active")
 
 
 def cdc_monitoring_visible(migration_state, job_manager) -> bool:

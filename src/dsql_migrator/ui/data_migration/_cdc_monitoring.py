@@ -59,7 +59,6 @@ from dsql_migrator.ui.data_migration._models import (
     session_source_type,
 )
 from dsql_migrator.ui.data_migration._cdc_status import (
-    _CDC_TONE_STYLE,
     _VALUE_FIT_COLUMN_LIMIT,
     _apply_cdc_status,
     _cdc_status_view,
@@ -194,7 +193,8 @@ from dsql_migrator.ui.data_migration._cdc_drift_fix import (  # noqa: F401
     _fix_inputs,
     _open_add_column_dialog,
 )
-from dsql_migrator.ui.data_migration._full_load_ui import _quarantine_detail_row
+from dsql_migrator.ui.data_migration._full_load_ui import _quarantine_detail_row, load_state_cell
+from dsql_migrator.ui.data_migration._state_cell import state_cell, state_cell_html
 from dsql_migrator.ui.design import (
     EXPANSION_PANEL_CLASSES,
     FIT_TABLE_CLASS,
@@ -203,6 +203,8 @@ from dsql_migrator.ui.design import (
     inline_hint,
     notice_panel,
     render_notice,
+    render_state,
+    render_tag,
 )
 # The package's logger, by name: ``__package__`` IS this package, so this is the object
 # ``__init__``'s ``_LOGGER`` is -- imported from the package, it was the last top-level
@@ -235,12 +237,24 @@ _LAG_CHART_HELP = (
     "waiting. The line stops when the sink applies nothing: no change is waiting, or the "
     "sink has stopped. It is not a cut-over signal: confirm with Validation."
 )
+# What the per-table list says of each verdict (MigrationTableStatus.consistency), and its tone.
+# There is deliberately no "target ahead" verdict. The source figure there is an ESTIMATE that
+# typically UNDERCOUNTS, so a target exceeding it is the normal case -- flagging it as an
+# anomaly made most healthy tables look broken.
+_CONSISTENCY_STATES: dict[str, tuple[str, str]] = {
+    "consistent": ("consistent", "ok"),
+    "behind": ("replicating…", "warning"),
+    "gap": ("rows missing", "bad"),
+    "quarantined": ("data quarantined", "bad"),
+    "unknown": ("refresh to check", "neutral"),
+    "unproven": ("validate to check", "neutral"),
+}
 # The legend stated only one direction ("non-green means investigate"). The reciprocal is
 # what a cut-over decision actually needs, and it is load-bearing on a start that
 # re-snapshots: green cannot prove the snapshot has reached this table, because a table it
 # has not reached yet has no lag datapoint and no missing-row signal either.
 _CONSISTENCY_LEGEND_HELP = (
-    "— any non-green badge means investigate. “refresh to check” = the counts are missing or "
+    "— anything but “consistent” means investigate. “refresh to check” = the counts are missing or "
     "older than the last applied change: refresh them. “validate to check” = the lag could "
     "not be read or the sink had stopped, so only Validation can tell. “consistent” means nothing looks wrong (the "
     "source count is an estimate, so it is not a proven exact match), and on a start that "
@@ -528,24 +542,6 @@ def _render_migration_table_status(
             def _fmt(n: "Optional[int]") -> str:
                 return "—" if n is None else f"{n:,}"
 
-            def _fmt_count(n: "Optional[int]") -> str:
-                # Bare thousands-separated count for the I/U/D sub-cells (no sign:
-                # each op count is non-negative). "0" when the metric is present but
-                # that op hasn't happened; the has_ops flag drives the "—" empty case.
-                return "0" if n is None else f"{n:,}"
-
-            # User-facing consistency label + the verdict key (drives the badge color).
-            # NB: there is deliberately no "target ahead" verdict. The source figure
-            # here is an ESTIMATE that typically UNDERCOUNTS, so a target exceeding it
-            # is the normal case -- flagging it as an anomaly made most healthy tables
-            # look broken (see MigrationTableStatus.consistency).
-            _CONSISTENCY_LABEL = {
-                "consistent": "consistent",
-                "quarantined": "data quarantined",
-                "behind": "replicating…",
-                "gap": "rows missing",
-                "unknown": "refresh to check",
-            }
             _stats_at = dict(getattr(migration_state, "source_estimate_stats_at", {}) or {})
             table_rows = []
             for r in rows_model:
@@ -559,28 +555,27 @@ def _render_migration_table_status(
                     table=r.table,
                 )
                 verdict = r.consistency
+                # A refresh cannot settle it when the lag is unreadable or the sink had
+                # stopped.
+                if verdict == "unknown" and r.level_unproven:
+                    verdict = "unproven"
                 table_rows.append(
                     {
                         "table": r.table,
-                        # Title-case label (Done/In progress/…) to match the Full Load
-                        # stats table's status badge; fl_state stays raw for the color.
-                        "fl": {
-                            "DONE": "Done",
-                            "IN_PROGRESS": "In progress",
-                            "FAILED": "Failed",
-                            "PENDING": "Pending",
-                        }.get(r.full_load_state, r.full_load_state) or "—",
-                        "fl_state": r.full_load_state or "",
+                        "fl": load_state_cell(r.full_load_state) if r.full_load_state else None,
                         "fl_rows": _fmt(r.full_load_rows),
                         # DMS-style per-op counters (one column each): cumulative
                         # inserts / updates / deletes the sink applied since streaming
-                        # began (scan-free). has_ops is False when the metrics are
-                        # unavailable (older plugin / not yet emitting) -> the cells
-                        # show "—".
-                        "has_ops": r.cdc_applied_ops is not None,
-                        "ins": _fmt_count(r.cdc_inserts),
-                        "upd": _fmt_count(r.cdc_updates),
-                        "del": _fmt_count(r.cdc_deletes),
+                        # began (scan-free), or "—" when the metrics are unavailable
+                        # (older plugin / not yet emitting).
+                        **{
+                            op: "—" if r.cdc_applied_ops is None else _fmt(count or 0)
+                            for op, count in (
+                                ("ins", r.cdc_inserts),
+                                ("upd", r.cdc_updates),
+                                ("del", r.cdc_deletes),
+                            )
+                        },
                         "source": source_label,
                         "source_tip": source_tip,
                         "target": _fmt(r.target_rows),
@@ -588,12 +583,7 @@ def _render_migration_table_status(
                             r, now=_now, read_failed=_read_failed, stopped=_stopped
                         ),
                         "dlq": _fmt(r.dlq_count) if r.dlq_count else "0",
-                        # A refresh cannot settle it when the lag is unreadable or the
-                        # sink had stopped.
-                        "consistency": "validate to check"
-                        if verdict == "unknown" and r.level_unproven
-                        else _CONSISTENCY_LABEL.get(verdict, verdict),
-                        "verdict": verdict,
+                        "consistency": state_cell(*_CONSISTENCY_STATES[verdict]),
                     }
                 )
             # Poll update path: once the table exists, swap ONLY its row data in
@@ -620,37 +610,10 @@ def _render_migration_table_status(
                 pagination={"rowsPerPage": 0},
             ).props("dense flat").classes(f"w-full {FIT_TABLE_CLASS}")
             _status_tbl["el"] = table
-            # Color the Full Load state as a badge.
             table.add_slot(
                 "body-cell-fl",
-                r"""
-                <q-td :props="props">
-                  <q-badge v-if="props.row.fl_state"
-                    :color="{'DONE':'positive','IN_PROGRESS':'primary','FAILED':'negative','PENDING':'grey'}[props.row.fl_state] || 'grey'"
-                    :label="props.value" outline />
-                  <span v-else>—</span>
-                </q-td>
-                """,
+                f'<q-td :props="props">{state_cell_html("fl")}<span v-else>—</span></q-td>',
             )
-            # DMS-style per-op counters, one column each: cumulative inserts (green) /
-            # updates (sky) / deletes (red) CDC has applied. Just the running count in
-            # the op's colour (no leading glyph), or "—" when the metrics aren't
-            # available yet (older plugin / sink not emitting).
-            def _op_cell(name: str, colour: str) -> None:
-                table.add_slot(
-                    f"body-cell-{name}",
-                    r"""
-                    <q-td :props="props" class="text-right">
-                      <span v-if="props.row.has_ops" class="%s">{{ props.value }}</span>
-                      <span v-else>—</span>
-                    </q-td>
-                    """
-                    % colour,
-                )
-
-            _op_cell("ins", "text-green-700")
-            _op_cell("upd", "text-sky-700")
-            _op_cell("del", "text-red-700")
             # Source rows: the estimate plus, when known, WHEN it was taken (a hover
             # tooltip, so the column stays as narrow as the rest of this 11-column table).
             table.add_slot(
@@ -665,17 +628,9 @@ def _render_migration_table_status(
                 </q-td>
                 """,
             )
-            # Color the consistency verdict (green=consistent, red=quarantined/gap,
-            # amber=behind, grey=unknown) so a problem is obvious at a glance.
             table.add_slot(
                 "body-cell-consistency",
-                r"""
-                <q-td :props="props">
-                  <q-badge
-                    :color="{'consistent':'positive','quarantined':'negative','gap':'negative','behind':'warning','unknown':'grey'}[props.row.verdict] || 'grey'"
-                    :label="props.value" outline />
-                </q-td>
-                """,
+                f'<q-td :props="props">{state_cell_html("consistency")}</q-td>',
             )
             # In-context help: an ⓘ next to the three columns whose meaning isn't
             # obvious from the label, so the explanation is right where the eye is
@@ -836,14 +791,13 @@ def _render_migration_table_status(
         # Below the table (reference help, not a status to act on): the column
         # legend as scannable definition rows in a quiet bordered panel. Each term
         # matches a table header, so the mapping is obvious; the Consistency row
-        # renders the REAL badge chips (same Quasar colors as the table cells), so
-        # the reader sees the actual green/amber/red instead of imagining it. The
+        # shows the states as the table does, so the reader sees what to look for. The
         # per-column ⓘ tooltips above carry the same help in-context.
         with ui.column().classes(  # type: ignore[attr-defined]
             "gap-1 w-full mt-2 border border-gray-200 rounded-md bg-gray-50 p-3"
         ):
             with ui.row().classes("items-center gap-2 no-wrap"):  # type: ignore[attr-defined]
-                ui.icon("help_outline").classes("text-sky-600 text-base")  # type: ignore[attr-defined]
+                ui.icon("help_outline").classes("text-gray-500 text-base")  # type: ignore[attr-defined]
                 ui.label("How to read this table").classes(  # type: ignore[attr-defined]
                     "text-sm font-semibold text-gray-900"
                 )
@@ -853,9 +807,9 @@ def _render_migration_table_status(
             definition_row(
                 ui,
                 "Inserts / Updates / Deletes",
-                "Cumulative row changes CDC has applied since it started streaming — "
-                "green = inserts, blue = updates, red = deletes (running totals, live "
-                "from the sink, scan-free). “—” = the metrics aren't available yet.",
+                "Cumulative row changes CDC has applied since it started streaming "
+                "(running totals, live from the sink, scan-free). “—” = the metrics aren't "
+                "available yet.",
             )
             definition_row(
                 ui,
@@ -867,18 +821,10 @@ def _render_migration_table_status(
                 "to match exactly. Run Validation (step 4) for the exact comparison.",
             )
             definition_row(ui, "Stream lag", _STREAM_LAG_HELP)
-            # Consistency: the actual badge chips, colored exactly like the table's
-            # body-cell-consistency slot (consistent→positive, behind→warning,
-            # gap/quarantined→negative). Keep these labels/colors in sync with that
-            # slot and _CONSISTENCY_LABEL above.
             _consistency_desc = definition_row(ui, "Consistency")
             with _consistency_desc:  # type: ignore[attr-defined]
-                ui.badge("consistent").props("color=positive outline")  # type: ignore[attr-defined]
-                ui.badge("replicating…").props("color=warning outline")  # type: ignore[attr-defined]
-                ui.badge("rows missing").props("color=negative outline")  # type: ignore[attr-defined]
-                ui.badge("data quarantined").props("color=negative outline")  # type: ignore[attr-defined]
-                ui.badge("refresh to check").props("color=grey outline")  # type: ignore[attr-defined]
-                ui.badge("validate to check").props("color=grey outline")  # type: ignore[attr-defined]
+                for _words, _tone in _CONSISTENCY_STATES.values():
+                    render_state(ui, _words, tone=_tone)
                 ui.label(_CONSISTENCY_LEGEND_HELP).classes(  # type: ignore[attr-defined]
                     "text-xs text-gray-600"
                 )
@@ -1418,7 +1364,7 @@ def _render_cdc_live_monitoring(
             # The sink emits ReplicationLagMs only WHILE APPLYING, so "no datapoint" is
             # the absence of evidence, not evidence of zero lag -- and the same input is
             # produced by a sink that has stopped applying entirely. Say what was observed.
-            ui.icon("remove_circle_outline").classes("text-sky-600 text-base")  # type: ignore[attr-defined]
+            ui.icon("remove_circle_outline").classes("text-gray-500 text-base")  # type: ignore[attr-defined]
             ui.label(  # type: ignore[attr-defined]
                 "No replication-lag datapoint in the recent window "
                 "— the sink reports lag only while it is applying changes, so this does "
@@ -1596,7 +1542,11 @@ def _render_cdc_live_monitoring(
         # first: which of them exist is not part of this poll's read.
         if refresh is not None and _shown() != drawn:
             migration_state._cdc_discovery_monotonic = None  # read now, not from the cache
-            await run.io_bound(_ensure_cdc_controller, migration_state, session)
+            # Leaving the step cancels this poll, and ``run.io_bound`` alone would then return
+            # as if the read were done: the redraw below would hit the page that is open now.
+            await land_detached(
+                lambda: run.io_bound(_ensure_cdc_controller, migration_state, session)
+            )
             if _shown() != drawn:
                 refresh()
                 return
@@ -1713,25 +1663,20 @@ def _render_cdc_pipeline_health(
             ui.label(  # type: ignore[attr-defined]
                 f"Caught up to {status_view.caught_up_to.isoformat()}"
             ).classes("text-xs text-gray-500")
-        # Compact one-line-per-connector: status icon + friendly role label (raw
-        # connector id in a hover tooltip) + a colour-coded state BADGE (green
-        # "Running", etc.) for at-a-glance health + a muted detail. Keeps the minimal
-        # list but restores the visible state badge (plain "streaming normally" text
-        # read as too subtle); outline + title-case to match the other status chips.
-        _badge_color = {"ok": "positive", "warn": "warning", "bad": "negative"}
+        # Compact one-line-per-connector: friendly role label (raw connector id in a hover
+        # tooltip) + its state ("Running", etc.) for at-a-glance health + a muted detail.
+        # The plain "streaming normally" text alone read as too subtle.
         for row in rows:
-            _border, _bg, icon_color, icon = _CDC_TONE_STYLE.get(
-                row.tone, _CDC_TONE_STYLE["warn"]
-            )
             with ui.row().classes("items-center gap-2 no-wrap w-full"):  # type: ignore[attr-defined]
-                ui.icon(icon, color=icon_color).classes("text-sm shrink-0")  # type: ignore[attr-defined]
                 ui.label(row.label or row.name).classes(  # type: ignore[attr-defined]
                     "text-sm text-gray-800 shrink-0"
                 ).tooltip(row.name)
                 if row.state:
-                    ui.badge(  # type: ignore[attr-defined]
-                        row.state.title(), color=_badge_color.get(row.tone, "grey")
-                    ).props("outline")
+                    render_state(
+                        ui,
+                        row.state.title(),
+                        tone="warning" if row.tone == "warn" else row.tone,
+                    )
                 ui.label(row.detail).classes(  # type: ignore[attr-defined]
                     "text-xs text-gray-500 truncate"
                 )
@@ -1788,8 +1733,8 @@ def _render_cdc_pipeline_health(
 # changes travel on one partition).
 SINK_STALL_NOTICE_BODY = (
     "The source is producing changes but the sink has applied none, so the target is "
-    "falling behind. The connector can still report RUNNING and no errored task while this "
-    "is happening, so RUNNING is not evidence that replication works — compare target row "
+    "falling behind. The connector can still report Running and no errored task while this "
+    "is happening, so Running is not evidence that replication works — compare target row "
     "counts. Then check the sink connector log. A repeating \"Commit of offsets timed out\" "
     "means the sink consumer was ejected from its group (it keeps its thread alive) and the "
     "gap will not close on its own: Stop CDC and Start CDC to rejoin the group. A repeating "
@@ -1845,7 +1790,7 @@ def _render_change_flow_status(ui, activity: "CdcActivitySummary") -> None:
             # strongest possible all-clear directly above its own gauge showing that rate.
             # So the line states what was measured and what it cannot rule out, and the
             # colour is neutral -- an operator timing cut-over must not read "drained" here.
-            ui.icon("pause_circle").classes("text-base text-sky-600")  # type: ignore[attr-defined]
+            ui.icon("pause_circle").classes("text-base text-gray-500")  # type: ignore[attr-defined]
             ui.label(  # type: ignore[attr-defined]
                 "At or below the idle floor "
                 f"({_fmt(activity.source_poll_rate)} in, {_fmt(activity.sink_send_rate)} out)"
@@ -2827,8 +2772,8 @@ def _render_cdc_dlq_panel(
     """Render the dead-letter queue as one cohesive, AWS-console-style card.
 
     A tinted notice band (tone from DLQ health -- :func:`_dlq_panel_tone`) carries
-    a leading status icon, the "Dead-letter queue (poison records)" title, a depth
-    badge, an optional refresh control, and the health message; below it sit the
+    a leading status icon, the "Dead-letter queue (poison records)" title, the
+    depth, an optional refresh control, and the health message; below it sit the
     per-table breakdown, the scrollable record table (visible even at high row
     counts via paging), and the download. ``on_refresh`` (optional) re-polls the
     sink's CloudWatch dead-letter log on demand instead of waiting for the ~5s
@@ -2842,22 +2787,18 @@ def _render_cdc_dlq_panel(
     with notice_panel(
         ui, tone=tone, header="Dead-letter queue (poison records)"
     ) as (header_row, _panel):
-        # Header band: icon + title + depth badge (left), refresh (right).
+        # Header band: icon + title + depth (left), refresh (right).
         with header_row:
-            _badge_color = (
-                "negative"
-                if tone == "error"
-                else "warning"
-                if tone == "warning"
-                else "grey-6"
-                if health.depth == 0
-                else "primary"
-            )
             _bound = getattr(migration_state, "cdc_dlq_coverage_bound", None)
-            ui.badge(  # type: ignore[attr-defined]
+            _depth = (
                 f"at least {health.depth} quarantined" if _bound
                 else f"{health.depth} quarantined"
-            ).props(f"color={_badge_color}")
+            )
+            # Any dead letter is a change that is missing on the target, also below the alarm.
+            if health.depth:
+                render_state(ui, _depth, tone="bad" if tone == "error" else "warning")
+            else:
+                render_tag(ui, _depth)
             ui.space()  # type: ignore[attr-defined]
             # Ask AI DBA to triage the poison records (only when there is something to
             # triage): reuses the CDC-assist DLQ-triage grounding in a conversational,
@@ -3006,7 +2947,7 @@ def _render_cdc_dlq_breakdown(
     with ui.row().classes("w-full items-center gap-1 flex-wrap"):  # type: ignore[attr-defined]
         ui.label("By table:").classes("text-xs text-gray-500")  # type: ignore[attr-defined]
         for table, count in ordered:
-            ui.badge(f"{table} ×{count}").props("color=grey-7 outline")  # type: ignore[attr-defined]
+            render_tag(ui, f"{table} ×{count}")
     # WHAT TO DO with a quarantine, and where the answer actually lives. The dead-letter
     # record says a row was dropped; only Validation says what the TARGET is missing or
     # holding as a result, per table and by primary key. The two are linked through the

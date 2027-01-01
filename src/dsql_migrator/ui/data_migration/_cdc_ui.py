@@ -213,7 +213,6 @@ from dsql_migrator.ui.data_migration._cdc_status import (
     _CDC_DEPLOY_STAGE_STYLE,
     _CDC_STAGE_ETA_SECONDS,
     _CDC_STAGE_LABELS,
-    _CDC_TONE_STYLE,
     _apply_cdc_status,
     _ascii_log,
     cdc_applied_rollup_detail,
@@ -1890,11 +1889,11 @@ def _render_cdc_start_point_card(
             )
             ui.space()  # type: ignore[attr-defined]
             if locked:
-                # The locked reason + how to change it rides on the badge tooltip, so
+                # The locked reason + how to change it rides on the state's tooltip, so
                 # no separate standing "CDC has started — locked…" line is needed.
                 # A Stop keeps the committed position and Start never rewinds it, so
                 # "stop CDC first" alone promised an edit that cannot move it back.
-                ui.badge("Locked", color="grey").props("outline").tooltip(  # type: ignore[attr-defined]
+                render_state(ui, "Locked").tooltip(
                     "CDC has started — the start point is locked. After a Stop, Start CDC "
                     "continues from the committed position; a different start point "
                     "(earlier or later) needs Delete CDC infrastructure and deploy it again "
@@ -1903,9 +1902,9 @@ def _render_cdc_start_point_card(
             elif waits_for_load and not resumes_from_offset:
                 render_state(ui, "Waits for the Full Load", tone="active")
             elif ready:
-                ui.badge("Ready", color="positive").props("outline")  # type: ignore[attr-defined]
+                render_state(ui, "Ready", tone="ok")
             else:
-                ui.badge("Action needed", color="warning").props("outline")  # type: ignore[attr-defined]
+                render_state(ui, "Action needed", tone="warning")
 
         # Resuming: no start point NEEDS choosing. The position lives in the connector's
         # offsets topic, not in anything this card can set, so the Automatic/Manual radio
@@ -3176,7 +3175,7 @@ def _render_cdc_state_unknown_notice(
     probe_error = getattr(migration_state, "cdc_probe_error", None)
     if probe_error:
         body = (
-            "The read-only AWS check that reads the live CDC state FAILED, so the tool "
+            "The read-only AWS check that reads the live CDC state failed, so the tool "
             "cannot tell whether a pipeline exists. Re-verifying the target will not "
             f"help — fix the AWS access first. Reported error: {probe_error}. Check the "
             "credentials/permissions (cloudformation:DescribeStacks) and the target "
@@ -3256,7 +3255,6 @@ def _render_cdc_start_action(
                     region=_session_region(session),
                 )
             )
-            _unstable_badge_color = quasar_color(_unstable_tone)
             # A teardown in flight outranks the connector phase: CloudFormation has not
             # removed the connectors yet, so discovery still reports "running" and the
             # badge read a green "Streaming" beside a body saying "Deleting
@@ -3266,26 +3264,30 @@ def _render_cdc_start_action(
             # header says about them.
             _shown = cdc_shown_state(migration_state, job_manager)
             _running = {
-                CdcShown.STREAMING: ("Streaming", "positive", "positive"),
-                CdcShown.BROKEN: ("Not streaming", "negative", "negative"),
-                CdcShown.STOPPING: ("Stopping…", "primary", "primary"),
-                CdcShown.DELETING: ("Deleting…", "primary", "primary"),
-            }.get(_shown, ("Not read yet", "grey", "grey"))
-            badge_text, badge_color, icon_color = (
-                (_teardown[0], _teardown[1], _teardown[1]) if _teardown is not None
+                CdcShown.STREAMING: ("Streaming", "ok"),
+                CdcShown.BROKEN: ("Not streaming", "bad"),
+                CdcShown.STOPPING: ("Stopping…", "active"),
+                CdcShown.DELETING: ("Deleting…", "active"),
+            }.get(_shown, ("Not read yet", "neutral"))
+            state_text, state_tone = (
+                _teardown if _teardown is not None
                 else _running if phase == "running" and not deploying
-                else ("Provisioning…", "primary", "primary") if phase == "provisioning"
-                else ("Working…", "primary", "primary") if deploying
-                else ("Incomplete", "warning", "warning") if phase == "partial"
-                else ("Infra ready", "primary", "primary") if phase == "infra"
-                else (_unstable_badge, _unstable_badge_color, _unstable_badge_color)
+                else ("Provisioning…", "active") if phase == "provisioning"
+                else ("Working…", "active") if deploying
+                else ("Incomplete", "warning") if phase == "partial"
+                # Nothing streams yet, or any more: not green.
+                else ("Infra ready", "neutral") if phase == "infra"
+                else (
+                    _unstable_badge,
+                    {"info": "active", "error": "bad"}.get(_unstable_tone, _unstable_tone),
+                )
                 if phase == "unstable"
-                else ("Not deployed", "grey", "grey")
+                else ("Not deployed", "neutral")
             )
-            ui.icon("rocket_launch", color=icon_color).classes("text-xl")  # type: ignore[attr-defined]
+            ui.icon("rocket_launch", color="primary").classes("text-xl")  # type: ignore[attr-defined]
             ui.label("CDC pipeline").classes("text-sm font-semibold")  # type: ignore[attr-defined]
             ui.space()  # type: ignore[attr-defined]
-            ui.badge(badge_text, color=badge_color).props("outline")  # type: ignore[attr-defined]
+            render_state(ui, state_text, tone=state_tone)
 
         # Live progress for whichever lifecycle job is in flight (or just done).
         # EXCEPT: a deploy job that the JobManager reconciled to FAILED only
@@ -3338,7 +3340,7 @@ def _render_cdc_start_action(
                         if still
                         else ""
                     )
-                    + "Streaming begins once both connectors reach RUNNING; this "
+                    + "Streaming begins once both connectors are running; this "
                     "view refreshes automatically."
                 ),
             )
@@ -7860,7 +7862,7 @@ _PG_RESNAPSHOT_CAUSE: dict[str, tuple[str, str, str]] = {
         "The slot does exist on the source, but tables that never loaded have no baseline "
         "-- resuming from it would leave their rows permanently absent, with no error. "
         "Re-snapshotting every selected table is the lossless route.",
-        "Retry the failed tables first: once the load reaches DONE the slot is honoured "
+        "Retry the failed tables first: once the load is complete the slot is honoured "
         "again and the gapless resume comes back on its own, with no re-read.",
     ),
     "dropped_rows": (
@@ -7912,7 +7914,7 @@ _PG_RESNAPSHOT_BRIEF: dict[str, str] = {
     "unfinished_load": (
         "This Full Load did not finish, so its replication slot is not used: every selected "
         "table is re-snapshotted before any change flows. Retry the failed tables first — "
-        "the gapless resume comes back on its own once the load reaches DONE."
+        "the gapless resume comes back on its own once the load is complete."
     ),
     "dropped_rows": (
         "Aurora DSQL refused some rows of this load, and you have not accepted that: every "
@@ -7943,13 +7945,13 @@ _PG_RESNAPSHOT_BRIEF: dict[str, str] = {
 _PG_RESNAPSHOT_RECOPIED: dict[str, tuple[Optional[str], str, Optional[str]]] = {
     "unfinished_load": (
         None,
-        "Retry the failed tables first: once the load reaches DONE the slot is honoured "
+        "Retry the failed tables first: once the load is complete the slot is honoured "
         "again and the resume from it comes back on its own, with no re-read -- gapless only "
         "if this Full Load did not append to rows already on the target. If it did, {rerun} "
         "instead{note}.",
         "This Full Load did not finish, so its replication slot is not used: every selected "
         "table is re-snapshotted before any change flows. Retry the failed tables first — "
-        "the resume from the slot comes back on its own once the load reaches DONE, gapless "
+        "the resume from the slot comes back on its own once the load is complete, gapless "
         "only if this Full Load did not append to rows already on the target.",
     ),
     "dropped_rows": (
@@ -12696,7 +12698,7 @@ def _render_deploy_stages(
         label = labels.get(chunk.chunk_id, chunk.chunk_id)
         in_progress = effective_status == "IN_PROGRESS"
         # Emphasize the running stage: a live animated hourglass spinner (instead of
-        # the static icon) plus a bold, pulsing primary label, so the eye is drawn
+        # the static icon) plus a bold, pulsing label, so the eye is drawn
         # to exactly which step is happening now.
         with ui.row().classes("items-center gap-2 no-wrap"):  # type: ignore[attr-defined]
             if in_progress:
@@ -12704,7 +12706,7 @@ def _render_deploy_stages(
             else:
                 ui.icon(icon, color=color).classes("text-base")  # type: ignore[attr-defined]
             label_classes = (
-                "text-sm font-semibold text-primary animate-pulse"
+                "text-sm font-semibold text-gray-900 animate-pulse"
                 if in_progress
                 else "text-xs text-gray-700"
             )
@@ -12716,7 +12718,7 @@ def _render_deploy_stages(
                 suffix = f" / {_format_eta_hint(eta)}" if _format_eta_hint(eta) else ""
                 ui.label(  # type: ignore[attr-defined]
                     f"{format_duration(max(0.0, elapsed))} elapsed{suffix}"
-                ).classes("text-xs text-primary font-medium")
+                ).classes("text-xs text-gray-700 font-medium")
             elif chunk.status == "PENDING":
                 hint = _format_eta_hint(etas.get(chunk.chunk_id, 0))
                 if hint:

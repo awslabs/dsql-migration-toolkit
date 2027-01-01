@@ -370,9 +370,9 @@ def test_run_incomplete_gives_a_failed_tables_failure_not_a_row_it_refused(monke
     assert "some tables failed and 1 row(s) were quarantined" in str(raised.value)
 
 
-@pytest.mark.parametrize("status, badge", [("FAILED", "first 2 refused rows"),
-                                           ("DONE", "2 rows dropped")])
-def test_the_card_lists_a_failed_tables_first_refused_rows(status, badge) -> None:
+@pytest.mark.parametrize("status, dropped", [("FAILED", "first 2 refused rows"),
+                                             ("DONE", "2 rows dropped")])
+def test_the_card_lists_a_failed_tables_first_refused_rows(status, dropped) -> None:
     # The same way out as for a dropped row, but not called dropped: the table did not load.
     from tests.test_ui_data_migration import _quar_render_ui
 
@@ -385,17 +385,14 @@ def test_the_card_lists_a_failed_tables_first_refused_rows(status, badge) -> Non
     job.status, job.progress_pct = status, 100.0
     latest = {"app.a": failure if status == "FAILED" else rows[-1][1]}
 
-    class _Ui(_quar_render_ui()[0]):
-        badge = _quar_render_ui()[0].label          # its double records no badge
-
-    ui = _Ui()
+    ui = _quar_render_ui()[0]()
     flu._render_full_load_progress(
         ui, job, flu.build_full_load_table_rows(job, None, latest), quarantine_records=rows,
         connections_ready=True, exclusion_route=lambda *_a: None,
         lob_candidates_for=lambda _t, *_named: [("photo", "longblob")],
     )
     shown = " | ".join(ui.texts)
-    assert badge in shown and "id=1" in shown
+    assert dropped in shown and "id=1" in shown
     assert (failure in shown) == (status == "FAILED")
     assert [b[0] for b in ui.buttons if b[0] == "Exclude column & reload"]
 
@@ -414,10 +411,7 @@ def test_ai_assist_on_the_card_asks_about_what_happened_to_the_table(status) -> 
     latest = {"app.a": failure if status == "FAILED" else rows[0][1]}
     asked: list = []
 
-    class _Ui(_quar_render_ui()[0]):
-        badge = _quar_render_ui()[0].label          # its double records no badge
-
-    ui = _Ui()
+    ui = _quar_render_ui()[0]()
     flu._render_full_load_progress(
         ui, job, flu.build_full_load_table_rows(job, None, latest), quarantine_records=rows,
         connections_ready=True,

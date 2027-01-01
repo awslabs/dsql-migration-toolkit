@@ -471,8 +471,10 @@ def test_the_combined_panel_says_the_run_waits_for_cdc(monkeypatch) -> None:
         def props(self, *_a):
             return self
 
-        def badge(self, *_a):
+        def icon(self, *_a, **_k):
             return self
+
+        label = icon
 
         def __enter__(self):
             return self

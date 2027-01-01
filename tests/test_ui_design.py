@@ -1793,7 +1793,9 @@ def look():
     styles += (
         "@layer utilities { .bg-white { background: white } .border { border-width: 1px }"
         " .text-gray-500 { color: var(--color-gray-500) }"
-        " .text-amber-700 { color: var(--color-amber-700) } .opacity-60 { opacity: .6 } }"
+        " .text-amber-700 { color: var(--color-amber-700) } .opacity-60 { opacity: .6 }"
+        " .inline-flex { display: inline-flex } .gap-1 { gap: 4px }"
+        " .items-center { align-items: center } .whitespace-nowrap { white-space: nowrap } }"
     )
     styles += "*, ::before, ::after { box-sizing: border-box }"
     css = (_STATIC / "console.css").read_text("utf-8") + design.FIT_TABLE_CSS
@@ -1823,6 +1825,14 @@ def _style(tab, selector: str, name: str, pseudo: str = "") -> str:
     )
 
 
+def _state(text: str) -> str:
+    """A cell of ``_state_cell.state_cell_html`` as the browser gets it from Vue."""
+    return (
+        "<span class='inline-flex items-center gap-1 whitespace-nowrap'>"
+        f"<i class='q-icon' style='font-size: 14px'></i>{text}</span>"
+    )
+
+
 _LEFT, _RIGHT = "text-left", "text-right"
 _TABLES = {
     # The columns of the app's tables: name, figures or states, and a text in the last one.
@@ -1830,8 +1840,8 @@ _TABLES = {
         "q-table--dense",
         [(_LEFT, "Table"), (_LEFT, "Status"), (_LEFT, "Rows (target / source est.)"),
          (_LEFT, "Progress"), (_LEFT, "Time"), (_LEFT, "Attempts")],
-        [["shop.orders", "Done", "2,000 / 2,000", "100%", "5m 40s", "1"],
-         [_LONG, "<span class='q-badge'>Done</span>", "2,000 / 2,000",
+        [["shop.orders", _state("Done"), "2,000 / 2,000", "100%", "5m 40s", "1"],
+         [_LONG, _state("Done"), "2,000 / 2,000",
           "<div style='min-width:140px'>100%</div>", "~1m 1s left", "1"]],
     ),
     "validation": _table(
@@ -1852,9 +1862,9 @@ _TABLES = {
         [(_LEFT, "Table"), (_LEFT, "Full Load")] + [(_RIGHT, t) for t in (
             "Full Load rows", "Inserts", "Updates", "Deletes", "Source rows (est.)",
             "Target rows", "Stream lag", "Quarantined")] + [(_LEFT, "Consistency")],
-        [[_LONG, "<span class='q-badge'>Done</span>", "850,123,456", "12,345", "1,204", "88",
+        [[_LONG, _state("Done"), "850,123,456", "12,345", "1,204", "88",
           "850,124,456", "850,123,999", "caught up", "0",
-          "<span class='q-badge'>data quarantined</span>"]],
+          _state("data quarantined")]],
     ),
 }
 
@@ -1874,7 +1884,7 @@ def test_a_long_name_does_not_push_a_column_out_of_view(look, name: str, width: 
         " const r = document.createRange(); r.selectNodeContents(e);"
         " return new Set([...r.getClientRects()].map(x => Math.round(x.bottom / 9))).size })"
     )
-    assert max(lines) <= 2  # a badge is a box and its text
+    assert max(lines) <= 2  # a badge is a box and its text, a state an icon and its text
     assert _style(tab, "td", "fontSize") == "13px"
 
 

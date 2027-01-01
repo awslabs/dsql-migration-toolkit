@@ -2304,7 +2304,7 @@ def _category_summary(results: Sequence[PrerequisiteResult]) -> str:
     """Return a short per-status count line for a category (e.g. ``1 failed · 2 passed``).
 
     A SKIP that stands in for a check NOT RUN because the source was unreachable
-    (``not_checked``) counts as "not checked", never as "skipped": an all-SKIP Source
+    (``not_checked``) counts as "not checked", never as "not applicable": an all-SKIP Source
     Configuration group read "Not applicable for this mode" for checks that very much
     apply, they just could not be asked.
     """
@@ -2320,13 +2320,10 @@ def _category_summary(results: Sequence[PrerequisiteResult]) -> str:
     counts = (
         (PrerequisiteStatus.FAIL, "failed"),
         (PrerequisiteStatus.WARN, "warning"),
-        (PrerequisiteStatus.INFO, "recommendation"),
         (PrerequisiteStatus.PASS, "passed"),
-        (PrerequisiteStatus.SKIP, "skipped"),
+        (PrerequisiteStatus.INFO, "for information"),
+        (PrerequisiteStatus.SKIP, "not applicable"),
     )
-    # Statuses whose label pluralizes by adding 's' (e.g. 2 warnings, 2
-    # recommendations); the rest read the same singular/plural (passed, failed).
-    _pluralize = {"warning", "recommendation"}
     parts: list[str] = []
     for status, label in counts:
         n = sum(1 for r in results if r.status is status)
@@ -2336,8 +2333,8 @@ def _category_summary(results: Sequence[PrerequisiteResult]) -> str:
             n -= not_checked
         if not n:
             continue
-        if label in _pluralize and n != 1:
-            label = f"{label}s"
+        if label == "warning" and n != 1:
+            label = "warnings"
         parts.append(f"{n} {label}")
     return " · ".join(parts)
 
@@ -4111,6 +4108,7 @@ def stale_error_notice(
     *,
     migration_type: MigrationType,
     error_migration_type: Optional[MigrationType],
+    dropped_rows: int = 0,
     quarantine_accepted: bool = False,
 ) -> Optional[tuple[str, str, str]]:
     """Return ``(tone, header, body)`` for the failure notice, or None to hide it.
@@ -4132,6 +4130,11 @@ def stale_error_notice(
     ``None`` means unknown (an older session), which is treated as "same type" so the
     behaviour is unchanged rather than silently softened.
 
+    ``dropped_rows``: how many rows the load dropped, when that is all it left open
+    (``_step_view.rows_dropped_by_a_complete_load``). Nothing failed then, and a red
+    "Migration failed" stood beside the amber "Loaded - 3 rows dropped". Only for an error
+    that offers to accept them: another one of the same session keeps its own text.
+
     ``quarantine_accepted`` hides the notice outright. "Accept quarantined rows &
     continue" is the operator RESOLVING this exact error: it marks Full Load DONE and the
     step then reports "Full Load complete -- with an accepted gap", which already names
@@ -4148,6 +4151,16 @@ def stale_error_notice(
     if quarantine_accepted:
         return None
     if error_migration_type is None or error_migration_type is migration_type:
+        if dropped_rows and "Accept quarantined rows" in error:
+            one = dropped_rows == 1
+            return (
+                "warning",
+                f"Every table is loaded, but {dropped_rows:,} {'row was' if one else 'rows were'} "
+                "dropped",
+                f"Aurora DSQL refused {'this row' if one else 'these rows'}. In the Full Load "
+                f"step, accept the missing {'row' if one else 'rows'} to continue, or fix the "
+                "cause shown there and reload the table.",
+            )
         return ("error", "Migration failed", error)
     # G25 (route rule B): the way to close it keeps the original start point. A Re-run Full
     # Load takes a new one, which a CDC stack that has streamed refuses until it is deployed

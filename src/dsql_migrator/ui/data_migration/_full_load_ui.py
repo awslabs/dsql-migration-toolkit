@@ -42,7 +42,13 @@ from dsql_migrator.core.target_introspector import (
     tables_with_rows,
     target_triggers,
 )
-from dsql_migrator.ui.design import inline_hint, render_code, render_notice
+from dsql_migrator.ui.design import (
+    inline_hint,
+    render_code,
+    render_notice,
+    render_state,
+    render_tag,
+)
 from dsql_migrator.ui.trigger_notices import (
     ViewsDroppedWith,
     dropped_notice,
@@ -128,6 +134,7 @@ from dsql_migrator.ui.data_migration._index_builds import (
     render_index_builds,
 )
 from dsql_migrator.ui.data_migration._state import RetryOffer
+from dsql_migrator.ui.data_migration._state_cell import state_cell, state_cell_html
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -1117,7 +1124,7 @@ def _open_confirm_dialog_now(
             elif action_tables:
                 with ui.row().classes("items-center gap-1 flex-wrap"):
                     for name in action_tables:
-                        ui.badge(name).props("color=blue-grey-6 outline")
+                        render_tag(ui, name)
             # Disclose the empty targets whose schema will be recreated to deliver
             # the primary key chosen in Schema Conversion. No choice is offered --
             # the table is empty, so there is nothing to lose and nothing to decide,
@@ -1169,11 +1176,11 @@ def _open_confirm_dialog_now(
                         )
                     ).classes("text-sm text-gray-800")
                     # A tick-to-choose dialog names its tables in the checklist above;
-                    # badges of every loaded table here would contradict the ticks.
+                    # the names of every loaded table here would contradict the ticks.
                     if not selectable:
                         with ui.row().classes("items-center gap-1 flex-wrap"):
                             for name in radio_tables:
-                                ui.badge(name).props("color=amber-8 outline")
+                                render_tag(ui, name)
                     reload_choice = ui.radio(
                         {
                             "append": "Append — keep existing rows, load only "
@@ -1550,11 +1557,11 @@ def _render_full_load_step(
     if selected_names:
         with ui.row().classes("items-center gap-1 flex-wrap"):
             for name in selected_names:
-                ui.badge(name).props("color=blue-grey-6 outline")
+                render_tag(ui, name)
     # No explanatory caption here. Its three claims are each already stated somewhere the
     # reader is better served:
     #   * "ticked in the object browser above" -- the picker's own caption says where the
-    #     selection came from, and the badges listing it sit directly above this line;
+    #     selection came from, and the names it holds sit directly above this line;
     #   * "as of one consistency watermark" -- the Export watermark panel shows the actual
     #     coordinate, not just the promise of one;
     #   * "the source is read only" -- the confirm dialog says it at the moment the user
@@ -2860,15 +2867,6 @@ def _retry_refusal(
     return None
 
 
-# Quasar color names for each per-table Full Load state badge.
-_LOAD_STATE_COLORS: dict[str, str] = {
-    "PENDING": "grey",
-    "IN_PROGRESS": "primary",
-    "DONE": "positive",
-    "FAILED": "negative",
-}
-
-
 def _quarantined_row_count(
     job: "MigrationJob", error_log: "ErrorLogStore", tables: "Optional[Sequence[str]]" = None
 ) -> int:
@@ -3288,10 +3286,10 @@ def _quarantine_detail_row(
     """Render one table's dropped rows: the table, every primary key, and the reason(s).
 
     Replaces a run-on log line ("quarantined row pk[id=3]: datatype limit greater than
-    1048576 bytes not supported for bytea") in which the table name sat in a badge above
-    and the PK was buried mid-sentence. The facts a reader acts on -- WHICH table, WHICH
-    rows, WHY -- are separately labelled, with the primary keys as monospace chips because
-    they are the handles you search the source with.
+    1048576 bytes not supported for bytea") in which the PK was buried mid-sentence. The
+    facts a reader acts on -- WHICH table, WHICH rows, WHY -- are separately labelled, with
+    the primary keys as monospace chips because they are the handles you search the source
+    with.
 
     One card per table keeps this compact as the count grows: 12 chips instead of 12 cards
     each repeating the same table name, reason and Reload button. Beyond that the chips are
@@ -3306,7 +3304,6 @@ def _quarantine_detail_row(
         "items-start gap-3 w-full no-wrap rounded-md border border-amber-200 "
         "bg-amber-50 p-3"
     ):
-        ui.icon("report_problem").classes("text-amber-600 text-lg")
         with ui.column().classes("gap-1 flex-1 min-w-0"):
             with ui.row().classes("items-center gap-2 flex-wrap"):
                 ui.label(table).classes("text-sm font-semibold text-gray-900")
@@ -3319,13 +3316,13 @@ def _quarantine_detail_row(
                         dropped = f"first {count}refused {noun}"
                     else:
                         dropped = f"{len(primary_keys)} {noun} dropped"
-                    ui.badge(dropped).props("color=amber-8")
                 else:
-                    ui.badge("dropped").props("color=amber-8")
+                    dropped = "dropped"
+                render_state(ui, dropped, tone="warning")
             if shown:
                 with ui.row().classes("items-center gap-1 flex-wrap"):
                     for pk in shown:
-                        ui.badge(pk).props("color=amber-8 outline").classes("font-mono")
+                        render_tag(ui, pk, classes="font-mono")
                     if hidden:
                         ui.label(f"+{hidden} more").classes(
                             "text-xs text-gray-500"
@@ -3342,22 +3339,34 @@ def _quarantine_detail_row(
                 action()
 
 
-# Friendly labels for each load state, used by the status-distribution chips.
+# The words of each load state on this page, and the tone each is shown with.
 _LOAD_STATE_LABELS: dict[str, str] = {
     "DONE": "Done",
     "IN_PROGRESS": "In progress",
     "FAILED": "Failed",
     "PENDING": "Pending",
 }
+_LOAD_STATE_TONES: dict[str, str] = {
+    "DONE": "ok",
+    "IN_PROGRESS": "active",
+    "FAILED": "bad",
+    "PENDING": "neutral",
+}
+
+
+def load_state_cell(state: str) -> dict[str, str]:
+    """A table's load state in the cell of a list."""
+    return state_cell(_LOAD_STATE_LABELS[state], _LOAD_STATE_TONES[state])
 
 
 def _render_table_state_summary(ui, rows: "Sequence[FullLoadTableRow]") -> None:
-    """Render colored chips with the table count in each load state (O(tables)).
+    """Render the table count of each load state (O(tables)).
 
-    A quarantining table settles as ``DONE``, so the state chips alone read "Done: 8" on
-    a run that permanently dropped rows -- the at-a-glance summary looked clean. An amber
-    chip is appended whenever anything was dropped so the loss is visible in the same
-    glance, before the reader scrolls to the table.
+    Only the counts that need the operator look like a problem: the failed tables, and the
+    dropped rows. A quarantining table settles as ``DONE``, so the states alone read
+    "Done: 8" on a run that permanently dropped rows -- the at-a-glance summary looked
+    clean. That count is appended whenever anything was dropped so the loss is visible in
+    the same glance, before the reader scrolls to the table.
     """
     counts = summarize_table_states(rows)
     dropped_rows = sum(row.rows_quarantined for row in rows)
@@ -3367,19 +3376,20 @@ def _render_table_state_summary(ui, rows: "Sequence[FullLoadTableRow]") -> None:
             count = counts.get(state, 0)
             if count == 0:
                 continue
-            color = _LOAD_STATE_COLORS.get(state, "grey")
-            ui.badge(f"{_LOAD_STATE_LABELS[state]}: {count}").props(
-                f"color={color}"
-            ).classes("text-sm q-px-sm q-py-xs")
+            text = f"{_LOAD_STATE_LABELS[state]}: {count}"
+            if state == "FAILED":
+                render_state(ui, text, tone="bad")
+            else:
+                render_tag(ui, text)
         if dropped_rows:
             row_noun = "row" if dropped_rows == 1 else "rows"
             table_noun = "table" if dropped_tables == 1 else "tables"
             verb = "could not be stored and was" if dropped_rows == 1 else (
                 "could not be stored and were"
             )
-            ui.badge(f"Dropped: {dropped_rows} {row_noun}").props(
-                "color=amber-8 outline"
-            ).classes("text-sm q-px-sm q-py-xs").tooltip(
+            render_state(
+                ui, f"Dropped: {dropped_rows} {row_noun}", tone="warning"
+            ).tooltip(
                 f"{dropped_rows} {row_noun} across {dropped_tables} {table_noun} "
                 f"{verb} permanently dropped. Those tables are marked in the Status "
                 "column; the rest of their rows loaded normally."
@@ -3474,14 +3484,16 @@ def _render_full_load_progress(
                 row, own_snapshots=row.table in _own_snapshots,
                 others_open=len(_open) > (row.table in _open),
             ),
-            "state": row.state,
-            "state_label": _LOAD_STATE_LABELS.get(row.state, row.state),
-            "state_color": _LOAD_STATE_COLORS.get(row.state, "grey"),
+            "state": load_state_cell(row.state),
             # Rows permanently dropped for this table. A quarantining table finishes
-            # DONE, so its status badge was identical to a clean table's -- the only
-            # hint was one amber panel below the whole table, which does not say WHICH
-            # row it belongs to once the table is paginated. 0 renders no badge.
-            "quarantined": row.rows_quarantined,
+            # DONE, so its state was identical to a clean table's -- the only hint was
+            # one amber panel below the whole table, which does not say WHICH row it
+            # belongs to once the table is paginated. A clean table says nothing here.
+            "quarantined": (
+                state_cell(f"{row.rows_quarantined} dropped", "warning")
+                if row.rows_quarantined
+                else None
+            ),
             "quarantined_tooltip": _quarantined_cell_tooltip(row),
             "rows": _rows_target_source_cell(row),
             "rows_tooltip": _rows_breakdown_tooltip(row),
@@ -3549,26 +3561,20 @@ def _render_full_load_progress(
         </q-td>
         """,
     )
-    # Colored status badge per row (visualizes each table's load state), plus an amber
-    # "N dropped" badge when rows were permanently quarantined. A quarantining table
-    # finishes DONE, so without this it is indistinguishable from a clean one in the
-    # Status column -- the amber panel below the table says a drop happened but not on
-    # which row, and it scrolls out of view / the row can be on another page.
+    # Each table's load state, plus "N dropped" as a warning when rows were permanently
+    # quarantined. A quarantining table finishes DONE, so without this it is
+    # indistinguishable from a clean one in the Status column -- the amber panel below the
+    # table says a drop happened but not on which row, and it scrolls out of view / the row
+    # can be on another page.
     table.add_slot(
         "body-cell-state",
-        r"""
-        <q-td :props="props">
-          <div class="row items-center no-wrap" style="gap:4px">
-            <q-badge :color="props.row.state_color" :label="props.row.state_label" />
-            <q-badge v-if="props.row.quarantined > 0" color="amber-8" outline
-                     class="items-center">
-              <q-icon name="report_problem" size="12px" class="q-mr-xs" />
-              {{ props.row.quarantined }} dropped
-              <q-tooltip>{{ props.row.quarantined_tooltip }}</q-tooltip>
-            </q-badge>
-          </div>
-        </q-td>
-        """,
+        '<q-td :props="props"><div class="row items-center no-wrap" style="gap:8px">'
+        + state_cell_html("state")
+        + state_cell_html(
+            "quarantined",
+            inside="<q-tooltip>{{ props.row.quarantined_tooltip }}</q-tooltip>",
+        )
+        + "</div></q-td>",
     )
     # Per-row progress bar (rows loaded vs source snapshot count) with a label;
     # falls back to the text cell ("loading..."/"—") when the percent is unknown.
@@ -3705,20 +3711,15 @@ def _render_full_load_progress(
 
     def _failure_row(*, table_name, message, tone, action=None) -> None:
         # One failure/quarantine entry with a STABLE layout that doesn't shift when
-        # the error text is long: the table badge + wrapping message sit in a
+        # the error text is long: the table name + wrapping message sit in a
         # flex-1 column on the left, and the fixed-width action (AI Assist, and for
         # quarantine a Reload) is pinned top-right -- so buttons never get pushed to
         # a second line by a long message (the old row-nowrap did).
         with ui.row().classes("items-start gap-2 w-full no-wrap"):
             with ui.column().classes("gap-0 flex-1 min-w-0"):
-                # negative = a real failure, warning = quarantine (rows dropped),
+                # error = a real failure, warning = quarantine (rows dropped),
                 # info = data complete but an index is missing.
-                _badge_color = {
-                    "error": "negative",
-                    "warning": "warning",
-                    "info": "info",
-                }.get(tone, "warning")
-                ui.badge(table_name).props(f"color={_badge_color} outline")
+                render_tag(ui, table_name)
                 inline_hint(ui, message, tone=tone, classes="text-xs break-words")
             if action is not None:
                 with ui.row().classes("items-center gap-1 no-wrap shrink-0"):

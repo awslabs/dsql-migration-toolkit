@@ -351,8 +351,10 @@ def test_the_combined_panel_names_each_blocked_table_once(monkeypatch) -> None:
         def props(self, *_a):
             return self
 
-        def badge(self, *_a):
+        def icon(self, *_a, **_k):
             return self
+
+        label = icon
 
         def __enter__(self):
             return self
