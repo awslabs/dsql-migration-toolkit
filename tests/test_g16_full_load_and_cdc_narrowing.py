@@ -1618,6 +1618,7 @@ def test_deploy_cdc_infrastructure_is_disabled_before_the_click_for_an_empty_cap
 
 _RETRY_BASE = ("Retry the failed tables before starting CDC -- streaming resumes from the "
                "snapshot, so it must not start on partial data.")
+_ACCEPT_BASE = "Accept the dropped rows, or reload their tables, before starting CDC."
 
 
 @pytest.mark.parametrize("job_status", ["FAILED", "CANCELLED"])
@@ -1640,16 +1641,17 @@ def test_a_run_level_failure_never_offers_the_untick_route(monkeypatch, job_stat
     assert [t for t in s.ui.texts if t.startswith(_RETRY_BASE)] == [_RETRY_BASE]
 
 
-@pytest.mark.parametrize("chunk", [_c("app.b", "FAILED"), _c("app.b", rows_quarantined=2)],
-                         ids=["failed", "quarantined"])
-def test_the_untick_route_is_offered_where_unticking_settles_the_step(monkeypatch,
-                                                                      chunk) -> None:
+@pytest.mark.parametrize("chunk, base", [
+    (_c("app.b", "FAILED"), _RETRY_BASE), (_c("app.b", rows_quarantined=2), _ACCEPT_BASE)],
+    ids=["failed", "quarantined"])
+def test_the_untick_route_is_offered_where_unticking_settles_the_step(monkeypatch, chunk,
+                                                                      base) -> None:
     from dsql_migrator.ui.data_migration import CONTINUE_HINT_FL_CDC
 
     job = _job("FAILED", [_c("app.a"), chunk], counts={"app.a": 1, "app.b": 3})
     s, _held = _failed_b_screen(monkeypatch, job=job)
-    assert [t for t in s.ui.texts if t.startswith(_RETRY_BASE)] == [
-        _RETRY_BASE + CONTINUE_HINT_FL_CDC]
+    assert [t for t in s.ui.texts if t.startswith((_RETRY_BASE, _ACCEPT_BASE))] == [
+        base + CONTINUE_HINT_FL_CDC]
     unticked, _held2 = _failed_b_screen(monkeypatch, job=job)
     unticked.state.set_selection(TableSelection(selected_tables=["app.a"]))
     _rerender(unticked)
