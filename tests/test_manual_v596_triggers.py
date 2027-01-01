@@ -246,11 +246,8 @@ _SECTION_3_4 = {
         "**Start migration** in the page header (**Re-run migration** after the first run) opens "
         "the same dialog",
         "The next dialog starts on **Append** again.",
-        "there the header button runs a load with no dialog",
-        "The activity log gets the trigger warning",
-        "The button refuses to run while you exclude columns, or while a table read in parts "
-        "still waits for CDC",
-        "Switch the migration type to Full load + CDC and run the load there.",
+        "so the header button there is **Continue to CDC**",
+        "switch the migration type to **Full load + CDC**",
     ),
     "ko": (
         "### 타깃 테이블의 트리거",
@@ -263,11 +260,8 @@ _SECTION_3_4 = {
         "페이지 헤더의 **Start migration**(첫 실행 뒤에는 **Re-run migration**)이 같은 대화 "
         "상자를 엽니다",
         "다음 대화 상자는 다시 **Append**로 시작합니다.",
-        "헤더 버튼이 대화 상자 없이 바로 적재를 실행합니다",
-        "트리거 경고는 활동 로그에 남습니다",
-        "제외한 컬럼이 있거나, 나누어 읽은 테이블이 아직 CDC를 기다리는 동안에는",
-        "버튼이 실행을 거부합니다. 마이그레이션 유형을 Full load + CDC로 바꾸고 거기서 적재를 "
-        "실행하세요.",
+        "헤더 버튼은 **Continue to CDC**입니다",
+        "마이그레이션 유형을 **Full load + CDC**로 바꾸세요",
     ),
     "ja": (
         "### ターゲットのテーブルのトリガー",
@@ -280,10 +274,8 @@ _SECTION_3_4 = {
         "ページヘッダーの **Start migration** (最初の実行の後は **Re-run migration**) は、Full Load を"
         "含む移行タイプでは同じダイアログを開きます",
         "次に開くダイアログは、再び **Append** が選ばれた状態で始まります。",
-        "ヘッダーのボタンはダイアログを表示せずにロードを実行します",
-        "トリガーの警告は、アクティビティログに記録されます",
-        "列を除外している間と、分割して読み取ったテーブルが CDC を待っている間は、ボタンは実行を拒否します",
-        "移行タイプを Full load + CDC に切り替えて、そこでロードを実行してください。",
+        "ヘッダーのボタンは **Continue to CDC** です",
+        "移行タイプを **Full load + CDC** に切り替えてください。",
     ),
 }
 
