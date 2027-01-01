@@ -97,6 +97,7 @@ from dsql_migrator.ui.workflow import (
     OptionalTool,
     WorkflowStep,
     build_workflow_sidebar,
+    resume_title,
 )
 
 if TYPE_CHECKING:
@@ -104,6 +105,7 @@ if TYPE_CHECKING:
 
 # Stable view key for the Query Playground optional tool (persisted active_view).
 _QUERY_PLAYGROUND_VIEW = "query_playground"
+_QUERY_PLAYGROUND_LABEL = "Query Converter"
 
 # In-memory, per-session connection state. A plain process-memory store keeps
 # credentials out of any persisted storage (Property 7).
@@ -1012,6 +1014,10 @@ def build_page(
                 SESSION_STORE,
                 session_id,
                 on_next=go_to_first_step,
+                back_to=resume_title(
+                    SESSION_STORE.get_or_create(session_id),
+                    {_QUERY_PLAYGROUND_VIEW: _QUERY_PLAYGROUND_LABEL},
+                ),
                 on_connection_change=on_connection_change,
                 defaults=connect_defaults,
                 open_ai_scope=_open_ai_scope,
@@ -1099,7 +1105,7 @@ def build_page(
                 # are optional extras on top -- and it pairs with Step 2's "Schema
                 # Conversion" (schemas there, queries here). The caption still names
                 # the test, so nothing is hidden by the narrower title.
-                label="Query Converter",
+                label=_QUERY_PLAYGROUND_LABEL,
                 caption="Optional · Convert & test app queries",
                 icon="science",
                 content=query_playground_content,

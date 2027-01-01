@@ -67,6 +67,7 @@ class SessionConnectionState:
         "aws_profile",
         "active_view",
         "active_view_since",
+        "resume_view",
         "_migration_type",
         "_migration_type_chosen",
         "_cdc_infra_inputs",
@@ -158,6 +159,10 @@ class SessionConnectionState:
         # When the user moved to that view (UTC; None before any move): Cut over takes a
         # fresh read of the foreign keys each time it is opened (G142). Never persisted.
         self.active_view_since: Optional[datetime] = None
+        # Of a restored session: the last view that is not Connect. Connect, where the
+        # connections are tested again, goes back to it. None in a session that was not
+        # restored, or was restored on Connect.
+        self.resume_view: Optional[str] = None
         # The migration pattern the user chose on the Data Migration step
         # (Full load / CDC / Full+CDC). Promoted to the session (was previously
         # only on DataMigrationState) so it is chosen ONCE, early, right after
@@ -350,6 +355,8 @@ class SessionConnectionState:
         if view != self.active_view:
             self.active_view_since = datetime.now(timezone.utc)
         self.active_view = view
+        if self.resume_view and view and view != "connect":
+            self.resume_view = view
 
     @property
     def migration_type(self) -> "MigrationType":  # noqa: F821 - lazy-imported type
@@ -504,6 +511,7 @@ class SessionConnectionState:
         self.aws_profile = None
         self.active_view = None
         self.active_view_since = None
+        self.resume_view = None
         self._migration_type = "full_load_only"
         self._migration_type_chosen = False
         self._cdc_infra_inputs = {}

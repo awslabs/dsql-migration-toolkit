@@ -1,0 +1,180 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""What is around the steps: the main button of the step header, the way back from Connect after
+a restart."""
+
+from __future__ import annotations
+
+import sys
+import types
+from types import SimpleNamespace
+
+import pytest
+
+from dsql_migrator.core.models import StepStatus
+from dsql_migrator.ui import workflow as wf
+from dsql_migrator.ui.evaluation import EvaluationState
+from dsql_migrator.ui.schema_conversion import SchemaConversionState
+from dsql_migrator.ui.session import SessionConnectionState, SessionStore
+from dsql_migrator.ui.session_persistence import (
+    apply_session_snapshot,
+    capture_session_snapshot,
+)
+from dsql_migrator.ui.data_migration import DataMigrationState
+from dsql_migrator.ui.workflow import StepAction, StepView, WorkflowStep, with_status
+from tests.test_s3_bucket_owner import _NoPanel
+from tests.test_ui_connect_ai_status import _io_bound, _render, _Ui
+
+DONE, FAILED = StepStatus.DONE, StepStatus.FAILED
+TOOL = "query_playground"
+
+
+def _session(*done: WorkflowStep, view: WorkflowStep = WorkflowStep.FULL_LOAD) -> SessionStore:
+    sessions = SessionStore()
+    session = sessions.get_or_create("s1")
+    for step in done:
+        session.set_workflow(with_status(session.workflow, step, DONE))
+    session.restore_workflow_unlock(True)
+    session.set_active_view(view.value)
+    return sessions
+
+
+_BEFORE = (WorkflowStep.EVALUATION, WorkflowStep.SCHEMA_CONVERSION)
+
+
+def _shell(monkeypatch, sessions, *, view=None, **kwargs) -> _Ui:
+    ui = _Ui()
+    fake = types.ModuleType("nicegui")
+    fake.ui = ui
+    fake.run = SimpleNamespace(io_bound=_io_bound, cpu_bound=_io_bound)
+    monkeypatch.setitem(sys.modules, "nicegui", fake)
+    monkeypatch.setattr(wf, "build_ai_panel", lambda *_a, **_k: _NoPanel())
+    ui.connects = []
+    wf.build_workflow_sidebar(
+        sessions, "s1", app_title="t", version="v",
+        connect_builder=lambda go_on, _changed: ui.connects.append(go_on),
+        step_content={step: lambda _refresh: None for step in wf.ordered_steps()},
+        step_views={WorkflowStep.FULL_LOAD: lambda: view},
+        optional_tools={TOOL: wf.OptionalTool(
+            TOOL, "Query Converter", "", "science", lambda _refresh: None)},
+        **kwargs,
+    )
+    return ui
+
+
+def _step_buttons(ui: _Ui) -> dict:
+    """The buttons beside the step's title, filled or not."""
+    names = ("Start migration", "Re-run migration", "Next: Validation", "Retry unfinished tables")
+    header: dict = {}
+    for el in ui.els:
+        if el.kind == "button" and el.text in names and el.text not in header:
+            header[el.text] = "outline" not in el.props_str
+    return header
+
+
+@pytest.mark.parametrize(
+    ("status", "view", "buttons"),
+    [
+        (DONE, None, {"Re-run migration": False, "Next: Validation": True}),
+        (DONE, StepView("Streaming", "active"),
+         {"Re-run migration": False, "Next: Validation": True}),
+        # Nothing is pushed while the step has a problem that its page explains.
+        (DONE, StepView("Loaded - 3 rows dropped", "warning"),
+         {"Re-run migration": False, "Next: Validation": False}),
+        (DONE, StepView("2 tables differ", "bad"),
+         {"Re-run migration": False, "Next: Validation": False}),
+        (DONE, StepView("2 tables not loaded", "bad",
+                        StepAction("Retry unfinished tables", lambda: None)),
+         {"Retry unfinished tables": True, "Next: Validation": False}),
+        (FAILED, None, {"Re-run migration": True}),
+        (StepStatus.NOT_STARTED, None, {"Start migration": True}),
+    ],
+)
+def test_the_step_header_has_one_filled_button(monkeypatch, status, view, buttons) -> None:
+    sessions = _session(*_BEFORE)
+    session = sessions.get_or_create("s1")
+    session.set_workflow(with_status(session.workflow, WorkflowStep.FULL_LOAD, status))
+    shown = _step_buttons(_shell(monkeypatch, sessions, view=view))
+    if status is not DONE:
+        shown.pop("Next: Validation")  # the one below the content, disabled
+    assert shown == buttons and sum(shown.values()) <= 1
+
+
+# --- after a restart -------------------------------------------------------------------------
+
+
+def _restarted(view: str, *done: WorkflowStep) -> SessionStore:
+    """The sessions of a new process, with the saved session of an operator who was on ``view``."""
+    old = _session(*done).get_or_create("s1")
+    old.set_active_view(view)
+    migration = DataMigrationState()
+    migration.bind_session(old)
+    saved = capture_session_snapshot(
+        "s1", old, EvaluationState(), SchemaConversionState(), migration
+    )
+    sessions = SessionStore()
+    session, migration = sessions.get_or_create("s1"), DataMigrationState()
+    migration.bind_session(session)
+    apply_session_snapshot(
+        saved, session, EvaluationState(), SchemaConversionState(), migration
+    )
+    return sessions
+
+
+def _back_to(session) -> "str | None":
+    return wf.resume_title(session, {TOOL: "Query Converter"})
+
+
+@pytest.mark.parametrize(
+    ("view", "title"),
+    [
+        ("full_load", "Data Migration"), ("validation", "Validation"), (TOOL, "Query Converter"),
+        ("evaluation", None), ("connect", None), ("cut_over", None), ("gone", None),
+    ],
+)
+def test_connect_goes_back_to_where_a_restored_session_was(monkeypatch, view, title) -> None:
+    sessions = _restarted(view, *_BEFORE, WorkflowStep.FULL_LOAD)
+    session = sessions.get_or_create("s1")
+    assert _back_to(session) == title
+    ui = _shell(monkeypatch, sessions)
+    if view == "full_load":
+        ui.find_button("Open Connect").click()
+        assert session.active_view == "connect" and _back_to(session) == title
+    elif not ui.connects:
+        return
+    ui.connects[-1]()
+    assert session.active_view == (view if title else "evaluation")
+
+
+def test_the_way_back_follows_the_operator() -> None:
+    session = _restarted("full_load", *_BEFORE, WorkflowStep.FULL_LOAD).get_or_create("s1")
+    for view in ("validation", "connect"):
+        session.set_active_view(view)
+    assert _back_to(session) == "Validation"
+    session.clear()  # Start over
+    assert session.resume_view is None and _back_to(session) is None
+
+
+def test_a_session_that_was_not_restored_goes_on_to_evaluation(monkeypatch) -> None:
+    sessions = _session(*_BEFORE)
+    session = sessions.get_or_create("s1")
+    session.source_verified = session.target_verified = True
+    assert all(el.text != "Open Connect" for el in _shell(monkeypatch, sessions).els)
+    session.set_active_view("connect")
+    assert _back_to(session) is None
+
+
+@pytest.mark.parametrize(
+    ("back_to", "label"), [(None, "Next: Evaluation"), ("Validation", "Back to Validation")]
+)
+def test_connects_last_button_says_where_it_goes(back_to, label) -> None:
+    went: list = []
+    ui, state = _render(lambda _s: None, back_to=back_to, on_next=lambda: went.append(1))
+    button = ui.find_button(label)
+    assert not button.enabled
+    button.click()
+    assert went == []
+    state.source_verified = state.target_verified = True
+    button.click()
+    assert went == [1]

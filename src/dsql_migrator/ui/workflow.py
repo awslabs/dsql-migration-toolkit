@@ -49,6 +49,7 @@ from dsql_migrator.ui.design import (
     CODE_TEXT_CLASSES,
     STATE_TONES,
     inline_hint,
+    notice_container,
     render_notice,
     render_state,
     render_status_pill,
@@ -1306,17 +1307,41 @@ def reconnect_notice(state: "object") -> Optional[str]:
     return None
 
 
-def _render_reconnect_banner(ui: object, state: "object") -> None:
+def _render_reconnect_banner(
+    ui: object, state: "object", open_connect: Callable[[], None]
+) -> None:
     """Render the resume hint banner when a reconnected session needs re-verifying."""
     notice = reconnect_notice(state)
     if not notice:
         return
-    render_notice(
+    with notice_container(
         ui,
         tone="warning",
         header="Reconnected — re-verify your connections",
         body=notice,
-    )
+    ):
+        ui.button("Open Connect", on_click=open_connect).props(  # type: ignore[attr-defined]
+            "outline color=primary icon=link"
+        )
+
+
+def _resume_view(state: "object", tools: Mapping[str, object]) -> object:
+    """The view a restored session goes back to from Connect: a step that can be opened, an
+    optional tool, or ``None`` when Evaluation is next as in any other session."""
+    stored = getattr(state, "resume_view", None)
+    if stored in tools:
+        return stored
+    for step in ordered_steps()[1:]:
+        if step.value == stored and is_prerequisite_met(state.workflow, step):  # type: ignore[attr-defined]
+            return step
+    return None
+
+
+def resume_title(state: "object", tools: Mapping[str, str]) -> Optional[str]:
+    """The title of the view Connect's last button goes back to (``tools``: the optional
+    tools' labels by view key), or ``None`` when it goes on to Evaluation."""
+    view = _resume_view(state, tools)
+    return step_title(view) if isinstance(view, WorkflowStep) else tools.get(view)  # type: ignore[arg-type]
 
 
 def state_bucket_notice(
@@ -1584,8 +1609,9 @@ def build_workflow_sidebar(
         refresh_all()
 
     def go_to_first_step() -> None:
-        # Advance from Connect into the first workflow step (Evaluation).
-        select(ordered_steps()[0])
+        # Advance from Connect into the first workflow step (Evaluation), or back to where a
+        # restored session was.
+        select(_resume_view(state, tools) or ordered_steps()[0])
 
     # Hand the navigation function back to the caller (e.g. so a step screen can
     # jump straight to another step, like "skip conversion -> Data Migration").
@@ -2033,7 +2059,7 @@ def build_workflow_sidebar(
             # Resume hint when restored progress needs the connections re-verified.
             # Pinned to the very top (above the orientation diagram) so the "re-verify
             # to resume" call-to-action is the first thing seen after a reconnect.
-            _render_reconnect_banner(ui, state)
+            _render_reconnect_banner(ui, state, lambda: select(_CONNECT_VIEW))
             # Orientation banner: source -> migration tool -> Aurora DSQL, shown
             # on every workflow step (not on Connect) to aid understanding. The
             # current step drives the middle node's active-stage label.
@@ -2226,5 +2252,6 @@ __all__ = [
     "build_migration_diagram",
     "DiagramNode",
     "reconnect_notice",
+    "resume_title",
     "build_workflow_sidebar",
 ]
