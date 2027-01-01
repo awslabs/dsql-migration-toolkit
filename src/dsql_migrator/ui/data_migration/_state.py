@@ -535,6 +535,11 @@ class DataMigrationState:
         # The connectors whose task health was read since then. MSK reports a connector as
         # RUNNING also when its task has stopped, so without this nothing says that it streams.
         self.cdc_tasks_read: frozenset[str] = frozenset()
+        # When the connectors were last read by a poll, and why the latest poll could not read
+        # them (None: it could). A failed read keeps the earlier view, so only these tell a
+        # screen that what it shows is old.
+        self.cdc_status_read_at: Optional[datetime] = None
+        self.cdc_status_read_error: Optional[str] = None
         # Table set reconciled from the live cdc-stack's ``TableIncludeList`` param
         # (the source connector's table.include.list = each table's ``.name``). This
         # lets an ADOPTED / out-of-band pipeline -- one this session did not itself
@@ -1387,6 +1392,13 @@ class DataMigrationState:
         with self._lock:
             self.cdc_status_view = view
 
+    def note_cdc_status_read(self, at: datetime, error: Optional[str] = None) -> None:
+        """Record a poll of the connectors at ``at``; ``error``: why it could not read them."""
+        with self._lock:
+            self.cdc_status_read_error = error
+            if error is None:
+                self.cdc_status_read_at = at
+
     def note_cdc_tasks_read(self, names: "Iterable[str]") -> None:
         """Record that the task health of these connectors was read."""
         with self._lock:
@@ -1434,6 +1446,7 @@ class DataMigrationState:
             if job_id is not None and kind in ("start", "stop", "delete"):
                 self.cdc_activity = None
                 self.cdc_status_view = None
+                self.cdc_status_read_at = self.cdc_status_read_error = None
                 self.cdc_connectors_read = False
                 self.cdc_tasks_read = frozenset()
                 self._cdc_discovery_monotonic = None
@@ -1962,6 +1975,7 @@ class DataMigrationState:
             self.cdc_lag_read_failed = False
             self.cdc_replication_lag_series = []
             self.cdc_activity = None
+            self.cdc_status_read_at = self.cdc_status_read_error = None
             # Slot health belongs to the previously-targeted stack's slot.
             self.cdc_slot_health = None
             self.cdc_slot_health_at = None

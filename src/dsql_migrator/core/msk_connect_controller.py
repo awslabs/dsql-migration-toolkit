@@ -295,6 +295,9 @@ class MskConnectController:
         # Serializes overlapping reads (the Data Migration poll and the cut-over check can
         # share one controller), so the cursor and seen-id set are never raced.
         self._dlq_lock = threading.Lock()
+        #: Why the latest list of the connectors failed (``None``: it did not), for a screen
+        #: that has to say why it cannot show them.
+        self.list_error: Optional[str] = None
         # SEPARATE read position for the value-conversion read (see
         # value_conversion_failures). It reads the SAME log group with a different
         # pattern, and sharing the DLQ cursor above would let the far more frequent
@@ -761,10 +764,12 @@ class MskConnectController:
         try:
             client = self._client("kafkaconnect")
             response = client.list_connectors()
+            self.list_error = None
             return True, list(response.get("connectors", []) or [])
-        except Exception:  # noqa: BLE001 - cannot see them != they do not exist
+        except Exception as exc:  # noqa: BLE001 - cannot see them != they do not exist
             import logging
 
+            self.list_error = (str(exc).splitlines() or [type(exc).__name__])[0][:300]
             logging.getLogger(__name__).warning(
                 "kafkaconnect:ListConnectors failed", exc_info=True
             )

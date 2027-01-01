@@ -74,6 +74,7 @@ from dsql_migrator.ui.data_migration._cdc_status import (
     cdc_dlq_summary,
     cdc_error_log_key,
     is_cdc_error_record,
+    land_detached,
     sink_not_applying,
 )
 # The column-exclusion and table-set locks moved to _table_set_lock.py (cdcui-5); every name
@@ -248,12 +249,47 @@ _CONSISTENCY_LEGEND_HELP = (
 )
 
 
-def _lag_span(ms: int) -> str:
+async def read_cdc_status(migration_state, tables, *, logs: bool = True) -> None:
+    """One reading of the connectors, on a worker thread, and its result on the session.
+
+    The poll of the CDC step and of the box on Cut over. ``logs`` off: without the dead-letter
+    and value-conversion logs, for a page that reads the dead letters itself.
+    """
+    from nicegui import run
+
+    async def _fetch_and_land() -> None:
+        # Detached from the caller's timer (see land_detached): the worker has already moved
+        # the DLQ cursor past the dead letters it read, so a poll cancelled by a refresh
+        # or a step change must still fold them -- the cut-over gate counts on it.
+        try:
+            fetched = await run.io_bound(_fetch_cdc_status, migration_state, tables, logs)
+        except Exception:  # noqa: BLE001 - keep the last good view on any error
+            fetched = None
+        if fetched is not None:
+            _apply_cdc_status(migration_state, fetched)
+        elif _cdc_is_streaming(migration_state):
+            migration_state.record_cdc_lag_read(None)  # nothing was read at all
+
+    await land_detached(_fetch_and_land)
+
+
+def lag_span_text(ms: int) -> str:
     """A replication lag as text: ``"under 1s"``, ``"2.5s"``, ``"12m 3s"``, ``"1h 2m"``."""
     secs = ms / 1000.0
     if secs < 1:
         return "under 1s"
     return f"{secs:.1f}s" if secs < 60 else format_duration(int(secs))
+
+
+def lag_age_text(at: datetime, now: datetime) -> str:
+    """How long ago the sink applied the change of a lag datapoint (``at``: when its bucket
+    starts): ``"under 1 min"``, ``"12 min"``, ``"1h 2m"``."""
+    idle = (now - at).total_seconds() - LAG_BUCKET_SECONDS
+    return (
+        "under 1 min" if idle < 60
+        else f"{int(idle // 60)} min" if idle < 3600
+        else format_duration(idle)
+    )
 
 
 def _stream_lag_text(row, *, now: datetime, read_failed: bool, stopped: bool) -> str:
@@ -270,7 +306,7 @@ def _stream_lag_text(row, *, now: datetime, read_failed: bool, stopped: bool) ->
         return "unknown"
     lag = row.replication_lag_ms
     if lag is not None and not stopped:
-        return "caught up" if lag < 1000 else f"{_lag_span(lag)} behind"
+        return "caught up" if lag < 1000 else f"{lag_span_text(lag)} behind"
     gap = row.pk_gap if row.marks_current else None
     if gap is not None and gap > 0:
         return f"{gap:,} behind (PK)"
@@ -278,13 +314,8 @@ def _stream_lag_text(row, *, now: datetime, read_failed: bool, stopped: bool) ->
         return "caught up"
     if row.last_lag is None:
         return "—"
-    idle = (now - row.last_lag.at).total_seconds() - LAG_BUCKET_SECONDS
-    age = (
-        "under 1 min" if idle < 60
-        else f"{int(idle // 60)} min" if idle < 3600
-        else format_duration(idle)
-    )
-    return f"no change applied for {age} (last one was {_lag_span(row.last_lag.ms)} late)"
+    age = lag_age_text(row.last_lag.at, now)
+    return f"no change applied for {age} (last one was {lag_span_text(row.last_lag.ms)} late)"
 
 
 def _source_estimate_header_tip(source_type) -> str:
@@ -1549,29 +1580,13 @@ def _render_cdc_live_monitoring(
         # happens back on the loop after the fetch returns.
         from nicegui import run
 
-        from dsql_migrator.ui.data_migration._cdc_status import (
-            _ensure_cdc_controller,
-            land_detached,
-        )
+        from dsql_migrator.ui.data_migration._cdc_status import _ensure_cdc_controller
 
         # Scope the scan-free applied-ops metric read (InsertsApplied / UpdatesApplied /
         # DeletesApplied, from which the panel derives net rows) to the migrated table set.
         tables = _migration_status_tables(migration_state, job_manager)
 
-        async def _fetch_and_land() -> None:
-            # Detached from this timer (see land_detached): the worker has already moved
-            # the DLQ cursor past the dead letters it read, so a poll cancelled by a refresh
-            # or a step change must still fold them -- the cut-over gate counts on it.
-            try:
-                fetched = await run.io_bound(_fetch_cdc_status, migration_state, tables)
-            except Exception:  # noqa: BLE001 - keep the last good view on any error
-                fetched = None
-            if fetched is not None:
-                _apply_cdc_status(migration_state, fetched)
-            elif _cdc_is_streaming(migration_state):
-                migration_state.record_cdc_lag_read(None)  # nothing was read at all
-
-        await land_detached(_fetch_and_land)
+        await read_cdc_status(migration_state, tables)
         # A connector stopped, or runs again: the pipeline card, its actions and the step's
         # header show the state they were drawn with. Redraw the page once, and not on every
         # poll: a redraw loses a click that lands during it. The connectors are read again

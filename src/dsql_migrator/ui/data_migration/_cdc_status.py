@@ -2478,7 +2478,7 @@ def _settle_cdc_connector_diagnoses(migration_state, adjusted, health) -> None:
             note(True)
 
 
-def _fetch_cdc_status(migration_state, tables=None):
+def _fetch_cdc_status(migration_state, tables=None, logs=True):
     """Read connector state + CloudWatch task health (BLOCKING network I/O).
 
     Returns ``(statuses, health, dlq_errors, applied_ops, lag_points, lag_series)`` from
@@ -2496,6 +2496,9 @@ def _fetch_cdc_status(migration_state, tables=None):
     ``tables`` (the migrated table set) scopes the scan-free per-table applied-ops
     metrics read; omitted (non-UI callers) -> skipped. The value-conversion read uses
     it to tell a table name holding a '.' from its column, else the reconciled tables.
+    ``logs`` off skips the dead-letter and the value-conversion read: a page with its own
+    dead-letter check would count a record twice. Whether the connectors could be read, and
+    when, goes to ``note_cdc_status_read``.
     """
     controller = getattr(migration_state, "cdc_controller", None)
     names = list(getattr(migration_state, "cdc_connector_names", []) or [])
@@ -2504,7 +2507,10 @@ def _fetch_cdc_status(migration_state, tables=None):
     try:
         statuses = controller.connector_statuses(names)
         health = controller.connector_health(names)
-    except Exception:  # noqa: BLE001 - keep the last good view on any error
+    except Exception as exc:  # noqa: BLE001 - keep the last good view on any error
+        migration_state.note_cdc_status_read(
+            datetime.now(timezone.utc), (str(exc).splitlines() or [type(exc).__name__])[0][:300]
+        )
         return None
     # Best-effort: why a connector stopped, from its worker log -- only for a stopped one,
     # throttled and sticky, so a healthy pipeline makes no log call at all. Never fatal.
@@ -2566,7 +2572,7 @@ def _fetch_cdc_status(migration_state, tables=None):
     dlq_errors: list = []
     stack_name = getattr(migration_state, "cdc_stack_name", None)
     reader = getattr(controller, "dlq_errors", None)
-    if callable(reader) and stack_name:
+    if callable(reader) and stack_name and logs:
         _group = cdc_dlq_log_group(stack_name)
         # Stamped BEFORE the read: the cut-over gate compares it with the validation
         # finish time, so it must never claim more than the read can have seen.
@@ -2622,7 +2628,7 @@ def _fetch_cdc_status(migration_state, tables=None):
     # poll which read nothing new and a controller rebuild; re-reading is idempotent, so
     # unlike the DLQ count it needs no cursor seeding.
     conv_reader = getattr(controller, "value_conversion_failures", None)
-    if callable(conv_reader) and stack_name:
+    if callable(conv_reader) and stack_name and logs:
         from dsql_migrator.core.cdc_value_conversion import VALUE_CONVERSION_MAX_TRACKED
 
         # The streamed names tell a logged "<table>.<column>" apart where a table name
@@ -2650,6 +2656,12 @@ def _fetch_cdc_status(migration_state, tables=None):
                 seen_columns.add(key)
                 known.append(failure)
             migration_state.cdc_value_conversion_failures = known
+    migration_state.note_cdc_status_read(
+        datetime.now(timezone.utc),
+        None
+        if statuses is not None
+        else getattr(controller, "list_error", None) or "The connectors could not be listed.",
+    )
     return statuses, health, dlq_errors, applied_ops, lag_points, lag_series
 
 
@@ -3578,8 +3590,8 @@ def read_cdc_dlq_once(migration_state, session) -> tuple:
     the event loop. Reuses the session's controller when it was built for the current
     identity (so its cursor and seen ids carry on); otherwise builds one seeded from the
     session's cursor and keeps it only in ``cdc_dlq_gate_reader`` -- never as the
-    session's ``cdc_controller``, so Cut over and Validation have no discovery side
-    effects -- so a page-capped read is CONTINUED by the next one rather than restarted.
+    session's ``cdc_controller``, so this read has no discovery side effects -- and a
+    page-capped read is CONTINUED by the next one rather than restarted.
     One ``dlq_errors`` call, bounded by its page cap. A failure becomes a record with
     ``ok=False`` and a value-free code, never an exception: the gate must tell "could not
     read" from "nothing there".
