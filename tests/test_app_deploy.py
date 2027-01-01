@@ -42,6 +42,8 @@ DSQL_ARN = f"arn:aws:dsql:{REGION}:{ME}:cluster/{CLUSTER}"
 CERT = f"arn:aws:acm:{REGION}:{ME}:certificate/real"
 TEST_CERT = f"arn:aws:acm:{REGION}:{ME}:certificate/selfsigned"
 NAME = "dsql-migration-toolkit"
+SHOP = f"shop.x.{REGION}.rds.amazonaws.com"
+WRITER = f"aurora.cluster-x.{REGION}.rds.amazonaws.com"
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 DEPLOY = Path(__file__).resolve().parent.parent / "deploy"
 PUBLISHED = yaml.safe_load((DEPLOY / "cloudformation.yaml").read_text())["Parameters"][
@@ -100,7 +102,7 @@ class FakeAws:
         self.cluster_status = "ACTIVE"
         self.instances = {
             "shop": {
-                "Engine": "mysql", "Endpoint": {"Port": 3307},
+                "Engine": "mysql", "Endpoint": {"Address": SHOP, "Port": 3307},
                 "VpcSecurityGroups": [
                     {"VpcSecurityGroupId": "sg-old", "Status": "removing"},
                     {"VpcSecurityGroupId": "sg-1", "Status": "active"},
@@ -485,6 +487,7 @@ def test_first_deploy_finds_everything_from_the_cluster_and_the_source(aws: Fake
         "ServiceSubnetIds": "subnet-priv-a,subnet-priv-b", "CertificateArn": CERT,
         "AssignPublicIp": "DISABLED", "AllowedIngressCidr": "172.31.0.0/16",
         "DsqlClusterArn": DSQL_ARN, "SourceDbSecurityGroupId": "sg-1", "SourceDbPort": "3307",
+        "SourceDbHost": SHOP, "SourceDbEngine": "mysql",
     }
     made = aws.last("create_change_set")
     assert made["Capabilities"] == ["CAPABILITY_IAM", "CAPABILITY_NAMED_IAM"]
@@ -527,6 +530,64 @@ def test_a_port_and_group_come_from_an_aurora_cluster(aws: FakeAws) -> None:
     assert aws.sent()["SourceDbPort"] == "5432"
     assert aws.sent()["SourceDbSecurityGroupId"] == "sg-9"
     assert aws.sent()["VpcId"] == "vpc-1"
+
+
+def _in_a_cluster(aws: FakeAws) -> str:
+    """A reader instance of the Aurora cluster ``aurora``: its own endpoint."""
+    reader = f"aurora-2.x.{REGION}.rds.amazonaws.com"
+    aws.instances["aurora-2"] = {
+        **aws.instances["shop"], "Engine": "aurora-postgresql", "DBClusterIdentifier": "aurora",
+        "Endpoint": {"Address": reader, "Port": 5432}}
+    return reader
+
+
+def _connect_starts_with(aws: FakeAws) -> tuple:
+    return tuple(aws.sent()[f"SourceDb{name}"] for name in ("Engine", "Host", "Port"))
+
+
+@pytest.mark.parametrize("source", [
+    "aurora", f"aurora.cluster-ro-x.{REGION}.rds.amazonaws.com",
+    "aurora-2", f"aurora-2.x.{REGION}.rds.amazonaws.com:5432",
+])
+def test_connect_starts_with_the_writer_whatever_names_an_aurora_source(
+    aws: FakeAws, source: str
+) -> None:
+    _in_a_cluster(aws)
+    ask = Person(True)
+    _deploy(aws, ask, **{**FIRST, "source": source})
+    assert _connect_starts_with(aws) == ("postgres", WRITER, "5432")
+    assert f"SourceDbHost = {WRITER}  (the source DB " in ask.text
+
+
+@pytest.mark.parametrize("error", [_error("AccessDenied"), _error("DBClusterNotFoundFault"),
+                                   _error("Throttling")])
+def test_an_unreadable_cluster_leaves_the_instances_own_endpoint(
+    aws: FakeAws, error: Exception
+) -> None:
+    reader = _in_a_cluster(aws)
+    aws.errors["rds", "describe_db_clusters"] = error
+    _deploy(aws, Person(True), **{**FIRST, "source": reader})
+    assert _connect_starts_with(aws) == ("postgres", reader, "5432")
+
+
+def test_a_source_that_is_not_in_rds_has_no_host_or_engine(aws: FakeAws) -> None:
+    _deploy(aws, Person(True), dsql=DSQL_ARN, certificate=CERT, vpc_id="vpc-1",
+            source_cidr="10.9.0.0/24", source_port=5432)
+    assert not {"SourceDbHost", "SourceDbEngine"} & set(aws.sent())
+    # Who knows them can give them, also over what --source found.
+    given = {"SourceDbHost": "db.example.com", "SourceDbEngine": "postgres"}
+    for options in ({"vpc_id": "vpc-1", "source_cidr": "10.9.0.0/24", "source_port": 5432},
+                    {"source": "shop"}):
+        aws = FakeAws()
+        _deploy(aws, Person(True), dsql=DSQL_ARN, certificate=CERT, set=given, **options)
+        assert _connect_starts_with(aws)[:2] == ("postgres", "db.example.com")
+
+
+@pytest.mark.parametrize("host", ["a b", "$(id)", "`id`", "a;b", "a/b", "u:p@h", "${X}"])
+def test_a_source_host_that_is_not_a_host_name_is_refused(aws: FakeAws, host: str) -> None:
+    with pytest.raises(UsageError, match="SourceDbHost=.* must be a host name"):
+        _deploy(aws, Person(), **FIRST, set={"SourceDbHost": host})
+    assert _changed_nothing(aws)
 
 
 @pytest.mark.parametrize("dsql", [DSQL_ARN, f"{CLUSTER}.dsql.{REGION}.on.aws", CLUSTER])
@@ -1595,6 +1656,28 @@ def test_an_update_moves_the_source_between_a_group_and_a_range(aws: FakeAws) ->
     assert aws.sent()["SourceDbSecurityGroupId"] == "sg-1" and aws.sent()["SourceDbCidr"] == ""
 
 
+def test_what_an_update_does_to_the_source_that_connect_starts_with(aws: FakeAws) -> None:
+    known = {"SourceDbHost": "old.example.com", "SourceDbEngine": "postgres"}
+    for options, sent in (
+        ({"ai": True}, {name: ... for name in known}),
+        ({"source_port": 3308}, {name: ... for name in known}),
+        ({"source": "shop"}, {"SourceDbHost": SHOP, "SourceDbEngine": "mysql"}),
+        # Another source, which the tool cannot look up.
+        ({"source_cidr": "10.9.0.0/24"}, dict.fromkeys(known, "")),
+    ):
+        aws = FakeAws()
+        _deployed(aws, **known)
+        _deploy(aws, Person(True), **options)
+        assert {name: aws.sent()[name] for name in known} == sent, options
+    # A stack of an earlier version has neither: the template's empty defaults.
+    for options in ({"ai": True}, {"source_cidr": "10.9.0.0/24"}):
+        aws, ask = FakeAws(), Person(True)
+        _deployed(aws)
+        _deploy(aws, ask, **options)
+        assert not set(known) & set(aws.sent())
+        assert "SourceDbHost = (empty)  (new in this version, the template's default)" in ask.text
+
+
 def test_an_empty_value_clears_a_parameter(shell: FakeAws, capsys: pytest.CaptureFixture) -> None:
     for option in (["--domain", ""], ["--set", "AppDomainName="]):
         _deployed(shell, AppDomainName="old.example.com")
@@ -1776,7 +1859,8 @@ def test_an_ec2_host_deploy(aws: FakeAws) -> None:
     result = _deploy(aws, ask, target="ec2", dsql=DSQL_ARN, source="shop")
     assert aws.sent() == {
         "VpcId": "vpc-1", "HostSubnetId": "subnet-priv-a", "DsqlClusterArn": DSQL_ARN,
-        "SourceDbSecurityGroupId": "sg-1", "SourceDbPort": "3307"}
+        "SourceDbSecurityGroupId": "sg-1", "SourceDbPort": "3307",
+        "SourceDbHost": SHOP, "SourceDbEngine": "mysql"}
     assert aws.last("create_change_set")["StackName"] == HOST
     assert aws.last("put_object")["Key"].endswith("/cloudformation-ec2.yaml")
     assert aws.names("acm") == []
@@ -2250,11 +2334,14 @@ def test_a_certificate_given_beats_self_signed_in_the_file() -> None:
 
 def test_a_flag_beats_the_files_set_and_a_source_its_files_group() -> None:
     config = {"source": "shop", "set": {"EnableAiAssist": "false", "AlbScheme": "internal",
-                                        "SourceDbSecurityGroupId": "sg-file"}}
+                                        "SourceDbSecurityGroupId": "sg-file",
+                                        "SourceDbHost": "h", "SourceDbEngine": "mysql"}}
     request = cli.merge_options({"ai": True, "public": True}, config)
-    assert request.set == {"SourceDbSecurityGroupId": "sg-file"} and request.ai and request.public
+    assert request.set == {
+        "SourceDbSecurityGroupId": "sg-file", "SourceDbHost": "h", "SourceDbEngine": "mysql"}
+    assert request.ai and request.public
     for given in ({"source": "other"}, {"source-cidr": "10.9.0.0/24"}):
-        assert "SourceDbSecurityGroupId" not in cli.merge_options(given, config).set
+        assert not [n for n in cli.merge_options(given, config).set if n.startswith("SourceDb")]
     # A port alone does not replace the file's source: the engine says --source finds it.
     request = cli.merge_options({"source-port": 3307}, config)
     assert (request.source, request.source_port) == ("shop", 3307)

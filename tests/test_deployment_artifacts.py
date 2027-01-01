@@ -2449,6 +2449,41 @@ def test_06_schema_only_restart_names_the_missing_history_exception() -> None:
 
 
 @pytest.mark.parametrize("name", ["cloudformation.yaml", "cloudformation-ec2.yaml"])
+def test_the_app_is_told_which_source_it_is_for(name: str) -> None:
+    template = _load_template(name)
+    parameters = template["Parameters"]
+    # Optional, and empty for a stack that an earlier version made.
+    assert parameters["SourceDbHost"]["Default"] == parameters["SourceDbEngine"]["Default"] == ""
+    assert parameters["SourceDbEngine"]["AllowedValues"] == ["", "mysql", "postgres"]
+    # The EC2 host's first-boot script writes it with a shell.
+    pattern = re.compile(parameters["SourceDbHost"]["AllowedPattern"])
+    for good in ("", "db", "shop.cluster-x.eu-west-1.rds.amazonaws.com", "10.0.0.5"):
+        assert pattern.fullmatch(good), good
+    for bad in ("$(id)", "`id`", "a b", "a\nB=c", "a;b", "a/b", "u@h", "h:1", "a'", 'a"', "\\"):
+        assert not pattern.fullmatch(bad), bad
+
+    given = {
+        "DSQL_MIGRATOR_SOURCE_DB_ENGINE": "SourceDbEngine",
+        "DSQL_MIGRATOR_SOURCE_DB_HOST": "SourceDbHost",
+        "DSQL_MIGRATOR_SOURCE_DB_PORT": "SourceDbPort",
+    }
+    resources = template["Resources"]
+    if name == "cloudformation.yaml":
+        container = resources["TaskDefinition"]["Properties"]["ContainerDefinitions"][0]
+        env = {e["Name"]: e["Value"] for e in container["Environment"]}
+        assert {k: env[k] for k in given} == {k: {"Ref": v} for k, v in given.items()}
+    else:
+        script = resources["AppHost"]["Properties"]["UserData"]["Fn::Base64"]["Fn::Sub"]
+        env_file = script.split("cat > /etc/dsql-migrator.env <<EOF\n")[1].split("\nEOF\n")[0]
+        for variable, parameter in given.items():
+            assert f"{variable}=${{{parameter}}}" in env_file.splitlines()
+    # It is for the page only: the network rules and the permissions do not come from it.
+    for logical, resource in resources.items():
+        if logical not in ("TaskDefinition", "AppHost"):
+            assert "SourceDbHost" not in str(resource) and "SourceDbEngine" not in str(resource)
+
+
+@pytest.mark.parametrize("name", ["cloudformation.yaml", "cloudformation-ec2.yaml"])
 def test_the_app_has_no_way_into_the_cdc_kafka_cluster(name: str) -> None:
     # Only the connectors use Kafka: the app's own role gets no data access to a cluster that
     # holds the source's rows, and its security group no port for it.
