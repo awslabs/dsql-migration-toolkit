@@ -201,7 +201,7 @@ _F43 = {
         "ja": "先に移行タイプを Full load + CDC に切り替え",
     },
     "slot-name": {
-        "en": "Give each migration of one source its own CDC stack name",
+        "en": "Give each migration in one AWS account and Region its own CDC stack name",
         "ko": "마이그레이션마다 다른 CDC 스택 이름을 쓰세요",
         "ja": "移行ごとに異なる CDC スタック名を付けてください",
     },
