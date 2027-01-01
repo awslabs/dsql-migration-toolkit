@@ -6047,7 +6047,7 @@ from dsql_migrator.ui.data_migration._prereq_ui import (  # noqa: E402,F401
     _render_prerequisites_panel,
     _render_gapless_choice,
     _PREREQ_RESULT_STATES,
-    _worst_first,
+    _to_fix_first,
     _render_prereq_results,
     _render_prereq_phase_verdicts,
     _render_prereq_category,

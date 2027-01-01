@@ -7350,7 +7350,7 @@ def test_group_rollup_warns_on_warning_only() -> None:
 def test_group_rollup_info_is_calmer_than_warn() -> None:
     # An INFO-only category (e.g. GTID off = optional recommendation) rolls up to
     # INFO, not WARN -- so it is not treated as a problem and (per the renderer)
-    # does not auto-expand. The summary labels it a "recommendation".
+    # does not auto-expand. It is counted behind what passed: nothing has to be done.
     results = [
         _result(
             PrerequisiteCheckId.GTID_MODE,
@@ -7361,7 +7361,7 @@ def test_group_rollup_info_is_calmer_than_warn() -> None:
     ]
     (source_config,) = group_prereq_results(results)
     assert source_config.status is PrerequisiteStatus.INFO
-    assert source_config.summary == "1 recommendation · 1 passed"
+    assert source_config.summary == "1 passed · 1 for information"
 
 
 def test_rollup_warn_outranks_info() -> None:

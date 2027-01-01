@@ -34,7 +34,7 @@ from dsql_migrator.ui.data_migration import (
 from dsql_migrator.ui.design import STATE_TONES
 
 from tests.test_cdc_lag_and_stall import TABLE, _Pipeline, _Run, _Ui
-from tests.test_cdc_shown_state import BOTH, RUN, SOURCE, _Jobs, _state
+from tests.test_cdc_shown_state import BOTH, RUN, SINK, SOURCE, _Jobs, _state
 
 _PAGE = sorted(Path(data_migration.__file__).parent.glob("*.py"))
 
@@ -79,15 +79,66 @@ def test_what_has_to_be_fixed_stands_first_in_the_prerequisites() -> None:
     report = PrerequisiteReport.build(MigrationMode.CDC, _RESULTS)
     _prereq_ui._render_prereq_results(ui, MigrationMode.CDC, report)
     assert ui.tables == [
-        [("row format", "Failed"), ("start point", "Warning"), ("gtid", "Recommendation"),
-         ("grants", "Passed"), ("retention", "Not applicable")],
+        [("row format", "Failed"), ("start point", "Warning"), ("grants", "Passed"),
+         ("gtid", "For information"), ("retention", "Not applicable")],
         # The same result: as the checks ran.
         [("b key", "Warning"), ("a key", "Warning")],
         [("SOURCE_REACHABLE", "Passed"), ("TARGET_DSQL_REACHABLE", "Passed")],
     ]
-    assert "1 failed · 1 warning · 1 recommendation · 1 passed · 1 not applicable" in ui.labels()
+    assert "1 failed · 1 warning · 1 passed · 1 for information · 1 not applicable" in ui.labels()
     # The report is what the activity log and the AI panel read: as it was.
     assert report.results == _RESULTS
+
+
+def test_what_needs_no_action_is_no_recommendation_and_stands_below_what_passed() -> None:
+    """A first run with CDC: every check passed, and the CDC infrastructure comes later."""
+    from dsql_migrator.core import prerequisites as checks
+
+    ui = _PrereqUi()
+    _prereq_ui._render_prereq_results(ui, MigrationMode.CDC, PrerequisiteReport.build(
+        MigrationMode.CDC,
+        [
+            checks.check_msk_available(False),
+            checks.check_msk_connect_available(None),  # not known: nobody could read it
+            _result(Check.SOURCE_REACHABLE, Status.PASS, "source"),
+            _result(Check.REPLICATION_GRANTS, Status.PASS, "grants"),
+            checks.check_binlog_retention({}),  # could not be read
+        ],
+    ))
+    assert ui.tables == [
+        [("source", "Passed")],
+        [("grants", "Passed"),
+         ("Binary log retention covers the CDC handoff", "For information")],
+        [("MSK cluster is available", "For information"),
+         ("MSK Connect is available", "For information")],
+    ]
+    assert [words for words in ui.labels() if "for information" in words] == [
+        "1 passed · 1 for information", "2 for information",
+    ]
+
+
+@pytest.mark.parametrize("failed, states", [
+    (None, {"Can proceed": "ok", "Full Load: Can proceed": "ok", "CDC: Can proceed": "ok"}),
+    # Only CDC needs the row format.
+    (Check.BINLOG_ROW_FORMAT,
+     {"Blocked": "bad", "Full Load: Can proceed": "ok", "CDC: Blocked": "bad"}),
+    (Check.SOURCE_REACHABLE,
+     {"Blocked": "bad", "Full Load: Blocked": "bad", "CDC: Blocked": "bad"}),
+])
+def test_a_blocked_migration_is_never_green(monkeypatch, failed, states) -> None:
+    drawn = _states(monkeypatch, _prereq_ui)
+    _prereq_ui._render_prereq_results(
+        _PrereqUi(), MigrationMode.CDC,
+        PrerequisiteReport.build(MigrationMode.CDC, [
+            _result(check, Status.FAIL if check is failed else Status.PASS)
+            for check in (Check.SOURCE_REACHABLE, Check.BINLOG_ROW_FORMAT)
+        ]),
+        combined=True,
+    )
+    assert {text: tone for text, tone in drawn.items() if text in states} == states
+    assert not {text for text in drawn if re.search("proceed|Blocked", text)} - set(states)
+    # The section of the failed check as well.
+    assert drawn.get("1 failed") == ("bad" if failed else None)
 
 
 def test_a_check_that_could_not_ask_the_source_is_not_called_not_applicable() -> None:
@@ -100,6 +151,8 @@ def test_a_check_that_could_not_ask_the_source_is_not_called_not_applicable() ->
 
 @pytest.mark.parametrize("status, icon", [
     (Status.FAIL, "error"), (Status.WARN, "warning"), (Status.PASS, "check_circle"),
+    # Nothing was found out: not green.
+    (Status.INFO, "radio_button_unchecked"), (Status.SKIP, "radio_button_unchecked"),
 ])
 def test_a_result_has_the_icon_of_its_state(status, icon) -> None:
     ui = _PrereqUi()
@@ -142,12 +195,38 @@ def test_the_states_of_the_cdc_list_have_an_icon_and_are_explained_below_it(monk
     assert {words for words, _tone in _cdc_monitoring._CONSISTENCY_STATES.values()} <= set(shown)
 
 
+@pytest.mark.parametrize("facts, state", [
+    ({}, ("consistent", "check_circle")),
+    ({"target": 400}, ("rows missing", "error")),
+    ({"target": 400, "lag_s": 600}, ("replicating…", "warning")),
+    ({"dropped": True}, ("data quarantined", "error")),
+    # The counts are older than the last change that was applied.
+    ({"freeze": 5}, ("refresh to check", "radio_button_unchecked")),
+])
+def test_missing_rows_look_like_a_problem_in_the_cdc_list(monkeypatch, facts, state) -> None:
+    from datetime import datetime, timezone
+
+    from dsql_migrator.core.models import DataErrorRecord
+
+    pipe = _Pipeline(lag_s=facts.get("lag_s", 0.4), freeze=facts.get("freeze"))
+    run = _Run(pipe, monkeypatch).to(1).refresh_counts().to(10)
+    run.state.row_count_target[TABLE] = facts.get("target", 1000)
+    if facts.get("dropped"):
+        run.state.error_log.record("job", DataErrorRecord(
+            table=TABLE, error_code="42703", message="undefined_column",
+            occurred_at=datetime(2026, 12, 1, tzinfo=timezone.utc),
+        ))
+    run.row()
+    (row,) = run.table_ui.rows
+    assert (row["consistency"]["text"], row["consistency"]["icon"]) == state
+
+
 def _states(monkeypatch, module) -> dict:
     """What ``module`` draws as a state from now on, by its words."""
     drawn: dict = {}
     monkeypatch.setattr(
         module, "render_state",
-        lambda _ui, text, *, tone="neutral", **_k: drawn.update({text: tone}),
+        lambda _ui, text, *, tone="neutral", **_k: drawn.update({text: tone}) or _Ui().label(text),
     )
     return drawn
 
@@ -155,6 +234,11 @@ def _states(monkeypatch, module) -> dict:
 @pytest.mark.parametrize("facts, state", [
     ({"kind": "start", "phase": "running", "names": BOTH, "running": BOTH, "tasks": RUN},
      ("Streaming", "ok")),
+    # One of them runs without its task: no change arrives.
+    ({"kind": "start", "phase": "running", "names": BOTH, "running": BOTH,
+      "tasks": {SOURCE: "RUNNING", SINK: "FAILED"}}, ("Incomplete", "warning")),
+    # The stack has connectors, and the account shows none.
+    ({"kind": "start", "phase": "running", "running": []}, ("Not streaming", "bad")),
     # Listed, and nobody has read whether their tasks run.
     ({"kind": "start", "phase": "running", "names": BOTH, "running": BOTH},
      ("Not read yet", "neutral")),
@@ -171,6 +255,27 @@ def test_the_pipeline_card_is_green_only_when_it_streams(monkeypatch, facts, sta
     assert next(iter(drawn.items())) == state  # the card's own state is drawn first
 
 
+@pytest.mark.parametrize("facts, state", [
+    ({"usable": True}, {"Ready": "ok"}),
+    ({}, {"Action needed": "warning"}),
+    ({"waits_for_load": True}, {"Waits for the Full Load": "active"}),
+    ({"usable": True, "locked": True}, {"Locked": "neutral"}),
+])
+def test_the_start_point_card_is_green_only_when_cdc_can_start(monkeypatch, facts, state) -> None:
+    from dsql_migrator.core.cdc import CdcResumePoint
+    from dsql_migrator.ui.data_migration import DataMigrationState
+
+    drawn = _states(monkeypatch, _cdc_ui)
+    facts = dict(facts)
+    usable = facts.pop("usable", False)
+    point = CdcResumePoint(binlog_file="bin.000007", binlog_position=4) if usable else None
+    _cdc_ui._render_cdc_start_point_card(
+        _Ui(), DataMigrationState(), lambda: None, wm_resume=point, wm_usable=usable,
+        effective_resume=point, mode="auto", **facts,
+    )
+    assert drawn == state
+
+
 def test_a_connector_whose_task_was_not_read_is_not_green(monkeypatch) -> None:
     from dsql_migrator.core.models import LoadKind, LoadStatusView
 
@@ -184,6 +289,9 @@ def test_a_connector_whose_task_was_not_read_is_not_green(monkeypatch) -> None:
 
 @pytest.mark.parametrize("depth, state", [
     (0, {}),  # a count, and never a problem
+    (1, {"1 quarantined": "warning"}),  # below the limit of the alarm, and missing all the same
+    (49, {"49 quarantined": "warning"}),
+    (50, {"50 quarantined": "warning"}),
     (5000, {"5000 quarantined": "bad"}),
 ])
 def test_the_dead_letter_count_is_a_state_when_it_is_a_problem(monkeypatch, depth, state) -> None:

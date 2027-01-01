@@ -2791,7 +2791,8 @@ def _render_cdc_dlq_panel(
                 f"at least {health.depth} quarantined" if _bound
                 else f"{health.depth} quarantined"
             )
-            if tone in ("error", "warning"):
+            # Any dead letter is a change that is missing on the target, also below the alarm.
+            if health.depth:
                 render_state(ui, _depth, tone="bad" if tone == "error" else "warning")
             else:
                 render_tag(ui, _depth)

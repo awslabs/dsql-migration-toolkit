@@ -2297,13 +2297,10 @@ def _category_summary(results: Sequence[PrerequisiteResult]) -> str:
     counts = (
         (PrerequisiteStatus.FAIL, "failed"),
         (PrerequisiteStatus.WARN, "warning"),
-        (PrerequisiteStatus.INFO, "recommendation"),
         (PrerequisiteStatus.PASS, "passed"),
+        (PrerequisiteStatus.INFO, "for information"),
         (PrerequisiteStatus.SKIP, "not applicable"),
     )
-    # Statuses whose label pluralizes by adding 's' (e.g. 2 warnings, 2
-    # recommendations); the rest read the same singular/plural (passed, failed).
-    _pluralize = {"warning", "recommendation"}
     parts: list[str] = []
     for status, label in counts:
         n = sum(1 for r in results if r.status is status)
@@ -2313,8 +2310,8 @@ def _category_summary(results: Sequence[PrerequisiteResult]) -> str:
             n -= not_checked
         if not n:
             continue
-        if label in _pluralize and n != 1:
-            label = f"{label}s"
+        if label == "warning" and n != 1:
+            label = "warnings"
         parts.append(f"{n} {label}")
     return " · ".join(parts)
 

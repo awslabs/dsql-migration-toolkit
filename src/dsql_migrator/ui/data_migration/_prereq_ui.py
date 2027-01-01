@@ -502,18 +502,19 @@ def _render_gapless_choice(
             )
 
 
-# What the page says of a check's result, worst first: its word, and the tone of its state.
-# The list stands in this order, so that what has to be fixed is read first.
+# What the page says of a check's result: its word, and the tone of its state. The list stands
+# in this order, so that what has to be fixed is read first. INFO is an expected state, an
+# optional setting or a value that could not be read: no advice, no problem, and not a pass.
 _PREREQ_RESULT_STATES: dict[PrerequisiteStatus, tuple[str, str]] = {
     PrerequisiteStatus.FAIL: ("Failed", "bad"),
     PrerequisiteStatus.WARN: ("Warning", "warning"),
-    PrerequisiteStatus.INFO: ("Recommendation", "neutral"),
     PrerequisiteStatus.PASS: ("Passed", "ok"),
+    PrerequisiteStatus.INFO: ("For information", "neutral"),
     PrerequisiteStatus.SKIP: ("Not applicable", "neutral"),
 }
 
 
-def _worst_first(items: Sequence) -> list:
+def _to_fix_first(items: Sequence) -> list:
     """Checks, or categories of checks, by their result. Equal results keep their order."""
     order = list(_PREREQ_RESULT_STATES)
     return sorted(items, key=lambda item: order.index(item.status))
@@ -550,7 +551,7 @@ def _render_prereq_results(
     if combined:
         _render_prereq_phase_verdicts(ui, report)
     with ui.column().classes("w-full gap-1"):
-        for group in _worst_first(group_prereq_results(report.results)):
+        for group in _to_fix_first(group_prereq_results(report.results)):
             _render_prereq_category(ui, group, combined=combined)
 
 
@@ -611,7 +612,7 @@ def _render_prereq_category(
 def _render_prereq_table(
     ui, results: Sequence[PrerequisiteResult], *, combined: bool = False
 ) -> None:
-    """Render one category's checks as a compact results table, the worst results first.
+    """Render one category's checks as a compact results table, what has to be fixed first.
 
     In the combined "Full load + CDC" panel an extra "Phase" column tags each
     check with the phase that needs it (Full Load + CDC vs CDC), so the single
@@ -657,7 +658,7 @@ def _render_prereq_table(
                 else {}
             ),
         }
-        for result in _worst_first(results)
+        for result in _to_fix_first(results)
     ]
     # WRAP the cells. "Detail / remediation" is by far the widest column -- a failed
     # PostgreSQL replication-objects check carries ~800 characters of detail plus
