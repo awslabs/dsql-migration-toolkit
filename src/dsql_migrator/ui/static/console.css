@@ -58,7 +58,7 @@ body { font-family: var(--font-sans); font-size: 14px; line-height: 20px; letter
   .q-notification.bg-warning, .q-btn.bg-warning { background: var(--c-yellow) !important; color: var(--c-ink) !important; }
   .q-btn.bg-primary:hover { background: var(--c-navy) !important; }
   .q-btn.disabled { opacity: 1 !important; color: var(--c-off) !important; }
-  .q-btn.disabled.q-btn--standard { background: var(--c-fill) !important; }
+  .q-btn.disabled:is(.q-btn--standard, .q-btn--unelevated) { background: var(--c-fill) !important; }
   .q-field--disabled .q-field__control > div { opacity: 1 !important; }
 
   /* A badge is a word in a small grey box. The four colours with a meaning tint it; any other
