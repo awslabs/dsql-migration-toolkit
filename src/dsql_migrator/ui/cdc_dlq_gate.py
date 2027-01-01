@@ -688,8 +688,8 @@ def read_state_notice(gate: CdcDlqGate) -> Optional[tuple[str, str, str]]:
             body = (
                 f"The log group {group} does not exist — it is deleted together with the "
                 "CDC infrastructure, so the records CDC set aside can no longer be read. "
-                "Run Validation in CHECKSUM mode for every table, then continue without "
-                "this check; that decision is recorded in the activity log."
+                "Run Validation in Row count + checksum mode for every table, then continue "
+                "without this check; that decision is recorded in the activity log."
             )
         elif code == "NoTargetConnection":
             body = (
@@ -738,8 +738,8 @@ def read_state_notice(gate: CdcDlqGate) -> Optional[tuple[str, str, str]]:
             "warning",
             "Part of the CDC dead-letter history can't be confirmed",
             _history_gap_sentence(gate, group)
-            + " Run Validation in CHECKSUM mode for every table: a CHECKSUM comparison "
-            f"started after {_fmt_minute(gate.history_from)} proves the data whatever "
+            + " Run Validation in Row count + checksum mode for every table: a CHECKSUM "
+            f"comparison started after {_fmt_minute(gate.history_from)} proves the data whatever "
             "those records were, and this check then clears by itself. "
             + (
                 "Or, once the tables below are re-checked, continue without this check; "
@@ -1162,8 +1162,8 @@ def verdict_hold(gate: Optional[CdcDlqGate], *, total: int, as_of: str) -> Optio
             f"All {total} table(s) match as-of {as_of}. "
             + _history_gap_sentence(gate, group)
             + " A CHECKSUM comparison of every table proves the data whatever those records "
-            "were: re-run Validation in CHECKSUM mode with Fast sweep off, and cut over then "
-            "opens by itself. Or continue without this check on the Cut over step; that "
+            "were: re-run Validation in Row count + checksum mode with Fast sweep off, and cut "
+            "over then opens by itself. Or continue without this check on the Cut over step; that "
             "decision is recorded in the activity log.",
         )
     return None

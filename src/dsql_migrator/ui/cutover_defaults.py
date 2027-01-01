@@ -435,7 +435,7 @@ def cutover_settle_probe(
 
 
 SETTLE_REFUSAL = (
-    "not restored: {why}. Wait until both CDC connectors are RUNNING and caught up, then "
+    "not restored: {why}. Wait until both CDC connectors are running and caught up, then "
     "tick again."
 )
 LEDGER_UNREADABLE_REFUSAL = "cannot read the record of dropped DEFAULTs; nothing was restored"
