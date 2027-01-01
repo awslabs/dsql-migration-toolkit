@@ -238,20 +238,36 @@ def test_an_idle_sink_is_not_called_drained(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("call", ["ListConnectors", "GetMetricData"])
-def test_a_reading_that_fails_is_said_with_its_reason(monkeypatch, call) -> None:
+def test_a_reading_that_fails_leaves_the_last_good_one_for_a_minute(monkeypatch, call) -> None:
     """Also of the tasks alone: MSK lists a connector as running whose task has stopped."""
     box = _Box(monkeypatch)
+    box.lags = {"shop.orders": _ago(seconds=30)}
     box.poll()
-    assert "CDC is streaming" in box.ui.texts
-    read_at = box.state.cdc_status_read_at
-    box.account.denied = {call}
+    texts, read_at = box.ui.texts, box.state.cdc_status_read_at
+    assert "CDC is streaming" in texts and "Stream lag now: 2.5s" in texts
+    assert f"Read at {read_at:%H:%M:%S} UTC" in texts
+    box.account.denied, box.lags = {call}, None
+    for _ in range(3):
+        box.poll()  # and each of them asks for the next one
+        assert box.ui.texts == texts
+    assert box.state.cdc_status_read_error and box.state.cdc_status_read_at == read_at
+    # A page that is drawn again now shows that reading too.
+    again = _Tree()
+    cdc_now.render_cdc_now(
+        again, SimpleNamespace(**{**vars(SESSION), "migration_type": BOTH_PHASES}),
+        box.state, _Jobs("DONE"),
+    )
+    assert "CDC is streaming" in again.texts and again.texts.count("Running") == 2
+    assert f"Read at {read_at:%H:%M:%S} UTC" in again.texts
+    # Then it is no longer the state of now.
+    read_at -= timedelta(minutes=1)
+    box.state.cdc_status_read_at = read_at
     box.poll()
     assert "The state of CDC could not be read" in box.ui.texts
     assert f"ThrottlingException. Last read at {read_at:%H:%M:%S} UTC." in box.body
-    assert box.state.cdc_status_read_at == read_at
     assert "CDC is streaming" not in box.ui.texts and "Running" not in box.ui.texts
     # It goes on trying, and a good reading ends the notice.
-    box.account.denied = set()
+    box.account.denied, box.lags = set(), {}
     box.poll()
     assert "CDC is streaming" in box.ui.texts
     assert "could not be read" not in box.body
@@ -273,8 +289,19 @@ def test_a_reading_that_fails_does_not_hide_what_is_known(monkeypatch, sink, hea
     box.account.listed[SINK] = sink
     box.account.denied = {"GetMetricData"}
     box.poll()
-    assert "The state of CDC could not be read" in box.ui.texts
-    assert header in box.ui.texts
+    assert header in box.ui.texts and "could not be read" not in box.body
+    box.poll()
+    assert header in box.ui.texts and "The state of CDC could not be read" in box.ui.texts
+
+
+def test_a_connector_that_stops_is_seen_although_its_tasks_cannot_be_read(monkeypatch) -> None:
+    box = _Box(monkeypatch)
+    box.poll()
+    assert "CDC is streaming" in box.ui.texts
+    box.account.listed[SINK] = "FAILED"
+    box.account.denied = {"GetMetricData"}
+    box.poll()
+    assert "CDC is stopped" in box.ui.texts and "CDC is streaming" not in box.ui.texts
 
 
 @pytest.mark.parametrize("call", ["ListConnectors", "GetMetricData"])
@@ -282,6 +309,9 @@ def test_after_a_restart_the_box_reads_cdc_itself(monkeypatch, call) -> None:
     box = _Box(monkeypatch, _after_a_restart(_streaming()))
     assert "Reading the state of CDC" in box.ui.texts and "Running" not in box.ui.texts
     box.account.denied = {call}
+    box.poll()  # one that fails is not news yet, and nothing is shown as healthy
+    assert "Reading the state of CDC" in box.ui.texts and "Running" not in box.ui.texts
+    assert "could not be read" not in box.body
     box.poll()
     assert "The state of CDC could not be read" in box.ui.texts
     assert "ThrottlingException" in box.body and "Running" not in box.ui.texts

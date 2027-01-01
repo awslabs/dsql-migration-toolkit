@@ -37,8 +37,9 @@ from dsql_migrator.ui.workflow import WorkflowStep
 #: After the page's own dead-letter check has taken its turn, so that the two do not read the
 #: same stack at once.
 _FIRST_READ_SECONDS = 0.3
-#: An older reading is not shown as the state of now: the page was not open to refresh it.
-_READING_IS_OLD = timedelta(seconds=30)
+#: An older reading is not shown as the state of now: the page was not open to refresh it, or
+#: the readings since then failed.
+_READING_IS_OLD = timedelta(minutes=1)
 
 _ROW_TONES = {"ok": "ok", "warn": "warning", "bad": "bad"}
 
@@ -132,8 +133,14 @@ def render_cdc_now(
     It never says that CDC has drained: an idle sink reports no lag, so nothing here can tell
     that every change arrived. Only the lines are drawn again after a reading: the button is
     outside them, and so is the rest of the page, so no click is lost.
+
+    AWS throttles a reading now and then, and the next one a few seconds later works. So a
+    reading that failed leaves the lines as they are, with the time of the last good one. Only
+    when that is a minute ago, or there was none, two that failed in a row are told of.
     """
     polled = False
+    failures = 0  # in a row
+    drawn: Optional[CdcShown] = None  # by the last good reading, while it is on the page
 
     async def _poll() -> None:
         nonlocal polled
@@ -178,42 +185,50 @@ def render_cdc_now(
         lines = ui.column().classes("w-full gap-2")
 
     def _draw() -> None:
-        lines.clear()
-        with lines:
-            now = datetime.now(timezone.utc)
-            shown = cdc_shown_state(migration_state, job_manager)
-            expects_reading = bool(migration_state.cdc_connector_names) or (
-                shown is CdcShown.UNREAD
-            )
-            read_at = migration_state.cdc_status_read_at
-            age = now - read_at if read_at is not None else None
-            current = age is not None and age < _READING_IS_OLD
-            problem = _read_problem(migration_state, shown) if expects_reading else None
-            if expects_reading and problem is None and not current and polled:
-                problem = "The connectors could not be read."
-            if problem is not None:
-                render_notice(
-                    ui,
-                    tone="warning",
-                    header="The state of CDC could not be read",
-                    body=(
-                        f"{problem.rstrip('.')}. "
-                        + (f"Last read at {read_at:%H:%M:%S} UTC. " if read_at else "")
-                        + "The tool tries again every few seconds."
-                    ),
-                )
+        nonlocal failures, drawn
+        now = datetime.now(timezone.utc)
+        shown = cdc_shown_state(migration_state, job_manager)
+        expects_reading = bool(migration_state.cdc_connector_names) or (
+            shown is CdcShown.UNREAD
+        )
+        read_at = migration_state.cdc_status_read_at
+        age = now - read_at if read_at is not None else None
+        current = age is not None and age < _READING_IS_OLD
+        problem = _read_problem(migration_state, shown) if expects_reading else None
+        if expects_reading and problem is None and not current and polled:
+            problem = "The connectors could not be read."
+        failures = failures + 1 if problem is not None else 0
+        if not (failures and current and shown is drawn):
+            drawn = None
+            lines.clear()
+            with lines:
+                if current or not expects_reading:
+                    _render_shown(ui, session, migration_state, shown, now)
+                    drawn = shown
+                elif failures < 2:
+                    render_state(ui, "Reading the state of CDC", tone="active")
+                else:
+                    render_notice(
+                        ui,
+                        tone="warning",
+                        header="The state of CDC could not be read",
+                        body=(
+                            f"{problem.rstrip('.')}. "
+                            + (f"Last read at {read_at:%H:%M:%S} UTC. " if read_at else "")
+                            + "The tool tries again every few seconds."
+                        ),
+                    )
                 # Only these two need that reading: a stopped or starting CDC is still said.
-                if shown not in (CdcShown.STREAMING, CdcShown.UNREAD):
+                if drawn is None and failures and shown not in (
+                    CdcShown.STREAMING, CdcShown.UNREAD
+                ):
                     _render_note(ui, session, shown)
-            elif expects_reading and not current:
-                render_state(ui, "Reading the state of CDC", tone="active")
-            else:
-                _render_shown(ui, session, migration_state, shown, now)
-            if expects_reading or shown.tone == "active":
-                delay = _CDC_POLL_INTERVAL_SECONDS
-                if not polled:
-                    passed = age.total_seconds() if age is not None else delay
-                    delay = max(_FIRST_READ_SECONDS, delay - passed)
+        if expects_reading or shown.tone == "active":
+            delay = _CDC_POLL_INTERVAL_SECONDS
+            if not polled:
+                passed = age.total_seconds() if age is not None else delay
+                delay = max(_FIRST_READ_SECONDS, delay - passed)
+            with lines:
                 ui.timer(delay, _poll, once=True)
 
     _draw()
