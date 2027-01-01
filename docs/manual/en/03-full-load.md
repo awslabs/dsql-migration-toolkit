@@ -140,6 +140,7 @@ slot. The run stops, and names the fix, in these cases:
 - **The CDC stack name belongs to another migration.** The stack with this name writes to another
   Aurora DSQL cluster. Enter another name in the prerequisites or on the CDC step
   ([§4.3](04-cdc-and-dsql-constraints.md#if-the-cdc-stack-name-belongs-to-another-migration)).
+  If the target connection is not tested yet, test it on the Connect step first.
 - **`publish_via_partition_root` cannot be set** for a partitioned table. Run the
   `ALTER PUBLICATION` statement that the message names, as the publication's owner.
 
@@ -244,7 +245,8 @@ pipeline that [another session started](04-cdc-and-dsql-constraints.md#if-anothe
 Two Full Loads never write to the same table at the same time. While a load that another browser
 started writes to one of your tables, **Start**, **Retry**, **Reload** and **Replace** are refused
 for it, and the message names the tables. To follow that load, open the app in the browser that
-started it.
+started it. **Start CDC** waits for that load too
+([§4.3](04-cdc-and-dsql-constraints.md#if-start-cdc-waits-for-your-tables)).
 
 ### Identity columns
 
@@ -310,13 +312,8 @@ run that you confirm. The next dialog starts on **Append** again.
 If a run left tables that are not loaded, the header button is **Retry unfinished tables (N)**. To
 load every table again, use **Re-run all tables** on the Full Load step.
 
-**CDC only** has no Full Load step, so there the header button runs a load with no dialog:
-
-- The activity log gets the trigger warning: the enabled triggers that fire, and the names of
-  the triggers on each table that it drops.
-- The button refuses to run while you exclude columns, or while a table read in parts still
-  waits for CDC ([§3.8](#a-table-read-in-parts-needs-cdcs-replay-mysql)). Switch the migration
-  type to Full load + CDC and run the load there.
+**CDC only** has no Full Load step, so the header button there is **Continue to CDC**. To load
+tables with the tool, switch the migration type to **Full load + CDC**.
 
 ## 3.5 The watermark — the bridge to CDC
 
@@ -479,7 +476,7 @@ as *2 tables not loaded* or *Loaded - 3 rows dropped*. You have two ways to comp
 - Fix the cause and load the affected tables again.
 - If quarantined rows are the only problem, choose **Accept quarantined rows & continue**. The
   rows stay missing, and Validation still reports them. If a later retry or reload drops more
-  rows, the tool asks again.
+  rows, or rows of another table, the tool asks again.
 
 ### What to do
 
@@ -624,7 +621,6 @@ The tool refuses every action that would skip that replay:
 | Untick the table, or unselect it with a table rule | Reload it with one reader, before CDC starts. After CDC has started, the table set is fixed. |
 | Switch to **Full load only** | Reload it with one reader, or prove the copy with a CHECKSUM validation. |
 | Start CDC from a **Manual** point later than the watermark | Use **Automatic**, or a point at or before the watermark. These are never refused. To use the later point, first reload or prove the table as for **Full load only**. |
-| **Start migration** or **Re-run migration** in the page header, in **CDC only** | Switch to Full load + CDC and run it there. Its dialog drops and reloads the table. If the CDC stack has streamed, delete the CDC infrastructure and deploy it again first. |
 
 **To reload the table with one reader**
 

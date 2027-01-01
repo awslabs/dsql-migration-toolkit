@@ -455,8 +455,8 @@ The **Start migration** or **Re-run migration** button in the page header opens 
 when the migration type has a Full Load step. While tables are not loaded, that button is **Retry
 unfinished tables (N)** instead.
 
-With CDC only, there is no Full Load step. The header button then refuses to run while
-exclusions apply. To start that run, switch the migration type to Full load + CDC.
+With CDC only, there is no Full Load step. To load tables with the tool, switch the migration type
+to Full load + CDC.
 
 ### Tables that already hold rows
 

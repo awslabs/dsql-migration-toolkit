@@ -907,8 +907,10 @@ def test_each_section_the_bullet_names_holds_its_change() -> None:
     assert "**Re-run migration** in the page header" in _manual_section(
         "03-full-load.md", "3.5"
     )
-    assert "**Start migration** or **Re-run migration** in the page header, in **CDC only**" in (
-        _manual_section("03-full-load.md", "3.8")
+    # What §3.8 and §13.6 said about the header button in CDC only went with that button: since
+    # v0.1.620 it leads to CDC and starts no Full Load.
+    assert "the header button there is **Continue to CDC**" in (
+        _manual_section("03-full-load.md", "3.4")
     )
     assert "When the table's row counts match, Validation names the triggers Aurora DSQL has" in (
         _manual_section("05-validation.md", "5.4")
@@ -919,9 +921,6 @@ def test_each_section_the_bullet_names_holds_its_change() -> None:
     section_9_1 = _manual_section("09-query-validation.md", "9.1")
     for change in ("becomes one `SET` per setting", "Bit operators are computed over 64 bits", "A bit string (`B'...'`, `X'...'`)"):
         assert change in section_9_1, change
-    assert "The header button then refuses to run while exclusions apply" in (
-        _manual_section("13-excluding-tables-and-columns.md", "13.6")
-    )
     faq = _manual("11-customer-faq.md")
     assert "DSQL_MIGRATOR_CDC_SECRET_KMS_KEY_ID" in faq
     assert "Not tested on a live deployment." not in faq

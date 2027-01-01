@@ -20,12 +20,14 @@ This release (2027-01-01) makes every screen say what really happened, explains 
 - **The main button is the next thing to do.** After an incomplete load it is **Retry unfinished tables**, and after the Full Load of a Full load + CDC migration it is **Continue to CDC**.
 - **Validation shows its verdict at the top of the page.** If only row counts were compared, it asks for a run with checksums before cut over. Cut over names the tables that differ.
 - **A failed connection test says what to check.** This covers the network, the host name, the sign-in, the database, TLS, and the Region and permissions of Aurora DSQL. The driver's own text is under **Details**.
-- **New look.** The app has new fonts, colors, tables and fields. Text has more contrast, long table names stay readable, and the keyboard focus is visible. Failed prerequisite checks come first.
+- **New look.** Fonts, colors, tables and fields are new. Text has more contrast, and long table names stay readable. Failed prerequisite checks come first.
 
 ### Fixed
 
 - **Start over no longer stops the CDC of other migrations.** Before, its choice applied to every CDC stack in the Region. Now it covers only the stacks that write to the connected cluster. Any other stack has its own box, which is off.
-- **The CDC step no longer stops or deletes a CDC stack that writes to another cluster.** It names the stack and asks for another name.
+- **The CDC step no longer stops or deletes a CDC stack that writes to another cluster.** It names the stack and asks for another name. On PostgreSQL, a Full Load no longer replaces the replication slot of that stack.
+- **Start CDC waits until its tables are complete.** Before, CDC could start over a table that Replace or a stopped load had emptied, and the earlier rows stayed missing.
+- **CDC only: the button in the page header leads to CDC.** Before, it started a Full Load without a dialog.
 - **A reload that drops more rows than you accepted asks you again.** Before, the step was complete, also after a restart of the app.
 - **PostgreSQL: after you accept dropped rows, CDC continues from the Full Load.** Before, Start CDC copied every table again.
 - **A failed CDC connector no longer shows as streaming.**

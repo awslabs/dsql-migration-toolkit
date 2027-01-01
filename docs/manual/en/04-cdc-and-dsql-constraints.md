@@ -513,6 +513,18 @@ started, because the tool does not store this choice.
 **If only one connector exists after a Start,** choose **Retry CDC** to create the missing
 one. If that keeps failing, choose **Clean up leftover connector**, then start again.
 
+#### If Start CDC waits for your tables
+
+CDC writes only the changes made after its start point. If a table is empty or half loaded when CDC
+starts, its earlier rows stay missing. **Start CDC** and the automatic start therefore check what the
+app knows about each table.
+
+| What you see | What to do |
+|---|---|
+| *Wait until it ends* or *Wait until that load ends*. A load or a **Replace** writes to one of your tables now. It can run in another browser. | Wait. If that job drops a table and does not load it completely, load the table again before you start CDC. |
+| *Reload the re-created tables first*. **Replace**, or a load that did not finish, dropped and re-created a table after its last complete load. | Reload the named tables on the Full Load step, then start CDC. |
+| *Check that these tables are loaded*, mostly with **CDC only**. The app does not know whether the table holds its rows. | If you loaded the table by other means, start CDC. If not, load it first. To load it with the tool, switch to **Full load + CDC**. |
+
 #### If the CDC infrastructure reads another source
 
 CDC infrastructure reads the source that was connected when you deployed it. The CDC step
@@ -533,7 +545,8 @@ stack from your session.
 | What you see | What to do |
 |---|---|
 | *The CDC stack … belongs to another migration* | For this migration, enter another CDC stack name below the notice, choose **Use this name**, and deploy its infrastructure. To work with the existing stack, connect to its cluster on the Connect step. |
-| *Test the target connection first: the CDC stack … writes to another cluster* | Choose **Test target connection** on the Connect step, then try again. |
+| *Test the target connection first: the CDC stack … writes to another cluster* | Choose **Test target connection** on the Connect step, then try again. This applies to attaching a stack too. |
+| *cdc-stack '…' belongs to another migration: it writes to the Aurora DSQL cluster …*, after you chose to stop or delete it. Nothing was stopped or deleted. | A stack of another migration now has this name. Leave it as it is, also in the CloudFormation console. |
 
 #### If another session started CDC
 

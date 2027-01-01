@@ -378,7 +378,7 @@ DEFAULT は、外す前に記録されます。そのため、Cut over で復元
 
 移行タイプに Full Load ステップがある場合は、ページヘッダーの **Start migration** または **Re-run migration** でも同じダイアログが開きます。ロードされていないテーブルがある間は、そのボタンの代わりに **Retry unfinished tables (N)** が表示されます。
 
-CDC only には Full Load ステップがありません。そのため、除外設定があると、ヘッダーのボタンは実行を拒否します。ヘッダーから実行するには、移行タイプを Full load + CDC に切り替えてください。
+CDC only には Full Load ステップがありません。ツールでテーブルをロードするには、移行タイプを Full load + CDC に切り替えてください。
 
 ### すでに行があるテーブル
 

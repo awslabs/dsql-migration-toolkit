@@ -440,8 +440,8 @@ ALTER TABLE "shop"."users" ALTER COLUMN "status" DROP DEFAULT
 버튼도 같은 대화 상자를 엽니다. 적재되지 않은 테이블이 있는 동안에는 그 버튼 대신 **Retry unfinished tables
 (N)** 이 나옵니다.
 
-CDC only에는 Full Load 단계가 없습니다. 그래서 제외 설정이 있으면 헤더 버튼은 실행을 거부합니다. 실행하려면
-마이그레이션 유형을 Full load + CDC로 바꾸세요.
+CDC only에는 Full Load 단계가 없습니다. 도구로 테이블을 적재하려면 마이그레이션 유형을 Full load + CDC로
+바꾸세요.
 
 ### 이미 행이 있는 테이블
 

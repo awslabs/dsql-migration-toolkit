@@ -481,6 +481,17 @@ CDC가 시작되기 전에 앱이 재시작된 경우에도 직접 시작하세�
 **Start 후에 커넥터가 하나만 있으면** **Retry CDC**를 선택해 빠진 커넥터를 만드세요. 계속 실패하면 **Clean
 up leftover connector**를 선택한 뒤 다시 시작하세요.
 
+#### Start CDC가 테이블을 기다리는 경우
+
+CDC는 시작 지점 이후의 변경만 씁니다. CDC를 시작할 때 테이블이 비어 있거나 일부만 적재되어 있으면 그 이전의 행은
+계속 빠져 있습니다. 그래서 **Start CDC**와 자동 시작은 앱이 각 테이블에 대해 아는 내용을 먼저 확인합니다.
+
+| 표시되는 내용 | 할 일 |
+|---|---|
+| *Wait until it ends* 또는 *Wait until that load ends*. 지금 적재나 **Replace**가 내 테이블에 쓰고 있습니다. 다른 브라우저에서 실행한 작업일 수도 있습니다. | 기다립니다. 그 작업이 테이블을 삭제한 뒤 끝까지 적재하지 않았다면, CDC를 시작하기 전에 그 테이블을 다시 적재합니다. |
+| *Reload the re-created tables first*. 마지막으로 끝까지 적재한 뒤에 **Replace**나 끝나지 않은 적재가 테이블을 삭제하고 다시 만들었습니다. | 메시지에 나온 테이블을 Full Load 단계에서 다시 적재한 뒤 CDC를 시작합니다. |
+| *Check that these tables are loaded*. 주로 **CDC only**에서 나옵니다. 테이블에 행이 있는지 앱이 알 수 없습니다. | 다른 방법으로 적재했다면 CDC를 시작합니다. 아니라면 먼저 적재합니다. 도구로 적재하려면 **Full load + CDC**로 바꿉니다. |
+
 #### CDC 인프라가 다른 소스를 읽는 경우
 
 CDC 인프라는 배포할 때 연결되어 있던 소스를 읽습니다. CDC 단계에 *Source of this pipeline*으로 표시됩니다.
@@ -500,7 +511,8 @@ CDC 인프라는 배포할 때 연결되어 있던 소스를 읽습니다. CDC �
 | 표시되는 내용 | 할 일 |
 |---|---|
 | *The CDC stack … belongs to another migration* | 이 마이그레이션에는 알림 아래에 다른 CDC 스택 이름을 입력하고 **Use this name**을 선택한 뒤 인프라를 배포합니다. 기존 스택을 다루려면 Connect 단계에서 그 클러스터에 연결합니다. |
-| *Test the target connection first: the CDC stack … writes to another cluster* | Connect 단계에서 **Test target connection**을 선택한 뒤 다시 시도합니다. |
+| *Test the target connection first: the CDC stack … writes to another cluster* | Connect 단계에서 **Test target connection**을 선택한 뒤 다시 시도합니다. 스택을 연결(Attach)할 때도 같습니다. |
+| 중지나 삭제를 선택한 뒤 나오는 *cdc-stack '…' belongs to another migration: it writes to the Aurora DSQL cluster …*. 아무것도 중지하거나 삭제하지 않았습니다. | 지금은 다른 마이그레이션의 스택이 이 이름을 쓰고 있습니다. CloudFormation 콘솔에서도 삭제하지 말고 그대로 두세요. |
 
 #### 다른 세션에서 CDC를 시작한 경우
 

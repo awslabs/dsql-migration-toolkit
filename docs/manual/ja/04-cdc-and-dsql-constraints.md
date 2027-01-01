@@ -385,6 +385,16 @@ binlog がすでにない場合は、**Re-run Full Load** を **Drop & reload** 
 
 **Start の後にコネクタが 1 つしかない場合は、** **Retry CDC** を選択し、足りないコネクタを作成します。何度も失敗する場合は、**Clean up leftover connector** を選択してから、もう一度開始します。
 
+#### Start CDC がテーブルを待つ場合
+
+CDC は、開始位置より後の変更だけを書き込みます。CDC の開始時にテーブルが空であるか、一部しかロードされていないと、それより前の行は失われたままです。そのため、**Start CDC** と自動開始は、各テーブルについてアプリが把握している内容を先に確認します。
+
+| 画面の表示 | 対処 |
+|---|---|
+| *Wait until it ends* または *Wait until that load ends*。ロードまたは **Replace** が、対象のテーブルに書き込んでいます。別のブラウザーから実行されている場合もあります。 | 完了を待ちます。その処理がテーブルを削除したまま最後までロードしなかった場合は、CDC を開始する前に、そのテーブルをもう一度ロードします。 |
+| *Reload the re-created tables first*。最後にロードが完了した後で、**Replace** または完了しなかったロードが、テーブルを削除して作成し直しました。 | メッセージに示されたテーブルを Full Load ステップでもう一度ロードしてから、CDC を開始します。 |
+| *Check that these tables are loaded*。主に **CDC only** で表示されます。テーブルに行があるかどうかを、アプリは判断できません。 | ほかの方法でロードした場合は、CDC を開始します。そうでない場合は、先にロードします。ツールでロードするには、**Full load + CDC** に切り替えます。 |
+
 #### CDC インフラが別のソースを読み取っている場合
 
 CDC インフラは、デプロイしたときに接続していたソースを読み取ります。CDC ステップに *Source of this pipeline* と表示されます。現在、別のソースに接続している場合、**Start CDC** と **Retry CDC** はブロックされ、そのスタックをアタッチするボタンも表示されません。
@@ -401,7 +411,8 @@ CDC インフラは、デプロイしたときに接続していたソースを�
 | 画面の表示 | 対処 |
 |---|---|
 | *The CDC stack … belongs to another migration* | この移行では、通知の下に別の CDC スタック名を入力して **Use this name** を選択し、インフラをデプロイします。既存のスタックを操作するには、Connect ステップでそのクラスターに接続します。 |
-| *Test the target connection first: the CDC stack … writes to another cluster* | Connect ステップで **Test target connection** を選択してから、もう一度試します。 |
+| *Test the target connection first: the CDC stack … writes to another cluster* | Connect ステップで **Test target connection** を選択してから、もう一度試します。スタックをアタッチするときも同じです。 |
+| 停止または削除を選択した後の *cdc-stack '…' belongs to another migration: it writes to the Aurora DSQL cluster …*。何も停止または削除されていません。 | 現在は、別の移行のスタックがこの名前を使っています。CloudFormation コンソールでも削除せず、そのままにしてください。 |
 
 #### 別のセッションが CDC を開始した場合
 
