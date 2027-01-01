@@ -66,8 +66,18 @@ _NO_ANSWER = "The source cannot be reached"
 _LOGIN = "Wrong user name or password"
 _NAME = "Host name not found"
 _DATABASE = "Database not found"
-_ENCRYPT = "The source accepts only encrypted connections"
+_NO_TLS = "The source requires TLS but does not offer it"
+_REFUSED = "The source does not allow this connection"
 _FULL = "The source has no free connection"
+
+
+def _hba(*attempts: str) -> str:
+    """libpq's text when pg_hba.conf refused each of these attempts."""
+    return "connection failed: " + "\n".join(
+        'connection to server at "10.0.0.9", port 5432 failed: FATAL:  no pg_hba.conf entry for '
+        f'host "10.0.0.1", user "app", database "shop", {encryption}'
+        for encryption in attempts
+    )
 
 
 @pytest.mark.parametrize(
@@ -81,8 +91,6 @@ _FULL = "The source has no free connection"
         # A text no pattern knows: the code says that there is no connection.
         (_MY, _mysql(2003, "Can't connect to MySQL server on 'db.example.com' ([Errno 1] odd)"),
          _NO_ANSWER, "route to the source"),
-        (_MY, _mysql(2013, "Lost connection to MySQL server during query (timed out)"),
-         _NO_ANSWER, "security group"),
         (_MY, _mysql(2003, "Can't connect to MySQL server on 'db.example.com' ([Errno 8] "
                            "nodename nor servname provided, or not known)"),
          _NAME, '"db.example.com"'),
@@ -91,8 +99,11 @@ _FULL = "The source has no free connection"
         (_MY, _mysql(1049, "Unknown database 'shop'"), _DATABASE, '"shop"'),
         (_MY, _mysql(3159, "Connections using insecure transport are prohibited while "
                            "--require_secure_transport=ON."),
-         _ENCRYPT, "Turn on Require TLS"),
-        (_MY, _mysql(1040, "Too many connections"), _FULL, "max_connections"),
+         _NO_TLS, "Enable TLS on the source"),
+        (_MY, _mysql(1040, "Too many connections"), _FULL, "(max_connections)"),
+        (_MY, _mysql(1203, "User app already has more than 'max_user_connections' active "
+                           "connections"),
+         _FULL, "(max_user_connections)"),
         (_PG, _pg("connection timeout expired"), _NO_ANSWER, "db.example.com on port 5432"),
         (_PG, _pg('connection failed: connection to server at "10.0.0.9", port 5432 failed: '
                   "Connection refused\n\tIs the server running on that host and accepting "
@@ -110,12 +121,21 @@ _FULL = "The source has no free connection"
          _LOGIN, "Check the user name and the password"),
         (_PG, _pg('connection failed: FATAL:  database "shop" does not exist'),
          _DATABASE, "not of a schema"),
-        (_PG, _pg('FATAL:  no pg_hba.conf entry for host "10.0.0.1", user "app", database '
-                  '"shop", no encryption'),
-         _ENCRYPT, "Turn on Require TLS"),
+        # A source that offers TLS refuses both attempts, and one that does not offer it the
+        # only one. Require TLS helps in neither case.
+        (_PG, _pg(_hba("SSL encryption", "no encryption")), _REFUSED, "pg_hba.conf"),
+        (_PG, _pg(_hba("no encryption")), _REFUSED, "address of this app"),
+        (_PG, _pg(_hba("SSL encryption")), _REFUSED, "Add one"),
+        (_PG, _pg('connection failed: FATAL:  pg_hba.conf rejects connection for host '
+                  '"10.0.0.1", user "app", database "shop", SSL encryption'),
+         _REFUSED, "pg_hba.conf"),
         (_PG, _pg("FATAL:  remaining connection slots are reserved for roles with the "
                   "SUPERUSER attribute"),
-         _FULL, "max_connections"),
+         _FULL, "(max_connections)"),
+        (_PG, _pg('connection failed: FATAL:  too many connections for role "app"'),
+         _FULL, "CONNECTION LIMIT of the role"),
+        (_PG, _pg('connection failed: FATAL:  too many connections for database "shop"'),
+         _FULL, "CONNECTION LIMIT of the database"),
     ],
 )
 def test_a_source_error_says_what_is_wrong_and_what_to_do(source_type, exc, header, says) -> None:
@@ -123,11 +143,33 @@ def test_a_source_error_says_what_is_wrong_and_what_to_do(source_type, exc, head
     assert explained is not None and explained[0] == header
     assert says in explained[1]
     assert "0.0.0.0" not in explained[1] and "MySQL error" not in explained[1]
+    # The drivers use TLS without it whenever the server offers TLS.
+    assert "Require TLS" not in explained[1]
+
+
+# A read that failed after the connection was opened.
+_LOST = [
+    (_MY, _mysql(2013, "Lost connection to MySQL server during query (timed out)")),
+    (_MY, _mysql(2013, "Lost connection to MySQL server during query ([Errno 60] Operation "
+                       "timed out)")),
+    (_PG, _pg("consuming input failed: could not receive data from server: Operation timed out")),
+    (_PG, _pg("consuming input failed: SSL SYSCALL error: Connection timed out")),
+]
+
+
+@pytest.mark.parametrize("source_type, exc", _LOST)
+def test_a_lost_connection_is_not_called_a_closed_network(source_type, exc) -> None:
+    """The login worked, so the security group and the route are not the cause."""
+    assert source_error_text(exc, _conn(source_type)) == driver_message(exc)
 
 
 @pytest.mark.parametrize(
     "source_type, exc",
     [
+        *_LOST,
+        # The attempt with TLS failed for another reason; the source allows only TLS.
+        (_PG, _pg('connection failed: connection to server at "10.0.0.9", port 5432 failed: SSL '
+                  f"error: tlsv1 alert internal error\n{_hba('no encryption')}")),
         (_MY, _mysql(1064, "You have an error near 'Access denied for user'")),
         (_MY, _mysql(2003, "Can't connect to MySQL server on 'h' ([SSL: WRONG_VERSION_NUMBER])")),
         (_MY, _mysql(2013, "Lost connection to MySQL server during query")),
@@ -349,6 +391,9 @@ def _target(**kw) -> TargetConnectionConfig:
          "Cluster endpoint not found", "Aurora DSQL console"),
         (psycopg.OperationalError("connection timeout expired"),
          "The cluster cannot be reached", "PrivateLink"),
+        (psycopg.OperationalError('connection is bad: connection to server at "18.97.33.134", '
+                                  "port 5432 failed: Network is unreachable"),
+         "The cluster cannot be reached", "route to it"),
     ],
 )
 def test_a_target_error_says_what_is_wrong_and_what_to_do(monkeypatch, exc, header, says) -> None:
@@ -376,6 +421,14 @@ def test_a_target_error_says_what_is_wrong_and_what_to_do(monkeypatch, exc, head
 )
 def test_a_target_error_with_another_cause_is_not_explained(text: str) -> None:
     assert explain_target_error(text, _target()) is None
+
+
+def test_a_url_in_the_region_is_shown_without_its_password() -> None:
+    url = "postgresql://app:hunter2@db.example.com/shop"
+    exc = botocore.exceptions.InvalidRegionError(region_name=url)
+    header, body = explain_target_error(str(exc), _target(region=url))
+    assert header == "The AWS region is wrong"
+    assert "hunter2" not in body and "@db.example.com" in body
 
 
 def test_another_database_role_needs_another_permission(monkeypatch) -> None:

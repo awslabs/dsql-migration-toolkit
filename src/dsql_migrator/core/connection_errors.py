@@ -131,32 +131,42 @@ PG_ROOT_CERT_REFUSED = (
     "the source's CA certificate to that file, or remove the file."
 )
 
-_LOGIN, _DATABASE, _TLS, _HOST, _UNREACHABLE = "login", "database", "tls", "host", "unreachable"
+_LOGIN, _DATABASE, _TLS, _PG_HBA = "login", "database", "tls", "pg_hba"
+_HOST, _UNREACHABLE = "host", "unreachable"
 _MYSQL_CODES = {1045: _LOGIN, 1698: _LOGIN, 1049: _DATABASE, 3159: _TLS}
 _PG_SQLSTATES = {"28P01": _LOGIN, "3D000": _DATABASE}
-# PyMySQL's own codes (no connection; the connection was lost while it logged in) and
-# PostgreSQL's 28000 each cover several causes, which only the text tells apart.
+# PyMySQL's code for no connection and PostgreSQL's 28000 each cover several causes, which only
+# the text tells apart.
 _MYSQL_NO_CONNECTION = 2003
-_SEVERAL_CAUSES = frozenset({_MYSQL_NO_CONNECTION, 2013, "28000"})
+_SEVERAL_CAUSES = frozenset({_MYSQL_NO_CONNECTION, "28000"})
 HOST_NOT_FOUND = re.compile(
     r"failed to resolve host|could not translate host name|nodename nor servname|"
     r"name or service not known|name resolution|no address associated with"
 )
+# How psycopg words a failed connect. A query on an open connection can time out too, and then
+# neither the security group nor the route is at fault.
 UNREACHABLE = re.compile(
-    r"timeout expired|timed out|connection refused|no route to host|is unreachable|"
-    r"host is down"
+    r"connection timeout expired|connection (?:failed|is bad|to server at)\b.*(?:timeout expired|"
+    r"timed out|connection refused|no route to host|is unreachable|host is down)"
 )
-# In this order. libpq tries again without TLS after a refused password, so its text can end
-# with the pg_hba.conf line of that second attempt: the password is the cause then.
+# In this order. Unless TLS is required, libpq tries with TLS first and, when the server refuses
+# that, once more without it. The server can refuse the second attempt only because it has no
+# TLS, so a pg_hba.conf line is the cause only when it is the first line.
 _TEXTS = (
     (_LOGIN, re.compile(
         r"authentication failed for user|access denied for user|no password supplied|"
         r'role ".*" does not exist'
     )),
     (_DATABASE, re.compile(r'unknown database|database ".*" does not exist')),
-    (_TLS, re.compile(r"no pg_hba\.conf entry for .*(?:no encryption|ssl off)")),
+    (_PG_HBA, re.compile(r"\A.*(?:no pg_hba\.conf entry for|pg_hba\.conf rejects)")),
     (_HOST, HOST_NOT_FOUND),
     (_UNREACHABLE, UNREACHABLE),
+)
+# Limits below max_connections, by what the server calls them.
+_OWN_LIMITS = (
+    ("max_user_connections", "max_user_connections"),
+    ("too many connections for role", "the CONNECTION LIMIT of the role"),
+    ("too many connections for database", "the CONNECTION LIMIT of the database"),
 )
 
 
@@ -197,10 +207,11 @@ def explain_source_error(
     if conn.require_tls and postgres and "certificate verify failed" in text:
         return "The source's TLS certificate was refused", PG_ROOT_CERT_REFUSED
     if dialect_for(conn.source_type).is_too_many_connections(exc):
+        limit = next((name for words, name in _OWN_LIMITS if words in text), "max_connections")
         return (
             "The source has no free connection",
-            "The source is at its connection limit (max_connections). Close connections that "
-            "are not needed, or raise the limit, then try again.",
+            f"The source is at a connection limit ({limit}). Close connections that are not "
+            "needed, or raise the limit, then try again.",
         )
     cause = _source_cause(exc, text)
 
@@ -230,9 +241,17 @@ def explain_source_error(
         schema = " PostgreSQL needs the name of a database, not of a schema." if postgres else ""
         return "Database not found", missing + schema
     if cause == _TLS:
+        # Not "turn on Require TLS": PyMySQL uses TLS without it whenever the server offers TLS.
         return (
-            "The source accepts only encrypted connections",
-            "Turn on Require TLS on the Connect step, then test the connection again.",
+            "The source requires TLS but does not offer it",
+            "The source refuses connections without TLS (require_secure_transport), but TLS is "
+            "not enabled on it. Enable TLS on the source, then try again.",
+        )
+    if cause == _PG_HBA:
+        return (
+            "The source does not allow this connection",
+            "pg_hba.conf on the source has no entry that allows this user, this database and the "
+            "address of this app. Add one, reload the PostgreSQL configuration, then try again.",
         )
     if cause == _HOST:
         return (

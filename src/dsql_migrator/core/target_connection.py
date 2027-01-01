@@ -835,8 +835,8 @@ def explain_target_error(
     if "valid region" in low or "provided region_name" in low:
         return (
             "The AWS region is wrong",
-            f'"{config.region}" is not the region of this cluster. Enter the region that is '
-            "part of the cluster endpoint: <cluster id>.dsql.<region>.on.aws.",
+            f'"{redact_credentials(config.region)}" is not the region of this cluster. Enter the '
+            "region that is part of the cluster endpoint: <cluster id>.dsql.<region>.on.aws.",
         )
     if _EXPIRED.search(low):
         return (
