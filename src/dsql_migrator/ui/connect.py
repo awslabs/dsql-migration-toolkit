@@ -1480,8 +1480,8 @@ def build_connect_page(
                     target=config.cluster_endpoint,
                     detail=result.detail,
                 )
-                if state.aws_profile != aws_profile:
-                    # The verdict is about an identity that is no longer used.
+                # As for the source: the verdict is about this config and this AWS profile.
+                if state.target_config is not config or state.aws_profile != aws_profile:
                     ask_to_test_again("target", target_status)
                     return
                 state.set_target_verified(
@@ -1493,7 +1493,7 @@ def build_connect_page(
                     cluster_name = await run.io_bound(
                         cluster_name_fetcher, config, state.aws_profile
                     )
-                    if not state.target_verified:
+                    if state.target_config is not config or not state.target_verified:
                         ask_to_test_again("target", target_status)
                         return
                     state.set_target_cluster_name(cluster_name)

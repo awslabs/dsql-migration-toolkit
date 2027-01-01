@@ -235,6 +235,43 @@ def test_a_change_in_another_tab_during_a_test_is_seen_in_this_one(side) -> None
     assert not page.ui.find_button("Next: Evaluation").enabled
 
 
+@pytest.mark.parametrize("result", [_OK, _REFUSED])
+@pytest.mark.parametrize("passed", [True, False])
+def test_a_target_test_says_nothing_about_the_endpoint_of_another_tab(result, passed) -> None:
+    """That endpoint became tested without a test, and the app acts on a CDC stack by whether
+    it writes to the tested cluster."""
+    other = connect_mod.build_target_config(
+        cluster_endpoint="other.dsql.us-east-1.on.aws", region="us-east-1"
+    )
+
+    def another_tab() -> None:
+        page.state.set_target(other)
+        page.state.set_target_verified(passed)  # its own test has passed, or still runs
+
+    page = _Connect(result)
+    page.while_testing = another_tab
+    page.test("target")
+    assert page.state.target_config is other and page.state.target_verified is passed
+    assert page.state.target_cluster_name is None and page.state.target_failure is None
+    assert page.said("target") == _test_again("target") and page.ui.toasts == []
+
+
+def test_the_name_of_the_tested_cluster_is_not_given_to_the_one_of_another_tab() -> None:
+    def another_tab() -> None:
+        page.state.set_target(
+            connect_mod.build_target_config(
+                cluster_endpoint="other.dsql.us-east-1.on.aws", region="us-east-1"
+            )
+        )
+        page.state.set_target_verified(True)
+
+    page = _Connect(_OK)
+    page.while_reading = another_tab
+    page.test("target")
+    assert page.state.target_cluster_name is None
+    assert page.said("target") == _test_again("target")
+
+
 @pytest.mark.parametrize("side", ["source", "target"])
 @pytest.mark.parametrize("change", ["profile", "profile and back", "field"])
 def test_a_change_after_the_connection_passed_is_no_success(side, change) -> None:
