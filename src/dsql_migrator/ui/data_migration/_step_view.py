@@ -42,18 +42,13 @@ _DIALOG_OPENING_SECONDS = 60.0
 
 def data_migration_step_view(session, migration_state, job_manager) -> Optional[StepView]:
     """The view of the Data Migration step, or ``None`` to show its status."""
-    load = load_step_view(session, migration_state, job_manager)
-    return cdc_step_view(session, migration_state, job_manager, load) or load
+    return cdc_step_view(session, migration_state, job_manager) or load_step_view(
+        session, migration_state, job_manager
+    )
 
 
-def cdc_step_view(
-    session, migration_state, job_manager, load: Optional[StepView] = None
-) -> Optional[StepView]:
-    """The part that CDC decides; ``None`` when the Full Load is the news.
-
-    ``load``: what the Full Load left open (:func:`load_step_view`). Until CDC starts, it
-    stands where "Full Load done" would: dropped rows are still missing on the target.
-    """
+def cdc_step_view(session, migration_state, job_manager) -> Optional[StepView]:
+    """The part that CDC decides; ``None`` when the Full Load is the news."""
     migration_type = migration_state.migration_type
     if migration_type is MigrationType.CDC_ONLY:
         shown = cdc_shown_state(migration_state, job_manager)
@@ -75,13 +70,12 @@ def cdc_step_view(
     if not loaded:
         return None
     action = None if shown is CdcShown.STARTS_BY_ITSELF else _continue_to_cdc(migration_state)
-    if load is None:
+    # What the load left open stands where "Full Load done" would until CDC starts: dropped
+    # rows are still missing on the target.
+    load = load_step_view(session, migration_state, job_manager)
+    if load is None or load.tone not in ("warning", "bad"):
         return StepView(f"Full Load done - {shown.label}", shown.tone, action)
-    return StepView(
-        f"{load.label} - {shown.label}",
-        load.tone if load.tone in ("warning", "bad") else shown.tone,
-        load.action or action,
-    )
+    return StepView(f"{load.label} - {shown.label}", load.tone, load.action or action)
 
 
 def _continue_to_cdc(migration_state) -> StepAction:

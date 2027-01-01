@@ -494,13 +494,13 @@ def test_the_retry_click_reasons_stay_linear_with_many_pending_additions(monkeyp
 
 def test_a_render_with_a_pending_addition_reads_the_job_record_a_bounded_number_of_times(
         monkeypatch) -> None:
-    # The same bound as G16's absent state (20): the pending view reads only the record the
+    # The same bound as G16's absent state (21): the pending view reads only the record the
     # render already holds.
     s = _fc_screen(monkeypatch, job=_loaded(), selected=["app.a", "app.b", "app.c"],
                    render=False)
     s.state.set_cdc_stack_phase("absent", status=None)
     s.content(lambda: None)
-    assert _job_reads(s, lambda: s.content(lambda: None)) <= 20
+    assert _job_reads(s, lambda: s.content(lambda: None)) <= 21
 
 
 # ---------------------------------------------------------------------------

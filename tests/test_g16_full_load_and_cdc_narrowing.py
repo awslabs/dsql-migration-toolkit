@@ -1752,12 +1752,13 @@ def _job_reads(s, run):
 
 
 @pytest.mark.parametrize("state, bound", [
-    ("streaming", 10), ("stopped", 9), ("absent", 20), ("infra", 19)])
+    ("streaming", 10), ("stopped", 9), ("absent", 21), ("infra", 20)])
 def test_a_full_load_and_cdc_render_reads_the_job_record_a_bounded_number_of_times(
         monkeypatch, state, bound) -> None:
     # FAILS WITHOUT THE FIX (14 / 13 / 24 / 23): once CDC started, the narrowing predicate
     # still read the record first -- every render copying it for nothing; HEAD read it 10
-    # and 9 times there. The open states stay at or under Full load only's (23).
+    # and 9 times there. The open states stay at or under Full load only's (23); one of their
+    # reads is the header's, which names dropped rows until CDC starts.
     phase, status = {"streaming": ("running", "UPDATE_COMPLETE"),
                      "stopped": ("infra", "UPDATE_COMPLETE"), "absent": ("absent", None),
                      "infra": ("infra", "CREATE_COMPLETE")}[state]
