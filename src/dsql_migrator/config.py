@@ -965,6 +965,34 @@ def load_connect_defaults(
     )
 
 
+@dataclass(frozen=True)
+class DeploymentSource:
+    """The source database that the app stack names, for the Connect page to start with.
+
+    No user name and no password: the stack is not given them."""
+
+    engine: str  # "mysql" or "postgres", the values of ``SourceType``
+    host: str
+    port: Optional[int] = None
+
+
+def load_deployment_source(
+    env: Optional[Mapping[str, str]] = None,
+) -> Optional[DeploymentSource]:
+    """The source this deployment is for, or ``None`` when its stack names none.
+
+    The deploy templates set ``DSQL_MIGRATOR_SOURCE_DB_ENGINE``, ``_HOST`` and ``_PORT`` from
+    their parameters of the same names. It takes both an engine and a host: a host alone
+    would be shown under whichever engine is selected.
+    """
+    source = os.environ if env is None else env
+    engine, host = _read(source, "SOURCE_DB_ENGINE"), _read(source, "SOURCE_DB_HOST")
+    if engine not in ("mysql", "postgres") or not host:
+        return None
+    port = _read(source, "SOURCE_DB_PORT") or ""
+    return DeploymentSource(engine, host, int(port) if port.isdecimal() else None)
+
+
 __all__ = [
     "ENV_PREFIX",
     "SecretValue",
@@ -979,4 +1007,6 @@ __all__ = [
     "env_flag",
     "read_env_file",
     "load_connect_defaults",
+    "DeploymentSource",
+    "load_deployment_source",
 ]

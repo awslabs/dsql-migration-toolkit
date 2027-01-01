@@ -29,7 +29,7 @@ from typing import Callable, Optional, Sequence
 
 from sqlalchemy.engine import Engine
 
-from dsql_migrator.config import ConnectDefaults, SecretValue
+from dsql_migrator.config import ConnectDefaults, SecretValue, load_deployment_source
 from dsql_migrator.core.connection_errors import redact_credentials
 from dsql_migrator.core.introspector import SourceIntrospector, build_source_engine
 from dsql_migrator.core.source_dialect import dialect_for
@@ -408,6 +408,10 @@ _PREFILL_PROVENANCE = {
         "DSQL uses IAM-token auth minted for ONE cluster, so this is the only endpoint the "
         "task role can connect to."
     ),
+    "source": (
+        "Prefilled from this deployment: its app stack's SourceDbEngine, SourceDbHost and "
+        "SourceDbPort parameters."
+    ),
 }
 
 
@@ -626,8 +630,27 @@ def build_connect_page(
     def _eff(value: object, fallback: object) -> object:
         return value if value not in (None, "") else fallback
 
+    # What this deployment was given for its source is the LAST fallback, like the granted
+    # cluster below: a session with a source of its own (a restored one too) keeps it, and a
+    # developer's DB_* values win.
+    _own_source = _sc is not None or getattr(state, "restored_source_type", None) is not None
+    _deployed = None if _own_source or d.source_host else load_deployment_source()
+    _granted_secret = granted_source_secret_arn()
+    _use_granted_secret = bool(_granted_secret) and not (
+        _own_source or d.source_host or d.source_username or d.source_password
+    )
+
+    def _prefill(source_type: SourceType) -> tuple[str, int]:
+        """The host and port the page fills in for an engine: the deployment's source belongs
+        to one engine, and the other one starts empty, on its default port."""
+        default_port = dialect_for(source_type).default_port
+        if _deployed is None or _deployed.engine != source_type.value:
+            return "", default_port
+        return _deployed.host, _deployed.port or default_port
+
     # Resolve the effective source engine up front (live config, else the restored
-    # snapshot's type, else MySQL) so the Port PREFILL uses the RIGHT default. Keying
+    # snapshot's type, else the deployment's, else MySQL) so the Port PREFILL uses the RIGHT
+    # default. Keying
     # the fallback on MySQL's 3306 left a restored PostgreSQL session showing 3306 even
     # though the PostgreSQL tile was selected -- and because the port field then reads
     # `src_port or <engine default>` (src_port=3306 is truthy), the engine-aware default
@@ -638,13 +661,11 @@ def build_connect_page(
         getattr(state, "source_engine_choice", None)
         or getattr(_sc, "source_type", None)
         or getattr(state, "restored_source_type", None)
-        or SourceType.MYSQL
+        or (SourceType(_deployed.engine) if _deployed else SourceType.MYSQL)
     )
-    src_host = _eff(getattr(_sc, "host", None), d.source_host or "")
-    src_port = _eff(
-        getattr(_sc, "port", None),
-        d.source_port or dialect_for(_resolved_source_type).default_port,
-    )
+    _prefill_host, _prefill_port = _prefill(_resolved_source_type)
+    src_host = _eff(getattr(_sc, "host", None), d.source_host or _prefill_host)
+    src_port = _eff(getattr(_sc, "port", None), d.source_port or _prefill_port)
     src_database = _eff(getattr(_sc, "database", None), d.source_database)
     src_username = _eff(getattr(_sc, "username", None), d.source_username)
     # The ONE cluster this deployment's task role can connect to, attested by the
@@ -916,7 +937,7 @@ def build_connect_page(
         # endpoint/version (infer, don't ask).
         # Seed from the live source config if present, else the non-secret engine hint
         # recovered from a snapshot restore (so a PG operator resuming a restored
-        # workbench is not reset to the MySQL default), else MySQL.
+        # workbench is not reset to the MySQL default), else the deployment's, else MySQL.
         # The operator's CURRENT pick wins, then the live config, then the snapshot hint.
         # The pick has to come first: with an already-verified config of the other engine
         # on the session, seeding from ``source_config`` reverted the tile on the next
@@ -928,7 +949,7 @@ def build_connect_page(
             "type": getattr(state, "source_engine_choice", None)
             or getattr(state.source_config, "source_type", None)
             or getattr(state, "restored_source_type", None)
-            or SourceType.MYSQL
+            or (SourceType(_deployed.engine) if _deployed else SourceType.MYSQL)
         }
 
         def _db_field_hint(source_type: SourceType) -> str:
@@ -947,16 +968,20 @@ def build_connect_page(
             new_type = SourceType(value)
             if new_type is _engine["type"]:
                 return  # radio_tiles fires on re-select too; ignore a no-op
-            old_default = dialect_for(_engine["type"]).default_port
+            old_host, old_port = _prefill(_engine["type"])
+            new_host, new_port = _prefill(new_type)
             _engine["type"] = new_type
             # Record it on the SESSION, not only in this builder-local dict: the dict dies
             # with the render, which is what reverted the pick.
             if hasattr(state, "set_source_engine_choice"):
                 state.set_source_engine_choice(new_type)
             # Move the port to the new engine's default UNLESS the user typed a custom
-            # one (mirror on_endpoint_change's don't-clobber guard).
-            if int(source_port.value or 0) == old_default:
-                source_port.set_value(dialect_for(new_type).default_port)
+            # one (mirror on_endpoint_change's don't-clobber guard). The same for the host:
+            # the deployment's is not shown as the other engine's.
+            if int(source_port.value or 0) == old_port:
+                source_port.set_value(new_port)
+            if (source_host.value or "") == old_host:
+                source_host.set_value(new_host)
             # Remove-then-add so the new hint REPLACES the old one (a bare
             # ``.props('hint=...')`` can leave the previous hint alongside the new).
             source_database.props(remove="hint")
@@ -1000,6 +1025,20 @@ def build_connect_page(
                     value=src_port or dialect_for(_engine["type"]).default_port,
                     format="%d",
                 ).classes("w-28")
+            if _deployed is not None:
+                _source_note = inline_hint(ui, _PREFILL_PROVENANCE["source"], tone="info")
+
+                def show_source_note(_event: object = None) -> None:
+                    # Only beside the host it is about, which can be edited or cleared.
+                    _source_note.set_visibility(
+                        prefill_provenance(
+                            "source", _prefill(_engine["type"])[0], source_host.value
+                        )
+                        is not None
+                    )
+
+                source_host.on_value_change(show_source_note)
+                show_source_note()
             source_require_tls = ui.switch(
                 "Require TLS",
                 # A restored source has no password yet and must be tested again, so
@@ -1029,11 +1068,12 @@ def build_connect_page(
             # rather than from a literal: the screen is rebuilt on every render, so
             # leaving Connect and coming back reverted a Secrets-Manager session to
             # username/password even though the chosen secret was still on the session.
+            # Before there is a choice: the secret this deployment was given for its source.
             source_auth_method = ui.radio(
                 [AUTH_METHOD_PASSWORD, AUTH_METHOD_SECRET],
                 value=(
                     AUTH_METHOD_SECRET
-                    if getattr(state, "source_secret_id", None)
+                    if getattr(state, "source_secret_id", None) or _use_granted_secret
                     else AUTH_METHOD_PASSWORD
                 ),
             ).props("inline")
@@ -1070,7 +1110,6 @@ def build_connect_page(
                 # types an ARN this deployment will refuse: prefill the one that
                 # works, or state plainly that none was granted. (``None`` = not a
                 # managed deployment, so say nothing and let the field stay blank.)
-                _granted_secret = granted_source_secret_arn()
                 if _granted_secret == "":
                     render_notice(
                         ui,
@@ -1342,17 +1381,21 @@ def build_connect_page(
             )
             # Before-you-connect prerequisite (action-required) -> a real alert box,
             # not faint gray text, so it is not missed: the cluster is NOT created
-            # here and the identity must already be authorized.
-            render_notice(
-                ui,
-                tone="warning",
-                header="The DSQL cluster must already exist",
-                body=(
-                    "Create the cluster in the Aurora DSQL console, copy its "
-                    "endpoint below, and make sure your identity holds "
-                    "dsql:DbConnectAdmin on it before you connect."
-                ),
-            )
+            # here and the identity must already be authorized. Of no use once there is an
+            # endpoint.
+            cluster_needed = ui.column().classes("w-full")
+            cluster_needed.set_visibility(not tgt_endpoint)
+            with cluster_needed:
+                render_notice(
+                    ui,
+                    tone="warning",
+                    header="The DSQL cluster must already exist",
+                    body=(
+                        "Create the cluster in the Aurora DSQL console, copy its "
+                        "endpoint below, and make sure your identity holds "
+                        "dsql:DbConnectAdmin on it before you connect."
+                    ),
+                )
             # IAM access model in one compact line (no password != open access):
             # auth uses short-lived IAM tokens via the AWS profile / credential
             # chain, gated by that identity's permissions (Req 9.5/9.7/9.9).
@@ -1427,6 +1470,7 @@ def build_connect_page(
                 region = parse_region_from_endpoint(getattr(event, "value", "") or "")
                 if region and region != (target_region.value or ""):
                     target_region.set_value(region)
+                cluster_needed.set_visibility(not target_endpoint.value)
                 invalidate_target()
 
             target_endpoint.on_value_change(on_endpoint_change)

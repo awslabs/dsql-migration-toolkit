@@ -632,6 +632,9 @@ class SourceFacts:
     vpc_id: str
     port: int
     security_groups: tuple[str, ...]
+    #: What the app's Connect page starts with: "mysql" or "postgres", and the writer's host.
+    engine: str
+    host: str
 
 
 _NOT_IN_RDS = (
@@ -712,7 +715,27 @@ def find_source(aws: Aws, source: str, ask: Operator) -> SourceFacts:
             f"RDS does not say yet which VPC, security group and port DB {kind} {identifier} "
             f"uses (is it still being created?). Wait until it is available; {_NOT_IN_RDS}."
         )
-    return SourceFacts(f"{kind} {identifier} ({engine})", str(vpc_id), int(port), groups)
+    return SourceFacts(
+        f"{kind} {identifier} ({engine})", str(vpc_id), int(port), groups,
+        "postgres" if "postgres" in engine else "mysql", _writer_host(aws, row),
+    )
+
+
+def _writer_host(aws: Aws, row: Mapping[str, Any]) -> str:
+    """The writer endpoint of the database in ``row``, because CDC cannot use a reader. An
+    instance of a cluster may be a reader, so its cluster is asked; its own endpoint is used
+    when that cannot be read."""
+    endpoint = row.get("Endpoint")
+    if not isinstance(endpoint, dict):  # a cluster's is the writer's
+        return str(endpoint or "")
+    if row.get("DBClusterIdentifier"):
+        try:
+            cluster = _describe_db(aws, "cluster", str(row["DBClusterIdentifier"]))
+        except DeployError:
+            cluster = None
+        if cluster and cluster[1].get("Endpoint"):
+            return str(cluster[1]["Endpoint"])
+    return str(endpoint.get("Address") or "")
 
 
 def _has_no_vpc(row: Mapping[str, Any]) -> bool:
@@ -2050,13 +2073,16 @@ def _check_rules(job: _Deploy, values: dict[str, Value]) -> None:
 
 
 def _source_values(job: _Deploy, values: dict[str, Value], source: SourceFacts) -> None:
-    """The source's port and security group. One group is enough: the rule is matched against
-    every group attached to the database, so any of its groups is right."""
+    """The source's port and security group, and what Connect starts with. One group is enough:
+    the rule is matched against every group attached to the database, so any of its groups is
+    right."""
     current = (job.previous or {}).get("SourceDbSecurityGroupId", "")
     group = current if current in source.security_groups else source.security_groups[0]
     origin = f"the source DB {source.label}"
     values.setdefault("SourceDbSecurityGroupId", Value(group, origin))
     values.setdefault("SourceDbPort", Value(str(source.port), origin))
+    values.setdefault("SourceDbHost", Value(source.host, origin))
+    values.setdefault("SourceDbEngine", Value(source.engine, origin))
     if (job.previous or {}).get("SourceDbCidr"):
         values.setdefault("SourceDbCidr", Value("", origin))
 
@@ -2068,8 +2094,10 @@ def _typed_source_values(job: _Deploy, values: dict[str, Value]) -> None:
     elif request.source_cidr:
         origin = request.origin("source-cidr")
         values["SourceDbCidr"] = Value(parse_ingress_cidr(request.source_cidr, origin), origin)
-        if (job.previous or {}).get("SourceDbSecurityGroupId"):
-            values.setdefault("SourceDbSecurityGroupId", Value("", origin))
+        # They belong to the source that the stack had before.
+        for parameter in ("SourceDbSecurityGroupId", "SourceDbHost", "SourceDbEngine"):
+            if (job.previous or {}).get(parameter):
+                values.setdefault(parameter, Value("", origin))
     if request.source_port is not None:
         values["SourceDbPort"] = Value(str(request.source_port), request.origin("source-port"))
 

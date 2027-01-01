@@ -41,6 +41,8 @@ Metadata:
           - SourceDbSecurityGroupId
           - SourceDbCidr
           - SourceDbPort
+          - SourceDbHost
+          - SourceDbEngine
       - Label:
           default: "3. TLS & access — HTTPS certificate (required) + who can reach the UI"
         Parameters:
@@ -90,6 +92,10 @@ Metadata:
         default: "Source DB CIDR  [Required — this OR 'Source DB security group'] — use when you have no source security group id"
       SourceDbPort:
         default: "Source DB port  [Optional, default 3306 for MySQL / 5432 for PostgreSQL]"
+      SourceDbHost:
+        default: "Source DB host  [Optional] — the writer endpoint; fills in the Connect page (give the engine too)"
+      SourceDbEngine:
+        default: "Source DB engine  [Optional] — of the source DB host"
       CertificateArn:
         default: "HTTPS certificate ARN  [Required] — an ACM cert in this region; no domain? run  AWS_REGION=<region> deploy/create_test_cert.sh  to make a test one"
       AllowedIngressCidr:
@@ -269,6 +275,25 @@ Parameters:
     MinValue: 1
     MaxValue: 65535
     Description: Source DB port (egress).
+
+  SourceDbHost:
+    Type: String
+    Default: ""
+    AllowedPattern: ^[A-Za-z0-9.-]*$
+    ConstraintDescription: >-
+      must be a host name (letters, digits, dots and hyphens), or empty
+    Description: >
+      OPTIONAL. Host name of the source database, which the app's Connect page then
+      starts with, together with SourceDbEngine (give both) and SourceDbPort. Use the
+      writer endpoint: CDC cannot use a reader. It is a prefill only: it opens no
+      network path and holds no credentials.
+
+  SourceDbEngine:
+    Type: String
+    Default: ""
+    AllowedValues: ["", "mysql", "postgres"]
+    Description: >
+      OPTIONAL. Engine of the source database that SourceDbHost names.
 
   HttpsEgressCidr:
     Type: String
@@ -1799,6 +1824,17 @@ Resources:
             - Name: DSQL_MIGRATOR_DSQL_CLUSTER_ARN
               Value:
                 Ref: DsqlClusterArn
+            # The source this deployment is for, which the Connect page starts with. No
+            # credentials; empty when the stack was not given one.
+            - Name: DSQL_MIGRATOR_SOURCE_DB_ENGINE
+              Value:
+                Ref: SourceDbEngine
+            - Name: DSQL_MIGRATOR_SOURCE_DB_HOST
+              Value:
+                Ref: SourceDbHost
+            - Name: DSQL_MIGRATOR_SOURCE_DB_PORT
+              Value:
+                Ref: SourceDbPort
           Secrets:
             # Stable cookie-signing secret for the UI's browser session id, so a
             # reconnecting browser resumes its persisted workbench state (workflow

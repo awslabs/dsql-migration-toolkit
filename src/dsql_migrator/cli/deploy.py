@@ -286,8 +286,9 @@ def merge_options(
         if any(first.get(o) for o in one):
             for option in other:
                 second.pop(option, None)
-    if first.get("source") or first.get("source-cidr"):  # the file's group is another source's
-        second_set.pop("SourceDbSecurityGroupId", None)
+    if first.get("source") or first.get("source-cidr"):  # the file's are another source's
+        for parameter in ("SourceDbSecurityGroupId", "SourceDbHost", "SourceDbEngine"):
+            second_set.pop(parameter, None)
     for flag, parameters in _FLAG_PARAMETERS.items():
         if first.get(flag):
             for parameter in parameters:

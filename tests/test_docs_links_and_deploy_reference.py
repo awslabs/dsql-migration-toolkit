@@ -402,7 +402,7 @@ def test_the_ec2_guide_says_the_host_takes_its_settings_and_code_at_first_boot_o
 ) -> None:
     # The host's user data runs at first boot only, so a stack update that changes a
     # parameter it reads restarts the host (a user-data change stops and starts it) without
-    # applying the change: the six lines of /etc/dsql-migrator.env it writes and the four
+    # applying the change: the nine lines of /etc/dsql-migrator.env it writes and the four
     # source parameters keep their first-boot values, while IAM and the outputs move on.
     # A restart then returns the activity-log mirror to the file's value, not the stack's.
     ec2 = yaml.safe_load((DEPLOY / "cloudformation-ec2.yaml").read_text(encoding="utf-8"))
@@ -423,6 +423,9 @@ def test_the_ec2_guide_says_the_host_takes_its_settings_and_code_at_first_boot_o
         "BedrockRegion": "BEDROCK_REGION",
         "SourceSecretArn": "DSQL_MIGRATOR_SOURCE_SECRET_ARN",
         "DsqlClusterArn": "DSQL_MIGRATOR_DSQL_CLUSTER_ARN",
+        "SourceDbEngine": "DSQL_MIGRATOR_SOURCE_DB_ENGINE",
+        "SourceDbHost": "DSQL_MIGRATOR_SOURCE_DB_HOST",
+        "SourceDbPort": "DSQL_MIGRATOR_SOURCE_DB_PORT",
     }
     # ${!VAR} is a shell variable and ${AWS::...} a pseudo parameter: neither matches.
     substituted = set(re.findall(r"\$\{(\w+)\}", user_data)) & parameters
@@ -433,7 +436,8 @@ def test_the_ec2_guide_says_the_host_takes_its_settings_and_code_at_first_boot_o
     callout = _first_boot_callout(lang)
     for name in [*env_pairs, *env_pairs.values(), *source]:
         assert f"`{name}`" in callout, (lang, name)
-    # What the callout says DOES take effect on the update: none of it is user data.
+    # What the callout says DOES take effect on the update: none of it is user data, except
+    # SourceDbPort, whose security group rule changes and whose Connect prefill does not.
     on_update = re.findall(r"`(\w+)`", re.split(r"\n\s*\n", callout.strip())[-1])
     assert set(on_update) == {
         "EnableAiAssist",
@@ -446,7 +450,8 @@ def test_the_ec2_guide_says_the_host_takes_its_settings_and_code_at_first_boot_o
         "StateVolumeSizeGiB",
     }, lang
     for name in on_update:
-        assert name in parameters and name not in substituted, (lang, name)
+        assert name in parameters, (lang, name)
+        assert name not in substituted or name == "SourceDbPort", (lang, name)
     flat = _flat(lang, callout)
     # The file also holds the cookie-signing secret, so its line is replaced without opening
     # the file: an editor (the callout said sudoedit) or cat shows the secret on screen, and

@@ -85,6 +85,7 @@ class _El:
         self.props_str = ""
         self.is_deleted = False
         self.enabled = True
+        self.visible = True
         self.children: list[_El] = []
         self.click: Optional[Callable] = kwargs.get("on_click")
         self.value_handlers: list[Callable] = []
@@ -126,6 +127,9 @@ class _El:
 
     def set_enabled(self, enabled: bool) -> None:
         self.enabled = bool(enabled)
+
+    def set_visibility(self, visible: bool) -> None:
+        self.visible = bool(visible)
 
     # G20: modelled (not chainable no-ops) so a test can see what a button shows after
     # ``run_busy`` restored it.
