@@ -170,6 +170,15 @@ class ObjectApplyStatus(str, Enum):
     FAILED = "FAILED"
 
 
+# What the screen says for each result, and its tone (``design.STATE_TONES``). Skipped is the
+# choice the user made for an object that exists, so it is no warning.
+APPLY_STATUS_SHOWN: dict[ObjectApplyStatus, tuple[str, str]] = {
+    ObjectApplyStatus.CREATED: ("Created", "ok"),
+    ObjectApplyStatus.SKIPPED: ("Skipped", "neutral"),
+    ObjectApplyStatus.FAILED: ("Failed", "bad"),
+}
+
+
 @dataclass(frozen=True)
 class ObjectApplyResult:
     """The result of applying a single object: status plus an optional detail.
@@ -207,13 +216,13 @@ class StatementApplyResult:
 def format_statement_summary(statements: Sequence[StatementApplyResult]) -> str:
     """Render per-statement results as one compact line for the apply detail.
 
-    Each statement is shown as ``<label>: <STATUS>``; a failure also appends its
+    Each statement is shown as ``<label>: <result>``; a failure also appends its
     reason. Statements are joined with ``; `` so the object's per-statement
     outcome fits in a single detail cell/badge.
     """
     parts: list[str] = []
     for statement in statements:
-        text = f"{statement.label}: {statement.status.value}"
+        text = f"{statement.label}: {APPLY_STATUS_SHOWN[statement.status][0].lower()}"
         if statement.status is ObjectApplyStatus.FAILED and statement.detail:
             text += f" — {statement.detail}"
         parts.append(text)
@@ -950,11 +959,11 @@ def _apply_success_detail(outcome: ApplyOutcome, mode: ApplyMode) -> str:
         return "Already existed on the target; left unchanged (not modified)."
     if mode is ApplyMode.REPLACE:
         return (
-            "Applied in REPLACE mode: any existing object was dropped and "
-            "recreated (created new if it did not exist)."
+            "Any existing object was dropped and recreated (created new if it did "
+            "not exist)."
         )
     return (
-        "Did not exist on the target; created new. SKIP mode never drops or "
+        "Did not exist on the target; created new. Skip never drops or "
         "replaces an existing object."
     )
 
@@ -1178,8 +1187,8 @@ def run_schema_apply(
                 object_name=obj.object_name,
                 status=ObjectApplyStatus.SKIPPED,
                 detail=(
-                    "REPLACE is destructive and was not confirmed; the object "
-                    "was not applied. Confirm REPLACE to recreate it."
+                    "Replace is destructive and was not confirmed; the object "
+                    "was not applied. Confirm it to recreate the object."
                 ),
             )
         else:
@@ -1281,12 +1290,12 @@ def replace_confirmation_message(
     if existing_names:
         listed = ", ".join(sorted(existing_names))
         body = (
-            f"REPLACE will DROP and recreate these existing target objects: "
+            f"Replace will drop and recreate these existing target objects: "
             f"{listed}. This is destructive and cannot be undone."
         )
     else:
         body = (
-            "REPLACE will DROP and recreate any target object that already exists. "
+            "Replace will drop and recreate any target object that already exists. "
             "This is destructive and cannot be undone."
         )
     if foreign_keys:
@@ -1295,7 +1304,7 @@ def replace_confirmation_message(
         )
         one = len(list(foreign_keys)) == 1
         body = (
-            f"{body} It will also DROP the foreign "
+            f"{body} It will also drop the foreign "
             f"{'key' if one else 'keys'} {names} — on {'a table' if one else 'tables'} you "
             f"did not select — because {'it' if one else 'they'} would otherwise refuse the "
             f"recreate. Nothing re-creates {'it' if one else 'them'}: re-apply with "

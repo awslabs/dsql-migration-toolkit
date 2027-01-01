@@ -273,7 +273,7 @@ def test_a_failed_replace_is_not_said_to_have_emptied_its_tables(monkeypatch) ->
     monkeypatch.setattr(screen.applier, "apply_object", _refused)
     screen.runner()
     screen.ui.run_timers()
-    screen.ui.click("Confirm REPLACE")
+    screen.ui.click("Confirm replace")
     screen.jobs.works[0](SimpleNamespace(heartbeat=lambda: None))
     assert set(vstate.tables_recreated_at) == set(_TABLES)
     vstate.set_result(_report(*_TABLES))
@@ -299,7 +299,7 @@ def test_one_objects_replace_marks_its_table_before_and_after(monkeypatch) -> No
     monkeypatch.setattr(
         s.applier, "apply_object", lambda *a: (steps.append("apply"), real(*a))[1])
     asyncio.run(s.apply_object("shop.orders"))
-    s.ui.click("Confirm REPLACE")
+    s.ui.click("Confirm replace")
     assert steps == [["shop.orders"], "apply", ["shop.orders"]]
 
 
@@ -310,7 +310,7 @@ def test_the_schema_screen_names_the_tables_it_replaces(monkeypatch) -> None:
     s = _screen(monkeypatch, triggers={}, on_replaced=lambda names: replaced.append(list(names)))
     s.runner()
     s.ui.run_timers()
-    s.ui.click("Confirm REPLACE")
+    s.ui.click("Confirm replace")
     assert replaced == []  # nothing is dropped before the job runs
     real = s.applier.apply_object
     monkeypatch.setattr(

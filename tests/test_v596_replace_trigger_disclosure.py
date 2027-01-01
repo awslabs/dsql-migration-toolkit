@@ -97,7 +97,7 @@ def _trigger(table="shop.orders", name="orders_audit", enabled="O"):
 def test_the_message_is_byte_identical_without_a_trigger_read_or_a_trigger():
     # Pinned against the text before v0.1.596 (tests/test_schema_conversion_apply.py).
     before = (
-        "REPLACE will DROP and recreate these existing target objects: app.orders. This is "
+        "Replace will drop and recreate these existing target objects: app.orders. This is "
         "destructive and cannot be undone."
     )
     assert replace_confirmation_message(["app.orders"], []) == before
@@ -370,7 +370,7 @@ def _dialog_texts(ui) -> list:
 
 
 def _detail(ui) -> str:
-    (body,) = [t for t in _dialog_texts(ui) if t.startswith("REPLACE will DROP")]
+    (body,) = [t for t in _dialog_texts(ui) if t.startswith("Replace will drop")]
     return body
 
 
@@ -389,14 +389,14 @@ def test_apply_all_names_the_triggers_its_drop_takes_with_their_create_trigger(m
     assert s.reads == [list(_TABLES) + [_VIEW]]
     detail = _detail(s.ui)
     assert detail.startswith(
-        "REPLACE will DROP and recreate these existing target objects: shop.items, "
+        "Replace will drop and recreate these existing target objects: shop.items, "
         "shop.orders, shop.v_orders, shop.v_orders_old (the old copy of shop.v_orders). "
     )
     assert "It also drops the triggers on these tables: orders_audit on shop.orders." in detail
     assert s.ui.codes == [("sql", f"{_trigger().definition};")]
     assert "This cannot be undone" in _dialog_texts(s.ui)
     # The confirm still submits the REPLACE.
-    s.ui.click("Confirm REPLACE")
+    s.ui.click("Confirm replace")
     assert len(s.jobs.works) == 1
 
 
@@ -462,7 +462,7 @@ def test_apply_all_says_the_read_is_running_until_the_dialog_opens(monkeypatch):
     (note,) = s.ui.notifications
     # v0.1.601, deliberate update: the scope replaces the view too, so the note names views.
     assert note.message == (
-        "Checking the target for triggers on the tables and views this REPLACE drops; the "
+        "Checking the target for triggers on the tables and views this replace drops; the "
         "confirmation opens next"
     )
     assert note.kwargs["type"] == "ongoing" and note.kwargs["timeout"] is None
@@ -518,7 +518,7 @@ def test_confirm_applies_exactly_the_objects_the_dialog_named(monkeypatch):
     detail = _detail(s.ui)
     assert "these existing target objects: shop.orders." in detail
     assert "items_audit" not in detail
-    s.ui.click("Confirm REPLACE")
+    s.ui.click("Confirm replace")
     (work,) = s.jobs.works
     work(types.SimpleNamespace(heartbeat=lambda: None))
     assert s.applier.calls == [("shop.orders", ApplyMode.REPLACE)]
@@ -536,7 +536,7 @@ def test_a_retry_confirm_applies_only_the_failed_objects_it_named(monkeypatch):
     )
     s.retry_failed()
     s.ui.run_timers()
-    s.ui.click("Confirm REPLACE")
+    s.ui.click("Confirm replace")
     (work,) = s.jobs.works
     work(types.SimpleNamespace(heartbeat=lambda: None))
     assert s.applier.calls == [("shop.items", ApplyMode.REPLACE)]
@@ -590,7 +590,7 @@ def test_an_objects_replace_names_its_triggers(monkeypatch):
         ["shop.orders"], [], triggers={"shop.orders": (_trigger(),)}
     )
     assert s.ui.codes == [("sql", f"{_trigger().definition};")]
-    s.ui.click("Confirm REPLACE")
+    s.ui.click("Confirm replace")
     assert s.applier.calls == [("shop.orders", ApplyMode.REPLACE)]
 
 

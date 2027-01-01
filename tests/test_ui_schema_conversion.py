@@ -884,8 +884,8 @@ def test_dsql_applier_reports_each_statement_on_failure() -> None:
         ObjectApplyStatus.FAILED,
     ]
     summary = str(error)
-    assert "TABLE categories: CREATED" in summary
-    assert "INDEX idx_cat_parent: FAILED" in summary
+    assert "TABLE categories: created" in summary
+    assert "INDEX idx_cat_parent: failed" in summary
     # The redundant "Apply failed:" prefix is stripped from the reason.
     assert 'relation "idx_cat_parent" already exists' in summary
     assert "Apply failed:" not in summary
@@ -980,8 +980,8 @@ def test_run_schema_apply_surfaces_per_statement_detail() -> None:
     result = results[0]
     assert result.object_name == "categories"
     assert result.status is ObjectApplyStatus.FAILED
-    assert "TABLE categories: SKIPPED" in result.detail
-    assert "INDEX idx_cat_parent: FAILED" in result.detail
+    assert "TABLE categories: skipped" in result.detail
+    assert "INDEX idx_cat_parent: failed" in result.detail
     assert not result.detail.startswith("RuntimeError")
 
 
@@ -1277,7 +1277,7 @@ def test_replace_confirmation_message_lists_existing_objects() -> None:
     message = replace_confirmation_message(["orders", "customers"])
     # Names are listed (sorted) and the destructive nature is stated.
     assert "customers, orders" in message
-    assert "DROP" in message
+    assert "drop and recreate" in message
     assert "destructive" in message
 
 
@@ -1585,7 +1585,7 @@ def test_object_header_summary_combines_all_status_parts() -> None:
     assert "exists on target" in summary
     assert "recommendation" in summary  # the preserved-FK advisory note surfaced
     assert "edited" in summary
-    assert "applied: CREATED" in summary
+    assert "last apply: created" in summary
     assert " · " in summary  # parts are joined with a separator
 
 
@@ -2605,11 +2605,10 @@ def test_cdc_apply_block_message_is_actionable() -> None:
 
 
 class _NotesUi:
-    """NiceGUI double for the notes block. ``cards`` pairs each tinted card surface with the badges rendered inside it, so a test can assert which note got which surface/colour."""
+    """NiceGUI double for the notes block. ``cards`` pairs each tinted card surface with the texts and icons rendered inside it, so a test can assert which note got which."""
 
     def __init__(self):
         self.texts: list[str] = []
-        self.badges: list[str] = []
         self.icons: list[str] = []
         self.tooltips: list[str] = []
         self.classes: list[str] = []
@@ -2618,22 +2617,17 @@ class _NotesUi:
         self.handlers: list = []  # (event, callback) pairs registered via .on(...)
 
     class _El:
-        def __init__(self, rec, badge=None):
+        def __init__(self, rec):
             self._rec = rec
-            self._badge = badge
 
         def classes(self, value="", *_a, **_k):
             if value:
                 self._rec.classes.append(str(value))
                 if "rounded-md" in str(value) and "border" in str(value):
-                    self._rec.cards.append({"surface": str(value), "badges": []})
+                    self._rec.cards.append({"surface": str(value), "texts": [], "icons": []})
             return self
 
-        def props(self, value="", *_a, **_k):
-            if self._badge is not None and "color=" in str(value):
-                self._badge["color"] = str(value).split("color=", 1)[1].split()[0]
-                if self._rec.cards:
-                    self._rec.cards[-1]["badges"].append(self._badge)
+        def props(self, *_a, **_k):
             return self
 
         def tooltip(self, text="", *_a, **_k):
@@ -2656,15 +2650,15 @@ class _NotesUi:
     def label(self, text="", *_a, **_k):
         if text:
             self.texts.append(str(text))
+            if self.cards:
+                self.cards[-1]["texts"].append(str(text))
         return self._El(self)
-
-    def badge(self, text="", *_a, **_k):
-        self.badges.append(str(text))
-        return self._El(self, badge={"text": str(text), "color": None})
 
     def icon(self, name="", *_a, **_k):
         if name:
             self.icons.append(str(name))
+            if self.cards:
+                self.cards[-1]["icons"].append(str(name))
         return self._El(self)
 
     def row(self, *_a, **_k):
@@ -2707,11 +2701,11 @@ def test_split_conversion_notes_defaults_to_loss() -> None:
 
 
 def test_conversion_notes_render_recommendations_in_their_own_section() -> None:
-    """A recommendation must not wear the amber MANUAL warning badge.
+    """A recommendation must not read "Review needed" with a warning icon.
 
     A kept AUTO_INCREMENT key converts perfectly and works -- switching to a
     UUID/random key is throughput advice, not a defect. It used to sit under
-    "Conversion warnings" with the same badge as a removed foreign key, which
+    "Conversion warnings" with the same mark as a removed foreign key, which
     overstated it.
     """
     from dsql_migrator.ui.schema_conversion import _render_conversion_warnings
@@ -2721,9 +2715,8 @@ def test_conversion_notes_render_recommendations_in_their_own_section() -> None:
 
     assert "Conversion warnings" in ui.texts
     assert "Recommendations" in ui.texts
-    # The advice gets the calm RECOMMENDED badge; the real gap keeps its severity.
-    assert "RECOMMENDED" in ui.badges
-    assert "MANUAL" in ui.badges
+    # The words Evaluation uses: the advice is a category, the real gap has its severity.
+    assert ui.texts.count("Recommended") == ui.texts.count("Review needed") == 1
 
 
 def test_conversion_notes_carry_a_per_note_ai_icon_when_ai_is_on() -> None:
@@ -2793,7 +2786,7 @@ def test_conversion_notes_omit_the_warnings_heading_when_only_advice() -> None:
     _render_conversion_warnings(ui, [_recommendation_note()])
     assert "Conversion warnings" not in ui.texts
     assert "Recommendations" in ui.texts
-    assert "MANUAL" not in ui.badges
+    assert "Review needed" not in ui.texts and "warning" not in ui.icons
 
 
 def test_recommendations_explanation_is_a_tooltip_not_standing_text() -> None:
@@ -3714,18 +3707,12 @@ def _editable_target_ui():
         def __init__(self):
             super().__init__()
             self.buttons: list[str] = []
-            self.badges: list[str] = []
 
         def button(self, text="", *_a, on_click=None, **_k):
             if text:
                 self.buttons.append(str(text))
             if on_click is not None:
                 self.clicks.append(on_click)
-            return self._El(self)
-
-        def badge(self, text="", *_a, **_k):
-            if text:
-                self.badges.append(str(text))
             return self._El(self)
 
     return _Ui()
@@ -3779,8 +3766,8 @@ def test_edit_mode_labels_the_pane_as_the_target() -> None:
     editing_branch = src.split("else:", 1)[1]
     assert "_render_ddl_header(" in editing_branch, editing_branch[:400]
     assert 'title="Target — Aurora DSQL"' in editing_branch
-    # The Editing badge rides on that header band, not loose below the editor.
-    assert 'trailing=lambda: ui.badge("Editing")' in editing_branch
+    # "Editing" rides on that header band, not loose below the editor.
+    assert 'trailing=lambda: render_state(ui, "Editing"' in editing_branch
 
 
 def test_edit_mode_editor_matches_the_target_pane_treatment() -> None:
@@ -3896,33 +3883,13 @@ def test_conversion_note_cards_match_the_evaluation_finding_treatment() -> None:
     # neutral card, a RECOMMENDATION the calm sky one -- the pair Evaluation uses. Asserting
     # only that both strings exist let a severity inversion (LOSS painted sky, advice gray)
     # pass; this pins each card to its note.
-    by_badge = {}
-    for card in ui.cards:
-        assert "rounded-md" in card["surface"], card  # not the tighter `rounded`
-        for badge in card["badges"]:
-            by_badge[badge["text"]] = card["surface"]
-    # The loss note badges MANUAL; the recommendation badges RECOMMENDED.
-    assert "border-gray-200 bg-gray-50" in by_badge.get("MANUAL", ""), ui.cards
-    assert "border-sky-200 bg-sky-50" in by_badge.get("RECOMMENDED", ""), ui.cards
-
-
-def test_conversion_note_badge_colors_track_severity() -> None:
-    """A LOSS badge is amber/red; a RECOMMENDATION badge is calm info -- never inverted.
-
-    The only prior assertion was ``"RECOMMENDED" in ui.badges`` (text), so flipping the
-    advisory badge to ``negative`` (red advice) passed. This checks the colour each note's
-    badge actually carries.
-    """
-    from dsql_migrator.ui.schema_conversion import _render_conversion_warnings
-
-    ui = _NotesUi()
-    _render_conversion_warnings(ui, [_loss_note(), _recommendation_note()])
-    color_of = {
-        b["text"]: b["color"] for card in ui.cards for b in card["badges"]
-    }
-    # A real gap is warning-toned; advice is the calm info tone, not a severity colour.
-    assert color_of.get("MANUAL") == "warning", color_of
-    assert color_of.get("RECOMMENDED") == "info", color_of
+    loss, advice = ui.cards
+    assert all("rounded-md" in card["surface"] for card in ui.cards)  # not `rounded`
+    assert "Review needed" in loss["texts"] and "border-gray-200 bg-gray-50" in loss["surface"]
+    assert "Recommended" in advice["texts"] and "border-sky-200 bg-sky-50" in advice["surface"]
+    # And the severity icon: a real gap has one, advice has none.
+    assert loss["icons"][0] == "warning"
+    assert not {"warning", "error"} & set(advice["icons"])
 
 
 def test_conversion_note_surfaces_come_from_the_same_tokens_evaluation_uses() -> None:
@@ -4819,7 +4786,7 @@ def test_cdc_unverified_notice_warns_without_blocking() -> None:
     assert "hasn't checked" in CDC_APPLY_UNVERIFIED_HEADER
     # Names the check, the danger, and the way out if the notice is stale.
     assert "CDC" in CDC_APPLY_UNVERIFIED_BODY
-    assert "REPLACE" in CDC_APPLY_UNVERIFIED_BODY
+    assert "Replace, which drops and recreates" in CDC_APPLY_UNVERIFIED_BODY
     assert "dead-lettered" in CDC_APPLY_UNVERIFIED_BODY
     assert "already torn down" in CDC_APPLY_UNVERIFIED_BODY
     assert "continue" in CDC_APPLY_UNVERIFIED_BODY

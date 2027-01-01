@@ -1546,7 +1546,7 @@ def test_the_replace_confirmation_states_its_impact_in_a_notice() -> None:
         in dialog
     )
     assert "text-red-700" not in dialog
-    assert 'ui.button("Confirm REPLACE", on_click=_confirm).props(\n' in dialog
+    assert 'ui.button("Confirm replace", on_click=_confirm).props(\n' in dialog
     assert '"color=negative"' in dialog
 
 
