@@ -321,7 +321,8 @@ def test_the_schema_screen_names_the_tables_it_replaces(monkeypatch) -> None:
     assert "apply" in replaced[1:-1]
 
 
-def test_a_replace_reports_its_tables_and_a_restart_keeps_them() -> None:
+@pytest.mark.parametrize("validated", [True, False])
+def test_a_replace_reports_its_tables_and_a_restart_keeps_them(validated) -> None:
     from dsql_migrator.ui import app
     from dsql_migrator.ui.data_migration import DataMigrationState
     from dsql_migrator.ui.evaluation import EvaluationState
@@ -338,7 +339,8 @@ def test_a_replace_reports_its_tables_and_a_restart_keeps_them() -> None:
     assert set(vstate.tables_recreated_at) == {"app.b"}
 
     saved = ValidationState()
-    saved.set_result(_report("app.a", "app.b"))
+    if validated:  # without it, Start CDC still waits for a load of the table
+        saved.set_result(_report("app.a", "app.b"))
     before = _validation_sig(saved)
     saved.note_tables_recreated(["app.b"], at=AFTER)
     assert _validation_sig(saved) != before  # the change alone is saved

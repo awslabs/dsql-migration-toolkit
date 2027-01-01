@@ -410,6 +410,10 @@ def capture_session_snapshot(
     # Step 4 (Validation): persist the last completed report so a reconnect reopens
     # the result page (credential-free; mirrors the Evaluation result restore).
     if validation_state is not None:
+        # Also without a report: Start CDC waits for a load of a table that was re-created.
+        snapshot.validation_tables_recreated_at = dict(
+            getattr(validation_state, "tables_recreated_at", None) or {}
+        )
         v_report = getattr(validation_state, "result", None)
         if v_report is not None:
             snapshot.validation_report = v_report
@@ -431,9 +435,6 @@ def capture_session_snapshot(
             )
             snapshot.validation_compared_from = dict(
                 getattr(validation_state, "compared_overrides", None) or {}
-            )
-            snapshot.validation_tables_recreated_at = dict(
-                getattr(validation_state, "tables_recreated_at", None) or {}
             )
             snapshot.validation_cdc_dlq_waiver = getattr(
                 validation_state, "cutover_dlq_waiver", None
@@ -592,6 +593,12 @@ def apply_session_snapshot(
             session.set_restored_source_type(SourceType(snapshot.source_type))  # type: ignore[attr-defined]
         except ValueError:
             pass
+    # When Schema Conversion last re-created each table: with the report below, or on its own.
+    recreated_at = snapshot.validation_tables_recreated_at or {}
+    note_recreated = getattr(validation_state, "note_tables_recreated", None)
+    if snapshot.validation_report is None and callable(note_recreated):
+        for table, at in recreated_at.items():
+            note_recreated([table], at=at)
     # Step 4 (Validation): re-hydrate the last report so a reconnect reopens the
     # result page instead of resetting to "Re-run". Marked restored so the UI can
     # note it is as-of the saved time (re-validate if the source has since changed).
@@ -605,7 +612,7 @@ def apply_session_snapshot(
                 rechecked_at=snapshot.validation_rechecked_at,
                 compared_run_start=snapshot.validation_run_started_at,
                 compared_overrides=dict(snapshot.validation_compared_from or {}),
-                tables_recreated_at=dict(snapshot.validation_tables_recreated_at or {}),
+                tables_recreated_at=dict(recreated_at),
                 cdc_dlq_waiver=snapshot.validation_cdc_dlq_waiver,
                 replica_identity_waiver=getattr(
                     snapshot, "validation_cdc_replica_identity_waiver", None
@@ -1255,9 +1262,12 @@ def _validation_sig(validation_state: object) -> tuple:
     """
     if validation_state is None:
         return (False,)
+    recreated = getattr(validation_state, "tables_recreated_at", None) or {}
+    # A schema REPLACE since: the restored session must keep holding Start CDC and Cut over.
+    last_recreated = max((at.isoformat() for at in recreated.values()), default=None)
     report = getattr(validation_state, "result", None)
     if report is None:
-        return (False,)
+        return (False, last_recreated)
     completed = getattr(validation_state, "completed_at", None)
     rechecked = getattr(validation_state, "rechecked_at", None)
     waiver = getattr(validation_state, "cutover_dlq_waiver", None)
@@ -1266,7 +1276,6 @@ def _validation_sig(validation_state: object) -> tuple:
     ri_waived_at = getattr(ri_waiver, "waived_at", None)
     g4_waiver = getattr(validation_state, "cutover_catalog_drift_waiver", None)
     g4_waived_at = getattr(g4_waiver, "waived_at", None)
-    recreated = getattr(validation_state, "tables_recreated_at", None) or {}
     return (
         True,
         completed.isoformat() if completed is not None else None,
@@ -1277,8 +1286,7 @@ def _validation_sig(validation_state: object) -> tuple:
         ri_waived_at.isoformat() if ri_waived_at is not None else None,
         # ...and a source-schema CHECKSUM-proof waiver.
         g4_waived_at.isoformat() if g4_waived_at is not None else None,
-        # A schema REPLACE since: the restored result must keep holding Cut over.
-        max((at.isoformat() for at in recreated.values()), default=None),
+        last_recreated,
     )
 
 
