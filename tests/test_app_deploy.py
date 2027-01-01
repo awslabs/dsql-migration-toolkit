@@ -1788,6 +1788,7 @@ def test_an_ec2_update_prints_the_port_forward_and_what_it_does_not_do(aws: Fake
     _host(aws)
     ask = Person(True)
     _deploy(aws, ask, target="ec2")
+    assert aws.sent()["SourceRepoRef"] is ...  # the template's newer default does not reach it
     assert FORWARD in ask.text and "first boot only" in ask.text
     assert "4 minutes" not in ask.text
     aws.change_status = ("FAILED", "No updates are to be performed.")

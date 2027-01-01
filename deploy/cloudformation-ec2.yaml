@@ -96,7 +96,7 @@ Metadata:
       SourceRepoUrl:
         default: "Source repo URL  [Optional] — default = the public GitHub HTTPS clone URL"
       SourceRepoRef:
-        default: "Source ref  [Optional, default main] — branch or tag"
+        default: "Source ref  [Optional, default = the release this template belongs to] — branch or tag"
       AppPort:
         default: "App listen port  [Optional, default 8080] — bound on host loopback, reached via SSM port-forward"
       EnableActivityLogCloudWatch:
@@ -193,8 +193,14 @@ Parameters:
 
   SourceRepoRef:
     Type: String
-    Default: main
-    Description: Branch or tag to clone (shallow --branch; not a bare commit SHA).
+    # The release tag of the image that deploy/cloudformation.yaml names as its
+    # ContainerImageUri default: publishing a release changes both (a test compares them).
+    # Not main, so that a host installs the version this template was made for, whatever
+    # main holds that day. A deployed stack keeps the ref it has.
+    Default: v0.1.620
+    Description: >
+      Branch or tag to clone (shallow --branch; not a bare commit SHA). The default is the
+      release this template belongs to.
 
   HttpsEgressCidr:
     Type: String
@@ -1321,9 +1327,10 @@ Resources:
           # SourceRepoRef can name a tag from before the rename, which has only the
           # old name. pyproject.toml keeps the old name as a permanent alias for the
           # other direction: a host that an existing stack replaces runs that stack's
-          # older template's ExecStart against a new clone of SourceRepoRef (main by
-          # default). This note is a YAML comment so the host's user data does not
-          # change: a UserData change stops and starts a running host.
+          # older template's ExecStart against a new clone of that stack's own
+          # SourceRepoRef (main, unless it was set, in templates up to v0.1.620). This
+          # note is a YAML comment so the host's user data does not change: a UserData
+          # change stops and starts a running host.
           Fn::Sub: |
             #!/bin/bash
             set -euxo pipefail

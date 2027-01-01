@@ -2046,6 +2046,14 @@ def test_public_image_default_is_not_left_behind_the_app_version(template: dict)
     )
 
 
+def test_the_ec2_host_installs_the_release_of_the_published_image(template: dict) -> None:
+    # Publishing a release moves both defaults. With main here, a host got whatever was on
+    # the branch that day, not the version its template belongs to.
+    tag = template["Parameters"]["ContainerImageUri"]["Default"].rpartition(":")[2]
+    ec2 = yaml.safe_load((DEPLOY_DIR / "cloudformation-ec2.yaml").read_text(encoding="utf-8"))
+    assert ec2["Parameters"]["SourceRepoRef"]["Default"] == f"v{tag}"
+
+
 # ---------------------------------------------------------------------------
 # Manual cross-links. The KO/JA chapters had 16 links pointing at ENGLISH
 # anchors, which can never resolve: a GitHub anchor is derived from the heading
