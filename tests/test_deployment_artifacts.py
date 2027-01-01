@@ -2046,6 +2046,44 @@ def test_public_image_default_is_not_left_behind_the_app_version(template: dict)
     )
 
 
+def _with_conditions(node: object, conditions: dict) -> object:
+    """``node`` with its Fn::If resolved, and what AWS::NoValue removes left out."""
+    gone = {"Ref": "AWS::NoValue"}
+    if isinstance(node, dict):
+        if set(node) == {"Fn::If"}:
+            name, yes, no = node["Fn::If"]
+            return _with_conditions(yes if conditions[name] else no, conditions)
+        rows = {k: _with_conditions(v, conditions) for k, v in node.items()}
+        return rows if node == gone else {k: v for k, v in rows.items() if v != gone}
+    return [_with_conditions(v, conditions) for v in node] if isinstance(node, list) else node
+
+
+def test_the_ec2_hosts_public_ip_is_opt_in_and_changes_nothing_when_off() -> None:
+    ec2 = yaml.safe_load((DEPLOY_DIR / "cloudformation-ec2.yaml").read_text(encoding="utf-8"))
+    assert ec2["Parameters"]["AssignPublicIp"]["Default"] == "DISABLED"
+    assert ec2["Parameters"]["AssignPublicIp"]["AllowedValues"] == ["DISABLED", "ENABLED"]
+    assert ec2["Conditions"]["AssignHostPublicIp"] == {
+        "Fn::Equals": [{"Ref": "AssignPublicIp"}, "ENABLED"]}
+    subnet, group = {"Ref": "HostSubnetId"}, {"Fn::GetAtt": ["HostSecurityGroup", "GroupId"]}
+    fixed = {"SubnetId", "SecurityGroupIds", "NetworkInterfaces"}
+
+    def network(on: bool) -> dict:
+        host = _with_conditions(
+            ec2["Resources"]["AppHost"]["Properties"],
+            {"AssignHostPublicIp": on, "HasKeyName": False})
+        return {k: v for k, v in host.items() if k in fixed}
+
+    # These three are fixed at creation: any difference replaces the host of a deployed stack.
+    assert network(False) == {"SubnetId": subnet, "SecurityGroupIds": [group]}
+    assert network(True) == {"NetworkInterfaces": [{
+        "DeviceIndex": "0", "AssociatePublicIpAddress": True, "SubnetId": subnet,
+        "GroupSet": [group]}]}
+    # Either way nothing can connect to it.
+    assert "SecurityGroupIngress" not in ec2["Resources"]["HostSecurityGroup"]["Properties"]
+    assert not [r for r in ec2["Resources"].values()
+                if r["Type"] == "AWS::EC2::SecurityGroupIngress"]
+
+
 def test_the_ec2_host_installs_the_release_of_the_published_image(template: dict) -> None:
     # Publishing a release moves both defaults. With main here, a host got whatever was on
     # the branch that day, not the version its template belongs to.

@@ -180,8 +180,7 @@ def test_params_source_model_dropped_and_added() -> None:
         assert added in params, added
     # Docker/ECR + ALB/Cognito/Fargate params gone.
     for dropped in ("ContainerImageUri", "CertificateArn", "AlbScheme",
-                    "AssignPublicIp", "EnableCognitoAuth", "ContainerCpu",
-                    "ContainerMemory"):
+                    "EnableCognitoAuth", "ContainerCpu", "ContainerMemory"):
         assert dropped not in params, dropped
     assert "VpcId" in params  # the one irreducible operator input, reused
     assert params["SourceMode"]["Default"] == "git"

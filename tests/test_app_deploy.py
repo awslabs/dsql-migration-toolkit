@@ -1974,7 +1974,8 @@ def test_a_host_goes_only_where_its_instance_type_is_offered(aws: FakeAws) -> No
         ({"self_signed": True}, "--self-signed"),
         ({"subnets": ("subnet-priv-a", "subnet-priv-b")}, "takes one subnet"),
         ({"subnets": ("subnet-db-a",)}, "no way out"),
-        ({"subnets": ("subnet-pub-a",)}, "no way out"),
+        ({"subnets": ("subnet-pub-a",), "set": {"AssignPublicIp": "DISABLED"}},
+         "no way out to the internet .the subnet assigns no public IP.*AssignPublicIp is DISABLED"),
         ({"set": {"SourceMode": "s3"}}, "SourceS3Uri"),
         ({"stack_name": "a" * 54}, "at most 53"),
     ],
@@ -1985,15 +1986,82 @@ def test_ec2_usage_errors(aws: FakeAws, options: dict, text: str) -> None:
     assert _changed_nothing(aws)
 
 
-def test_an_ec2_host_in_a_default_vpc_needs_an_automatic_public_ip(aws: FakeAws) -> None:
+ON_EC2 = {"target": "ec2", "dsql": DSQL_ARN, "source": "shop"}
+
+
+def test_an_ec2_host_in_a_public_subnet_gets_a_public_ip(aws: FakeAws) -> None:
+    # FAILS WITHOUT THE FIX: refused for "no outbound route", with the route in the message.
     aws.subnets = aws.subnets[:2]
-    options = {"target": "ec2", "dsql": DSQL_ARN, "source": "shop"}
-    with pytest.raises(DeployError, match="outbound route"):
-        _deploy(aws, Person(), **options)
+    ask = Person(True)
+    _deploy(aws, ask, **ON_EC2)
+    assert aws.sent()["HostSubnetId"] == "subnet-pub-a"
+    assert aws.sent()["AssignPublicIp"] == "ENABLED"
+    assert "The host gets a public IP address (AssignPublicIp)" in ask.text
+    assert "takes no inbound traffic" in ask.text
+    # A subnet that gives one by itself comes first, and the host then asks for none.
+    aws = FakeAws._with(subnets=FakeAws().subnets[:2])
     aws.subnets[1]["MapPublicIpOnLaunch"] = True
     ask = Person(True)
-    _deploy(aws, ask, **options)
+    _deploy(aws, ask, **ON_EC2)
     assert aws.sent()["HostSubnetId"] == "subnet-pub-b" and "takes no inbound" in ask.text
+    assert "AssignPublicIp" not in aws.sent()
+    # The operator's own no is kept.
+    with pytest.raises(DeployError, match="outbound route"):
+        _deploy(FakeAws._with(subnets=FakeAws().subnets[:2]), Person(), **ON_EC2,
+                set={"AssignPublicIp": "DISABLED"})
+
+
+def test_a_named_public_subnet_gives_the_ec2_host_a_public_ip(aws: FakeAws) -> None:
+    ask = Person(True)
+    result = _deploy(aws, ask, **ON_EC2, subnets=("subnet-pub-a",))
+    assert aws.sent()["AssignPublicIp"] == "ENABLED"
+    assert "The host gets a public IP address" in ask.text
+    # The file of a first deploy names the subnet; given again, it leaves the address alone.
+    aws = FakeAws()
+    _host(aws)["Parameters"] += [
+        {"ParameterKey": "HostSubnetId", "ParameterValue": "subnet-pub-a"},
+        {"ParameterKey": "AssignPublicIp", "ParameterValue": "ENABLED"}]
+    _deploy(aws, Person(True), target="ec2", subnets=tuple(result.inputs["subnets"]))
+    assert aws.sent()["AssignPublicIp"] is ... and aws.sent()["HostSubnetId"] == "subnet-pub-a"
+
+
+def test_an_update_gives_no_ec2_host_a_public_ip(aws: FakeAws) -> None:
+    _host(aws)  # deployed before the parameter existed
+    ask = Person(True)
+    _deploy(aws, ask, target="ec2")
+    assert "AssignPublicIp" not in aws.sent()  # so the template's default applies
+    assert "AssignPublicIp = DISABLED  (new in this version" in ask.text
+    with pytest.raises(UsageError, match="AssignPublicIp is DISABLED"):
+        _deploy(aws, Person(), target="ec2", subnets=("subnet-pub-a",))
+
+
+def test_an_ec2_host_goes_to_a_public_subnet_only_after_a_yes(aws: FakeAws) -> None:
+    for subnet in aws.subnets[2:4]:
+        subnet["AvailableIpAddressCount"] = 5
+    with pytest.raises(UsageError, match="(?s)only 5 free addresses.*the host a public IP"):
+        _deploy(aws, _nobody(), **ON_EC2, **YES)
+    with pytest.raises(Declined):
+        _deploy(aws, Person(False), **ON_EC2)
+    assert _changed_nothing(aws)
+    ask = Person(True, True)
+    _deploy(aws, ask, **ON_EC2)
+    assert ask.asked[0].startswith("Run the host in a public subnet, with a public IP address")
+    assert aws.sent()["AssignPublicIp"] == "ENABLED"
+
+
+def test_a_fargate_deploy_without_two_zones_points_at_the_ec2_host(aws: FakeAws) -> None:
+    hint = "add --target ec2: a single EC2 host needs only one subnet"
+    everything = aws.subnets
+    for subnets, options, told in (
+        (everything[2:3], {}, True),  # one private subnet
+        (everything[:1], {}, True),  # one public subnet
+        (everything[4:], {}, False),  # none with a way out
+        (everything, {"subnets": ("subnet-priv-a",)}, True),
+        (everything[2:3], {**PUBLIC}, False),  # the host cannot be on the internet
+    ):
+        with pytest.raises(DeployError, match="(?s)two (different )?Availability Zones") as caught:
+            _deploy(FakeAws._with(subnets=subnets), Person(), **{**FIRST, **options})
+        assert (hint in str(caught.value)) is told, str(caught.value)
 
 
 # --- status and destroy ----------------------------------------------------------------------

@@ -900,6 +900,17 @@ def _named_subnets(
     return [known[i] for i in ids]
 
 
+def _or_one_host(subnets: Sequence[Subnet]) -> str:
+    """For a Fargate deploy without two zones: that the single EC2 host needs one subnet, when
+    one of ``subnets`` would do."""
+    if not any(s.kind != NO_EGRESS and s.free_ips >= _MIN_FREE_IPS for s in subnets):
+        return ""
+    return (
+        " Or add --target ec2: a single EC2 host needs only one subnet and no certificate, and is "
+        "opened through an SSM port forward."
+    )
+
+
 @dataclass(frozen=True)
 class Network:
     service: list[Subnet]
@@ -955,6 +966,7 @@ def choose_fargate_network(
                 f"the AWS APIs) in two Availability Zones, and {vpc_id} has none that fit"
                 f"{' next to a public subnet in the same zones' if internet_facing else ''}:\n"
                 f"{listed}\nAdd a NAT gateway route, or name subnets with --subnets."
+                f"{'' if internet_facing else _or_one_host(subnets)}"
             )
         service = [place[0] for place in chosen]
         if both:
@@ -999,6 +1011,7 @@ def choose_fargate_network(
             raise UsageError(
                 f"{option}: {', '.join(s.subnet_id for s in group)} are all in {group[0].az}. "
                 "Name subnets in two different Availability Zones."
+                f"{_or_one_host(group) if option == '--subnets' and not internet_facing else ''}"
             )
     if len(_zones(alb)) != len(alb):
         raise UsageError("--alb-subnets: a load balancer takes one subnet per Availability Zone.")
@@ -1034,25 +1047,38 @@ def choose_fargate_network(
     return Network(service, alb, any(s.kind == PUBLIC for s in service), tuple(notes))
 
 
+_OWN_IP = (
+    "The host gets a public IP address (AssignPublicIp), its only way out to the internet from "
+    "that subnet. Its security group takes no inbound traffic."
+)
+
+
 def choose_host_subnet(
-    subnets: Sequence[Subnet], ask: Operator, *, vpc_id: str, ids: Sequence[str] = ()
+    subnets: Sequence[Subnet], ask: Operator, *, vpc_id: str, ids: Sequence[str] = (),
+    own_ip: bool = False,
 ) -> Network:
-    """The single EC2 host's subnet, given or found."""
+    """The single EC2 host's subnet, given or found. ``own_ip``: the host can ask for a public
+    IP address itself (AssignPublicIp) where the subnet assigns none."""
     if ids:
         if len(ids) != 1:
             raise UsageError("--subnets: the single EC2 host takes one subnet.")
         host = _named_subnets(subnets, ids, "--subnets", vpc_id)
-        if host[0].kind == NO_EGRESS or (host[0].kind == PUBLIC and not host[0].assigns_public_ip):
+        bare = host[0].kind == PUBLIC and not host[0].assigns_public_ip
+        if host[0].kind == NO_EGRESS or (bare and not own_ip):
+            why = ""
+            if bare:
+                why = " (the subnet assigns no public IP address, and AssignPublicIp is DISABLED)"
             raise UsageError(
-                f"--subnets: a host in {host[0]} has no way out to the internet, which its "
+                f"--subnets: a host in {host[0]} has no way out to the internet{why}, which its "
                 "first boot needs to install the app. Use a subnet with a NAT gateway route."
             )
         _refuse_unfit(host)
-        return Network(host, [], False)
+        return Network(host, [], bare, (_OWN_IP,) if bare else ())
     notes: list[str] = []
     private = [s for s in subnets if s.kind == PRIVATE]
     public = [s for s in subnets if s.kind == PUBLIC and s.assigns_public_ip]
-    for group in (private, public):
+    others = [s for s in subnets if s.kind == PUBLIC and not s.assigns_public_ip and own_ip]
+    for group in (private, public, others):
         chosen = pick_places(
             [(s,) for s in group if not s.unfit], 1, ask, notes,
             purpose="the EC2 host", option="--subnets",
@@ -1075,10 +1101,11 @@ def choose_host_subnet(
             )
             why = "The host"
         notes.append(
+            f"{why} runs in a public subnet. {_OWN_IP}" if host[0] in others else
             f"{why} runs in a public subnet that gives it a public IP address. Its security "
             "group takes no inbound traffic."
         )
-    return Network(host, [], False, tuple(notes))
+    return Network(host, [], host[0] in others, tuple(notes))
 
 
 def _mark_unfit(job: _Deploy, subnets: Sequence[Subnet], instance_type: str) -> list[Subnet]:
@@ -1783,8 +1810,15 @@ def _subnet_values(job: _Deploy, values: dict[str, Value], vpc_id: str) -> None:
     found = f"found in {vpc_id}"
     given = request.origin("subnets") if request.subnets else found
     if not job.fargate:
-        network = choose_host_subnet(subnets, job.ask, vpc_id=vpc_id, ids=request.subnets)
+        # The address is fixed when the host is created, so only a new host is given one.
+        new = job.previous is None and "AssignPublicIp" not in values
+        network = choose_host_subnet(
+            subnets, job.ask, vpc_id=vpc_id, ids=request.subnets,
+            own_ip=new or job.effective(values, "AssignPublicIp") == "ENABLED",
+        )
         values["HostSubnetId"] = Value(network.service[0].subnet_id, given)
+        if new and network.public_ip:
+            values["AssignPublicIp"] = Value("ENABLED", "the host subnet assigns no address itself")
     else:
         def ids(option: tuple[str, ...], parameter: str) -> tuple[str, ...]:
             kept = previous.get(parameter, "")
