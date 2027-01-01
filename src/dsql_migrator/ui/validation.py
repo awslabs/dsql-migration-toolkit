@@ -50,10 +50,21 @@ monkeypatch: a test patches a name Cut over reads on ``dsql_migrator.ui.cutover`
 from __future__ import annotations
 
 import threading
+import contextlib
 import dataclasses
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Collection, Iterable, Mapping, Optional, Protocol, Sequence
+from typing import (
+    Any,
+    Callable,
+    Collection,
+    Iterable,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Protocol,
+    Sequence,
+)
 
 from dsql_migrator.config import SecretValue, load_config
 from dsql_migrator.core.activity_log import (
@@ -114,6 +125,7 @@ from dsql_migrator.ui.cdc_catalog_drift_gate import (
     catalog_drift_verdict_hold,
     schedule_catalog_drift_probe,
 )
+from dsql_migrator.ui.cdc_now import cdc_state_note
 from dsql_migrator.ui.cdc_replica_identity_gate import (
     cdc_checksum_forced_tables,
     cdc_evidence,
@@ -133,7 +145,10 @@ from dsql_migrator.ui.cutover_indexes import CutoverIndexCheck
 from dsql_migrator.ui.cutover_objects import CutoverObjectsCheck
 from dsql_migrator.ui.connect import make_source_engine_factory
 from dsql_migrator.ui.data_migration import DataMigrationStore
-from dsql_migrator.ui.data_migration._cdc_state import cdc_running_connectors
+from dsql_migrator.ui.data_migration._cdc_state import (
+    cdc_running_connectors,
+    cdc_shown_state,
+)
 from dsql_migrator.ui.data_migration._foreign_keys import foreign_keys_in_scope
 from dsql_migrator.ui.data_migration._models import (
     _CDC_MIGRATION_TYPES,
@@ -784,6 +799,28 @@ class ValidationSummary:
     #: Those of :attr:`orphan_keys` whose parent table is short by rows the load dropped: the
     #: source can hold the parents, so its child rows are not what to correct.
     dropped_parent_orphan_keys: tuple[str, ...] = ()
+    #: Tables that Fast sweep compared by row count only, also in a CHECKSUM run.
+    count_only_tables: tuple[str, ...] = ()
+
+    @property
+    def row_counts_only(self) -> bool:
+        """The run did not compare the values of every table: a match says that the row
+        counts agree, and does not show an UPDATE that never arrived."""
+        return not str(self.mode).upper().endswith("CHECKSUM") or bool(self.count_only_tables)
+
+    @property
+    def uncompared_tables(self) -> tuple[str, ...]:
+        """Failed tables in which nothing was found to differ: their comparison, or only
+        their orphan check, could not finish."""
+        return tuple(
+            t for t in self.failed_tables
+            if t in self.errored_table_names or t in self.orphan_check_only_tables
+        )
+
+    @property
+    def differing_tables(self) -> tuple[str, ...]:
+        """Failed tables in which the comparison found a difference."""
+        return tuple(t for t in self.failed_tables if t not in self.uncompared_tables)
 
     @property
     def reconcile_inapplicable_for_all(self) -> bool:
@@ -925,10 +962,74 @@ def cutover_release_state(
     return "accepted" if gap_accepted else "acceptable"
 
 
-def validation_step_view(session: object, validation_state: "ValidationState") -> Optional[StepView]:
+def validation_step_view(
+    session: object,
+    validation_state: "ValidationState",
+    migration_state: object,
+    job_manager: JobManager,
+    inventory: "Optional[SourceInventory]",
+) -> Optional[StepView]:
     """What the Validation step shows next to its title, in the sidebar and in the step bar;
-    ``None`` to show its status. The status is DONE once a validation ran, whatever it found."""
-    return None
+    ``None`` to show its status. The status is DONE once a validation ran, whatever it found,
+    so a finished run shows its verdict: the one in the box below the page title."""
+    report = validation_state.result
+    status = get_status(session.workflow, WorkflowStep.VALIDATION)  # type: ignore[attr-defined]
+    if report is None or status is not StepStatus.DONE:
+        return None
+    rechecking = len(validation_state.recheck_tables)
+    if rechecking and _running_job_alive(job_manager, validation_state):
+        return StepView(f"Re-checking {_tables(rechecking)}", "active")
+    inputs = _verdict_inputs(
+        session, validation_state, migration_state, job_manager, inventory
+    )
+    del inputs["scope_extra"]  # a note below the verdict, not part of it
+    verdict = report_verdict(
+        summarize_validation(report),
+        format_drift(report),
+        restored=validation_state.restored,
+        **inputs,
+    )
+    return StepView(verdict.label, verdict.tone)
+
+
+def _tables(count: int) -> str:
+    return f"{count:,} table" + ("" if count == 1 else "s")
+
+
+def _verdict_inputs(
+    session: object,
+    validation_state: "ValidationState",
+    migration_state: object,
+    job_manager: JobManager,
+    inventory: "Optional[SourceInventory]",
+) -> dict:
+    """What holds a report besides its own content, as arguments of :func:`_render_result`.
+    No I/O: the page and the step's state are drawn from it."""
+    report = validation_state.result
+    # After a table-set change (Full load only, G12; Full load + CDC, G17): a report from
+    # before the change does not cover the tables selected since.
+    missing, extra = validation_scope_gap(
+        report, inventory, migration_state, validation_state.table_exclude,
+        covered=full_load_covered_tables(migration_state, job_manager),
+    )
+    # The gates as Validation shows them: per table, without the state of a read or a probe.
+    # One that cannot be built is None, and the report is shown without it.
+    dlq, replica_identity, catalog_drift = _cdc_gates(
+        migration_state, validation_state, session,
+        summary=summarize_validation(report),  # type: ignore[arg-type]
+        check=False, isolated=True,
+    )
+    return {
+        "scope_missing": missing,
+        "scope_extra": extra,
+        "stale": validation_stale_tables(
+            validation_state, migration_state, job_manager,
+            session.workflow,  # type: ignore[attr-defined]
+        ),
+        "cdc_gate": dlq,
+        "replica_identity_gate": replica_identity,
+        "catalog_drift_gate": catalog_drift,
+    }
 
 
 def summarize_validation(report: ValidationReport) -> ValidationSummary:
@@ -1011,6 +1112,7 @@ def summarize_validation(report: ValidationReport) -> ValidationSummary:
         dropped_parent_orphan_keys=_orphan_keys(
             f for f in report.orphan_findings if f.referenced_table in quarantine_explained
         ),
+        count_only_tables=count_verified_tables(report),
         **_proof_summary(report),
     )
 
@@ -4344,15 +4446,6 @@ def build_validation_screen(
         dlq, ri, g4 = forced_checksum_partition(names, snapshot)
         return tuple(dlq), tuple(ri), tuple(g4)
 
-    def _validation_gates(report: ValidationReport) -> tuple:
-        """The three CDC gates as Validation shows them (per table; no read or probe state):
-        dead-letter, REPLICA IDENTITY, source schema. One that cannot be built is ``None``:
-        the report still renders without it."""
-        return _cdc_gates(
-            migration_state, validation_state, session,
-            summary=summarize_validation(report), check=False, isolated=True,
-        )
-
     def _cdc_history_hint() -> str:
         """The Options hint while the CDC dead-letter history can't be confirmed, unless the
         picked options already are a full CHECKSUM run (which is what clears it)."""
@@ -4421,6 +4514,13 @@ def build_validation_screen(
             return
 
         with ui.column().classes("w-full gap-3"):
+            # The verdict goes first, above the scope and the options of the next run, and is
+            # drawn into this place when the report is rendered below.
+            verdict_area = (
+                ui.column().classes("w-full gap-3")
+                if validation_state.result is not None
+                else None
+            )
             ui.label(
                 "The final pre-cut-over check: exact counts, checksums and per-table "
                 "primary-key reconciliation confirm the target matches the source "
@@ -4466,24 +4566,21 @@ def build_validation_screen(
                     ),
                 )
 
-            # CDC-active advisory: when the stream is still RUNNING, the target is a
-            # moving target, so a non-zero count/PK difference may be replication lag
+            # What CDC is doing decides how to read a difference: when the stream is still
+            # RUNNING, the target is a moving target, so a non-zero count/PK difference may be replication lag
             # rather than data loss. Validation is read-only and safe to run now
             # (and useful for watching convergence), but a CONFIRMATORY cut-over
             # check should run with the source quiesced so a clean MATCH truly means
-            # zero loss. Info, not warning — running mid-CDC is expected and fine.
+            # zero loss. Info, not warning — running mid-CDC is expected and fine. A CDC that
+            # does not run is the opposite case: the difference is real and grows.
             active = cdc_active_connector_names(migration_state)
-            if active:
-                render_notice(
-                    ui,
-                    tone="info",
-                    header="CDC is still streaming — differences may be lag, not loss",
-                    body=(
-                        "A small source/target difference is likely replication lag. "
-                        "For a final cut-over check, stop source writes (let CDC "
-                        "drain) so a clean match confirms zero data loss."
-                    ),
-                )
+            note = cdc_state_note(
+                getattr(session, "migration_type", None),
+                cdc_shown_state(migration_state, job_manager),
+            )
+            if note is not None:
+                tone, header, body = note
+                render_notice(ui, tone=tone, header=header, body=body)
 
             # "Validating" context card: WHAT this run covers (source -> target,
             # which/how many tables, as-of point). Shown when the inventory is known
@@ -4737,13 +4834,6 @@ def build_validation_screen(
                     _recheck(tables)
                     refresh()
 
-                # After a table-set change (Full load only, G12; Full load + CDC, G17): a
-                # report from before the change does not cover the tables selected since.
-                _scope_missing, _scope_extra = validation_scope_gap(
-                    result, inventory, migration_state, validation_state.table_exclude,
-                    covered=full_load_covered_tables(migration_state, job_manager),
-                )
-                _dlq_gate, _ri_gate, _g4_gate = _validation_gates(result)
                 # The trigger line's remedy follows the migration type, as How to recover
                 # does: for CDC, stop CDC first and re-create the trigger at cut over, after
                 # the final drain; CDC only switches the type first, or, with no Full Load
@@ -4752,6 +4842,10 @@ def build_validation_screen(
                 _full_load_record = _has_full_load_record(migration_state, job_manager)
                 _render_result(
                     ui, result,
+                    verdict_area=verdict_area,
+                    **_verdict_inputs(
+                        session, validation_state, migration_state, job_manager, inventory
+                    ),
                     checksum_trigger_lines={
                         table: checksum_trigger_reason(
                             found,
@@ -4761,14 +4855,6 @@ def build_validation_screen(
                         )
                         for table, found in validation_state.checksum_triggers.items()
                     },
-                    scope_missing=_scope_missing,
-                    scope_extra=_scope_extra,
-                    stale=validation_stale_tables(
-                        validation_state, migration_state, job_manager, session.workflow
-                    ),
-                    cdc_gate=_dlq_gate,
-                    replica_identity_gate=_ri_gate,
-                    catalog_drift_gate=_g4_gate,
                     diagnose_provider=diagnose_provider,
                     restored=validation_state.restored,
                     completed_at=validation_state.completed_at,
@@ -4776,7 +4862,10 @@ def build_validation_screen(
                     rechecking_tables=rechecking,
                     rechecked_tables=validation_state.rechecked_tables,
                     rechecked_at=validation_state.rechecked_at,
-                    cdc_in_use=_cdc_in_use(session),
+                    # A CDC that does not run copies nothing: the source's new writes are
+                    # then missing on the target, whatever the migration type.
+                    cdc_in_use=_cdc_in_use(session)
+                    and not (note is not None and note[0] == "warning"),
                     postgres_source=_source_engine_word(session) == "PostgreSQL",
                     cdc_stack_streamed=_cdc_stack_streamed(migration_state),
                     cdc_state_unread=_cdc_state_unread(migration_state),
@@ -5746,8 +5835,12 @@ def _render_result(
     full_load_record: bool = True,
     checksum_trigger_lines: "Optional[Mapping[str, str]]" = None,
     stale: StaleTables = StaleTables(),
+    verdict_area: "Optional[object]" = None,
 ) -> None:
     """Render the cut-over readiness report: verdict, checks, then the details.
+
+    ``verdict_area``: the element at the top of the page that the verdict is drawn in
+    (``None``: here, above the details).
 
     ``checksum_trigger_lines`` (``{table: line}``, :func:`~dsql_migrator.ui.
     trigger_notices.checksum_trigger_reason`) names the Aurora DSQL triggers on a table
@@ -5803,6 +5896,104 @@ def _render_result(
     (the match itself can be false then), and a re-check offer for the resolved ones that
     lack a CHECKSUM match after that.
     """
+    summary = summarize_validation(report)
+    drift = format_drift(report, postgres_source=postgres_source)
+    place: Any = verdict_area if verdict_area is not None else contextlib.nullcontext()
+    with place:
+        _render_verdict_area(
+            ui, report, summary, drift,
+            restored=restored,
+            completed_at=completed_at,
+            recheck_provider=recheck_provider,
+            rechecking_tables=rechecking_tables,
+            rechecked_tables=rechecked_tables,
+            rechecked_at=rechecked_at,
+            identity_sync=identity_sync,
+            identity_sync_failed=identity_sync_failed,
+            cdc_gate=cdc_gate,
+            scope_missing=scope_missing,
+            scope_extra=scope_extra,
+            replica_identity_gate=replica_identity_gate,
+            catalog_drift_gate=catalog_drift_gate,
+            stale=stale,
+        )
+    # On a no-go, the recovery path is its own prominent section right under the
+    # verdict (how to fix it + ordered steps + the AI diagnosis action). The go
+    # path's "how to actually cut over" runbook lives on the dedicated Cut over
+    # step (step 5), reached via the Next button — it is not duplicated here.
+    # Section order follows the reader's questions: the verdict (above) answers "can I
+    # cut over?"; on a no-go the recovery path answers "what do I do now?" right under
+    # it (the two are a pair); THEN the evidence answers "why?" -- the failing tables,
+    # the full per-table comparison, orphans, and source drift. "Cut-over readiness" is
+    # a checklist SUMMARISED from that evidence, so it now sits AFTER it (just before
+    # Export), not above it: leading with a summary of numbers the reader has not seen
+    # yet -- and which the top verdict already condenses -- made the recovery advice
+    # arrive before its own justification.
+    if not summary.ready_for_cutover:
+        _render_recovery_section(
+            ui, summary, drift, diagnose_provider=diagnose_provider,
+            excluded_values_remedy=excluded_values_remedy,
+            cdc_stack_streamed=cdc_stack_streamed,
+            cdc_state_unread=cdc_state_unread,
+            cdc_running=cdc_running,
+            migration_type=migration_type,
+            full_load_record=full_load_record,
+        )
+    _render_failing_tables(
+        ui, report, summary, drift,
+        diagnose_provider=diagnose_provider,
+        recheck_provider=recheck_provider,
+        rechecking_tables=rechecking_tables,
+        checksum_trigger_lines=checksum_trigger_lines,
+    )
+    with _section(ui, icon="table_view", title="Per-table results"):
+        _render_tables(
+            ui, report,
+            recheck_provider=recheck_provider,
+            rechecking_tables=rechecking_tables,
+        )
+    _render_orphans(ui, report)
+    # "Drift since snapshot" was jargon: "drift" is a replication term and "snapshot"
+    # is the tool's internal name for the watermark. The section answers "did the
+    # source keep changing while/after we compared?", so it is titled that way.
+    with _section(ui, icon="schedule", title="Source changes since the comparison"):
+        _render_drift(ui, drift, cdc_in_use=cdc_in_use)
+    # The readiness checklist is a roll-up of everything above (row-count parity,
+    # orphans, drift), so it reads as a final tally right before Export rather than a
+    # preamble before the evidence exists on screen.
+    with _section(ui, icon="fact_check", title="Cut-over readiness"):
+        _render_readiness_checks(
+            ui, summary, drift, diagnose_provider=diagnose_provider,
+            excluded_values_remedy=excluded_values_remedy,
+            legacy_context=legacy_context,
+        )
+    with _section(ui, icon="download", title="Export report"):
+        _render_downloads(ui, report)
+
+
+def _render_verdict_area(
+    ui: object,
+    report: ValidationReport,
+    summary: ValidationSummary,
+    drift: DriftDisplay,
+    *,
+    restored: bool,
+    completed_at: "Optional[datetime]",
+    recheck_provider,
+    rechecking_tables: "Sequence[str]",
+    rechecked_tables: "Sequence[str]",
+    rechecked_at: "Optional[datetime]",
+    identity_sync: "Optional[dict[str, int]]",
+    identity_sync_failed: "Optional[dict[str, str]]",
+    cdc_gate: "Optional[object]",
+    scope_missing: "Sequence[str]",
+    scope_extra: "Sequence[str]",
+    replica_identity_gate: "Optional[object]",
+    catalog_drift_gate: "Optional[object]",
+    stale: StaleTables,
+) -> None:
+    """The verdict of ``report`` and what qualifies it: how old it is, which tables it does
+    not cover, the re-checks that release it, and the identity sequences of the run."""
     # Restored-from-snapshot banner FIRST, so the user knows this verdict is as-of
     # a past run (the source may have changed since) before reading it.
     if restored:
@@ -5821,14 +6012,12 @@ def _render_result(
                 "since then, click Re-run validation for a current verdict."
             ),
         )
-    summary = summarize_validation(report)
-    drift = format_drift(report, postgres_source=postgres_source)
     if scope_missing:
         stale = StaleTables()  # the re-run that hold asks for compares every table again
     _hold_shown = _render_verdict(
         ui, summary, drift, cdc_gate=cdc_gate, scope_missing=scope_missing,
         replica_identity_gate=replica_identity_gate,
-        catalog_drift_gate=catalog_drift_gate, stale=stale,
+        catalog_drift_gate=catalog_drift_gate, stale=stale, restored=restored,
     )
     if stale and not summary.ready_for_cutover:
         _tone, _header, _stale_body = stale_tables_hold(stale, where="here")
@@ -5982,58 +6171,6 @@ def _render_result(
                 f"{_failed_detail}."
             ),
         )
-    # On a no-go, the recovery path is its own prominent section right under the
-    # verdict (how to fix it + ordered steps + the AI diagnosis action). The go
-    # path's "how to actually cut over" runbook lives on the dedicated Cut over
-    # step (step 5), reached via the Next button — it is not duplicated here.
-    # Section order follows the reader's questions: the verdict (above) answers "can I
-    # cut over?"; on a no-go the recovery path answers "what do I do now?" right under
-    # it (the two are a pair); THEN the evidence answers "why?" -- the failing tables,
-    # the full per-table comparison, orphans, and source drift. "Cut-over readiness" is
-    # a checklist SUMMARISED from that evidence, so it now sits AFTER it (just before
-    # Export), not above it: leading with a summary of numbers the reader has not seen
-    # yet -- and which the top verdict already condenses -- made the recovery advice
-    # arrive before its own justification.
-    if not summary.ready_for_cutover:
-        _render_recovery_section(
-            ui, summary, drift, diagnose_provider=diagnose_provider,
-            excluded_values_remedy=excluded_values_remedy,
-            cdc_stack_streamed=cdc_stack_streamed,
-            cdc_state_unread=cdc_state_unread,
-            cdc_running=cdc_running,
-            migration_type=migration_type,
-            full_load_record=full_load_record,
-        )
-    _render_failing_tables(
-        ui, report, summary, drift,
-        diagnose_provider=diagnose_provider,
-        recheck_provider=recheck_provider,
-        rechecking_tables=rechecking_tables,
-        checksum_trigger_lines=checksum_trigger_lines,
-    )
-    with _section(ui, icon="table_view", title="Per-table results"):
-        _render_tables(
-            ui, report,
-            recheck_provider=recheck_provider,
-            rechecking_tables=rechecking_tables,
-        )
-    _render_orphans(ui, report)
-    # "Drift since snapshot" was jargon: "drift" is a replication term and "snapshot"
-    # is the tool's internal name for the watermark. The section answers "did the
-    # source keep changing while/after we compared?", so it is titled that way.
-    with _section(ui, icon="schedule", title="Source changes since the comparison"):
-        _render_drift(ui, drift, cdc_in_use=cdc_in_use)
-    # The readiness checklist is a roll-up of everything above (row-count parity,
-    # orphans, drift), so it reads as a final tally right before Export rather than a
-    # preamble before the evidence exists on screen.
-    with _section(ui, icon="fact_check", title="Cut-over readiness"):
-        _render_readiness_checks(
-            ui, summary, drift, diagnose_provider=diagnose_provider,
-            excluded_values_remedy=excluded_values_remedy,
-            legacy_context=legacy_context,
-        )
-    with _section(ui, icon="download", title="Export report"):
-        _render_downloads(ui, report)
 
 
 class _Section:
@@ -6071,17 +6208,59 @@ def _section(ui: object, *, icon: str, title: str) -> _Section:
     return _Section(ui, icon=icon, title=title)
 
 
-def _render_verdict(
-    ui: object, summary: ValidationSummary, drift: DriftDisplay,
+class Verdict(NamedTuple):
+    """What a report says, for the box on the page and for the state of the step."""
+
+    label: str
+    notices: "tuple[tuple[str, str, str], ...]"  # (tone, header, body) of each box
+    cdc_hold: bool = False  # every table matches, and a CDC gate holds some of them
+
+    @property
+    def tone(self) -> str:
+        """The tone of the step's state: that of the worst box."""
+        boxes = {tone for tone, _header, _body in self.notices}
+        return next(
+            (
+                state
+                for box, state in (("error", "bad"), ("warning", "warning"), ("info", "neutral"))
+                if box in boxes
+            ),
+            "ok",
+        )
+
+
+def _render_verdict(ui: object, summary: ValidationSummary, drift: DriftDisplay, **holds) -> bool:
+    """Draw the box(es) of :func:`report_verdict`, which takes the same arguments.
+
+    Returns whether a CDC gate holds the report (the caller draws that notice's "Re-check N
+    table(s) with CHECKSUM" action only beside it)."""
+    verdict = report_verdict(summary, drift, **holds)
+    for tone, header, body in verdict.notices:
+        render_notice(ui, tone=tone, header=header, body=body)
+    return verdict.cdc_hold
+
+
+def row_counts_only_header(*, restored: bool) -> str:
+    """What a matching run that did not compare every value still needs, on Validation and on
+    Cut over."""
+    return (
+        ("Row counts matched in the last session" if restored else "Row counts match")
+        + " - run Row count + checksum before you cut over"
+    )
+
+
+def report_verdict(
+    summary: ValidationSummary, drift: DriftDisplay,
     *, cdc_gate: "Optional[object]" = None, scope_missing: "Sequence[str]" = (),
     replica_identity_gate: "Optional[object]" = None,
     catalog_drift_gate: "Optional[object]" = None,
     stale: StaleTables = StaleTables(),
-) -> bool:
-    """Render the overall go/no-go cut-over verdict as a Cloudscape notice (hero).
+    restored: bool = False,
+) -> Verdict:
+    """The overall go/no-go cut-over verdict. Pure.
 
-    Returns whether it rendered the CDC dead-letter HOLD notice (the caller draws that
-    notice's "Re-check N table(s) with CHECKSUM" action only beside it).
+    ``restored``: the report was made before the app restarted, so a match is shown as what
+    was found then, never in green as the state of now.
 
     The verdict body also surfaces the two qualifiers that the strict
     ``ready_for_cutover`` flag does not capture on its own: record-level
@@ -6112,10 +6291,8 @@ def _render_verdict(
     matching report: the match describes rows the target may no longer hold.
     """
     if summary.ready_for_cutover:
-        if stale:
-            tone, header, body = stale_tables_hold(stale, where="here")
-            render_notice(ui, tone=tone, header=header, body=body)
-            return False
+        if stale and not scope_missing:
+            return Verdict("Result out of date", (stale_tables_hold(stale, where="here"),))
         _is_checksum = str(summary.mode).upper().endswith("CHECKSUM")
         # Reconciliation was REQUESTED but no table was eligible (all composite/non-integer
         # PK). In ROW_COUNT mode the record sets are UNVERIFIED -- a same-count-but-
@@ -6123,8 +6300,8 @@ def _render_verdict(
         # "Ready" pass that releases cut over. CHECKSUM mode is safe (it value-compared
         # every row, catching missing/extra), so it stays green with an honest caveat.
         if summary.reconcile_inapplicable_for_all and not _is_checksum:
-            render_notice(
-                ui,
+            return _one_box(
+                "Not everything was compared",
                 tone="warning",
                 header="Row counts match, but records are unverified",
                 body=(
@@ -6139,11 +6316,10 @@ def _render_verdict(
                     f"{', '.join(summary.reconcile_inapplicable_tables)}."
                 ),
             )
-            return False
         if scope_missing:
             _listed, _one = _scope_missing_names(scope_missing)
-            render_notice(
-                ui,
+            return _one_box(
+                "Not every table was compared",
                 tone="warning",
                 # Cause-neutral: the body names both causes (selected since, or a chip).
                 header="Tables match — cut over waits until the result covers every migrated "
@@ -6158,7 +6334,6 @@ def _render_verdict(
                     "stays held until then."
                 ),
             )
-            return False
         _hold = verdict_hold(cdc_gate, total=summary.total_tables, as_of=summary.as_of)
         _ri_hold = replica_identity_verdict_hold(
             replica_identity_gate,  # type: ignore[arg-type]
@@ -6177,18 +6352,33 @@ def _render_verdict(
             # dead-letter history can't be confirmed: the report is not "Ready" while the
             # cut-over gate holds on either. Likewise while a re-keyed table's REPLICA
             # IDENTITY is (or was, unproven since) below FULL.
-            if _hold is not None:
-                render_notice(ui, tone="warning", header=_hold[0], body=_hold[1])
-            if _ri_hold is not None:
-                render_notice(ui, tone=_ri_hold[0], header=_ri_hold[1], body=_ri_hold[2])
             # ...and while a table's source schema changed under CDC (or did, unproven since).
-            if _g4_hold is not None:
-                render_notice(ui, tone=_g4_hold[0], header=_g4_hold[1], body=_g4_hold[2])
-            return True
-        body = (
-            f"All {summary.total_tables} table(s) match and no issues were found. "
-            f"Source and target are consistent as-of {summary.as_of}."
-        )
+            return Verdict(
+                "Tables match, cut over waits",
+                tuple(
+                    box
+                    for box in (
+                        ("warning", *_hold) if _hold is not None else None, _ri_hold, _g4_hold
+                    )
+                    if box is not None
+                ),
+                cdc_hold=True,
+            )
+        if summary.row_counts_only:
+            body = (
+                f"The row counts of all {summary.total_tables} table(s) match as-of "
+                f"{summary.as_of}."
+            )
+            header = row_counts_only_header(restored=restored)
+            label = header.partition(" - ")[0]
+        else:
+            body = (
+                f"All {summary.total_tables} table(s) match and no issues were found. "
+                f"Source and target are consistent as-of {summary.as_of}."
+            )
+            label, header = "Match", "Ready for cut-over"
+            if restored:
+                label = header = "Matched in the last session"
         caveats: list[str] = []
         if summary.reconcile_inapplicable_for_all:
             # CHECKSUM mode reached here: the checksum value-compared every row (so
@@ -6208,8 +6398,12 @@ def _render_verdict(
             caveats.append(
                 ("only row counts and single-integer primary keys were"
                  if summary.reconcile_performed else "only row counts were")
-                + " compared, not the other values — before you cut over, validate in "
-                "Row count + checksum mode"
+                + " compared, not the other values"
+            )
+        elif summary.count_only_tables:
+            caveats.append(
+                f"Fast sweep compared only the row counts of "
+                f"{len(summary.count_only_tables)} table(s), so turn it off for that run"
             )
         if drift.available and drift.determinable and drift.drifted:
             caveats.append(
@@ -6229,8 +6423,9 @@ def _render_verdict(
         if caveats:
             body += " Note: " + "; ".join(caveats) + "."
         body += verdict_resolved_suffix(cdc_gate)  # type: ignore[arg-type]
-        render_notice(ui, tone="success", header="Ready for cut-over", body=body)
-        return False
+        return _one_box(
+            label, tone="info" if restored else "success", header=header, body=body
+        )
 
     # When EVERY non-matching table is short by exactly the rows the migration already
     # reported dropping, "N of M did not pass — review the failing checks" sends the
@@ -6249,8 +6444,8 @@ def _render_verdict(
         rows = summary.quarantine_explained_rows
         noun = "table" if len(explained_tables) == 1 else "tables"
         row_noun = "row" if rows == 1 else "rows"
-        render_notice(
-            ui,
+        return _one_box(
+            "Missing rows explained",
             tone="warning",
             # NOT "blocked": the tool classifies this exact state as "acceptable" --
             # cut-over can proceed once the gap is acknowledged (cutover_release_state).
@@ -6273,11 +6468,10 @@ def _render_verdict(
                 f"those {row_noun} will be absent from the target.{orphan_note}"
             ),
         )
-        return False
 
     if summary.orphan_count and not summary.mismatched_tables:
-        render_notice(
-            ui,
+        return _one_box(
+            "Orphan rows found",
             tone="error",
             header="Not ready for cut-over",
             body=(
@@ -6286,12 +6480,28 @@ def _render_verdict(
                 "recover below."
             ),
         )
-        return False
 
-    render_notice(
-        ui,
-        tone="error",
-        header="Not ready for cut-over",
+    differing = len(summary.differing_tables)
+    # Nothing unexplained was found: what is left is to compare the rest.
+    only_uncompared = (
+        bool(summary.uncompared_tables)
+        and not summary.orphan_count
+        and set(summary.differing_tables) <= set(explained_tables)
+    )
+    if only_uncompared:
+        label = (
+            f"{_tables(len(summary.errored_table_names))} could not be compared"
+            if summary.errored_table_names
+            else "Not everything was compared"
+        )
+    elif differing:
+        label = f"{_tables(differing)} {'differs' if differing == 1 else 'differ'}"
+    else:
+        label = "Orphan rows found"
+    return _one_box(
+        label,
+        tone="warning" if only_uncompared else "error",
+        header="Not ready for cut-over" + (f" - {label.lower()}" if only_uncompared else ""),
         body=(
             f"{summary.mismatched_tables} of {summary.total_tables} table(s) "
             "did not pass. Review the failing checks and tables below before "
@@ -6305,7 +6515,10 @@ def _render_verdict(
             + orphan_note
         ),
     )
-    return False
+
+
+def _one_box(label: str, *, tone: str, header: str, body: str) -> Verdict:
+    return Verdict(label, ((tone, header, body),))
 
 
 # How many re-checked table names to spell out in the mixed-as-of note before
@@ -8431,6 +8644,7 @@ from dsql_migrator.ui.cutover import (  # noqa: E402,F401
     _run_cutover_objects_check,
     _safe_restore_error,
     _source_off_verb,
+    blocked_header,
     build_cutover_screen,
     cutover_finish_fk_gate,
     cutover_fk_held,

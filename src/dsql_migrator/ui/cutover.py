@@ -90,6 +90,7 @@ from dsql_migrator.ui.cdc_catalog_drift_gate import (
     cutover_waived_notice as g4_waived_notice,
     schedule_catalog_drift_probe,
 )
+from dsql_migrator.ui.cdc_now import render_cdc_now
 from dsql_migrator.ui.cdc_replica_identity_gate import (
     PROBE_STATE_FAILED as RI_PROBE_FAILED,
     cutover_must_recheck_notice as ri_must_recheck_notice,
@@ -1621,6 +1622,8 @@ def build_cutover_screen(
     migration_store: "Optional[DataMigrationStore]" = None,
     overlay_ledger: "Optional[object]" = None,
     overlay_facts_reader: "Optional[Callable[..., Mapping[str, Any]]]" = None,
+    # Opens another step (Validation, Data Migration). None: no such button.
+    open_step: "Optional[Callable[[WorkflowStep], None]]" = None,
 ) -> tuple[Callable[[Callable[[], None]], None], Callable[[], None]]:
     """Build the Cut over step (step 5), returning ``(content_builder, runner)``.
 
@@ -2024,6 +2027,8 @@ def build_cutover_screen(
 
     def content(refresh: Callable[[], None]) -> None:
         engine = _source_engine_word(session)
+        if migration_state is not None and _cdc_in_use(session):
+            render_cdc_now(ui, session, migration_state, job_manager, open_step=open_step)
         with _section(ui, icon="rocket_launch", title="Cut over to Aurora DSQL"):
             render_notice(
                 ui,
@@ -2031,11 +2036,9 @@ def build_cutover_screen(
                 header="The final step is yours to perform",
                 body=(
                     f"Cut-over is the moment your application stops writing to {engine} "
-                    "and starts using Aurora DSQL. The tool has done its job — read "
-                    "the source, converted the schema, loaded the data, and proven "
-                    "consistency — but repointing your application is an operational "
-                    "act only you can do. This step is the runbook for doing it "
-                    "safely, with a rollback path."
+                    "and starts using Aurora DSQL. Repointing your application is an "
+                    "operational act only you can do. This step is the runbook for doing "
+                    "it safely, with a rollback path."
                 ),
             )
 
@@ -2255,13 +2258,14 @@ def build_cutover_screen(
                 render_notice(
                     ui,
                     tone="warning",
-                    header="Get a clean validation before you cut over",
+                    header=blocked_header(summary),
                     body=(
                         "Cut over only when Validation reports a clean MATCH, or when "
                         "every difference is explained by rows the migration already "
-                        "reported dropping (you can then acknowledge that gap here). Go "
-                        "to the Validation step and run it; the cut-over runbook appears "
-                        "here once there is nothing unexplained left."
+                        "reported dropping (you can then acknowledge that gap here). The "
+                        "Validation step says how to recover; run it again after that. The "
+                        "cut-over runbook appears here once there is nothing unexplained "
+                        "left."
                         if summary is not None
                         else
                         "No validation result yet. Run the Validation step first — "
@@ -2269,6 +2273,12 @@ def build_cutover_screen(
                         "MATCH."
                     ),
                 )
+                if open_step is not None:
+                    with ui.row().classes("w-full justify-end"):  # type: ignore[attr-defined]
+                        ui.button(  # type: ignore[attr-defined]
+                            "Open Validation",
+                            on_click=lambda: open_step(WorkflowStep.VALIDATION),
+                        ).props("no-caps color=primary")
             return
 
         # The CDC dead-letter gate (ui/cdc_dlq_gate.py), evaluated only AFTER the release
@@ -2698,6 +2708,7 @@ def build_cutover_screen(
             ui, summary, drift,
             cdc_in_use=_cdc_in_use(session),
             source_engine=engine,
+            restored=validation_state.restored,
             identity_sync_provider=_identity_sync_provider,
             identity_sync_result=validation_state.cutover_identity_sync,
             identity_sync_failed=validation_state.cutover_identity_sync_failed,
@@ -3220,6 +3231,33 @@ def _render_catalog_drift_gate(
     )
 
 
+def blocked_header(summary: "Optional[ValidationSummary]") -> str:
+    """Why cut over waits for Validation, with the tables to look at. Pure."""
+    if summary is None:
+        return "Get a clean validation before you cut over"
+    limit = 5  # the names to spell out: the Validation step lists all of them
+    found: list[str] = []
+    for names, one, many in (
+        (summary.differing_tables, "table that differs", "tables that differ"),
+        (
+            summary.uncompared_tables,
+            "table it could not compare completely",
+            "tables it could not compare completely",
+        ),
+        (
+            summary.orphan_keys,
+            "foreign key with orphan rows",
+            "foreign keys with orphan rows",
+        ),
+    ):
+        if names:
+            listed = ", ".join(names[:limit])
+            if len(names) > limit:
+                listed += f" and {len(names) - limit} more"
+            found.append(f"{len(names)} {one if len(names) == 1 else many}: {listed}")
+    return "The last validation found " + "; ".join(found)
+
+
 def _render_cutover_section(
     ui: object, summary: ValidationSummary, drift: DriftDisplay, *,
     cdc_in_use: bool = False,
@@ -3258,10 +3296,11 @@ def _render_cutover_section(
     objects_checking: bool = False,
     on_check_objects: "Optional[Callable[[], None]]" = None,
     session_time_zone: "Optional[tuple[AssessmentItem, Optional[SourceZone], str]]" = None,
+    restored: bool = False,
 ) -> None:
     """Render the go-path cut-over runbook as its OWN titled section card.
 
-    The verdict says the target is consistent; this tells the user how to actually
+    The verdict says what the last validation found; this tells the user how to actually
     finish — repoint the application to DSQL — which is the one step the tool does
     not do for them. Mirrors :func:`_render_recovery_section` (same `_section`
     container, info notice, numbered steps, closing caveat) so go and no-go feel
@@ -3303,6 +3342,9 @@ def _render_cutover_section(
     the zone, its finding and what to run (:func:`_render_session_time_zone_block`).
     ``None``: the screen is unchanged.
 
+    ``restored``: the validation ran before the app restarted, so its pass is not shown in
+    green as the state of now.
+
     The FK-apply block is shown whenever ``fk_pending_count > 0`` (regardless of CDC): a
     CDC migration applies the deferred FKs here, and a Full-Load-only migration re-offers
     the idempotent apply to complete any FK not in place (FIX 9). For a CDC migration the
@@ -3323,21 +3365,33 @@ def _render_cutover_section(
     ``default_restore`` is the background-read DEFAULT status (``defaults_checking``
     while it loads); see :func:`_render_cutover_defaults_block`.
     """
+    if not summary.ready_for_cutover:
+        found = "You accepted the known gap"
+    else:
+        found = "Validation passed" + (" in the last session" if restored else "")
+    # With CDC the source still takes writes: the switch waits for the drain and the final
+    # validation below. Row counts alone prove no value, and a result from before a restart
+    # says nothing of now.
+    proven = summary.ready_for_cutover and not (
+        cdc_in_use or restored or summary.row_counts_only
+    )
     with _section(ui, icon="rocket_launch", title="How to cut over"):  # type: ignore[misc]
         render_notice(
             ui,
-            tone="success",
+            tone="info" if restored else "success",
             header=(
-                "Validation passed — you're ready to switch your app to DSQL"
-                if summary.ready_for_cutover
-                else "You accepted the known gap — you're ready to switch your app to DSQL"
+                row_counts_only_header(restored=restored)
+                if summary.ready_for_cutover and summary.row_counts_only
+                else f"{found} - now follow the steps below to switch"
+                if cdc_in_use or restored
+                else f"{found} — you're ready to switch your app to DSQL"
             ),
             body=(
                 f"Cut-over is the moment your application stops writing to {source_engine} "
                 "and starts using Aurora DSQL. "
                 + (
                     "The tool has proven the target is consistent; repointing"
-                    if summary.ready_for_cutover
+                    if proven
                     else "Repointing"
                 )
                 + " the application is the final operational "
@@ -3550,7 +3604,7 @@ def _render_cutover_section(
 
                 # The ADD CONSTRAINT pass must run ONLY after CDC has drained: applying it
                 # while the sink still streams out-of-order rows dead-letters 23503
-                # violations. This screen does not poll MSK, so the CDC apply is gated on
+                # violations. An idle sink reports no lag, so the CDC apply is gated on
                 # the shared attestation above (FIX 2) -- latched on ValidationState, so a
                 # refresh (the apply's own completion refresh included) keeps the answer.
                 # A Full-Load-only re-apply has no live stream, so it is never gated.
@@ -4575,6 +4629,7 @@ from dsql_migrator.ui.validation import (  # noqa: E402
     full_load_covered_tables,
     orphan_sign_off,
     resync_identity_sequences,
+    row_counts_only_header,
     session_exclusion_split,
     stale_tables_hold,
     summarize_validation,

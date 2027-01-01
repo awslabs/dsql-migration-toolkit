@@ -662,7 +662,7 @@ def test_reconcile_requested_but_no_table_eligible_is_not_a_clean_pass() -> None
 
 def test_reconcile_genuinely_off_still_says_turned_off() -> None:
     # FIX 1(c) (ii): when reconciliation was NOT requested, the readiness panel still says
-    # "turned off" and the verdict stays a clean "Ready" (count/checksum-only) pass.
+    # "turned off" and the verdict stays a pass, of the row counts that were compared.
     from dsql_migrator.ui.validation import (
         _render_readiness_checks,
         _render_verdict,
@@ -680,7 +680,7 @@ def test_reconcile_genuinely_off_still_says_turned_off() -> None:
 
     v = _CopyUi()
     _render_verdict(v, summary, _drift_na())
-    assert "Ready for cut-over" in v.body()
+    assert "Row counts match - run Row count + checksum before you cut over" in v.texts
 
 
 def test_reconcile_ran_on_a_table_is_unchanged() -> None:
@@ -2045,7 +2045,7 @@ def test_resync_identity_sequences_partitions_advanced_failed_and_never_raises()
 
 
 def test_render_result_shows_identity_sync_notice_only_when_advanced() -> None:
-    # _render_result draws the whole page (verdict + tables + downloads), which the
+    # _render_verdict_area draws the verdict and every note on it, which the
     # minimal _CopyUi cannot render, so the identity-notice wiring is guarded at the
     # source level: it must be gated on a truthy identity_sync (empty/None -> nothing),
     # threaded from the state, and passed into _render_result.
@@ -2053,14 +2053,14 @@ def test_render_result_shows_identity_sync_notice_only_when_advanced() -> None:
 
     from dsql_migrator.ui import validation as v
 
-    result_src = inspect.getsource(v._render_result)
+    result_src = inspect.getsource(v._render_verdict_area)
     # Gated on truthy identity_sync (so {} / None render no notice), with the header.
     assert "if identity_sync:" in result_src
     assert "Identity sequences advanced for cut-over" in result_src
     # The value is threaded from the state into the render call.
     module_src = inspect.getsource(v)
     assert "identity_sync=validation_state.identity_sync" in module_src
-    assert "identity_sync: \"Optional[dict[str, int]]\" = None" in result_src
+    assert "identity_sync=identity_sync," in inspect.getsource(v._render_result)
 
 
 def test_source_engine_kwargs_set_bounded_connect_timeout() -> None:
@@ -5741,7 +5741,7 @@ def test_cutover_screen_stays_shut_on_an_unexplained_mismatch() -> None:
     for accepted in (False, True):
         ui, _ = _render_cutover_screen(summary_kind="unexplained", accepted=accepted)
         body = ui.body()
-        assert "Get a clean validation before you cut over" in body, accepted
+        assert "The last validation found 1 table that differs: " in body, accepted
         # The blocked copy promises only what the gate can actually deliver.
         assert "acknowledge that gap here" in body, accepted
         assert "Cutting over with an accepted gap" not in body, accepted

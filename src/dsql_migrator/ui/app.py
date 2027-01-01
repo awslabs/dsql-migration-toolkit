@@ -750,6 +750,7 @@ def build_page(
         # overlay ledger (the record of the DEFAULTs the overlay dropped).
         migration_store=DATA_MIGRATION_STORE,
         overlay_ledger=OVERLAY_LEDGER,
+        open_step=lambda step: _nav["select"](step),
     )
     # Optional tool (not a workflow step): the Query Playground — convert a MySQL
     # statement to DSQL and non-destructively test whether it runs on the target.
@@ -1047,6 +1048,9 @@ def build_page(
             WorkflowStep.VALIDATION: lambda: validation_step_view(
                 SESSION_STORE.get_or_create(session_id),
                 VALIDATION_STORE.get_or_create(session_id),
+                DATA_MIGRATION_STORE.get_or_create(session_id),
+                JOB_MANAGER,
+                getattr(EVALUATION_STORE.get_or_create(session_id).result, "inventory", None),
             ),
         },
         on_state_change=_persist_session,
