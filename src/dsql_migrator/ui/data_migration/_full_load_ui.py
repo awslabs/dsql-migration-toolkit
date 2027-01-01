@@ -43,6 +43,7 @@ from dsql_migrator.core.target_introspector import (
     target_triggers,
 )
 from dsql_migrator.ui.design import (
+    EXPANSION_PANEL_CLASSES,
     inline_hint,
     render_code,
     render_notice,
@@ -144,6 +145,10 @@ _LOGGER = logging.getLogger(__name__)
 # What a button shows while its dialog is being prepared: reading the target takes seconds
 # over a long distance, and a button that does not change is clicked again.
 CHECKING_TARGET = "Checking target…"
+
+# More names than this are behind "Show the N tables": hundreds of them pushed the buttons and
+# the progress several screens down.
+_TABLE_TAGS_SHOWN = 20
 
 # How often the live Full Load progress region polls the background job (seconds). Each
 # tick rebuilds the live per-table progress table (one row per migrating table, with
@@ -474,6 +479,32 @@ def format_selected_workloads(names: Sequence[str]) -> str:
         return "No tables selected"
     noun = "table" if count == 1 else "tables"
     return f"{count} {noun} selected for Full Load"
+
+
+def _render_table_tags(ui, names: Sequence[str], *, open_state=None) -> None:
+    """The names of the tables an action is about, behind a closed "Show the N tables" when
+    there are many. ``open_state`` (the migration state) keeps it open over a redraw of the
+    page; a dialog is drawn once and needs none."""
+
+    def _tags() -> None:
+        with ui.row().classes("items-center gap-1 flex-wrap"):
+            for name in names:
+                render_tag(ui, name)
+
+    if len(names) <= _TABLE_TAGS_SHOWN:
+        _tags()
+        return
+
+    def _remember(event: object) -> None:
+        if open_state is not None:
+            open_state.load_tables_open = bool(getattr(event, "value", False))
+
+    with ui.expansion(
+        f"Show the {len(names)} tables",
+        value=bool(getattr(open_state, "load_tables_open", False)),
+        on_value_change=_remember,
+    ).props("dense").classes(f"w-full text-sm {EXPANSION_PANEL_CLASSES}"):
+        _tags()
 
 
 def full_load_confirm_summary(
@@ -948,7 +979,8 @@ def _open_confirm_dialog_now(
         # Wider than Quasar's 560px default: the overlay statements and the per-table
         # choices read on one line each.
         with ui.dialog() as confirm_dialog, ui.card().style(
-            "width: min(820px, 94vw); max-width: 94vw"
+            # The bottom padding is the button row's: content would show below the row in it.
+            "width: min(820px, 94vw); max-width: 94vw; padding-bottom: 0"
         ):
             def _on_close(e: object) -> None:
                 if not bool(getattr(e, "value", True)) and not confirmed["v"]:
@@ -1125,9 +1157,7 @@ def _open_confirm_dialog_now(
                                         "text-xs text-red-700 break-all"
                                     )
             elif action_tables:
-                with ui.row().classes("items-center gap-1 flex-wrap"):
-                    for name in action_tables:
-                        render_tag(ui, name)
+                _render_table_tags(ui, action_tables)
             # Disclose the empty targets whose schema will be recreated to deliver
             # the primary key chosen in Schema Conversion. No choice is offered --
             # the table is empty, so there is nothing to lose and nothing to decide,
@@ -1181,9 +1211,7 @@ def _open_confirm_dialog_now(
                     # A tick-to-choose dialog names its tables in the checklist above;
                     # the names of every loaded table here would contradict the ticks.
                     if not selectable:
-                        with ui.row().classes("items-center gap-1 flex-wrap"):
-                            for name in radio_tables:
-                                render_tag(ui, name)
+                        _render_table_tags(ui, radio_tables)
                     reload_choice = ui.radio(
                         {
                             "append": "Append — keep existing rows, load only "
@@ -1299,7 +1327,10 @@ def _open_confirm_dialog_now(
                 and not cdc_live_now
                 else None
             )
-            with ui.row().classes("justify-end w-full gap-2"):
+            # The card scrolls; its buttons stay in view at its bottom edge.
+            with ui.row().classes(
+                "justify-end w-full gap-2 sticky bottom-0 z-10 bg-white pt-3 pb-5"
+            ):
                 ui.button("Cancel", on_click=confirm_dialog.close).props("flat")
                 def _label_and_color(mode: str) -> "tuple[str, str]":
                     drop_chosen = mode == "drop"
@@ -1558,9 +1589,7 @@ def _render_full_load_step(
         "text-sm text-gray-600"
     )
     if selected_names:
-        with ui.row().classes("items-center gap-1 flex-wrap"):
-            for name in selected_names:
-                render_tag(ui, name)
+        _render_table_tags(ui, selected_names, open_state=migration_state)
     # No explanatory caption here. Its three claims are each already stated somewhere the
     # reader is better served:
     #   * "ticked in the object browser above" -- the picker's own caption says where the

@@ -200,3 +200,113 @@ def test_the_caption_counts_the_identity_sequences() -> None:
 def _wait_for(started: dict) -> None:
     while not started:
         time.sleep(0.01)
+
+
+# ---------------------------------------------------------------------------
+# The names of the tables
+# ---------------------------------------------------------------------------
+
+
+class _TagsUi(_Ui):
+    """Keeps what each ``ui.expansion`` holds apart from what the page shows at once."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.expansions: list = []
+
+    def expansion(self, text="", *_a, value=False, on_value_change=None, **_k):
+        ui, held = self, []
+        self.expansions.append(
+            SimpleNamespace(text=text, open=value, toggle=on_value_change, held=held)
+        )
+
+        class _Expansion(self._El):
+            def __enter__(self):
+                self.before, ui._sink = ui._sink, held
+                return self
+
+            def __exit__(self, *_exc):
+                ui._sink = self.before
+                return False
+
+            def props(self, *_a):
+                return self
+
+            classes = props
+
+        return _Expansion(self)
+
+
+@pytest.mark.parametrize("count", [1, 20])
+def test_up_to_twenty_names_are_shown_at_once(count) -> None:
+    ui = _TagsUi()
+    fl._render_table_tags(ui, MANY[:count])
+    assert ui.expansions == [] and ui.texts == MANY[:count]
+
+
+def test_more_names_are_behind_a_closed_expander_that_stays_as_it_was_left() -> None:
+    state = DataMigrationState()
+    ui = _TagsUi()
+    fl._render_table_tags(ui, MANY[:21], open_state=state)
+    (names,) = ui.expansions
+    assert (names.text, names.open, names.held) == ("Show the 21 tables", False, MANY[:21])
+    assert ui.texts == []
+
+    names.toggle(SimpleNamespace(value=True))
+    redrawn = _TagsUi()
+    fl._render_table_tags(redrawn, MANY[:21], open_state=state)
+    assert redrawn.expansions[0].open is True
+
+
+def _open_start(monkeypatch, *, rows, ui=None, in_thread=False, reads=None, header=False):
+    """Draw the Full Load section for :data:`MANY` and open its Start dialog."""
+    import nicegui.context as ctxobj
+    import nicegui.run as nrun
+
+    class _Client:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    async def _io_bound(fn, *a, **k):
+        return await asyncio.to_thread(fn, *a, **k) if in_thread else fn(*a, **k)
+
+    monkeypatch.setattr(type(ctxobj), "client", property(lambda _self: _Client()), raising=False)
+    monkeypatch.setattr(nrun, "io_bound", _io_bound)
+    monkeypatch.setattr(fl, "DsqlConnector", lambda *a, **k: SimpleNamespace(connect=None))
+    monkeypatch.setattr(fl, "tables_with_rows", reads or (lambda names, **_k: rows))
+    monkeypatch.setattr(fl, "target_primary_keys", lambda names, **_k: {n: ["id"] for n in names})
+    monkeypatch.setattr(fl, "tables_present", lambda names, **_k: names)
+    monkeypatch.setattr(fl, "target_triggers", lambda names, **_k: {})
+    ui = ui or _TagsUi()
+    state = DataMigrationState()
+    timers: list = []
+    if header:
+        state.pending_full_load_confirm = True
+        ui.timer = lambda _s, callback, **_k: timers.append(callback)
+    dm._render_full_load_step(
+        ui, state, _Jobs(), _Session(), job=None, status=StepStatus.NOT_STARTED,
+        selected_names=MANY, guard_reason=None, start_full_load=lambda: None,
+        retry_failed_load=lambda *a: None, reload_table=lambda *a: None,
+        accept_quarantine_and_continue=lambda *a: None, stop_full_load=lambda *a: None,
+        refresh=lambda *a: None, schema_recreate_candidates=lambda: [],
+    )
+    (start,) = [h for label, h in ui.handlers if label.startswith("Start Full Load")]
+    page = list(ui.expansions)
+    asyncio.run((timers[0] if header else start)())
+    return ui, page
+
+
+def test_the_dialog_keeps_its_choice_outside_the_expanders(monkeypatch) -> None:
+    ui, (section,) = _open_start(monkeypatch, rows=MANY[:25])
+    assert (section.text, section.open) == ("Show the 30 tables", False)
+    _section, selected, with_rows = ui.expansions
+    assert (selected.text, selected.held) == ("Show the 30 tables", MANY)
+    assert (with_rows.text, with_rows.held) == ("Show the 25 tables", MANY[:25])
+    assert not (selected.open or with_rows.open)
+    shown = ui.visible()
+    assert "25 selected table(s) already contain data on the target." in shown
+    assert "Drop & reload — DROP and recreate" in shown
+    assert not any(name in shown for name in MANY)

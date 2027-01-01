@@ -310,6 +310,9 @@ class DataMigrationState:
         # Whether the CDC step's "What CDC receives" is expanded: that step re-renders on
         # a 5 s poll in some phases, which must not snap it shut. Transient.
         self.cdc_receives_open: bool = False
+        # Whether "Show the N tables" in the Full Load section is expanded: the page is
+        # redrawn while the operator reads it. Transient.
+        self.load_tables_open: bool = False
         # Composite-PK record-key override for CDC, keyed by db.table -> target key
         # columns [leading, pk...]. Set from the applied Schema Conversion when a
         # table's DSQL target has a composite key, so Debezium re-keys the change
