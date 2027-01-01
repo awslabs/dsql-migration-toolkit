@@ -2326,15 +2326,24 @@ def test_a_failed_first_deploy_is_deleted_after_a_yes_and_deployed_again(aws: Fa
     assert "state volume" not in ask.text
 
 
-@pytest.mark.parametrize("why", ["no", "--yes", "no terminal", "--dry-run", "protected", "no dsql"])
+@pytest.mark.parametrize("why", ["no", "--yes", "no terminal", "--dry-run", "protected"])
 def test_a_failed_first_deploy_is_never_deleted_without_a_yes(aws: FakeAws, why: str) -> None:
     stack = _deployed(aws, status="ROLLBACK_COMPLETE")
     stack["EnableTerminationProtection"] = why == "protected"
     ask = {"no": Person(False), "no terminal": _nobody()}.get(why, Person())
     options = {"--yes": YES, "no terminal": YES, "--dry-run": {"dry_run": True}}.get(why, {})
     with pytest.raises(DeployError, match=f"is ROLLBACK_COMPLETE. .*destroy --stack-name {NAME}"):
-        _deploy(aws, ask, **({} if why == "no dsql" else FIRST), **options)
+        _deploy(aws, ask, **FIRST, **options)
     assert _changed_nothing(aws)
+
+
+def test_after_the_failed_stack_the_lists_are_asked_as_for_a_new_one(aws: FakeAws) -> None:
+    _deployed(aws, status="ROLLBACK_COMPLETE")
+    ask = Person(True, 0, True)
+    assert _deploy(aws, ask, self_signed=True).created
+    assert [question.splitlines()[0] for question in ask.asked] == [
+        f"Delete the failed stack {NAME} and deploy again?",
+        f"Which source database in {REGION}?", f"Apply this to {NAME}?"]
 
 
 @pytest.mark.parametrize("state", ["CREATE_FAILED", "ROLLBACK_FAILED", "DELETE_FAILED",
@@ -2905,7 +2914,7 @@ def test_a_stack_not_found_names_every_app_stack_with_its_command(
 ) -> None:
     _two_apps(aws)
     run = {"status": lambda: _status(aws), "destroy": lambda: _destroy(aws, Person()),
-           "deploy": lambda: _deploy(aws, Person())}[verb]
+           "deploy": lambda: _deploy(aws, _nobody(), **YES)}[verb]
     with pytest.raises(DeployError) as caught:
         run()
     lines = str(caught.value).splitlines()
@@ -2933,12 +2942,25 @@ def test_without_the_right_to_list_stacks_the_answer_is_the_plain_one(aws: FakeA
     for run, text in (
         (lambda: _status(aws), "Check --stack-name, --region"),
         (lambda: _destroy(aws, Person()), "Check --stack-name, --region"),
-        (lambda: _deploy(aws, Person()), "first deploy needs --dsql"),
+        (lambda: _deploy(aws, _nobody(), **YES), "first deploy needs --dsql"),
     ):
         aws.errors["cloudformation", "describe_stacks"] = [gone, _error("AccessDenied")]
         with pytest.raises(DeployError, match=text) as caught:
             run()
         assert "app-one" not in str(caught.value)
+
+
+def test_a_new_app_next_to_others_is_still_chosen_from_the_lists(aws: FakeAws) -> None:
+    _two_apps(aws)
+    ask = Person(0, True)
+    assert _deploy(aws, ask, self_signed=True).created
+    assert [question.splitlines()[0] for question in ask.asked] == [
+        f"Which source database in {REGION}?", f"Apply this to {NAME}?"]
+    there = f"No stack {NAME} in {REGION}. This tool's app stacks there:\n  - app-one ("
+    assert ask.text.startswith(there)
+    assert ask.text.count("--stack-name app-one") == 1  # not said again before the question
+    assert "To update one of them, stop here and run its command. For a new app:" in ask.text
+    assert "(To update an existing stack, stop here" not in ask.text
 
 
 def test_a_second_app_in_the_region_is_said_before_the_question(aws: FakeAws) -> None:

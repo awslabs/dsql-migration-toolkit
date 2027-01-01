@@ -1779,6 +1779,7 @@ class _Deploy:
     notes: list[str] = field(default_factory=list)
     undo: _Undo = field(default_factory=_Undo)
     host_replaced: bool = False  # the update replaces the EC2 host, or may
+    others_named: bool = False  # the region's other app stacks were shown
     #: Every security group of the source; empty when it was not looked up in RDS.
     source_groups: tuple[str, ...] = ()
 
@@ -1904,10 +1905,11 @@ def deploy(
     if existing is None and not (request.dsql or request.source):  # an update was meant
         found = _app_stacks(aws)
         if found:
-            raise UsageError(
-                f"{_no_stack(name, aws.region, found, 'deploy', request.profile)}\n"
-                "For a new app, give --dsql and --source."
-            )
+            there = str(_no_stack(name, aws.region, found, "deploy", request.profile))
+            if not ask.interactive:
+                raise UsageError(f"{there}\nFor a new app, give --dsql and --source.")
+            ask.say(f"{there}\nTo update one of them, stop here and run its command. For a new app:")
+            job.others_named = True
     if job.previous is None:
         check_stack_name(name, stack, new=True)
     # After the stack is identified: a missing --target must not read as an unknown parameter.
@@ -1960,7 +1962,6 @@ def _deletes_the_failed_stack(
     request, aws, ask, name = job.request, job.aws, job.ask, job.name
     if (
         request.yes or request.dry_run or not ask.interactive
-        or not request.dsql  # the deploy after it would stop for want of --dsql
         or stack.get("EnableTerminationProtection")
     ):
         return False
@@ -2163,7 +2164,7 @@ def _choose_missing(job: _Deploy) -> None:
     ):
         raise UsageError(needs_source)
     if not request.dsql:
-        if ask.interactive:
+        if ask.interactive and not job.others_named:
             ask.say("(To update an existing stack, stop here and check --stack-name and --region.)")
         _choose_listed(
             job, "dsql", "Aurora DSQL cluster", list_dsql_clusters,
@@ -2643,7 +2644,7 @@ def _apply(
             "The update can restart the app: a Full Load or Validation running in it is "
             "interrupted. Finish or stop running jobs first."
         )
-    if job.previous is None:
+    if job.previous is None and not job.others_named:
         others = [s for s in _app_stacks(aws) if s.get("StackStatus") in _UPDATABLE]
         if others:
             ask.say(
