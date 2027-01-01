@@ -1960,6 +1960,19 @@ def test_the_step_header_also_offers_next_once_the_step_is_done():
     assert header_src.count("make_next_button()") == 1
 
 
+def test_rerun_is_not_the_filled_button_while_the_step_needs_attention():
+    """After a load that dropped rows, the filled header button offered to load everything
+    again; the page asks to accept the rows or to reload their tables."""
+    import ast
+
+    (header,) = [n for n in ast.walk(_render_main_fn()) if isinstance(n, ast.FunctionDef)
+                 and n.name == "step_header"]
+    assert (
+        "'outline' if status is StepStatus.DONE or shown.tone == 'warning' else ''"
+        in ast.unparse(header)
+    )
+
+
 def test_a_builder_that_changes_its_own_step_redraws_only_the_header_and_sidebar():
     """Review of a61cbbc: the header badge, the stepper and the sidebar were drawn from the
     status read BEFORE the builder, so a builder that changes its own step (a streaming

@@ -2132,8 +2132,13 @@ def build_workflow_sidebar(
                         elif not hide_top_run:
                             run_button = ui.button(
                                 run_label, on_click=_make_runner(step)
-                            # One filled button: after a finished step that is "Next".
-                            ).props("outline" if status is StepStatus.DONE else "")
+                            # One filled button: after a finished step that is "Next"; while
+                            # the step needs attention, the one its content offers.
+                            ).props(
+                                "outline"
+                                if status is StepStatus.DONE or shown.tone == "warning"
+                                else ""
+                            )
                             if disable_reason:
                                 run_button.disable()
                                 run_button.tooltip(disable_reason)
