@@ -217,7 +217,8 @@ Parameters:
     Default: https://github.com/awslabs/dsql-migration-toolkit.git
     Description: >
       Git repo to clone when SourceMode=git -- the public GitHub HTTPS URL, a
-      no-auth clone. Override only to clone a fork or a different HTTPS URL.
+      no-auth clone. Override only to clone a fork or a different HTTPS URL, and give
+      SourceRepoRef too: its default is a tag of the published repository.
 
   SourceRepoRef:
     Type: String

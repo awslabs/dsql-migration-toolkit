@@ -809,6 +809,43 @@ def test_a_source_that_does_not_accept_the_app_gets_the_commands(aws: FakeAws) -
     assert not [name for name in aws.names("ec2") if not name.startswith("describe_")]
 
 
+@pytest.mark.parametrize("target", ["fargate", "ec2"])
+def test_a_rule_for_the_apps_own_group_counts_once_there_is_one(
+    aws: FakeAws, target: str
+) -> None:
+    # FAILS WITHOUT THE FIX: the end said that the source does not accept the app.
+    group = "ServiceSecurityGroup" if target == "fargate" else "HostSecurityGroup"
+    rows = [
+        *APP_RESOURCES[target],
+        {"LogicalResourceId": group, "ResourceType": "AWS::EC2::SecurityGroup",
+         "PhysicalResourceId": "sg-app"}]
+    APP = pytest.MonkeyPatch()
+    APP.setitem(APP_RESOURCES, target, rows)
+    try:
+        aws.rules += [_rule("sg-2", ReferencedGroupInfo={"GroupId": "sg-app"})]
+        aws.console = READY
+        ask = Person(True)
+        _deploy(aws, ask, **(FIRST if target == "fargate" else NEW_HOST))
+    finally:
+        APP.undo()
+    plan, end = _plan_and_end(ask)
+    assert "The source does not accept the app yet" in plan  # nobody knows the group yet
+    assert "start at Connect. The source already accepts it." in end
+    assert "authorize-security-group-ingress" not in end
+
+
+def test_a_group_that_is_not_the_sources_is_said(aws: FakeAws) -> None:
+    # FAILS WITHOUT THE FIX: "The source already accepts the app", which cannot reach it.
+    aws.rules += [_rule("sg-2", CidrIpv4="172.31.0.0/16")]
+    ask = Person(True)
+    _deploy(aws, ask, **FIRST, set={"SourceDbSecurityGroupId": "sg-0elsewhere"})
+    plan, end = _plan_and_end(ask)
+    assert ("Note: SourceDbSecurityGroupId=sg-0elsewhere is not a security group of the source DB "
+            "instance shop (mysql), which has sg-1, sg-2. The app can connect only to what has sg-0elsewhere.") in plan
+    assert "already accepts" not in ask.text
+    assert "The source has to accept TCP 3307 from the app's subnets." in end
+
+
 @pytest.mark.parametrize("rules", [
     [_rule("sg-2", CidrIpv4="172.31.0.0/16")],  # not the group the app's own rule names
     [_rule("sg-1", port=0, ToPort=65535, CidrIpv4="0.0.0.0/0")],
@@ -949,6 +986,14 @@ def test_what_is_missing_is_chosen_from_a_list(
     assert f"DsqlClusterArn = {OTHER_ARN}  (chosen from the list)" in ask.text
     config = cli.read_config(str(tmp_path / "deploy.toml"))
     assert (config["dsql"], config["source"]) == (OTHER_ARN, "aurora")
+
+
+def test_a_number_means_the_same_cluster_each_time(aws: FakeAws) -> None:
+    # AWS lists the clusters in another order on each call.
+    for order in ((CLUSTER, OTHER), (OTHER, CLUSTER)):
+        aws.dsql = {name: {"status": "ACTIVE"} for name in order}
+        assert [c.value for c in app_deploy.list_dsql_clusters(
+            app_deploy.Aws(aws, REGION))] == [CLUSTER, OTHER]
 
 
 def test_the_only_one_is_used_and_said(aws: FakeAws) -> None:
@@ -2429,7 +2474,7 @@ def test_an_ec2_host_deploy(aws: FakeAws) -> None:
     assert aws.last("create_change_set")["StackName"] == HOST
     assert aws.last("put_object")["Key"].endswith("/cloudformation-ec2.yaml")
     assert aws.names("acm") == []
-    assert "about 4 minutes" in ask.text
+    assert "a few minutes" in ask.text
     assert result.inputs["target"] == "ec2" and result.inputs["subnets"] == ["subnet-priv-a"]
 
 
@@ -2449,7 +2494,7 @@ def test_a_new_host_is_ready_when_it_says_so(aws: FakeAws) -> None:
     assert [line for line in ask.lines if "Still installing" in line] == [
         "  Still installing (2 minutes).", "  Still installing (4 minutes)."]
     done = ask.lines.index(f"Done: {HOST} is CREATE_COMPLETE, and the app is ready.")
-    assert "takes about 4 minutes" in "\n".join(ask.lines[:done])
+    assert "takes a few minutes" in "\n".join(ask.lines[:done])
     assert "minutes" not in "\n".join(ask.lines[done:])
 
 
@@ -2486,8 +2531,20 @@ def test_a_host_that_cannot_be_waited_for_is_still_deployed(
     assert _deploy(aws, ask, **NEW_HOST).created
     assert text in ask.text and aws.names().count("get_console_output") == reads
     assert f"Done: {HOST} is CREATE_COMPLETE" in ask.text
+    assert ("sudo journalctl -u dsql-migrator -n 40" in ask.text) is text.startswith("After")
     unknown = text.startswith(("ec2:", "Could not", "Stopped"))
-    assert ("allow about 4 minutes before you connect" in ask.text) is unknown
+    assert ("allow a few minutes before you connect" in ask.text) is unknown
+
+
+def test_a_fork_needs_its_own_ref(aws: FakeAws) -> None:
+    # FAILS WITHOUT THE FIX: the host asks the fork for a tag of the published repository.
+    fork = {"SourceRepoUrl": "https://github.com/me/dsql-migration-toolkit.git"}
+    with pytest.raises(UsageError, match="also needs --set SourceRepoRef=.*such as main"):
+        _deploy(aws, Person(), **NEW_HOST, set=fork)
+    assert _changed_nothing(aws)
+    aws.console = READY
+    _deploy(aws, Person(True), **NEW_HOST, set={**fork, "SourceRepoRef": "main"})
+    assert aws.sent()["SourceRepoRef"] == "main"
 
 
 def test_an_update_of_a_host_does_not_wait_for_its_first_boot(aws: FakeAws) -> None:
@@ -2504,7 +2561,7 @@ def test_an_ec2_update_prints_the_port_forward_and_what_it_does_not_do(aws: Fake
     _deploy(aws, ask, target="ec2")
     assert aws.sent()["SourceRepoRef"] is ...  # the template's newer default does not reach it
     assert FORWARD in ask.text and "first boot only" in ask.text
-    assert "4 minutes" not in ask.text
+    assert "installs the app, which" not in ask.text
     aws.change_status = ("FAILED", "No updates are to be performed.")
     ask = Person()
     _deploy(aws, ask, target="ec2")
@@ -2580,7 +2637,7 @@ def test_an_update_that_may_replace_the_host_says_what_happens_then(aws: FakeAws
     before = ask.text.split("Applying.")[0]
     assert "WARNING: this update may replace the host" in before
     assert "fails and is rolled back" in before and "another --stack-name" in before
-    assert "first boot only" in before and "4 minutes" not in ask.text
+    assert "first boot only" in before and "installs the app, which" not in ask.text
 
 
 def _detail(name: str, needs: str, by: str = "") -> dict:
@@ -2864,9 +2921,12 @@ def test_status_of_a_host_is_what_it_says_on_its_console(
 
 @pytest.mark.parametrize("console", ["", BOOT, None])
 def test_status_of_a_host_that_says_nothing(aws: FakeAws, console: Any) -> None:
-    _host(aws)
+    host = _host(aws)
     aws.console = console
-    installing = "App: the host is still installing it. That takes about 4 minutes."
+    # FAILS WITHOUT THE FIX: this is a new host of the version before, which never says anything.
+    assert "App:" not in _status(aws, HOST, now=NOW + timedelta(minutes=3))
+    host["Parameters"].append({"ParameterKey": "AssignPublicIp", "ParameterValue": "DISABLED"})
+    installing = "App: the host is still installing it. That takes a few minutes."
     assert installing in _status(aws, HOST, now=NOW + timedelta(minutes=3))
     # An older template's host never says anything, also not after an update of its stack.
     assert "App:" not in _status(aws, HOST, now=NOW + timedelta(minutes=30))
@@ -2886,6 +2946,17 @@ def test_status_of_a_stopped_host_does_not_say_it_is_ready(aws: FakeAws) -> None
     text = _status(aws, HOST)
     assert "App: whether it runs is not known." in text and "ec2:GetConsoleOutput" in text
     assert FORWARD in text
+
+
+@pytest.mark.parametrize("power", ["shutting-down", "terminated"])
+def test_status_of_a_host_that_is_gone(aws: FakeAws, power: str) -> None:
+    # FAILS WITHOUT THE FIX: EC2 still has its console, which ends in "ready".
+    _host(aws)
+    aws.power = power
+    text = _status(aws, HOST)
+    assert (f"App: gone. The host i-1 is {power}. Delete the stack with: uv run {NAME} destroy "
+            f"--stack-name {HOST} --region {REGION} -- then deploy again.") in text
+    assert "ready" not in text
 
 
 # --- Finding the stack -----------------------------------------------------------------------
@@ -3214,19 +3285,67 @@ def test_the_first_deploys_file_says_which_stack_is_meant(
                  "work", "--yes"]) == 0
     shell.stacks["mine"] = {**_host(shell, "mine")}
     shell.events.clear()
+    seen.clear()
     capsys.readouterr()
     said = f"From ./deploy.toml: the stack mine in {REGION}, profile work. For another one, give"
-    for command in (["status"], ["deploy", "--yes"]):
-        seen.clear()
-        assert main(command) == 0
-        assert said in capsys.readouterr().out and seen == ["work"]
-    assert shell.sent()["SourceDbSecurityGroupId"] is ...  # only which stack, not its values
+    assert main(["status"]) == 0
+    assert said in capsys.readouterr().out and seen == ["work"]
     monkeypatch.setattr(_Tty, "isatty", lambda self: True)
+    monkeypatch.setattr("builtins.input", lambda text: "y")
+    assert main(["deploy"]) == 0
+    out = capsys.readouterr().out
+    assert said in out and seen == ["work"] * 2
+    assert f"Its other inputs are read only with: uv run {NAME} deploy --config deploy.toml" in out
+    assert shell.sent()["SourceDbSecurityGroupId"] is ...  # only which stack, not its values
     monkeypatch.setattr("builtins.input", lambda text: "")
     assert main(["destroy"]) == 1
     out, err = capsys.readouterr()
     assert said in out and "Deleting the single EC2 host app stack mine" in out
     assert "nothing was deleted" in err
+
+
+@pytest.mark.parametrize(("text", "usual", "stops"), [
+    ("stack-name = 'mine'\nregion = '{0}'\n", REGION, f"--stack-name mine --region {REGION}"),
+    ("stack-name = 'mine'\n", REGION, f"--stack-name mine --region {REGION}"),
+    ("target = 'ec2'\nregion = '{0}'\n", REGION, f"--stack-name {HOST} --region {REGION}"),
+    ("region = '{0}'\n", "us-west-2", f"--stack-name {NAME} --region {REGION}"),
+    ("region = '{0}'\n", REGION, ""),
+    ("region = '{0}'\n", None, ""),  # no other region is known, so no other stack is either
+])
+def test_deploy_yes_stops_when_the_file_means_another_stack(
+    shell: FakeAws, tmp_path: Path, capsys: pytest.CaptureFixture, text: str,
+    usual: Optional[str], stops: str,
+) -> None:
+    # FAILS WITHOUT THE FIX: it updated the file's stack, and nobody was asked.
+    _from_file(tmp_path, text.format(REGION))
+    _deployed(shell)
+    shell.region_name = usual
+    assert main(["deploy", "--yes"]) == (2 if stops else 0)
+    err = capsys.readouterr().err
+    assert (f"With --yes, say which one to update, such as: {stops}\n" in err) is bool(stops)
+    assert ("create_change_set" in shell.names()) is not bool(stops)
+
+
+@pytest.mark.parametrize("variable", ["AWS_REGION", "AWS_DEFAULT_REGION"])
+@pytest.mark.parametrize("command", [["status"], ["deploy"], ["destroy"]])
+def test_an_exported_region_beats_the_files(
+    shell: FakeAws, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture, command: list[str], variable: str,
+) -> None:
+    # FAILS WITHOUT THE FIX: the stack of the same name in the file's region was deleted.
+    monkeypatch.setenv(variable, REGION)
+    _from_file(tmp_path, f"stack-name = '{NAME}'\nregion = 'us-west-2'\n")
+    _deployed(shell)
+    monkeypatch.setattr(_Tty, "isatty", lambda self: True)
+    monkeypatch.setattr("builtins.input", lambda text: NAME if command == ["destroy"] else "y")
+    assert main(command) == 0  # FakeAws.client asserts REGION
+    out = capsys.readouterr().out
+    assert (f"./deploy.toml is not used: it is about the stack {NAME} in us-west-2, and "
+            f"AWS_REGION is {REGION}.") in out
+    _from_file(tmp_path, f"stack-name = '{NAME}'\nregion = '{REGION}'\n")
+    if command == ["status"]:  # the same region: the file is used
+        assert main(command) == 0
+        assert "From ./deploy.toml:" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("command", [
@@ -3251,10 +3370,14 @@ def test_the_profile_of_the_command_line_beats_the_files(
     monkeypatch.setattr(cli, "_session", lambda profile: seen.append(profile) or shell)
     _from_file(tmp_path, "target = 'ec2'\nprofile = 'file'\nregion = 'eu-west-1'\n")
     _host(shell)
-    for command in (["status", "--profile", "p"], ["deploy", "--yes", "--profile", "p"]):
-        assert main(command) == 0  # no stack-name in the file: the default one of its target
-        assert f"the stack {HOST} in {REGION}, profile p." in capsys.readouterr().out
-    assert seen == ["p", "p"]
+    said = f"the stack {HOST} in {REGION}, profile"  # no stack-name: the default of its target
+    assert main(["status", "--profile", "p"]) == 0
+    assert f"{said} p." in capsys.readouterr().out
+    monkeypatch.setenv("AWS_PROFILE", "exported")
+    assert main(["status"]) == 0
+    assert f"{said} exported." in capsys.readouterr().out
+    assert main(["status", "--profile", "p"]) == 0
+    assert seen == ["p", "exported", "p"]
 
 
 @pytest.mark.parametrize("text", ["app = 'another program'\n", "not toml", "source = 'shop'\n"])

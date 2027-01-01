@@ -598,13 +598,13 @@ _DESCRIBED_CLUSTERS = 20  # each one's name and state is a request of its own
 
 def list_dsql_clusters(aws: Aws) -> list[Candidate]:
     """The region's Aurora DSQL clusters; a short list with each one's name and state."""
-    ids = [
+    ids = sorted(  # AWS lists them in another order each time, and the operator picks a number
         str(row["identifier"])
         for row in aws.pages(
             "dsql", "list_clusters", "list the Aurora DSQL clusters", "clusters",
             marker="nextToken",
         )
-    ]
+    )
     found = []
     for cluster_id in ids:
         info: Mapping[str, Any] = {}
@@ -1707,6 +1707,25 @@ def _resources_by_type(aws: Aws, stack: str) -> dict[str, dict]:
     }
 
 
+def _app_security_group(job: _Deploy) -> str:
+    """The app's own security group, or ``""`` when that cannot be read."""
+    name = "ServiceSecurityGroup" if job.fargate else "HostSecurityGroup"
+    try:
+        return next(
+            (
+                str(row.get("PhysicalResourceId") or "")
+                for row in job.aws.pages(
+                    "cloudformation", "list_stack_resources", "list the stack's resources",
+                    "StackResourceSummaries", StackName=job.name,
+                )
+                if row.get("LogicalResourceId") == name
+            ),
+            "",
+        )
+    except DeployError:
+        return ""
+
+
 def _resource_id(rows: Mapping[str, Mapping[str, Any]], kind: str) -> str:
     return str(rows.get(kind, {}).get("PhysicalResourceId") or "")
 
@@ -2062,8 +2081,20 @@ def _check_rules(job: _Deploy, values: dict[str, Value]) -> None:
                 f"{memory}: with that CPU, ContainerMemory is {text} (MiB). Give both, such as "
                 f"--set ContainerCpu={cpu} --set ContainerMemory={sizes[0]}."
             )
-    elif job.effective(values, "SourceMode") == "s3" and not job.effective(values, "SourceS3Uri"):
-        raise UsageError("--set SourceMode=s3 also needs --set SourceS3Uri=s3://<bucket>/<key>.")
+    elif job.effective(values, "SourceMode") == "s3":
+        if not job.effective(values, "SourceS3Uri"):
+            raise UsageError(
+                "--set SourceMode=s3 also needs --set SourceS3Uri=s3://<bucket>/<key>."
+            )
+    elif (
+        job.previous is None
+        and "SourceRepoRef" not in values
+        and job.effective(values, "SourceRepoUrl") != job.template.default("SourceRepoUrl")
+    ):  # the default is a tag of the published repository, which a fork often does not have
+        raise UsageError(
+            "--set SourceRepoUrl also needs --set SourceRepoRef=<branch or tag of that "
+            "repository>, such as main."
+        )
     if not (
         job.effective(values, "SourceDbSecurityGroupId") or job.effective(values, "SourceDbCidr")
     ):
@@ -2080,6 +2111,13 @@ def _source_values(job: _Deploy, values: dict[str, Value], source: SourceFacts) 
     current = (job.previous or {}).get("SourceDbSecurityGroupId", "")
     group = current if current in source.security_groups else source.security_groups[0]
     origin = f"the source DB {source.label}"
+    given = values.get("SourceDbSecurityGroupId")
+    if given and given.value and given.value not in source.security_groups:
+        job.notes.append(
+            f"SourceDbSecurityGroupId={given.value} is not a security group of {origin}, "
+            f"which has {', '.join(source.security_groups)}. The app can connect only to what has "
+            f"{given.value}."
+        )
     values.setdefault("SourceDbSecurityGroupId", Value(group, origin))
     values.setdefault("SourceDbPort", Value(str(source.port), origin))
     values.setdefault("SourceDbHost", Value(source.host, origin))
@@ -2450,11 +2488,15 @@ class SourceAccess(NamedTuple):
     lines: tuple[str, ...]  # what was found and, unless it accepts, the commands that fix it
 
 
-def _source_access(job: _Deploy, values: Mapping[str, Value]) -> Optional[SourceAccess]:
-    """Whether the source's security groups let in the subnets the app runs in.
+def _source_access(
+    job: _Deploy, values: Mapping[str, Value], app_group: str = ""
+) -> Optional[SourceAccess]:
+    """Whether the source's security groups let in the subnets the app runs in, or
+    ``app_group``, the app's own security group, once there is one.
 
     ``None`` when there is nothing to check: no group is known (a source given by its address
-    range), or an update changes neither the source nor the subnets. It reads with the
+    range) or the one given is not the source's, or an update changes neither the source nor
+    the subnets. It reads with the
     operator's own credentials and never raises: what cannot be read is said. Nothing here, or
     anywhere in the tool, changes the source's security groups.
     """
@@ -2467,7 +2509,8 @@ def _source_access(job: _Deploy, values: Mapping[str, Value]) -> Optional[Source
     ):
         return None
     groups = job.source_groups or (group,)
-    group = group if group in groups else groups[0]
+    if group not in groups:  # the app's own rule leads elsewhere, so the source's say nothing
+        return None
     port = int(job.effective(values, "SourceDbPort"))
     unsure = []
     if not job.source_groups:
@@ -2499,7 +2542,12 @@ def _source_access(job: _Deploy, values: Mapping[str, Value]) -> Optional[Source
             opened.append(ipaddress.IPv4Network(rule["CidrIpv4"], strict=False))
         elif rule.get("PrefixListId"):
             unsure.append(f"a rule of {rule.get('GroupId')} names a prefix list")
-        elif rule.get("ReferencedGroupInfo") and previous is not None:
+        elif app_group and rule.get("ReferencedGroupInfo", {}).get("GroupId") == app_group:
+            return SourceAccess(
+                True, (f"The source already accepts the app: {rule.get('GroupId')} lets in TCP "
+                       f"{port} from the app's security group {app_group}.",),
+            )
+        elif rule.get("ReferencedGroupInfo") and previous is not None and not app_group:
             # A new stack's security group does not exist yet, so no rule can name it.
             unsure.append(f"a rule of {rule.get('GroupId')} names another security group")
     opened = list(ipaddress.collapse_addresses(opened))
@@ -2958,7 +3006,8 @@ def _say_how_to_reach(
         )
     if job.host_replaced:
         ask.say("If the host was replaced, it installs the app again before it can be opened.")
-    access = _source_access(job, values)  # read again: a rule may have been added meanwhile
+    # Read again: a rule may have been added meanwhile, also one for the app's own group.
+    access = _source_access(job, values, _app_security_group(job))
     first = "Next: open the app and start at Connect."
     if access and access.accepts:
         if new:
@@ -3004,7 +3053,7 @@ def _inputs(job: _Deploy, values: Mapping[str, Value]) -> dict[str, Any]:
 _HOST_SAYS = re.compile(r"dsql-migrator-host: (ready|install failed: [A-Za-z ]+)|Linux version \d")
 _HOST_FAILED = "install failed: "
 _HOST_POLL_SECONDS = 10.0
-_HOST_MINUTES = 12  # the installation takes about 4
+_HOST_MINUTES = 12  # the installation takes 2 to 4
 
 
 def _read_host(aws: Aws, host: str) -> str:
@@ -3027,13 +3076,20 @@ def _why_the_install_failed(aws: Aws, host: str, profile: Optional[str]) -> str:
     )
 
 
+def _when_the_app_does_not_start() -> str:
+    return (
+        "If that log ends without an error, the app itself does not start: sudo journalctl "
+        "-u dsql-migrator -n 40"
+    )
+
+
 def _wait_for_the_host(job: _Deploy, sleep: Callable[[float], None]) -> bool:
     """Wait until a new host says on its console that the app answers. ``False`` when that is
     not known: the stack is there either way."""
     aws, ask, profile = job.aws, job.ask, job.request.profile
     ask.say("")
     ask.say(
-        "The stack is there. Its host now installs the app, which takes about 4 minutes. Ctrl-C "
+        "The stack is there. Its host now installs the app, which takes a few minutes. Ctrl-C "
         "stops only the waiting."
     )
     said, polls, failures = "", 0, 0
@@ -3056,12 +3112,12 @@ def _wait_for_the_host(job: _Deploy, sleep: Callable[[float], None]) -> bool:
     except DeployError as exc:
         ask.say(
             f"{exc}\nSo it is not known when the app is ready. The host is still installing it: "
-            "allow about 4 minutes before you connect."
+            "allow a few minutes before you connect."
         )
         return False
     except KeyboardInterrupt:
         ask.say(
-            "Stopped waiting. The host goes on installing the app: allow about 4 minutes before "
+            "Stopped waiting. The host goes on installing the app: allow a few minutes before "
             "you connect."
         )
         return False
@@ -3076,14 +3132,16 @@ def _wait_for_the_host(job: _Deploy, sleep: Callable[[float], None]) -> bool:
     if not said:
         ask.say(
             f"After {_HOST_MINUTES} minutes the host has not said that the app is ready. "
-            f"{_why_the_install_failed(aws, host, profile)}"
+            f"{_why_the_install_failed(aws, host, profile)}\n{_when_the_app_does_not_start()}"
         )
     return said == "ready"
 
 
-def _host_lines(aws: Aws, name: str, profile: Optional[str], now: datetime) -> list[str]:
-    """Whether the app runs on the host. Nothing for a host that never said: the template it
-    was made from did not have it say anything."""
+def _host_lines(
+    aws: Aws, name: str, profile: Optional[str], now: datetime, *, speaks: bool
+) -> list[str]:
+    """Whether the app runs on the host. Nothing for a host that never said, unless it
+    ``speaks`` (its template has it say something) and is still new."""
     row = _resources_by_type(aws, name).get("AWS::EC2::Instance", {})
     host = str(row.get("PhysicalResourceId") or "")
     if not host:
@@ -3100,6 +3158,11 @@ def _host_lines(aws: Aws, name: str, profile: Optional[str], now: datetime) -> l
             f"App: NOT running. The host {host} is {power}. To start it: aws ec2 start-instances "
             f"--instance-ids {host} {_aws_options(aws.region, profile)}"
         ]
+    if power in ("shutting-down", "terminated"):
+        return [
+            f"App: gone. The host {host} is {power}. Delete the stack with: "
+            f"{command('destroy', name, aws.region, profile)} -- then deploy again."
+        ]
     said = _read_host(aws, host)
     if said == "ready":
         return ["App: ready. It answered after the host's last start."]
@@ -3113,10 +3176,10 @@ def _host_lines(aws: Aws, name: str, profile: Optional[str], now: datetime) -> l
             "stack.",
         ]
     made = row.get("LastUpdatedTimestamp")
-    if row.get("ResourceStatus") in ("CREATE_IN_PROGRESS", "CREATE_COMPLETE") and (
+    if speaks and row.get("ResourceStatus") in ("CREATE_IN_PROGRESS", "CREATE_COMPLETE") and (
         isinstance(made, datetime) and now - made < timedelta(minutes=_HOST_MINUTES)
     ):
-        return ["App: the host is still installing it. That takes about 4 minutes."]
+        return ["App: the host is still installing it. That takes a few minutes."]
     return []
 
 
@@ -3224,7 +3287,10 @@ def status(
     try:
         for line in (
             _service_lines(aws, name, profile) if app.target == FARGATE
-            else _host_lines(aws, name, profile, now())
+            else _host_lines(
+                aws, name, profile, now(),
+                speaks="AssignPublicIp" in parameters,  # both came with the same version
+            )
         ):
             ask.say(line)
     except DeployError as exc:  # the stack's own state is known

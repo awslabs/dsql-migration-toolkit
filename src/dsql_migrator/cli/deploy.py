@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
@@ -35,7 +36,7 @@ _WHICH_STACK = ("stack-name", "region", "target", "profile")
 
 _FROM_FILE = (
     "Without --stack-name and --region, they come from ./deploy.toml, which the first deploy "
-    "writes{}."
+    "writes{}. An exported AWS_REGION that names another region wins over it."
 )
 
 # The first options, given on the command line, replace the second ones in the config file.
@@ -334,8 +335,8 @@ def write_config(path: Path, inputs: Mapping[str, Any]) -> bool:
 
 def last_deploy(args: argparse.Namespace, say: Callable[[str], None]) -> dict[str, Any]:
     """Which stack ``./deploy.toml``, the file a first deploy writes, is about: its name, region,
-    target and profile. ``{}`` when the command line names a stack or a region itself, or there
-    is no such file."""
+    target and profile. ``{}`` when the command line names a stack or a region itself, an
+    exported AWS_REGION names another region, or there is no such file."""
     path = Path(CONFIG_FILE)
     if args.stack_name or args.region or not path.is_file():
         return {}
@@ -351,8 +352,15 @@ def last_deploy(args: argparse.Namespace, say: Callable[[str], None]) -> dict[st
     ):
         return {}
     name = found.setdefault("stack-name", app_deploy.APP_STACKS[target].default_name)
-    if args.profile:
-        found["profile"] = args.profile
+    exported = os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION")
+    if exported and found.get("region", exported) != exported:  # the stack of another app
+        say(
+            f"./{path} is not used: it is about the stack {name} in {found['region']}, and "
+            f"AWS_REGION is {exported}."
+        )
+        return {}
+    if args.profile or os.environ.get("AWS_PROFILE"):
+        found["profile"] = args.profile or os.environ["AWS_PROFILE"]
     region = f" in {found['region']}" if "region" in found else ""
     profile = f", profile {found['profile']}" if "profile" in found else ""
     say(
@@ -360,6 +368,22 @@ def last_deploy(args: argparse.Namespace, say: Callable[[str], None]) -> dict[st
         "and --region."
     )
     return found
+
+
+def _stop_for_another_stack(last: Mapping[str, Any], args: argparse.Namespace) -> None:
+    """With --yes nobody sees which stack the file means, so the file may only name the one
+    that the command would update without it."""
+    try:
+        region = app_deploy.session_region(None, _session(last.get("profile")))
+    except UsageError:  # without the file there is no region, so no other stack either
+        region = last.get("region")
+    default = app_deploy.APP_STACKS[args.target or app_deploy.FARGATE].default_name
+    name, where = last["stack-name"], last.get("region", region)
+    if (name, where) != (default, region):
+        raise UsageError(
+            f"./{CONFIG_FILE} names the stack {name} in {where}, not {default} in {region}. With "
+            f"--yes, say which one to update, such as: --stack-name {name} --region {where}"
+        )
 
 
 # --- Commands --------------------------------------------------------------------------------
@@ -399,7 +423,15 @@ def _cmd_deploy(args: argparse.Namespace) -> int:
         request = merge_options(given, config, Path(args.config).name if args.config else "")
         terminal = Terminal(yes=args.yes)
         if not (args.config or request.dsql or request.source):  # an update
-            request = merge_options(given, last_deploy(args, terminal.say), CONFIG_FILE)
+            last = last_deploy(args, terminal.say)
+            if last:
+                terminal.say(
+                    f"Its other inputs are read only with: {app_deploy.LAUNCH} deploy --config "
+                    f"{CONFIG_FILE}"
+                )
+                if args.yes:
+                    _stop_for_another_stack(last, args)
+            request = merge_options(given, last, CONFIG_FILE)
         request = replace(request, yes=args.yes, dry_run=args.dry_run)
         result = app_deploy.deploy(request, session=_session(request.profile), ask=terminal)
         if result.created and not args.config:
