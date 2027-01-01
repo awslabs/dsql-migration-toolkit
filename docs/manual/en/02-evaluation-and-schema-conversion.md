@@ -411,7 +411,7 @@ With AI assist on, the AI DBA can draft the change ([§2.5](#25-ai-assist-option
    - **Skip if the object already exists** (the default) leaves it as it is.
    - **Replace existing objects (destructive)** drops and re-creates it.
 2. Choose **Apply all N generated objects to target**.
-3. If you chose to replace, read the list of objects to drop, then choose **Confirm REPLACE**.
+3. If you chose to replace, read the list of objects to drop, then choose **Confirm replace**.
 4. Read **Apply results**, which shows each object as created, skipped or failed while the apply
    runs. In a list of more than 50 results, the failed objects come first. Fix the DDL of a failed
    object, then choose **Retry failed (N)**.

@@ -89,13 +89,14 @@ short form, such as *Match* or *3 tables differ*.
 | **Not ready for cut-over** | At least one table did not pass, or orphan rows were found. | See [§5.4](#54-investigate-and-repair-a-mismatch). |
 | **Not ready for cut-over - N tables could not be compared** | No difference was found, but the comparison is not complete. | Fix the cause that each table names, then choose **Re-check**. |
 
-A table in **Per-table results** that is not a **match** has one of these results:
+A table in **Per-table results** that is not a **Match** has one of these results:
 
 | Result | Meaning | What to do |
 |---|---|---|
-| **mismatch** | Row counts, checksums or primary keys differ, or an excluded column holds values. | See [§5.4](#54-investigate-and-repair-a-mismatch). For an excluded column, see [§13.9](13-excluding-tables-and-columns.md#139-validation-and-cut-over). |
-| *orphan check could not run* | The data matched, but the orphan check failed. | See [§5.3](#53-the-orphan-check). |
-| **ERROR** | The table could not be compared. Other tables are not affected. | Fix the cause that the message names, then choose **Re-check**. |
+| **Differs** | Row counts, checksums or primary keys differ, or an excluded column holds values. | See [§5.4](#54-investigate-and-repair-a-mismatch). For an excluded column, see [§13.9](13-excluding-tables-and-columns.md#139-validation-and-cut-over). |
+| **Missing rows explained** | The only missing rows are rows that the load could not store. | See [Missing rows](#missing-rows). |
+| **Orphan check could not run** | The data matched, but the orphan check failed. | See [§5.3](#53-the-orphan-check). |
+| **Could not be compared** | The comparison failed. Other tables are not affected. | Fix the cause that the message names, then choose **Re-check**. |
 
 The **Cut over** step shows its runbook only when every table passes, no orphan row was
 found, no table changed after it was compared, and the CDC checks in 5.5–5.7 are clear. Two
@@ -186,11 +187,11 @@ Validation normally reads a table in small pages. These cases are different:
   the run.
 - **A MySQL text column whose type you changed.** The checksum of its table can take more than twice as
   long, for example when most of the texts look like `Jan 2, 2024`.
-- **A page that cannot be trusted on a PostgreSQL source.** The table is an **ERROR**, never
-  a match.
+- **A page that cannot be trusted on a PostgreSQL source.** The result is **Could not
+  be compared**, never a match.
 - **A table with no primary key on Aurora DSQL.** The tool does not migrate such a table. If
   you validate one, a very large count can exceed Aurora DSQL's 5-minute transaction limit
-  and become an **ERROR**.
+  and end as **Could not be compared**.
 
 ## 5.2 Live-source drift
 
@@ -232,7 +233,7 @@ parent. The **Orphan records** section shows the result:
 | **The orphan check could not run** | The table is not matched. Its counts and checksum stay visible. | Fix the cause that **Orphan records** names and choose **Re-check**, or turn off **Check for orphan records** and run again. |
 
 A check can fail, for example, because a foreign key column's type no longer matches its
-parent key. If the data matched, the table's result reads *orphan check could not run*, and
+parent key. If the data matched, the table's result reads **Orphan check could not run**, and
 **Cut-over readiness** shows a failed **Orphan check ran** row. A reload does not help: **How
 to recover** says there is nothing to backfill.
 
@@ -281,7 +282,7 @@ A table with fewer target rows has one of these causes:
   until the stream catches up and choose **Re-check**.
 - **The load could not store some rows**, for example because of a value over Aurora DSQL's
   1 MiB limit. The table says *Fully explained: N rows were permanently dropped during the
-  migration*. The table is still a **mismatch**, because the rows are missing.
+  migration*. Its result is **Missing rows explained**, not a match, because the rows are missing.
 - **Something else.** The table says *Partly explained*, or gives no explanation. Repair it
   with [How to recover](#how-to-recover).
 
@@ -356,7 +357,7 @@ CDC procedure in [How to recover](#how-to-recover).
 For an unexplained mismatch, the result shows a **How to recover** card with the steps for
 your migration. Two findings have their own steps, because a reload alone does not fix them:
 
-- **A table that could not be compared (ERROR):** fix the cause, then choose **Re-check**.
+- **A table that could not be compared:** fix the cause, then choose **Re-check**.
 - **Orphan rows:** see [Fix orphan rows](#fix-orphan-rows).
 
 **Full load only**
@@ -526,7 +527,7 @@ schema changed on N table(s)*. No checksum releases it, because the comparison u
 definition and can match falsely. For example, a `TINYINT(1)` widened to `INT` still compares
 as true or false.
 
-After an added or dropped column, or a missing table, the table may instead be an **ERROR**.
+After an added or dropped column, or a missing table, the result of the table may instead be **Could not be compared**.
 
 **To release Cut over**
 

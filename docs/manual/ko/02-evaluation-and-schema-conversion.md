@@ -394,7 +394,7 @@ AI 어시스트를 켰다면 AI DBA가 변경 초안을 작성해 줄 수 있습
    - **Skip if the object already exists**(기본값)는 객체를 그대로 둡니다.
    - **Replace existing objects (destructive)** 옵션은 객체를 삭제하고 다시 만듭니다.
 2. **Apply all N generated objects to target**을 선택하세요.
-3. 교체를 골랐다면 삭제할 객체 목록을 읽은 뒤 **Confirm REPLACE**를 선택하세요.
+3. 교체를 골랐다면 삭제할 객체 목록을 읽은 뒤 **Confirm replace**를 선택하세요.
 4. **Apply results**를 읽으세요. 적용이 진행되는 동안 객체마다 생성됨, 건너뜀, 실패 중 하나로 나옵니다.
    결과가 50개를 넘으면 실패한 객체가 먼저 나옵니다. 실패한 객체의 DDL을 고친 뒤 **Retry failed (N)** 버튼을
    선택하세요.

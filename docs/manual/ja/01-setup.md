@@ -198,7 +198,7 @@ Aurora DSQL クラスターが必要です。ツールはクラスターを作�
 
 1. **Source engine** で、**MySQL** または **PostgreSQL** を選択します。
 2. **Source (RDS / Aurora)** の各フィールドに入力します。[ソースのフィールド](#ソースのフィールド) を参照してください。
-3. (任意) **AWS profile (optional)** で、Aurora DSQL、Secrets Manager、Amazon Bedrock に使う AWS アイデンティティを選択します。このセクションは、ツールが AWS プロファイルを見つけた場合にだけ表示されます。
+3. (任意) **AWS profile (optional)** で、Aurora DSQL、Secrets Manager、Amazon Bedrock に使う AWS アイデンティティを選択します。このセクションは、ツールが AWS プロファイルを見つけた場合にだけ表示されます。後で別のプロファイルを選んだ場合は、画面に未テストと表示された接続をもう一度テストします。
 4. **Test source connection** を選択します。テストに失敗した場合は、確認する点がメッセージに表示されます。ドライバーの元のメッセージは **Details** にあります。
 5. **Target (Aurora DSQL)** の各フィールドに入力します。[ターゲットのフィールド](#ターゲットのフィールド) を参照してください。
 6. **Test target connection** を選択します。

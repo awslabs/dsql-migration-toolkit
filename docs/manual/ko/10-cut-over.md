@@ -85,7 +85,7 @@ Cut over는 애플리케이션이 소스 사용을 멈추고 Aurora DSQL을 쓰�
 4. **Row count + checksum**으로 **다시 검증합니다.** 일치할 때만 계속합니다. 행 수가 같아도 반영되지 않은
    update는 드러나지 않습니다. 체크섬은 쓰기가 멈춘 동안 양쪽의 모든 행을 읽으므로, 매우 큰 테이블이 있으면 그
    시간을 점검 시간에 포함하세요.
-5. **Aurora DSQL을 준비합니다.** *I have frozen source writes, both CDC connectors are RUNNING, and CDC has
+5. **Aurora DSQL을 준비합니다.** *I have frozen source writes, both CDC connectors are running, and CDC has
    drained* 확인란이 있으면 먼저 선택하세요. 도구가 대신 확인해 주지 않으므로 실제로 그런지 직접
    확인해야 합니다. 그런 다음 **Cut over** 화면에 나온 항목을 모두
    처리합니다([§10.4](#104-애플리케이션을-전환하기-전에-aurora-dsql-준비하기)).

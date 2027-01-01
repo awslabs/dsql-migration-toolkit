@@ -254,7 +254,8 @@ connection.
    [Source fields](#source-fields).
 3. Optional: under **AWS profile (optional)**, choose the AWS identity to use for Aurora DSQL,
    Secrets Manager and Amazon Bedrock. The section appears only when the tool finds AWS
-   profiles.
+   profiles. If you choose another profile later, test the connections again that the page
+   then shows as not tested.
 4. Choose **Test source connection**. If a test fails, the message says what to check. The
    driver's own text is under **Details**.
 5. Under **Target (Aurora DSQL)**, fill in the fields. See [Target fields](#target-fields).

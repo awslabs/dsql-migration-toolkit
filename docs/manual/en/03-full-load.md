@@ -65,7 +65,7 @@ recreated in either case. The dialog lists it.
 
    | Column | What it shows |
    |---|---|
-   | **Status** | *Pending*, *In progress*, *Done* or *Failed*. An amber *N dropped* badge means that rows were quarantined ([§3.6](#36-how-failures-are-isolated--and-the-one-that-isnt)). |
+   | **Status** | *Pending*, *In progress*, *Done* or *Failed*. An amber *N dropped* means that rows were quarantined ([§3.6](#36-how-failures-are-isolated--and-the-one-that-isnt)). |
    | **Rows (target / source est.)** | Rows on the target, and an estimate of the source rows. The two can differ on a complete load. |
    | **Time** | The time left while the table loads, then the total time. |
    | **Attempts** | How often the table was tried. |
@@ -137,6 +137,9 @@ slot. The run stops, and names the fix, in these cases:
 - **The replication slot name is taken.** A slot of that name is in use, belongs to another
   database, or is not a logical `pgoutput` slot. It can belong to another migration with the
   same CDC stack name. An inactive slot in this database is replaced.
+- **The CDC stack name belongs to another migration.** The stack with this name writes to another
+  Aurora DSQL cluster. Enter another name in the prerequisites or on the CDC step
+  ([§4.3](04-cdc-and-dsql-constraints.md#if-the-cdc-stack-name-belongs-to-another-migration)).
 - **`publish_via_partition_root` cannot be set** for a partitioned table. Run the
   `ALTER PUBLICATION` statement that the message names, as the publication's owner.
 
@@ -475,7 +478,8 @@ as *2 tables not loaded* or *Loaded - 3 rows dropped*. You have two ways to comp
 
 - Fix the cause and load the affected tables again.
 - If quarantined rows are the only problem, choose **Accept quarantined rows & continue**. The
-  rows stay missing, and Validation still reports them.
+  rows stay missing, and Validation still reports them. If a later retry or reload drops more
+  rows, the tool asks again.
 
 ### What to do
 

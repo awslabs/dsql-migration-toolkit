@@ -891,8 +891,8 @@ both sets.
 ### Validation proves the excluded columns are NULL
 
 While Validation counts a table's rows on Aurora DSQL, it also counts the rows that hold a
-value in an excluded column. The per-table **Excluded** chip shows `NULL` or `N non-NULL`. If
-this check fails, the result is "not determined", and the table's verdict does not change.
+value in an excluded column. The **Excluded** column of each table shows `NULL` or `N non-NULL`. If
+this check fails, the result is *Not determined*, and the table's verdict does not change.
 
 The meaning of a value in an excluded column depends on the migration:
 
@@ -926,7 +926,7 @@ ALTER TABLE "shop"."users" ALTER COLUMN "status" SET DEFAULT ('active'::text)
 **To restore the DEFAULTs**
 
 1. For a CDC migration, stop writes on the source and wait until CDC has drained.
-2. Select "I have frozen source writes, both CDC connectors are RUNNING, and CDC has
+2. Select "I have frozen source writes, both CDC connectors are running, and CDC has
    drained". The tool does not check this for you, so select it only when it is true.
 3. Choose **Restore DEFAULTs**.
 4. Under **Needs your decision**, read the reason for each remaining column. Choose

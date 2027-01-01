@@ -782,14 +782,14 @@ def _flat(path) -> str:
     # The page-boundary and row-count-hold mechanics are no longer quoted (5.1 says only which
     # keys fall back to one statement and what that costs).
     ("en", ("a descending part or a prefix part",
-            "15-minute no-progress limit", "*orphan check could not run*",
+            "15-minute no-progress limit", "**Orphan check could not run**",
             "**Orphan check ran**", "says there is nothing to backfill",
             "`TINYINT(1)` key counts too")),
     ("ko", ("내림차순 부분이나 접두사 부분이 있거나", "15분 무진행 한도",
-            "*orphan check could not run*", "**Orphan check ran**", "채워 넣을 것이 없다고",
+            "**Orphan check could not run**", "**Orphan check ran**", "채워 넣을 것이 없다고",
             "`TINYINT(1)` 키는 Aurora DSQL에서 boolean이 되지만 역시 대조합니다")),
     ("ja", ("降順の部分またはプレフィックスの部分があると", "15 分の無進捗上限",
-            "*orphan check could not run*", "**Orphan check ran**", "埋め戻すものがないと",
+            "**Orphan check could not run**", "**Orphan check ran**", "埋め戻すものがないと",
             "`TINYINT(1)` のキーは、Aurora DSQL では boolean になりますが、これも対象です")),
 ])
 def test_the_manual_says_what_g141_changed(lang, needles) -> None:

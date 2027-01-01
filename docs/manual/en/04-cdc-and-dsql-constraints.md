@@ -524,6 +524,17 @@ CDC** and **Retry CDC** are blocked, and the tool does not offer to attach that 
 | *This CDC infrastructure reads a different source database*. The engine, the port or the PostgreSQL database differs. | To use this pipeline, connect to its source on the Connect step. To keep your source, enter another CDC stack name below the notice, choose **Use this name**, and deploy a second pipeline. |
 | *Check that this CDC infrastructure reads your source database*. Only the host name differs. | If both names are the same database, such as the writer and the cluster endpoint, choose **Both names are the same database**. If not, do the same as above. |
 
+#### If the CDC stack name belongs to another migration
+
+Every session suggests the same CDC stack name. A stack of that name can therefore exist for a
+migration to another Aurora DSQL cluster. The tool does not start, stop, change or delete that
+stack from your session.
+
+| What you see | What to do |
+|---|---|
+| *The CDC stack … belongs to another migration* | For this migration, enter another CDC stack name below the notice, choose **Use this name**, and deploy its infrastructure. To work with the existing stack, connect to its cluster on the Connect step. |
+| *Test the target connection first: the CDC stack … writes to another cluster* | Choose **Test target connection** on the Connect step, then try again. |
+
 #### If another session started CDC
 
 A session that did not start a pipeline has none of its history. The tool still finds a running
@@ -537,13 +548,14 @@ pipeline that writes to your target, and protects the tables that it writes.
 
 ##### Stop a pipeline that this session cannot attach
 
-A session cannot attach a stack that reads another source, or that does not stream every table
-that you selected. Do not reduce the selection to attach it: after an attach, the table list stays
-locked to those tables. Stop the pipeline from a new session instead:
+A session cannot attach a stack that reads another source, that writes to another Aurora DSQL
+cluster, or that does not stream every table that you selected. Do not reduce the selection to
+attach it: after an attach, the table list stays locked to those tables. Stop the pipeline from
+a new session instead:
 
 1. Open the tool in a private browser window. This starts a new session, and your session keeps
    its selection.
-2. Connect to the source that the stack reads, and to the same target.
+2. Connect to the source that the stack reads, and to the target that it writes.
 3. Run Evaluation. Until then, Data Migration does not show the stack.
 4. In Data Migration, choose **Full load + CDC**. Do not select tables. Attach the stack.
 5. On the CDC step, choose **Stop CDC**.
@@ -553,7 +565,7 @@ locked to those tables. Stop the pipeline from a new session instead:
 With a migration type that includes CDC, a session that has no Full Load and no table selection
 selects the tables that its pipeline streams. Validation and Cut over then cover those tables.
 This happens after you attach the stack, or without an attach when the stack has the name that
-this session uses. The table list names the stack that the selection came from.
+this session uses and writes to your target. The table list names the stack that the selection came from.
 
 To migrate other tables, delete that CDC infrastructure on the CDC step, if no other migration
 uses it. The tables that you converted in Schema Conversion are then selected again. Run the
@@ -577,7 +589,7 @@ You can still start CDC later without losing changes. First check this:
 - **The run appended to rows from an earlier load:** Re-run Full Load choosing **Drop &
   reload**.
 - **MySQL without `gtid_mode=ON`:** the watermark may miss a transaction that was
-  committing at that moment. Validate in CHECKSUM mode once CDC has caught up. For an exact
+  committing at that moment. Validate with **Row count + checksum** once CDC has caught up. For an exact
   start point, run the Full Load again as Full load + CDC.
 
 What Start CDC then does depends on the engine:
@@ -704,8 +716,8 @@ No re-snapshot is offered.
 load's slot*), choose **Resume from the Full Load's slot instead** on the start point card.
 
 > [!IMPORTANT]
-> Give each migration of one source its own CDC stack name. The slot's name derives from
-> the CDC stack name.
+> Give each migration in one AWS account and Region its own CDC stack name. On PostgreSQL, the
+> slot's name also derives from it.
 
 ### Other Start CDC messages
 
@@ -907,8 +919,8 @@ neither apply nor dead-letter a change, the connector stops instead of skipping 
 
 ### Inspect dead letters
 
-The **Dead-letter queue (poison records)** card on the CDC step shows what was set aside. A
-badge gives the number of records.
+The **Dead-letter queue (poison records)** card on the CDC step shows what was set aside. Its
+header gives the number of records.
 
 **To inspect dead letters**
 

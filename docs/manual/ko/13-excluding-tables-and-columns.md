@@ -852,7 +852,7 @@ CDC에서는 Start Full Load도 거부합니다. 메시지에 양쪽 설정이 �
 ### Validation이 제외 컬럼이 NULL임을 증명합니다
 
 Validation은 Aurora DSQL에서 테이블의 행을 세면서, 제외한 컬럼에 값이 있는 행도 함께 셉니다. 테이블별
-**Excluded** 칩에 `NULL` 또는 `N non-NULL`이 표시됩니다. 이 점검이 실패하면 결과는 "not determined"가 되고,
+**Excluded** 열에 `NULL` 또는 `N non-NULL`이 표시됩니다. 이 점검이 실패하면 결과는 *Not determined*가 되고,
 테이블의 판정은 바뀌지 않습니다.
 
 제외한 컬럼에 값이 있을 때의 의미는 마이그레이션에 따라 다릅니다.
@@ -886,7 +886,7 @@ ALTER TABLE "shop"."users" ALTER COLUMN "status" SET DEFAULT ('active'::text)
 **DEFAULT를 복원하려면**
 
 1. CDC 마이그레이션이라면 소스 쓰기를 멈추고 CDC가 남은 변경을 모두 적용할 때까지 기다립니다.
-2. "I have frozen source writes, both CDC connectors are RUNNING, and CDC has drained"를
+2. "I have frozen source writes, both CDC connectors are running, and CDC has drained"를
    체크합니다. 도구가 대신 확인해 주지 않으므로 실제로 그럴 때만 체크하세요.
 3. **Restore DEFAULTs**를 선택합니다.
 4. **Needs your decision** 아래에 남은 컬럼마다 이유를 읽습니다. **Restore**를 선택하거나, 버튼이 없으면

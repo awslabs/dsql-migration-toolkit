@@ -715,7 +715,7 @@ CloudFormation では、1 つのパラメータの値は 4,096 バイトまで�
 
 ### 除外した列が NULL であることの確認
 
-Validation は、Aurora DSQL でテーブルの行を数えるときに、除外した列に値がある行も数えます。テーブルごとの **Excluded** チップに、`NULL` または `N non-NULL` と表示されます。この確認に失敗すると、結果は "not determined" になります。テーブルの判定は変わりません。
+Validation は、Aurora DSQL でテーブルの行を数えるときに、除外した列に値がある行も数えます。テーブルごとの **Excluded** 列に、`NULL` または `N non-NULL` と表示されます。この確認に失敗すると、結果は *Not determined* になります。テーブルの判定は変わりません。
 
 除外した列に値があることの意味は、移行の種類によって異なります。
 
@@ -748,7 +748,7 @@ ALTER TABLE "shop"."users" ALTER COLUMN "status" SET DEFAULT ('active'::text)
 **DEFAULT を復元するには**
 
 1. CDC を使う移行では、ソースへの書き込みを止め、CDC のドレインが終わるまで待ちます。
-2. "I have frozen source writes, both CDC connectors are RUNNING, and CDC has drained" にチェックを入れます。この状態になっているかどうかを、ツールは確認しません。本当にそのとおりの状態になってからチェックしてください。
+2. "I have frozen source writes, both CDC connectors are running, and CDC has drained" にチェックを入れます。この状態になっているかどうかを、ツールは確認しません。本当にそのとおりの状態になってからチェックしてください。
 3. **Restore DEFAULTs** を選択します。
 4. **Needs your decision** に残った列ごとに、理由を読みます。**Restore** を選択するか、ボタンがなければ自分で文を実行します。
 

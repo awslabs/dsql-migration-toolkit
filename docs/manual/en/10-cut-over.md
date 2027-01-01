@@ -87,7 +87,7 @@ from step 2 until the application runs on Aurora DSQL.
 4. **Validate again** with **Row count + checksum**. Continue only on a match. Equal row counts do not
    show an update that never arrived. The checksum reads every row on both sides while writes are
    stopped, so allow time for it when tables are very large.
-5. **Prepare Aurora DSQL.** First select *I have frozen source writes, both CDC connectors are RUNNING,
+5. **Prepare Aurora DSQL.** First select *I have frozen source writes, both CDC connectors are running,
    and CDC has drained*, if it is shown. The tool does not check this for you. Then
    complete the items that the **Cut over** screen lists
    ([§10.4](#104-prepare-aurora-dsql-before-you-repoint)).

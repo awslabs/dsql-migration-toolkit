@@ -312,7 +312,7 @@ AI アシストをオンにしていれば、AI DBA が変更の下書きを作�
    - **Skip if the object already exists** (既定) は、既存のオブジェクトをそのまま残します。
    - **Replace existing objects (destructive)** は、既存のオブジェクトを削除して作り直します。
 2. **Apply all N generated objects to target** を選択します。
-3. 置き換えを選んだ場合は、削除されるオブジェクトの一覧を確認し、**Confirm REPLACE** を選択します。
+3. 置き換えを選んだ場合は、削除されるオブジェクトの一覧を確認し、**Confirm replace** を選択します。
 4. **Apply results** を確認します。適用の実行中から、各オブジェクトが作成、スキップ、失敗のどれになったかが表示されます。結果が 50 件を超えると、失敗したオブジェクトが先に表示されます。失敗したオブジェクトの DDL を修正し、**Retry failed (N)** を選択します。
 
 **オブジェクトを 1 つだけ適用するには**、そのオブジェクトの **Apply to target** を選択します。すでに存在する場合は、**Replace**、**Skip**、**Cancel** のどれにするかを確認されます。DDL を変更した後にテーブルを再適用するには、**Replace** を使います。

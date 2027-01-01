@@ -241,7 +241,8 @@ unfinished tables**를 선택하세요. 끝나지 않은 테이블을 각각 처
 1. **Source engine**에서 **MySQL** 또는 **PostgreSQL**을 선택합니다.
 2. **Source (RDS / Aurora)** 아래의 필드를 채웁니다. [소스 필드](#소스-필드)를 참고하세요.
 3. 선택 사항: **AWS profile (optional)** 아래에서 Aurora DSQL, Secrets Manager, Amazon Bedrock에 쓸 AWS
-   자격증명을 고릅니다. 이 섹션은 도구가 AWS 프로파일을 찾았을 때만 나타납니다.
+   자격증명을 고릅니다. 이 섹션은 도구가 AWS 프로파일을 찾았을 때만 나타납니다. 나중에 다른 프로파일을 고르면,
+   화면에 테스트하지 않은 것으로 표시되는 연결을 다시 테스트합니다.
 4. **Test source connection**을 선택합니다. 테스트가 실패하면 메시지가 무엇을 확인할지 알려줍니다. 드라이버의
    원문은 **Details**에 있습니다.
 5. **Target (Aurora DSQL)** 아래의 필드를 채웁니다. [타깃 필드](#타깃-필드)를 참고하세요.
