@@ -3122,6 +3122,177 @@ def test_the_search_matches_a_rule_and_the_conflict_badges_are_bounded() -> None
     assert any("and 5 more" in text for text in ui.texts)
 
 
+# -- The evaluation starts by itself the first time its page is opened --------------------------
+
+
+class _EvaluationPage:
+    """The real Evaluation screen of one session, drawn through the recording double."""
+
+    def __init__(self, monkeypatch, introspect) -> None:
+        import sys
+        import types
+
+        from dsql_migrator.ui.evaluation import EvaluationStore
+        from dsql_migrator.ui.session import SessionStore
+
+        self.ui = _ItemUi()
+        fake = types.ModuleType("nicegui")
+        fake.ui = self.ui  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "nicegui", fake)
+        self.reads = 0
+        page = self
+
+        class _Source:
+            def introspect(self, conn, *, progress=None):
+                page.reads += 1
+                return introspect(progress)
+
+        self._source = _Source()
+        self.sessions, self.evaluations = SessionStore(), EvaluationStore()
+        self.manager = JobManager()
+        self.connect()
+        self.content, self.runner = self.tab()
+
+    def connect(self, *, tested: bool = True) -> None:
+        session = self.session
+        session.set_source(SourceConnectionConfig(host="db", database="shop"), None)
+        session.set_target(_target_config())
+        session.set_source_verified(tested)
+        session.set_target_verified(tested)
+
+    def tab(self):
+        """The screen's builder, as each browser tab of the session gets its own."""
+        from dsql_migrator.ui.evaluation import build_evaluation_screen
+
+        target, _ = _target_factory(_empty_target())
+        return build_evaluation_screen(
+            self.sessions, "s1", job_manager=self.manager, eval_store=self.evaluations,
+            introspector_factory=lambda _password: self._source, target_browser_factory=target,
+        )
+
+    @property
+    def session(self):
+        return self.sessions.get_or_create("s1")
+
+    @property
+    def state(self) -> EvaluationState:
+        return self.evaluations.get_or_create("s1")
+
+    @property
+    def status(self) -> StepStatus:
+        from dsql_migrator.ui.workflow import WorkflowStep, get_status
+
+        return get_status(self.session.workflow, WorkflowStep.EVALUATION)
+
+    def draw(self, content=None) -> "list[str]":
+        """Draw the page again; the texts of this drawing."""
+        mark = len(self.ui.texts)
+        (content or self.content)(lambda: None)
+        return self.ui.texts[mark:]
+
+    def finish(self) -> None:
+        assert self.manager.wait(self.state.job_id, timeout=5.0)
+
+
+def test_the_evaluation_starts_once_when_its_page_is_first_opened(monkeypatch) -> None:
+    import threading
+
+    release = threading.Event()
+    page = _EvaluationPage(monkeypatch, lambda _p: release.wait(5) and _inventory_with_fk())
+    drawn = page.draw()
+    first = page.state.job_id
+    # The same drawing already shows the run, not a page that asks for it.
+    assert page.status is StepStatus.IN_PROGRESS and "Ready to evaluate" not in drawn
+    assert "Starting evaluation..." in drawn or "Introspecting source schema..." in drawn
+    page.draw()
+    page.draw(page.tab()[0])  # a second tab of the session
+    release.set()
+    page.finish()
+    assert page.status is StepStatus.DONE and page.state.result is not None
+    page.draw()
+    assert (page.reads, page.state.job_id) == (1, first)
+
+
+def test_a_failed_automatic_evaluation_is_not_started_again(monkeypatch) -> None:
+    import threading
+
+    drawn_once = threading.Event()
+
+    def _down(_progress):
+        drawn_once.wait(5)
+        raise RuntimeError("source unreachable")
+
+    page = _EvaluationPage(monkeypatch, _down)
+    page.draw()
+    drawn_once.set()
+    page.finish()
+    assert page.status is StepStatus.FAILED
+    for _ in range(2):
+        drawn = page.draw()
+        assert "Evaluation failed" in drawn and any("source unreachable" in t for t in drawn)
+    page.connect()  # tested again: still the user's to start
+    page.draw()
+    assert page.reads == 1
+    page.runner()
+    page.finish()
+    assert page.reads == 2
+
+
+def test_an_evaluation_the_user_stopped_is_not_started_again(monkeypatch) -> None:
+    import threading
+
+    reading, release = threading.Event(), threading.Event()
+
+    def _slow(progress):
+        reading.set()
+        release.wait(5)
+        progress(1, 2)
+        raise AssertionError("not reached: the cancel lands at the table boundary")
+
+    page = _EvaluationPage(monkeypatch, _slow)
+    page.draw()
+    assert reading.wait(5)
+    page.ui.buttons["Cancel evaluation"][-1]()
+    release.set()
+    page.finish()
+    drawn = page.draw()
+    assert page.status is StepStatus.NOT_STARTED
+    assert "Evaluation cancelled" in drawn and "Ready to evaluate" in drawn
+    assert page.reads == 1
+
+
+def test_the_evaluation_waits_for_tested_connections_also_after_start_over(monkeypatch) -> None:
+    page = _EvaluationPage(monkeypatch, lambda _p: _inventory_with_fk())
+    page.connect(tested=False)
+    assert "Ready to evaluate" in page.draw() and page.reads == 0
+    page.connect()
+    page.draw()
+    page.finish()
+    assert page.reads == 1
+    page.sessions.reset_in_place("s1")
+    page.evaluations.reset_in_place("s1")
+    page.draw()
+    assert (page.reads, page.status) == (1, StepStatus.NOT_STARTED)
+    page.connect()
+    page.draw()
+    page.finish()
+    assert page.reads == 2
+
+
+def test_no_evaluation_starts_over_a_restored_report_or_a_restored_failure(monkeypatch) -> None:
+    from dsql_migrator.ui.workflow import WorkflowStep, with_status
+
+    page = _EvaluationPage(monkeypatch, lambda _p: _inventory_with_fk())
+    page.state.set_result(_bulk_result(_bulk_items(2)))
+    page.draw()
+    page.evaluations.reset_in_place("s1")
+    page.session.set_workflow(
+        with_status(page.session.workflow, WorkflowStep.EVALUATION, StepStatus.FAILED)
+    )
+    page.draw()
+    assert page.reads == 0
+
+
 # -- The verdict says what a review is, and what is really made by hand ---------------------------
 
 

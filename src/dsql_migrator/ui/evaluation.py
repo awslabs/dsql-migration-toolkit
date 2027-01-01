@@ -1718,6 +1718,10 @@ class EvaluationState:
         self.list_pages: dict[str, int] = {}
         # Whether the list of findings shows all of them or the first ones.
         self.show_all_findings: bool = False
+        # No run has started in this session yet: opening the page then starts one (see
+        # build_evaluation_screen). Any run ends that, whoever started it and however it
+        # ends; Start over brings it back, with connections to test again first.
+        self.auto_start_pending: bool = True
         self._result: Optional[EvaluationResult] = None
         self._error: Optional[str] = None
         # Coarse progress for the in-progress UI, updated by the background
@@ -1729,6 +1733,7 @@ class EvaluationState:
         """Start a run: a new token, cleared progress/error/notice. The previous result is
         KEPT until the new run succeeds -- later steps read it, and a failed or cancelled
         re-run must not leave them with nothing."""
+        self.auto_start_pending = False
         with self._lock:
             self._run_token = next(_RUN_TOKENS)
             self._error = None
@@ -1926,7 +1931,8 @@ def build_evaluation_screen(
     connections, marks the step ``IN_PROGRESS``, and submits the evaluation to
     ``job_manager`` (returning immediately so the UI never blocks). Both are
     wired into :func:`~dsql_migrator.ui.workflow.build_workflow_sidebar` via its
-    ``step_content``/``runners`` hooks.
+    ``step_content``/``runners`` hooks. The first time the screen is opened with both
+    connections tested and no report, it calls ``runner`` itself.
     """
     from nicegui import ui
 
@@ -2149,6 +2155,22 @@ def build_evaluation_screen(
             )
             status = reconciled
             interrupted = True
+
+        # The first look at this page needs no decision, and the run only reads the catalogs:
+        # start it. The state is the session's, so a redraw or a second tab finds the run
+        # started; the shell redraws its header when a step changes while it is drawn.
+        if (
+            eval_state.auto_start_pending
+            and status is StepStatus.NOT_STARTED
+            and not interrupted
+            and eval_state.result is None
+            and session.has_source()
+            and session.has_target()
+            and not untested_connections(session)
+        ):
+            eval_state.auto_start_pending = False
+            runner()
+            status = get_status(session.workflow, WorkflowStep.EVALUATION)
 
         def run_now() -> None:
             # In-screen Run so the action is discoverable on the empty screen
