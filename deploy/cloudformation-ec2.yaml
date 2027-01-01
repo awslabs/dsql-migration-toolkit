@@ -16,7 +16,7 @@ Description: >
   Single EC2 host for the MySQL/PostgreSQL -> Aurora DSQL migration tool. Runs the same
   control-plane app (UI, Full Load, CDC management) as the ECS Fargate stack, from
   source as a systemd service on one EC2 instance -- no ALB/ACM/Cognito/ECS -- reached
-  over an SSM port-forward (no inbound rule, no public IP). State lives on a retained
+  over an SSM port-forward (no inbound rule). State lives on a retained
   EBS volume. Stack name must NOT start with "dsql-cdc-" or "mysql-dsql-cdc-". See
   deploy/DEPLOYMENT.md for details.
 
@@ -32,6 +32,7 @@ Metadata:
         Parameters:
           - VpcId
           - HostSubnetId
+          - AssignPublicIp
           - HttpsEgressCidr
       - Label:
           default: "2. Migration endpoints — DSQL target (required) + source (MySQL/PostgreSQL, optional)"
@@ -69,6 +70,8 @@ Metadata:
         default: "VPC  [Required] — the VPC that hosts the source database"
       HostSubnetId:
         default: "Host subnet  [Required] — a NAT-egress subnet; reached via SSM port-forward (no public IP needed)"
+      AssignPublicIp:
+        default: "Assign host public IP  [Optional, default DISABLED] — set ENABLED only for a public subnet that assigns none by itself (no NAT gateway)"
       HttpsEgressCidr:
         default: "Outbound HTTPS CIDR  [Optional] — tighten to your NAT/PrivateLink range"
       DsqlClusterArn:
@@ -96,7 +99,7 @@ Metadata:
       SourceRepoUrl:
         default: "Source repo URL  [Optional] — default = the public GitHub HTTPS clone URL"
       SourceRepoRef:
-        default: "Source ref  [Optional, default main] — branch or tag"
+        default: "Source ref  [Optional, default = the release this template belongs to] — branch or tag"
       AppPort:
         default: "App listen port  [Optional, default 8080] — bound on host loopback, reached via SSM port-forward"
       EnableActivityLogCloudWatch:
@@ -193,8 +196,14 @@ Parameters:
 
   SourceRepoRef:
     Type: String
-    Default: main
-    Description: Branch or tag to clone (shallow --branch; not a bare commit SHA).
+    # The release tag of the image that deploy/cloudformation.yaml names as its
+    # ContainerImageUri default: publishing a release changes both (a test compares them).
+    # Not main, so that a host installs the version this template was made for, whatever
+    # main holds that day. A deployed stack keeps the ref it has.
+    Default: v0.1.620
+    Description: >
+      Branch or tag to clone (shallow --branch; not a bare commit SHA). The default is the
+      release this template belongs to.
 
   HttpsEgressCidr:
     Type: String
@@ -290,6 +299,18 @@ Parameters:
       reached via SSM port-forward, so no public IP is needed -- a private subnet
       with a route to a NAT gateway (or the VPC endpoints the SSM agent + AWS APIs
       need) is the recommended placement.
+
+  AssignPublicIp:
+    Type: String
+    Default: DISABLED
+    AllowedValues: ["DISABLED", "ENABLED"]
+    Description: >
+      Request a public IP address for the host. Keep DISABLED in a private subnet, and
+      in a public subnet that assigns an address by itself. Set ENABLED only for a
+      public subnet that assigns none: without an address the host has no way out
+      through the internet gateway, and its first boot needs one. The host's security
+      group has no inbound rule either way, so nothing can connect to it. Set it when
+      the stack is created: changing it later replaces the host.
 
   StateVolumeSizeGiB:
     Type: Number
@@ -390,6 +411,10 @@ Conditions:
   HasKeyName:
     Fn::Not:
       - Fn::Equals: [Ref: KeyName, ""]
+
+  # The host asks for a public IP address of its own (see AppHost).
+  AssignHostPublicIp:
+    Fn::Equals: [Ref: AssignPublicIp, "ENABLED"]
 
   # SourceMode=s3: the host reads its source tarball (SourceS3Uri) at first boot.
   UseS3Source:
@@ -1283,10 +1308,30 @@ Resources:
         Ref: InstanceType
       ImageId:
         Ref: LatestAl2023Ami
+      # A public IP address can only be asked for on a network interface, and then the
+      # subnet and the security group belong there too. NetworkInterfaces is fixed at
+      # creation: with DISABLED these properties are what they were before the parameter
+      # existed, so the update of an older stack does not replace its host.
       SubnetId:
-        Ref: HostSubnetId
+        Fn::If:
+          - AssignHostPublicIp
+          - Ref: AWS::NoValue
+          - Ref: HostSubnetId
       SecurityGroupIds:
-        - Fn::GetAtt: [HostSecurityGroup, GroupId]
+        Fn::If:
+          - AssignHostPublicIp
+          - Ref: AWS::NoValue
+          - - Fn::GetAtt: [HostSecurityGroup, GroupId]
+      NetworkInterfaces:
+        Fn::If:
+          - AssignHostPublicIp
+          - - DeviceIndex: "0"
+              AssociatePublicIpAddress: true
+              SubnetId:
+                Ref: HostSubnetId
+              GroupSet:
+                - Fn::GetAtt: [HostSecurityGroup, GroupId]
+          - Ref: AWS::NoValue
       IamInstanceProfile:
         Ref: HostInstanceProfile
       # Optional SSH key: attached only when KeyName was supplied. SSM Session
@@ -1321,9 +1366,10 @@ Resources:
           # SourceRepoRef can name a tag from before the rename, which has only the
           # old name. pyproject.toml keeps the old name as a permanent alias for the
           # other direction: a host that an existing stack replaces runs that stack's
-          # older template's ExecStart against a new clone of SourceRepoRef (main by
-          # default). This note is a YAML comment so the host's user data does not
-          # change: a UserData change stops and starts a running host.
+          # older template's ExecStart against a new clone of that stack's own
+          # SourceRepoRef (main, unless it was set, in templates up to v0.1.620). This
+          # note is a YAML comment so the host's user data does not change: a UserData
+          # change stops and starts a running host.
           Fn::Sub: |
             #!/bin/bash
             set -euxo pipefail
@@ -1502,7 +1548,7 @@ Outputs:
 
   SsmPortForwardCommand:
     Description: >-
-      Run this to reach the UI over SSM (no inbound rule, no public IP), then open
+      Run this to reach the UI over SSM (no inbound rule), then open
       http://localhost:8080 in your browser. Requires the AWS CLI + the
       session-manager-plugin locally, and ssm:StartSession on this instance.
     Value:

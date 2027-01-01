@@ -73,9 +73,14 @@ def _error(code: str, operation: str = "Op", message: str = "no") -> ClientError
     return ClientError({"Error": {"Code": code, "Message": message}}, operation)
 
 
+_CIDRS = {"pub-a": "172.31.0.0/24", "pub-b": "172.31.1.0/24",
+          "priv-a": "172.31.16.0/20", "priv-b": "172.31.32.0/20"}
+
+
 def _subnet(name: str, az: str, table: str, **more: Any) -> dict:
     return {
         "SubnetId": f"subnet-{name}", "AvailabilityZone": f"{REGION}{az}", "State": "available",
+        "CidrBlock": _CIDRS.get(name, "172.31.200.0/24"),
         "AvailableIpAddressCount": 200, "Tags": [{"Key": "Name", "Value": name}],
         "_table": table, **more,
     }
@@ -88,6 +93,12 @@ TGW = [{"DestinationCidrBlock": "0.0.0.0/0", "TransitGatewayId": "tgw-1"}]
 LOCAL = [{"DestinationCidrBlock": "10.0.0.0/16", "GatewayId": "local"}]
 
 
+def _rule(group: str, port: int = 3307, **more: Any) -> dict:
+    """An inbound rule for one TCP port; ``more`` says from where."""
+    return {"GroupId": group, "IsEgress": False, "IpProtocol": "tcp", "FromPort": port,
+            "ToPort": port, **more}
+
+
 class FakeAws:
     """A ``boto3.Session`` for one account and region. ``errors[(service, operation)]`` makes
     a call fail; ``calls`` keeps every call."""
@@ -98,6 +109,7 @@ class FakeAws:
         self.calls: list[tuple[str, str, dict]] = []
         self.errors: dict[tuple[str, str], Any] = {}
         self.cluster_status = "ACTIVE"
+        self.dsql: dict[str, dict] = {CLUSTER: {}}  # by identifier: what differs from the first
         self.instances = {
             "shop": {
                 "Engine": "mysql", "Endpoint": {"Port": 3307},
@@ -141,6 +153,7 @@ class FakeAws:
         self.pending = 0  # reads of the change set before it is made
         self.offered = ["a", "b"]  # the zones that offer the host's instance type
         self.stopped: list[dict] = []  # the stopped ECS tasks
+        self.rules: list[dict] = [_rule("sg-1", CidrIpv4="0.0.0.0/0", IsEgress=True)]
 
     @classmethod
     def _with(cls, **attributes: Any) -> "FakeAws":
@@ -163,22 +176,40 @@ class FakeAws:
         return {"Account": ME}
 
     def dsql_get_cluster(self, identifier: str) -> dict:
-        if identifier != CLUSTER:
+        if identifier not in self.dsql:
             raise _error("ResourceNotFoundException")
-        return {"arn": DSQL_ARN, "status": self.cluster_status}
+        return {"arn": DSQL_ARN.replace(CLUSTER, identifier), "status": self.cluster_status,
+                **self.dsql[identifier]}
 
-    def rds_describe_db_instances(self, DBInstanceIdentifier: str) -> dict:
+    def dsql_list_clusters(self, nextToken: str = "") -> dict:
+        rows = [{"identifier": i, "arn": DSQL_ARN.replace(CLUSTER, i)} for i in self.dsql]
+        # Two pages here and below, so that a reader of the first one only is caught.
+        return {"clusters": rows[1:]} if nextToken else {"clusters": rows[:1], "nextToken": "2"}
+
+    def rds_describe_db_instances(self, DBInstanceIdentifier: str = "", Marker: str = "") -> dict:
+        if not DBInstanceIdentifier:
+            return self._rds_page(self.instances, "DBInstance", Marker)
         if DBInstanceIdentifier not in self.instances:
             raise _error("DBInstanceNotFound")
         return {"DBInstances": [self.instances[DBInstanceIdentifier]]}
 
-    def rds_describe_db_clusters(self, DBClusterIdentifier: str) -> dict:
+    def rds_describe_db_clusters(self, DBClusterIdentifier: str = "", Marker: str = "") -> dict:
+        if not DBClusterIdentifier:
+            return self._rds_page(self.clusters, "DBCluster", Marker)
         if DBClusterIdentifier not in self.clusters:
             raise _error("DBClusterNotFoundFault")
         return {"DBClusters": [self.clusters[DBClusterIdentifier]]}
 
-    def rds_describe_db_subnet_groups(self, DBSubnetGroupName: str) -> dict:
-        return {"DBSubnetGroups": [{"VpcId": "vpc-1"}]}
+    @staticmethod
+    def _rds_page(rows: dict, kind: str, marker: str) -> dict:
+        named = [{f"{kind}Identifier": name, **row} for name, row in rows.items()]
+        return {f"{kind}s": named[1:]} if marker else {f"{kind}s": named[:1], "Marker": "2"}
+
+    def rds_describe_db_subnet_groups(self, DBSubnetGroupName: str = "", Marker: str = "") -> dict:
+        row = {"DBSubnetGroupName": "group", "VpcId": "vpc-1"}
+        if DBSubnetGroupName or Marker:
+            return {"DBSubnetGroups": [row]}
+        return {"DBSubnetGroups": [], "Marker": "2"}
 
     def ec2_describe_vpcs(self, VpcIds: list) -> dict:
         if VpcIds != ["vpc-1"]:
@@ -204,9 +235,20 @@ class FakeAws:
             {"NetworkAclId": self.acls.get(s["SubnetId"], "acl-1"),
              "Associations": [{"SubnetId": s["SubnetId"]}]} for s in self.subnets]}
 
-    def ec2_describe_subnets(self, Filters: list) -> dict:
+    def ec2_describe_subnets(
+        self, Filters: Optional[list] = None, SubnetIds: Optional[list] = None
+    ) -> dict:
+        if SubnetIds:
+            return {"Subnets": [s for s in self.subnets if s["SubnetId"] in SubnetIds]}
         assert Filters == [{"Name": "vpc-id", "Values": ["vpc-1"]}]
         return {"Subnets": self.subnets}
+
+    def ec2_describe_security_group_rules(self, Filters: list, NextToken: str = "") -> dict:
+        (only,) = Filters
+        assert only["Name"] == "group-id"
+        rows = [r for r in self.rules if r["GroupId"] in only["Values"]]
+        return {"SecurityGroupRules": rows[1:]} if NextToken else {
+            "SecurityGroupRules": rows[:1], "NextToken": "2"}
 
     def ec2_describe_instance_type_offerings(self, LocationType: str, Filters: list) -> dict:
         assert LocationType == "availability-zone"
@@ -576,9 +618,8 @@ def test_a_source_outside_rds(aws: FakeAws) -> None:
 @pytest.mark.parametrize(
     ("options", "text"),
     [
-        ({}, "needs --dsql"),
-        ({"dsql": DSQL_ARN}, "needs --source"),
         ({"dsql": DSQL_ARN, "vpc_id": "vpc-1", "source_port": 1}, "needs --source"),
+        ({"source_port": 1}, "needs --source"),  # before the question which cluster
         ({**FIRST, "vpc_id": "vpc-1"}, "Give either --source, or --vpc-id"),
         ({**FIRST, "dsql": "my cluster"}, "not an Aurora DSQL cluster"),
         ({**FIRST, "source": "db.example.com"}, "not an RDS endpoint"),
@@ -614,6 +655,290 @@ def test_usage_errors_exit_2_before_anything_is_made(
         _deploy(aws, Person(), **options)
     assert caught.value.exit_code == 2
     assert _changed_nothing(aws)
+
+
+# --- Does the source let the app in? ---------------------------------------------------------
+
+
+def _authorize(cidr: str, group: str = "sg-1", port: int = 3307) -> str:
+    return ("  aws ec2 authorize-security-group-ingress --group-id "
+            f"{group} --protocol tcp --port {port} --cidr {cidr} --region {REGION}")
+
+
+A_AND_B = (_authorize("172.31.16.0/20"), _authorize("172.31.32.0/20"))
+
+
+def _plan_and_end(ask: Person) -> tuple[str, str]:
+    plan, end = ask.text.split("Applying.")
+    return plan, end
+
+
+def test_a_source_that_does_not_accept_the_app_gets_the_commands(aws: FakeAws) -> None:
+    aws.rules += [
+        _rule("sg-1", CidrIpv4="10.0.0.0/8"),  # another range
+        _rule("sg-1", port=22, CidrIpv4="0.0.0.0/0"),  # another port
+        _rule("sg-1", IpProtocol="udp", CidrIpv4="0.0.0.0/0"),
+        _rule("sg-1", CidrIpv4="172.31.16.0/24"),  # a part of the subnet
+        _rule("sg-1", CidrIpv6="::/0"),
+        # The app's own group is new, so a rule by group is not for it.
+        _rule("sg-1", ReferencedGroupInfo={"GroupId": "sg-app"}),
+    ]
+    ask = Person(True)
+    _deploy(aws, ask, **FIRST, profile="my profile")
+    for text in _plan_and_end(ask):
+        for line in A_AND_B:
+            assert f"{line} --profile 'my profile'" in text.splitlines()
+        assert ("The source does not accept the app yet: no rule of sg-1, sg-2 lets in TCP 3307 "
+                "from 172.31.16.0/20, 172.31.32.0/20. This tool does not change the source: "
+                "someone who may change sg-1 runs:") in text
+    plan, end = _plan_and_end(ask)
+    assert "while the stack is being created" in plan
+    assert "Next: open the app and start at Connect. The source does not accept" in end
+    assert not [name for name in aws.names("ec2") if not name.startswith("describe_")]
+
+
+@pytest.mark.parametrize("rules", [
+    [_rule("sg-2", CidrIpv4="172.31.0.0/16")],  # not the group the app's own rule names
+    [_rule("sg-1", port=0, ToPort=65535, CidrIpv4="0.0.0.0/0")],
+    [_rule("sg-1", IpProtocol="-1", FromPort=-1, ToPort=-1, CidrIpv4="172.31.0.0/16")],
+    [_rule("sg-1", CidrIpv4="172.31.16.0/20"), _rule("sg-2", CidrIpv4="172.31.32.0/20")],
+    [_rule("sg-1", CidrIpv4=cidr)  # two halves of one subnet, and the other one
+     for cidr in ("172.31.16.0/21", "172.31.24.0/21", "172.31.32.0/20")],
+    [_rule("sg-1", CidrIpv4="172.31.0.0/16"), _rule("sg-1", PrefixListId="pl-1")],
+])
+def test_a_source_that_accepts_the_app_says_so(aws: FakeAws, rules: list) -> None:
+    aws.rules += rules
+    ask = Person(True)
+    _deploy(aws, ask, **FIRST)
+    plan, end = _plan_and_end(ask)
+    assert ("The source already accepts the app: sg-1, sg-2 let in TCP 3307 from 172.31.16.0/20, "
+            "172.31.32.0/20.") in plan
+    assert "start at Connect. The source already accepts it." in end
+    assert "authorize-security-group-ingress" not in ask.text and "has to" not in end
+
+
+def test_only_what_is_not_covered_gets_a_command(aws: FakeAws) -> None:
+    aws.rules.append(_rule("sg-1", CidrIpv4="172.31.16.0/20"))
+    ask = Person(True)
+    _deploy(aws, ask, **FIRST)
+    plan, _ = _plan_and_end(ask)
+    assert A_AND_B[1] in plan and A_AND_B[0] not in plan
+
+
+def test_a_rule_added_during_the_deploy_is_seen_at_the_end(aws: FakeAws) -> None:
+    class Adds(Person):
+        def confirm(self, question: str) -> bool:
+            aws.rules.append(_rule("sg-1", CidrIpv4="172.31.0.0/16"))
+            return super().confirm(question)
+
+    ask = Adds(True)
+    _deploy(aws, ask, **FIRST)
+    plan, end = _plan_and_end(ask)
+    assert A_AND_B[0] in plan and A_AND_B[0] not in end
+    assert "The source already accepts it." in end
+
+
+def test_what_cannot_be_judged_is_said_with_the_commands(aws: FakeAws) -> None:
+    aws.rules.append(_rule("sg-2", PrefixListId="pl-1"))
+    ask = Person(True)
+    _deploy(aws, ask, **FIRST)
+    assert ("could not be told for certain: a rule of sg-2 names a prefix list. It has to let in "
+            "TCP 3307 from 172.31.16.0/20, 172.31.32.0/20. This tool does not change the source: "
+            "if a rule is missing, someone who may change sg-1 runs:") in ask.text
+    assert A_AND_B[0] in ask.text
+
+
+@pytest.mark.parametrize("error", ["UnauthorizedOperation", "InternalError", "ExpiredToken"])
+def test_rules_that_cannot_be_read_do_not_stop_the_deploy(aws: FakeAws, error: str) -> None:
+    aws.errors["ec2", "describe_security_group_rules"] = _error(error)
+    ask = Person(True)
+    assert _deploy(aws, ask, **FIRST).created
+    assert "could not be told for certain" in ask.text and A_AND_B[0] in ask.text
+    if error == "UnauthorizedOperation":
+        assert "ec2:DescribeSecurityGroupRules was denied" in ask.text
+
+
+def test_a_source_known_by_its_range_keeps_the_sentence(aws: FakeAws) -> None:
+    ask = Person(True)
+    _deploy(aws, ask, dsql=DSQL_ARN, certificate=CERT, vpc_id="vpc-1",
+            source_cidr="10.9.0.0/24", source_port=3306)
+    assert "The source has to accept TCP 3306 from the app's subnets." in ask.text
+    assert "describe_security_group_rules" not in aws.names()
+
+
+def test_an_update_looks_only_when_the_source_or_the_subnets_change(aws: FakeAws) -> None:
+    for options, looks in (
+        ({}, False), ({"source": "shop"}, False), ({"alb_subnets": ("subnet-priv-a",
+                                                                   "subnet-priv-b")}, False),
+        ({"subnets": ("subnet-priv-a", "subnet-priv-b")}, False),  # as it is
+        ({"source": "aurora"}, True), ({"source_port": 3308}, True),
+        ({"source_cidr": "10.9.0.0/24"}, False),
+    ):
+        aws = FakeAws()
+        _deployed(aws)
+        ask = Person(True)
+        _deploy(aws, ask, **options)
+        assert ("describe_security_group_rules" in aws.names()) is looks, options
+        assert ("does not accept" in ask.text or "for certain" in ask.text) is looks, options
+        assert "start at Connect" not in ask.text
+
+
+def test_an_update_of_the_source_reads_the_subnets_it_keeps(aws: FakeAws) -> None:
+    _deployed(aws)
+    aws.rules += [_rule("sg-9", 5432, ReferencedGroupInfo={"GroupId": "sg-app"})]
+    ask = Person(True)
+    _deploy(aws, ask, source="aurora")
+    for text in _plan_and_end(ask):
+        assert "for certain: a rule of sg-9 names another security group" in text
+        assert _authorize("172.31.16.0/20", "sg-9", 5432) in text
+    # The subnets that change, with the source as it is: only the stack's own group is known.
+    aws = FakeAws()
+    _deployed(aws, ServiceSubnetIds="subnet-pub-a,subnet-pub-b")
+    ask = Person(True)
+    _deploy(aws, ask, subnets=("subnet-priv-a", "subnet-priv-b"))
+    assert "only sg-2 was checked" in ask.text and _authorize("172.31.16.0/20", "sg-2") in ask.text
+
+
+def test_the_ec2_hosts_one_subnet_is_checked(aws: FakeAws) -> None:
+    ask = Person(True)
+    _deploy(aws, ask, target="ec2", dsql=DSQL_ARN, source="shop")
+    assert A_AND_B[0] in ask.text and A_AND_B[1] not in ask.text
+
+
+# --- A list instead of --dsql and --source ---------------------------------------------------
+
+
+OTHER = "zyxwvutsrqponmlkjihgfedcba"
+OTHER_ARN = DSQL_ARN.replace(CLUSTER, OTHER)
+_NO_VPC = {"VPCNetworkingEnabled": False, "InternetAccessGatewayEnabled": True,
+           "VpcSecurityGroups": []}
+
+
+def test_what_is_missing_is_chosen_from_a_list(
+    shell: FakeAws, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    shell.dsql[OTHER] = {"status": "IDLE", "tags": {"Name": "orders"}}
+    shell.clusters["docs"] = {**shell.clusters["aurora"], "Engine": "docdb"}
+    shell.instances["graph"] = {**shell.instances["shop"], "Engine": "neptune"}
+    shell.instances["aurora-1"] = {
+        **shell.instances["shop"], "Engine": "aurora-postgresql", "DBClusterIdentifier": "aurora"}
+    ask = Person(1, 0, True)
+    monkeypatch.setattr(cli, "Terminal", lambda yes: ask)
+    assert main(["deploy", "--certificate", CERT]) == 0
+    assert ask.asked[:2] == [
+        f"Which Aurora DSQL cluster in {REGION}?\n{CLUSTER} (ACTIVE)\n{OTHER} (orders, IDLE)",
+        f"Which source database in {REGION}?\n"
+        "DB cluster aurora (aurora-postgresql, vpc-1)\nDB instance shop (mysql, vpc-1)",
+    ]
+    assert "check --stack-name and --region" in ask.text
+    # The choice goes where a typed value goes, the config file included.
+    assert shell.sent()["DsqlClusterArn"] == OTHER_ARN
+    assert shell.sent()["SourceDbPort"] == "5432"
+    assert f"DsqlClusterArn = {OTHER_ARN}  (chosen from the list)" in ask.text
+    config = cli.read_config(str(tmp_path / "deploy.toml"))
+    assert (config["dsql"], config["source"]) == (OTHER_ARN, "aurora")
+
+
+def test_the_only_one_is_used_and_said(aws: FakeAws) -> None:
+    aws.clusters.clear()
+    aws.dsql[OTHER] = {"status": "PENDING_SETUP"}
+    ask = Person(True)
+    result = _deploy(aws, ask, certificate=CERT)
+    assert ask.asked == [f"Apply this to {NAME}?"]
+    assert f"Using the Aurora DSQL cluster {CLUSTER} (ACTIVE), the only one in" in ask.text
+    assert "Using the source database DB instance shop (mysql, vpc-1), the only one" in ask.text
+    assert f"cannot use them:\n  - {OTHER}: it is PENDING_SETUP" in ask.text
+    assert result.inputs["source"] == "shop" and aws.sent()["DsqlClusterArn"] == DSQL_ARN
+
+
+@pytest.mark.parametrize("more", [YES, {"dry_run": True}])
+def test_nobody_to_ask_gets_the_list_with_the_error(aws: FakeAws, more: dict) -> None:
+    for given, needs, listed in (
+        ({}, "needs --dsql .*check --stack-name and --region", f"  - {CLUSTER} (ACTIVE)"),
+        ({"dsql": DSQL_ARN}, "needs --source ", "  - DB instance shop (mysql, vpc-1)"),
+    ):
+        # Without a certificate either: a wrong --region is what comes first.
+        with pytest.raises(UsageError, match=needs) as caught:
+            _deploy(aws, _nobody(), **given, **more)
+        assert listed in str(caught.value).splitlines()
+    assert _changed_nothing(aws)
+
+
+@pytest.mark.parametrize("ask", [Person(), _nobody()])
+def test_nothing_to_choose_from_says_what_is_needed(aws: FakeAws, ask: Person) -> None:
+    aws.instances.clear()
+    aws.clusters = {"express": {"Engine": "aurora-postgresql", "Status": "available", **_NO_VPC}}
+    with pytest.raises(UsageError, match="(?s)needs --source.*express .*: it is in no VPC"):
+        _deploy(aws, ask, dsql=DSQL_ARN, certificate=CERT, **YES)
+    aws.clusters.clear()
+    with pytest.raises(UsageError, match="(?s)needs --source.*has no MySQL or PostgreSQL"):
+        _deploy(aws, ask, dsql=DSQL_ARN, certificate=CERT, **YES)
+    aws.dsql.clear()
+    with pytest.raises(UsageError, match="(?s)needs --dsql.*aws dsql create-cluster --region"):
+        _deploy(aws, ask, source="shop", certificate=CERT, **YES)
+
+
+@pytest.mark.parametrize("ask", [Person(), _nobody()])
+@pytest.mark.parametrize("where", [
+    ("dsql", "list_clusters"), ("rds", "describe_db_clusters"), ("rds", "describe_db_instances"),
+])
+def test_a_list_that_cannot_be_read_leaves_the_error(
+    aws: FakeAws, where: tuple, ask: Person
+) -> None:
+    aws.errors[where] = _error("AccessDenied")
+    given = {"source": "shop"} if where[0] == "dsql" else {"dsql": DSQL_ARN}
+    with pytest.raises(UsageError, match=f"(?s)needs --{'dsql' if where[0] == 'dsql' else 'source'}"
+                                         f".*could not be listed: .*{where[0]}:"):
+        _deploy(aws, ask, certificate=CERT, **given, **YES)
+
+
+def test_a_list_goes_without_what_cannot_be_read(aws: FakeAws) -> None:
+    aws.errors["dsql", "get_cluster"] = _error("AccessDeniedException")
+    aws.errors["rds", "describe_db_subnet_groups"] = _error("AccessDenied")
+    assert [c.text for c in app_deploy.list_dsql_clusters(app_deploy.Aws(aws, REGION))] == [CLUSTER]
+    assert [c.text for c in app_deploy.list_sources(app_deploy.Aws(aws, REGION))] == [
+        "DB cluster aurora (aurora-postgresql)", "DB instance shop (mysql, vpc-1)"]
+
+
+def test_a_long_list_of_clusters_is_not_read_one_by_one(aws: FakeAws) -> None:
+    aws.dsql = {f"{i:026d}": {} for i in range(21)}
+    assert len(app_deploy.list_dsql_clusters(app_deploy.Aws(aws, REGION))) == 21
+    assert "get_cluster" not in aws.names()
+
+
+def test_a_command_line_that_cannot_work_stops_before_the_questions(aws: FakeAws) -> None:
+    for options, text in (
+        ({"public": True, "admin_email": "a@example.com"}, "needs --certificate"),
+        ({"certificate": CERT, "set": {"AlbScheme": "internet-facing"}}, "needs --allow-cidr"),
+    ):
+        with pytest.raises(UsageError, match=text):
+            _deploy(aws, Person(), **options)
+    assert not aws.names("dsql", "rds")
+
+
+def test_a_chosen_database_is_told_apart_from_another_of_its_name(aws: FakeAws) -> None:
+    endpoint = "shop.cluster-x.eu-west-1.rds.amazonaws.com"
+    aws.clusters = {"shop": {**aws.clusters["aurora"], "Endpoint": endpoint}}
+    ask = Person(0, True)
+    result = _deploy(aws, ask, dsql=DSQL_ARN, certificate=CERT)
+    assert aws.sent()["SourceDbPort"] == "5432" and result.inputs["source"] == endpoint
+
+
+def test_a_source_that_is_not_there_is_answered_with_the_ones_that_are(aws: FakeAws) -> None:
+    with pytest.raises(DeployError) as caught:
+        _deploy(aws, _nobody(), **{**FIRST, "source": "nope"}, **YES)
+    assert str(caught.value).endswith(
+        f"The source databases in {REGION}:\n  - DB cluster aurora (aurora-postgresql, vpc-1)\n"
+        "  - DB instance shop (mysql, vpc-1)")
+    # By an endpoint only its own kind is looked up, so the list can still be denied.
+    aws.errors["rds", "describe_db_instances"] = _error("AccessDenied")
+    with pytest.raises(DeployError, match="No RDS DB cluster nope") as caught:
+        _deploy(aws, _nobody(), **{
+            **FIRST, "source": "nope.cluster-x.eu-west-1.rds.amazonaws.com"}, **YES)
+    assert "source databases" not in str(caught.value)
+    aws = FakeAws._with(instances={}, clusters={})
+    with pytest.raises(DeployError, match=f"{REGION} has no MySQL or PostgreSQL database in RDS"):
+        _deploy(aws, _nobody(), **{**FIRST, "source": "nope"}, **YES)
 
 
 # --- What discovery cannot tell --------------------------------------------------------------
@@ -672,9 +997,42 @@ def test_a_source_or_cluster_the_tool_cannot_use(aws: FakeAws) -> None:
     other = DSQL_ARN.replace(ME, "999988887777")
     with pytest.raises(DeployError, match="belongs to account 999988887777"):
         _deploy(aws, Person(), **{**FIRST, "dsql": other})
-    aws.cluster_status = "CREATING"
-    with pytest.raises(DeployError, match="is CREATING"):
-        _deploy(aws, Person(), **FIRST)
+    for aws.cluster_status in ("CREATING", "PENDING_SETUP"):
+        with pytest.raises(DeployError, match=f"is {aws.cluster_status}"):
+            _deploy(aws, Person(), **FIRST)
+
+
+@pytest.mark.parametrize("source", ["aurora", "aurora-1"])
+def test_a_cluster_without_a_vpc_is_not_waited_for(aws: FakeAws, source: str) -> None:
+    # FAILS WITHOUT THE FIX: it asked "is it still being created?" of an available cluster.
+    del aws.clusters["aurora"]["DBSubnetGroup"]
+    aws.clusters["aurora"] |= {**_NO_VPC, "Status": "available"}
+    aws.instances["aurora-1"] = {  # its instance, which RDS describes without those two
+        "Engine": "aurora-postgresql", "Endpoint": {"Port": 5432}, "VpcSecurityGroups": [],
+        "DBInstanceStatus": "available", "DBClusterIdentifier": "aurora"}
+    with pytest.raises(DeployError, match="is in no VPC.*needs a source in a VPC") as caught:
+        _deploy(aws, Person(), **{**FIRST, "source": source})
+    message = str(caught.value)
+    assert "Wait" not in message and "use VPC networking" in message
+    assert "restore a snapshot" in message
+
+
+def test_a_cluster_in_a_vpc_is_not_taken_for_one_without(aws: FakeAws) -> None:
+    # RDS documents both facts for clusters made with express configuration only.
+    aws.clusters["aurora"] |= {"Status": "available", "VPCNetworkingEnabled": False,
+                               "InternetAccessGatewayEnabled": False}
+    _deploy(aws, Person(True), **{**FIRST, "source": "aurora"})
+    assert aws.sent()["SourceDbSecurityGroupId"] == "sg-9"
+
+
+@pytest.mark.parametrize("change", [
+    {"Status": "creating", **_NO_VPC},  # express configuration in a VPC: it moves there last
+    {"Status": "creating", "Port": None},
+])
+def test_a_cluster_being_created_is_waited_for(aws: FakeAws, change: dict) -> None:
+    aws.clusters["aurora"] |= change
+    with pytest.raises(DeployError, match="still being created.*Wait until it is available"):
+        _deploy(aws, Person(), **{**FIRST, "source": "aurora"})
 
 
 def test_a_vpc_shared_from_another_account_is_refused(aws: FakeAws) -> None:
@@ -1788,6 +2146,7 @@ def test_an_ec2_update_prints_the_port_forward_and_what_it_does_not_do(aws: Fake
     _host(aws)
     ask = Person(True)
     _deploy(aws, ask, target="ec2")
+    assert aws.sent()["SourceRepoRef"] is ...  # the template's newer default does not reach it
     assert FORWARD in ask.text and "first boot only" in ask.text
     assert "4 minutes" not in ask.text
     aws.change_status = ("FAILED", "No updates are to be performed.")
@@ -1936,7 +2295,8 @@ def test_a_host_goes_only_where_its_instance_type_is_offered(aws: FakeAws) -> No
         ({"self_signed": True}, "--self-signed"),
         ({"subnets": ("subnet-priv-a", "subnet-priv-b")}, "takes one subnet"),
         ({"subnets": ("subnet-db-a",)}, "no way out"),
-        ({"subnets": ("subnet-pub-a",)}, "no way out"),
+        ({"subnets": ("subnet-pub-a",), "set": {"AssignPublicIp": "DISABLED"}},
+         "no way out to the internet .the subnet assigns no public IP.*AssignPublicIp is DISABLED"),
         ({"set": {"SourceMode": "s3"}}, "SourceS3Uri"),
         ({"stack_name": "a" * 54}, "at most 53"),
     ],
@@ -1947,15 +2307,82 @@ def test_ec2_usage_errors(aws: FakeAws, options: dict, text: str) -> None:
     assert _changed_nothing(aws)
 
 
-def test_an_ec2_host_in_a_default_vpc_needs_an_automatic_public_ip(aws: FakeAws) -> None:
+ON_EC2 = {"target": "ec2", "dsql": DSQL_ARN, "source": "shop"}
+
+
+def test_an_ec2_host_in_a_public_subnet_gets_a_public_ip(aws: FakeAws) -> None:
+    # FAILS WITHOUT THE FIX: refused for "no outbound route", with the route in the message.
     aws.subnets = aws.subnets[:2]
-    options = {"target": "ec2", "dsql": DSQL_ARN, "source": "shop"}
-    with pytest.raises(DeployError, match="outbound route"):
-        _deploy(aws, Person(), **options)
+    ask = Person(True)
+    _deploy(aws, ask, **ON_EC2)
+    assert aws.sent()["HostSubnetId"] == "subnet-pub-a"
+    assert aws.sent()["AssignPublicIp"] == "ENABLED"
+    assert "The host gets a public IP address (AssignPublicIp)" in ask.text
+    assert "takes no inbound traffic" in ask.text
+    # A subnet that gives one by itself comes first, and the host then asks for none.
+    aws = FakeAws._with(subnets=FakeAws().subnets[:2])
     aws.subnets[1]["MapPublicIpOnLaunch"] = True
     ask = Person(True)
-    _deploy(aws, ask, **options)
+    _deploy(aws, ask, **ON_EC2)
     assert aws.sent()["HostSubnetId"] == "subnet-pub-b" and "takes no inbound" in ask.text
+    assert "AssignPublicIp" not in aws.sent()
+    # The operator's own no is kept.
+    with pytest.raises(DeployError, match="outbound route"):
+        _deploy(FakeAws._with(subnets=FakeAws().subnets[:2]), Person(), **ON_EC2,
+                set={"AssignPublicIp": "DISABLED"})
+
+
+def test_a_named_public_subnet_gives_the_ec2_host_a_public_ip(aws: FakeAws) -> None:
+    ask = Person(True)
+    result = _deploy(aws, ask, **ON_EC2, subnets=("subnet-pub-a",))
+    assert aws.sent()["AssignPublicIp"] == "ENABLED"
+    assert "The host gets a public IP address" in ask.text
+    # The file of a first deploy names the subnet; given again, it leaves the address alone.
+    aws = FakeAws()
+    _host(aws)["Parameters"] += [
+        {"ParameterKey": "HostSubnetId", "ParameterValue": "subnet-pub-a"},
+        {"ParameterKey": "AssignPublicIp", "ParameterValue": "ENABLED"}]
+    _deploy(aws, Person(True), target="ec2", subnets=tuple(result.inputs["subnets"]))
+    assert aws.sent()["AssignPublicIp"] is ... and aws.sent()["HostSubnetId"] == "subnet-pub-a"
+
+
+def test_an_update_gives_no_ec2_host_a_public_ip(aws: FakeAws) -> None:
+    _host(aws)  # deployed before the parameter existed
+    ask = Person(True)
+    _deploy(aws, ask, target="ec2")
+    assert "AssignPublicIp" not in aws.sent()  # so the template's default applies
+    assert "AssignPublicIp = DISABLED  (new in this version" in ask.text
+    with pytest.raises(UsageError, match="AssignPublicIp is DISABLED"):
+        _deploy(aws, Person(), target="ec2", subnets=("subnet-pub-a",))
+
+
+def test_an_ec2_host_goes_to_a_public_subnet_only_after_a_yes(aws: FakeAws) -> None:
+    for subnet in aws.subnets[2:4]:
+        subnet["AvailableIpAddressCount"] = 5
+    with pytest.raises(UsageError, match="(?s)only 5 free addresses.*the host a public IP"):
+        _deploy(aws, _nobody(), **ON_EC2, **YES)
+    with pytest.raises(Declined):
+        _deploy(aws, Person(False), **ON_EC2)
+    assert _changed_nothing(aws)
+    ask = Person(True, True)
+    _deploy(aws, ask, **ON_EC2)
+    assert ask.asked[0].startswith("Run the host in a public subnet, with a public IP address")
+    assert aws.sent()["AssignPublicIp"] == "ENABLED"
+
+
+def test_a_fargate_deploy_without_two_zones_points_at_the_ec2_host(aws: FakeAws) -> None:
+    hint = "add --target ec2: a single EC2 host needs only one subnet"
+    everything = aws.subnets
+    for subnets, options, told in (
+        (everything[2:3], {}, True),  # one private subnet
+        (everything[:1], {}, True),  # one public subnet
+        (everything[4:], {}, False),  # none with a way out
+        (everything, {"subnets": ("subnet-priv-a",)}, True),
+        (everything[2:3], {**PUBLIC}, False),  # the host cannot be on the internet
+    ):
+        with pytest.raises(DeployError, match="(?s)two (different )?Availability Zones") as caught:
+            _deploy(FakeAws._with(subnets=subnets), Person(), **{**FIRST, **options})
+        assert (hint in str(caught.value)) is told, str(caught.value)
 
 
 # --- status and destroy ----------------------------------------------------------------------

@@ -22,6 +22,7 @@ import hashlib
 import ipaddress
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -327,16 +328,17 @@ class Aws:
             raise DeployError(f"Could not {doing}: {_first_line(exc)}", code=code) from exc
 
     def pages(
-        self, service: str, operation: str, doing: str, key: str, **kwargs: Any
+        self, service: str, operation: str, doing: str, key: str, *,
+        marker: str = "NextToken", **kwargs: Any,
     ) -> Iterator[dict]:
-        """Every item under ``key`` of a ``NextToken``-paged operation."""
+        """Every item under ``key`` of a paged operation; ``marker`` is its name for the token."""
         token: Optional[str] = None
         while True:
             page = self.call(
-                service, operation, doing, **kwargs, **({"NextToken": token} if token else {})
+                service, operation, doing, **kwargs, **({marker: token} if token else {})
             )
             yield from page.get(key) or []
-            token = page.get("NextToken")
+            token = page.get(marker)
             if not token:
                 return
 
@@ -543,6 +545,12 @@ def _pick_one(ask: Operator, question: str, options: Sequence[str], remedy: str)
     raise UsageError(f"{question} There is more than one candidate:\n{listed}\n{remedy}")
 
 
+# An IDLE or INACTIVE cluster is ready: a connection wakes it.
+_DSQL_NOT_READY = frozenset(
+    {"CREATING", "PENDING_SETUP", "DELETING", "PENDING_DELETE", "DELETED", "FAILED"}
+)
+
+
 def find_dsql_cluster(aws: Aws, ref: DsqlRef, account: str) -> str:
     """The cluster's ARN, once it is known to exist in this account and region."""
     if ref.account and ref.account != account:
@@ -563,11 +571,58 @@ def find_dsql_cluster(aws: Aws, ref: DsqlRef, account: str) -> str:
             ) from exc
         raise
     status = str(info.get("status") or "")
-    if status in {"CREATING", "DELETING", "PENDING_DELETE", "DELETED", "FAILED"}:
+    if status in _DSQL_NOT_READY:
         raise DeployError(
             f"The Aurora DSQL cluster {ref.cluster_id} is {status}. Deploy once it is ACTIVE."
         )
     return str(info["arn"])
+
+
+class Candidate(NamedTuple):
+    """A cluster or database of the region that an option could name."""
+
+    value: str  # what the option takes
+    text: str  # how it is shown
+    problem: str = ""  # why it cannot be used
+
+
+def _bullets(candidates: Sequence[Candidate]) -> str:
+    return "\n".join(
+        f"  - {c.text}{f': it {c.problem}' if c.problem else ''}" for c in candidates
+    )
+
+
+_DESCRIBED_CLUSTERS = 20  # each one's name and state is a request of its own
+
+
+def list_dsql_clusters(aws: Aws) -> list[Candidate]:
+    """The region's Aurora DSQL clusters; a short list with each one's name and state."""
+    ids = [
+        str(row["identifier"])
+        for row in aws.pages(
+            "dsql", "list_clusters", "list the Aurora DSQL clusters", "clusters",
+            marker="nextToken",
+        )
+    ]
+    found = []
+    for cluster_id in ids:
+        info: Mapping[str, Any] = {}
+        if len(ids) <= _DESCRIBED_CLUSTERS:
+            try:
+                info = aws.call(
+                    "dsql", "get_cluster", f"read the Aurora DSQL cluster {cluster_id}",
+                    identifier=cluster_id,
+                )
+            except DeployError:
+                pass  # shown by its identifier; the one that is chosen is read again
+        status, problem = str(info.get("status") or ""), ""
+        if status in _DSQL_NOT_READY:
+            status, problem = "", f"is {status}"
+        known = ", ".join(filter(None, [(info.get("tags") or {}).get("Name"), status]))
+        found.append(
+            Candidate(cluster_id, f"{cluster_id} ({known})" if known else cluster_id, problem)
+        )
+    return found
 
 
 @dataclass(frozen=True)
@@ -611,7 +666,7 @@ def find_source(aws: Aws, source: str, ask: Operator) -> SourceFacts:
         what = " or ".join(f"DB {kind}" for kind in kinds)
         raise DeployError(
             f"No RDS {what} {identifier} in {aws.region} for this account. It has to be in the "
-            f"Aurora DSQL cluster's region. Check --source; {_NOT_IN_RDS}."
+            f"Aurora DSQL cluster's region. Check --source; {_NOT_IN_RDS}.{_sources_there(aws)}"
         )
     if len(found) == 2 and found[0][1].get("DBClusterIdentifier") == identifier:
         found = found[1:]  # the instance is that cluster's own member: the same database
@@ -628,6 +683,13 @@ def find_source(aws: Aws, source: str, ask: Operator) -> SourceFacts:
         raise DeployError(
             f"DB {kind} {identifier} runs {engine or 'an unknown engine'}; the tool migrates "
             "RDS and Aurora MySQL and PostgreSQL."
+        )
+    if _has_no_vpc(row):
+        raise DeployError(
+            f"DB {kind} {identifier} is in no VPC: it is reached over the internet only, so the "
+            "app cannot run next to it. The tool needs a source in a VPC: move the cluster into "
+            "one (modify it to use VPC networking; clients outside that VPC then lose their "
+            "connection), or restore a snapshot of it into one and give that copy as --source."
         )
     groups = tuple(
         str(g["VpcSecurityGroupId"])
@@ -652,6 +714,16 @@ def find_source(aws: Aws, source: str, ask: Operator) -> SourceFacts:
     return SourceFacts(f"{kind} {identifier} ({engine})", str(vpc_id), int(port), groups)
 
 
+def _has_no_vpc(row: Mapping[str, Any]) -> bool:
+    """Is this database outside every VPC, as an Aurora cluster made with express configuration
+    is? One that is still being created, or moved into a VPC, can say so too: that one is
+    waited for."""
+    status = row.get("Status") or row.get("DBInstanceStatus")
+    return status not in ("creating", "modifying") and (
+        row.get("InternetAccessGatewayEnabled") is True or not row.get("DBSubnetGroup")
+    )
+
+
 def _describe_db(aws: Aws, kind: str, identifier: str) -> Optional[tuple[str, dict]]:
     operation, parameter, key, missing = {
         "instance": (
@@ -673,6 +745,61 @@ def _describe_db(aws: Aws, kind: str, identifier: str) -> Optional[tuple[str, di
             return None
         raise
     return (kind, rows[0]) if rows else None
+
+
+def list_sources(aws: Aws) -> list[Candidate]:
+    """The databases of the region the tool can migrate: the clusters, and the instances that
+    belong to none. RDS also lists Neptune and DocumentDB ones, which are left out."""
+    rows = [
+        (kind, row)
+        for kind, operation, key in (
+            ("cluster", "describe_db_clusters", "DBClusters"),
+            ("instance", "describe_db_instances", "DBInstances"),
+        )
+        for row in aws.pages("rds", operation, f"list the DB {kind}s", key, marker="Marker")
+        if row.get("Engine") in _ENGINES
+        and not (kind == "instance" and row.get("DBClusterIdentifier"))
+    ]
+    vpcs: dict[str, str] = {}  # by subnet group: all that a cluster's row names
+    if any(kind == "cluster" for kind, _ in rows):
+        try:
+            vpcs = {
+                str(group["DBSubnetGroupName"]): str(group.get("VpcId") or "")
+                for group in aws.pages(
+                    "rds", "describe_db_subnet_groups", "list the DB subnet groups",
+                    "DBSubnetGroups", marker="Marker",
+                )
+            }
+        except DeployError:
+            pass  # the clusters are shown without their VPC
+    names = [str(row[f"DB{kind.title()}Identifier"]) for kind, row in rows]
+    found = []
+    for name, (kind, row) in zip(names, rows):
+        group, endpoint = row.get("DBSubnetGroup"), row.get("Endpoint")
+        vpc = group.get("VpcId") if isinstance(group, dict) else vpcs.get(str(group))
+        address = endpoint.get("Address") if isinstance(endpoint, dict) else endpoint
+        status = str(row.get("Status") or row.get("DBInstanceStatus") or "")
+        known = [row["Engine"], vpc, status if status != "available" else ""]
+        found.append(
+            Candidate(
+                # An unrelated cluster and instance can share a name; an endpoint is one's own.
+                str(address) if address and names.count(name) > 1 else name,
+                f"DB {kind} {name} ({', '.join(filter(None, known))})",
+                "is in no VPC" if _has_no_vpc(row) else "",
+            )
+        )
+    return found
+
+
+def _sources_there(aws: Aws) -> str:
+    """For a source that was not found: the ones there are, when they can be listed."""
+    try:
+        found = list_sources(aws)
+    except DeployError:
+        return ""
+    if not found:
+        return f"\n{aws.region} has no MySQL or PostgreSQL database in RDS."
+    return f"\nThe source databases in {aws.region}:\n{_bullets(found)}"
 
 
 def find_vpc(aws: Aws, vpc_id: str, account: str) -> list[str]:
@@ -883,6 +1010,17 @@ def _named_subnets(
     return [known[i] for i in ids]
 
 
+def _or_one_host(subnets: Sequence[Subnet]) -> str:
+    """For a Fargate deploy without two zones: that the single EC2 host needs one subnet, when
+    one of ``subnets`` would do."""
+    if not any(s.kind != NO_EGRESS and s.free_ips >= _MIN_FREE_IPS for s in subnets):
+        return ""
+    return (
+        " Or add --target ec2: a single EC2 host needs only one subnet and no certificate, and is "
+        "opened through an SSM port forward."
+    )
+
+
 @dataclass(frozen=True)
 class Network:
     service: list[Subnet]
@@ -938,6 +1076,7 @@ def choose_fargate_network(
                 f"the AWS APIs) in two Availability Zones, and {vpc_id} has none that fit"
                 f"{' next to a public subnet in the same zones' if internet_facing else ''}:\n"
                 f"{listed}\nAdd a NAT gateway route, or name subnets with --subnets."
+                f"{'' if internet_facing else _or_one_host(subnets)}"
             )
         service = [place[0] for place in chosen]
         if both:
@@ -982,6 +1121,7 @@ def choose_fargate_network(
             raise UsageError(
                 f"{option}: {', '.join(s.subnet_id for s in group)} are all in {group[0].az}. "
                 "Name subnets in two different Availability Zones."
+                f"{_or_one_host(group) if option == '--subnets' and not internet_facing else ''}"
             )
     if len(_zones(alb)) != len(alb):
         raise UsageError("--alb-subnets: a load balancer takes one subnet per Availability Zone.")
@@ -1017,25 +1157,38 @@ def choose_fargate_network(
     return Network(service, alb, any(s.kind == PUBLIC for s in service), tuple(notes))
 
 
+_OWN_IP = (
+    "The host gets a public IP address (AssignPublicIp), its only way out to the internet from "
+    "that subnet. Its security group takes no inbound traffic."
+)
+
+
 def choose_host_subnet(
-    subnets: Sequence[Subnet], ask: Operator, *, vpc_id: str, ids: Sequence[str] = ()
+    subnets: Sequence[Subnet], ask: Operator, *, vpc_id: str, ids: Sequence[str] = (),
+    own_ip: bool = False,
 ) -> Network:
-    """The single EC2 host's subnet, given or found."""
+    """The single EC2 host's subnet, given or found. ``own_ip``: the host can ask for a public
+    IP address itself (AssignPublicIp) where the subnet assigns none."""
     if ids:
         if len(ids) != 1:
             raise UsageError("--subnets: the single EC2 host takes one subnet.")
         host = _named_subnets(subnets, ids, "--subnets", vpc_id)
-        if host[0].kind == NO_EGRESS or (host[0].kind == PUBLIC and not host[0].assigns_public_ip):
+        bare = host[0].kind == PUBLIC and not host[0].assigns_public_ip
+        if host[0].kind == NO_EGRESS or (bare and not own_ip):
+            why = ""
+            if bare:
+                why = " (the subnet assigns no public IP address, and AssignPublicIp is DISABLED)"
             raise UsageError(
-                f"--subnets: a host in {host[0]} has no way out to the internet, which its "
+                f"--subnets: a host in {host[0]} has no way out to the internet{why}, which its "
                 "first boot needs to install the app. Use a subnet with a NAT gateway route."
             )
         _refuse_unfit(host)
-        return Network(host, [], False)
+        return Network(host, [], bare, (_OWN_IP,) if bare else ())
     notes: list[str] = []
     private = [s for s in subnets if s.kind == PRIVATE]
     public = [s for s in subnets if s.kind == PUBLIC and s.assigns_public_ip]
-    for group in (private, public):
+    others = [s for s in subnets if s.kind == PUBLIC and not s.assigns_public_ip and own_ip]
+    for group in (private, public, others):
         chosen = pick_places(
             [(s,) for s in group if not s.unfit], 1, ask, notes,
             purpose="the EC2 host", option="--subnets",
@@ -1058,10 +1211,11 @@ def choose_host_subnet(
             )
             why = "The host"
         notes.append(
+            f"{why} runs in a public subnet. {_OWN_IP}" if host[0] in others else
             f"{why} runs in a public subnet that gives it a public IP address. Its security "
             "group takes no inbound traffic."
         )
-    return Network(host, [], False, tuple(notes))
+    return Network(host, [], host[0] in others, tuple(notes))
 
 
 def _mark_unfit(job: _Deploy, subnets: Sequence[Subnet], instance_type: str) -> list[Subnet]:
@@ -1484,6 +1638,8 @@ class _Deploy:
     notes: list[str] = field(default_factory=list)
     undo: _Undo = field(default_factory=_Undo)
     host_replaced: bool = False  # the update replaces the EC2 host, or may
+    #: Every security group of the source; empty when it was not looked up in RDS.
+    source_groups: tuple[str, ...] = ()
 
     @property
     def fargate(self) -> bool:
@@ -1766,8 +1922,15 @@ def _subnet_values(job: _Deploy, values: dict[str, Value], vpc_id: str) -> None:
     found = f"found in {vpc_id}"
     given = request.origin("subnets") if request.subnets else found
     if not job.fargate:
-        network = choose_host_subnet(subnets, job.ask, vpc_id=vpc_id, ids=request.subnets)
+        # The address is fixed when the host is created, so only a new host is given one.
+        new = job.previous is None and "AssignPublicIp" not in values
+        network = choose_host_subnet(
+            subnets, job.ask, vpc_id=vpc_id, ids=request.subnets,
+            own_ip=new or job.effective(values, "AssignPublicIp") == "ENABLED",
+        )
         values["HostSubnetId"] = Value(network.service[0].subnet_id, given)
+        if new and network.public_ip:
+            values["AssignPublicIp"] = Value("ENABLED", "the host subnet assigns no address itself")
     else:
         def ids(option: tuple[str, ...], parameter: str) -> tuple[str, ...]:
             kept = previous.get(parameter, "")
@@ -1796,23 +1959,77 @@ def _subnet_values(job: _Deploy, values: dict[str, Value], vpc_id: str) -> None:
     job.notes.extend(network.notes)
 
 
-def _new_values(job: _Deploy) -> dict[str, Value]:
-    """Every parameter value of a new stack, except a certificate still to be made."""
-    request, aws = job.request, job.aws
+def _choose_missing(job: _Deploy) -> None:
+    """Take a first deploy's --dsql and --source from what the region has, where they were not
+    given; with nobody to ask, stop and list it."""
+    request, ask, region = job.request, job.ask, job.aws.region
     has_group = bool(request.set.get("SourceDbSecurityGroupId"))
-    if not request.dsql:
-        raise UsageError(
-            f"There is no stack {job.name} in {aws.region} yet, and a first deploy needs "
-            "--dsql <Aurora DSQL cluster ARN, endpoint or identifier>. To update an existing "
-            "stack, check --stack-name and --region."
-        )
-    if not request.source and not (
+    described = bool(request.vpc_id or request.source_cidr or request.source_port is not None)
+    needs_source = (
+        "A first deploy needs --source <RDS/Aurora identifier or endpoint>, or, for a source "
+        "that is not in RDS, --vpc-id with --source-cidr and --source-port."
+    )
+    if (request.dsql or ask.interactive) and described and not (
         request.vpc_id and request.source_port is not None and (request.source_cidr or has_group)
     ):
-        raise UsageError(
-            "A first deploy needs --source <RDS/Aurora identifier or endpoint>, or, for a source "
-            "that is not in RDS, --vpc-id with --source-cidr and --source-port."
+        raise UsageError(needs_source)
+    if not request.dsql:
+        if ask.interactive:
+            ask.say("(To update an existing stack, stop here and check --stack-name and --region.)")
+        _choose_listed(
+            job, "dsql", "Aurora DSQL cluster", list_dsql_clusters,
+            f"There is no stack {job.name} in {region} yet, and a first deploy needs "
+            "--dsql <Aurora DSQL cluster ARN, endpoint or identifier>. To update an existing "
+            "stack, check --stack-name and --region.",
+            f"{region} has no Aurora DSQL cluster in this account. Create one in the source's "
+            f"region (aws dsql create-cluster --region {region}), or give the --region it is in.",
         )
+    if not (request.source or described):
+        _choose_listed(
+            job, "source", "source database", list_sources, needs_source,
+            f"{region} has no MySQL or PostgreSQL database in RDS for this account. The app runs "
+            "in the source's region: give it with --region.",
+        )
+
+
+def _choose_listed(
+    job: _Deploy, option: str, label: str, find: Callable[[Aws], list[Candidate]],
+    needs: str, none: str,
+) -> None:
+    """Set ``--option`` to the candidate the operator picks, or to the only one. ``needs`` is
+    the stop when nobody can be asked or there is nothing to pick, with the list or ``none``."""
+    ask, region = job.ask, job.aws.region
+    try:
+        found = find(job.aws)
+    except DeployError as exc:
+        raise UsageError(f"{needs}\nThe {label}s in {region} could not be listed: {exc}") from exc
+    usable = [c for c in found if not c.problem]
+    if not (usable and ask.interactive):
+        raise UsageError(
+            f"{needs}\n" + (f"The {label}s in {region}:\n{_bullets(found)}" if found else none)
+        )
+    left_out = [c for c in found if c.problem]
+    if left_out:
+        ask.say(f"Left out, because the app cannot use them:\n{_bullets(left_out)}")
+    if len(usable) == 1:
+        chosen, origin = usable[0], f"the only one in {region}"
+        ask.say(f"Using the {label} {chosen.text}, {origin}.")
+    else:
+        question = f"Which {label} in {region}?"
+        chosen = usable[ask.choose(question, [c.text for c in usable])]
+        origin = "chosen from the list"
+    job.request = replace(
+        job.request, **{option: chosen.value}, origins={**job.request.origins, option: origin}
+    )
+
+
+def _new_values(job: _Deploy) -> dict[str, Value]:
+    """Every parameter value of a new stack, except a certificate still to be made."""
+    # With someone to ask, what is wrong with the command line comes before the questions.
+    # Without, what is missing comes first: it can mean a wrong --stack-name or --region.
+    if not job.ask.interactive:
+        _choose_missing(job)
+    request, aws = job.request, job.aws
     values = _option_values(job)
     _early_certificate_check(job, values)
     if (
@@ -1824,9 +2041,12 @@ def _new_values(job: _Deploy) -> dict[str, Value]:
             "app, such as your own public IP address as x.x.x.x/32. Or use --public, which puts "
             "a Cognito sign-in in front of it."
         )
-    arn = find_dsql_cluster(aws, parse_dsql(request.dsql), job.account)
+    _choose_missing(job)
+    request = job.request
+    arn = find_dsql_cluster(aws, parse_dsql(str(request.dsql)), job.account)
     if request.source:
         source = find_source(aws, request.source, job.ask)
+        job.source_groups = source.security_groups
         vpc_id, vpc_origin = source.vpc_id, f"the source DB {source.label}"
         _source_values(job, values, source)
     else:
@@ -1892,6 +2112,7 @@ def _updated_values(job: _Deploy) -> dict[str, Value]:
     vpc_id = previous.get("VpcId", "")
     if request.source:
         source = find_source(aws, request.source, job.ask)
+        job.source_groups = source.security_groups
         if source.vpc_id != vpc_id:
             raise DeployError(
                 f"The source is in {source.vpc_id} and the stack {job.name} runs in {vpc_id}. A "
@@ -2031,6 +2252,104 @@ def _show_values(job: _Deploy, values: Mapping[str, Value]) -> None:
     ask.say("")
 
 
+# --- Does the source let the app in? ---------------------------------------------------------
+
+
+class SourceAccess(NamedTuple):
+    accepts: bool
+    lines: tuple[str, ...]  # what was found and, unless it accepts, the commands that fix it
+
+
+def _source_access(job: _Deploy, values: Mapping[str, Value]) -> Optional[SourceAccess]:
+    """Whether the source's security groups let in the subnets the app runs in.
+
+    ``None`` when there is nothing to check: no group is known (a source given by its address
+    range), or an update changes neither the source nor the subnets. It reads with the
+    operator's own credentials and never raises: what cannot be read is said. Nothing here, or
+    anywhere in the tool, changes the source's security groups.
+    """
+    aws, previous = job.aws, job.previous
+    subnets = "ServiceSubnetIds" if job.fargate else "HostSubnetId"
+    group = job.effective(values, "SourceDbSecurityGroupId")
+    if not group or previous is not None and all(
+        key not in values or values[key].value == previous.get(key)
+        for key in ("SourceDbSecurityGroupId", "SourceDbPort", subnets)
+    ):
+        return None
+    groups = job.source_groups or (group,)
+    group = group if group in groups else groups[0]
+    port = int(job.effective(values, "SourceDbPort"))
+    unsure = []
+    if not job.source_groups:
+        unsure.append(f"only {group} was checked, and the database can have other groups")
+    ranges: list[str] = []
+    rules: list[dict] = []
+    try:
+        ranges = [
+            str(row["CidrBlock"])
+            for row in aws.pages(
+                "ec2", "describe_subnets", "read the app's subnets", "Subnets",
+                SubnetIds=job.effective(values, subnets).split(","),
+            )
+        ]
+        rules = list(
+            aws.pages(
+                "ec2", "describe_security_group_rules",
+                "read the rules of the source's security groups", "SecurityGroupRules",
+                Filters=[{"Name": "group-id", "Values": list(groups)}],
+            )
+        )
+    except DeployError as exc:
+        unsure.append(str(exc).rstrip("."))
+    opened = []
+    for rule in rules:
+        if rule.get("IsEgress") or not _lets_in(rule, port):
+            continue
+        if rule.get("CidrIpv4"):
+            opened.append(ipaddress.IPv4Network(rule["CidrIpv4"], strict=False))
+        elif rule.get("PrefixListId"):
+            unsure.append(f"a rule of {rule.get('GroupId')} names a prefix list")
+        elif rule.get("ReferencedGroupInfo") and previous is not None:
+            # A new stack's security group does not exist yet, so no rule can name it.
+            unsure.append(f"a rule of {rule.get('GroupId')} names another security group")
+    opened = list(ipaddress.collapse_addresses(opened))
+    closed = [r for r in ranges if not any(ipaddress.IPv4Network(r).subnet_of(n) for n in opened)]
+    named = ", ".join(groups)
+    if ranges and not closed:
+        return SourceAccess(
+            True, (f"The source already accepts the app: {named} {'let' if groups[1:] else 'lets'} "
+                   f"in TCP {port} from {', '.join(ranges)}.",),
+        )
+    wanted = f"TCP {port} from {', '.join(closed) or 'the subnets of the app'}"
+    found = f"The source does not accept the app yet: no rule of {named} lets in {wanted}."
+    if unsure:
+        found = (
+            "Whether the source accepts the app could not be told for certain: "
+            f"{'; '.join(dict.fromkeys(unsure))}. It has to let in {wanted}."
+        )
+    profile = f" --profile {shlex.quote(job.request.profile)}" if job.request.profile else ""
+    return SourceAccess(
+        False,
+        (
+            f"{found} This tool does not change the source"
+            f"{': if a rule is missing,' if unsure else ':'} someone who may change {group} "
+            f"{'runs:' if closed else 'adds it.'}",
+            *(
+                f"  aws ec2 authorize-security-group-ingress --group-id {group} --protocol tcp "
+                f"--port {port} --cidr {cidr} --region {aws.region}{profile}"
+                for cidr in closed
+            ),
+        ),
+    )
+
+
+def _lets_in(rule: Mapping[str, Any], port: int) -> bool:
+    protocol = str(rule.get("IpProtocol"))
+    return protocol == "-1" or (
+        protocol == "tcp" and int(rule.get("FromPort", -1)) <= port <= int(rule.get("ToPort", -1))
+    )
+
+
 # --- The change set --------------------------------------------------------------------------
 
 
@@ -2123,6 +2442,13 @@ def _apply(
     if _updates_an_older_host(job):
         risky.append("the host's access to Kafka, which its Start CDC needs")
     _say_what_the_host_runs(job, values, changes)
+    access = _source_access(job, values)
+    if access:
+        for line in ("", *access.lines):
+            ask.say(line)
+        if not access.accepts and job.previous is None:
+            ask.say("This can be done while the stack is being created.")
+        ask.say("")
     if job.previous is not None and changes:
         ask.say(
             "The update can restart the app: a Full Load or Validation running in it is "
@@ -2436,13 +2762,20 @@ def _say_how_to_reach(
         ask.say("The host is still installing the app: allow about 4 minutes before you connect.")
     elif job.host_replaced:
         ask.say("If the host was replaced, it installs the app again before it can be opened.")
-    if not new:
-        return
-    group = parameters.get("SourceDbSecurityGroupId")
-    ask.say(
-        f"Next: open the app and start at Connect. The source{f' ({group})' if group else ''} has "
-        f"to accept TCP {parameters['SourceDbPort']} from the app's subnets."
-    )
+    access = _source_access(job, values)  # read again: a rule may have been added meanwhile
+    first = "Next: open the app and start at Connect."
+    if access and access.accepts:
+        if new:
+            ask.say(f"{first} The source already accepts it.")
+    elif access:
+        ask.say(f"{first if new else 'Next:'} {access.lines[0]}")
+        for line in access.lines[1:]:
+            ask.say(line)
+    elif new:
+        ask.say(
+            f"{first} The source has to accept TCP {parameters['SourceDbPort']} from the app's "
+            "subnets."
+        )
 
 
 def _inputs(job: _Deploy, values: Mapping[str, Value]) -> dict[str, Any]:
