@@ -98,6 +98,7 @@ class FakeAws:
         self.calls: list[tuple[str, str, dict]] = []
         self.errors: dict[tuple[str, str], Any] = {}
         self.cluster_status = "ACTIVE"
+        self.dsql: dict[str, dict] = {CLUSTER: {}}  # by identifier: what differs from the first
         self.instances = {
             "shop": {
                 "Engine": "mysql", "Endpoint": {"Port": 3307},
@@ -163,22 +164,40 @@ class FakeAws:
         return {"Account": ME}
 
     def dsql_get_cluster(self, identifier: str) -> dict:
-        if identifier != CLUSTER:
+        if identifier not in self.dsql:
             raise _error("ResourceNotFoundException")
-        return {"arn": DSQL_ARN, "status": self.cluster_status}
+        return {"arn": DSQL_ARN.replace(CLUSTER, identifier), "status": self.cluster_status,
+                **self.dsql[identifier]}
 
-    def rds_describe_db_instances(self, DBInstanceIdentifier: str) -> dict:
+    def dsql_list_clusters(self, nextToken: str = "") -> dict:
+        rows = [{"identifier": i, "arn": DSQL_ARN.replace(CLUSTER, i)} for i in self.dsql]
+        # Two pages here and below, so that a reader of the first one only is caught.
+        return {"clusters": rows[1:]} if nextToken else {"clusters": rows[:1], "nextToken": "2"}
+
+    def rds_describe_db_instances(self, DBInstanceIdentifier: str = "", Marker: str = "") -> dict:
+        if not DBInstanceIdentifier:
+            return self._rds_page(self.instances, "DBInstance", Marker)
         if DBInstanceIdentifier not in self.instances:
             raise _error("DBInstanceNotFound")
         return {"DBInstances": [self.instances[DBInstanceIdentifier]]}
 
-    def rds_describe_db_clusters(self, DBClusterIdentifier: str) -> dict:
+    def rds_describe_db_clusters(self, DBClusterIdentifier: str = "", Marker: str = "") -> dict:
+        if not DBClusterIdentifier:
+            return self._rds_page(self.clusters, "DBCluster", Marker)
         if DBClusterIdentifier not in self.clusters:
             raise _error("DBClusterNotFoundFault")
         return {"DBClusters": [self.clusters[DBClusterIdentifier]]}
 
-    def rds_describe_db_subnet_groups(self, DBSubnetGroupName: str) -> dict:
-        return {"DBSubnetGroups": [{"VpcId": "vpc-1"}]}
+    @staticmethod
+    def _rds_page(rows: dict, kind: str, marker: str) -> dict:
+        named = [{f"{kind}Identifier": name, **row} for name, row in rows.items()]
+        return {f"{kind}s": named[1:]} if marker else {f"{kind}s": named[:1], "Marker": "2"}
+
+    def rds_describe_db_subnet_groups(self, DBSubnetGroupName: str = "", Marker: str = "") -> dict:
+        row = {"DBSubnetGroupName": "group", "VpcId": "vpc-1"}
+        if DBSubnetGroupName or Marker:
+            return {"DBSubnetGroups": [row]}
+        return {"DBSubnetGroups": [], "Marker": "2"}
 
     def ec2_describe_vpcs(self, VpcIds: list) -> dict:
         if VpcIds != ["vpc-1"]:
@@ -576,9 +595,8 @@ def test_a_source_outside_rds(aws: FakeAws) -> None:
 @pytest.mark.parametrize(
     ("options", "text"),
     [
-        ({}, "needs --dsql"),
-        ({"dsql": DSQL_ARN}, "needs --source"),
         ({"dsql": DSQL_ARN, "vpc_id": "vpc-1", "source_port": 1}, "needs --source"),
+        ({"source_port": 1}, "needs --source"),  # before the question which cluster
         ({**FIRST, "vpc_id": "vpc-1"}, "Give either --source, or --vpc-id"),
         ({**FIRST, "dsql": "my cluster"}, "not an Aurora DSQL cluster"),
         ({**FIRST, "source": "db.example.com"}, "not an RDS endpoint"),
@@ -614,6 +632,142 @@ def test_usage_errors_exit_2_before_anything_is_made(
         _deploy(aws, Person(), **options)
     assert caught.value.exit_code == 2
     assert _changed_nothing(aws)
+
+
+# --- A list instead of --dsql and --source ---------------------------------------------------
+
+
+OTHER = "zyxwvutsrqponmlkjihgfedcba"
+OTHER_ARN = DSQL_ARN.replace(CLUSTER, OTHER)
+_NO_VPC = {"VPCNetworkingEnabled": False, "InternetAccessGatewayEnabled": True,
+           "VpcSecurityGroups": []}
+
+
+def test_what_is_missing_is_chosen_from_a_list(
+    shell: FakeAws, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    shell.dsql[OTHER] = {"status": "IDLE", "tags": {"Name": "orders"}}
+    shell.clusters["docs"] = {**shell.clusters["aurora"], "Engine": "docdb"}
+    shell.instances["graph"] = {**shell.instances["shop"], "Engine": "neptune"}
+    shell.instances["aurora-1"] = {
+        **shell.instances["shop"], "Engine": "aurora-postgresql", "DBClusterIdentifier": "aurora"}
+    ask = Person(1, 0, True)
+    monkeypatch.setattr(cli, "Terminal", lambda yes: ask)
+    assert main(["deploy", "--certificate", CERT]) == 0
+    assert ask.asked[:2] == [
+        f"Which Aurora DSQL cluster in {REGION}?\n{CLUSTER} (ACTIVE)\n{OTHER} (orders, IDLE)",
+        f"Which source database in {REGION}?\n"
+        "DB cluster aurora (aurora-postgresql, vpc-1)\nDB instance shop (mysql, vpc-1)",
+    ]
+    assert "check --stack-name and --region" in ask.text
+    # The choice goes where a typed value goes, the config file included.
+    assert shell.sent()["DsqlClusterArn"] == OTHER_ARN
+    assert shell.sent()["SourceDbPort"] == "5432"
+    assert f"DsqlClusterArn = {OTHER_ARN}  (chosen from the list)" in ask.text
+    config = cli.read_config(str(tmp_path / "deploy.toml"))
+    assert (config["dsql"], config["source"]) == (OTHER_ARN, "aurora")
+
+
+def test_the_only_one_is_used_and_said(aws: FakeAws) -> None:
+    aws.clusters.clear()
+    aws.dsql[OTHER] = {"status": "PENDING_SETUP"}
+    ask = Person(True)
+    result = _deploy(aws, ask, certificate=CERT)
+    assert ask.asked == [f"Apply this to {NAME}?"]
+    assert f"Using the Aurora DSQL cluster {CLUSTER} (ACTIVE), the only one in" in ask.text
+    assert "Using the source database DB instance shop (mysql, vpc-1), the only one" in ask.text
+    assert f"cannot use them:\n  - {OTHER}: it is PENDING_SETUP" in ask.text
+    assert result.inputs["source"] == "shop" and aws.sent()["DsqlClusterArn"] == DSQL_ARN
+
+
+@pytest.mark.parametrize("more", [YES, {"dry_run": True}])
+def test_nobody_to_ask_gets_the_list_with_the_error(aws: FakeAws, more: dict) -> None:
+    for given, needs, listed in (
+        ({}, "needs --dsql .*check --stack-name and --region", f"  - {CLUSTER} (ACTIVE)"),
+        ({"dsql": DSQL_ARN}, "needs --source ", "  - DB instance shop (mysql, vpc-1)"),
+    ):
+        # Without a certificate either: a wrong --region is what comes first.
+        with pytest.raises(UsageError, match=needs) as caught:
+            _deploy(aws, _nobody(), **given, **more)
+        assert listed in str(caught.value).splitlines()
+    assert _changed_nothing(aws)
+
+
+@pytest.mark.parametrize("ask", [Person(), _nobody()])
+def test_nothing_to_choose_from_says_what_is_needed(aws: FakeAws, ask: Person) -> None:
+    aws.instances.clear()
+    aws.clusters = {"express": {"Engine": "aurora-postgresql", "Status": "available", **_NO_VPC}}
+    with pytest.raises(UsageError, match="(?s)needs --source.*express .*: it is in no VPC"):
+        _deploy(aws, ask, dsql=DSQL_ARN, certificate=CERT, **YES)
+    aws.clusters.clear()
+    with pytest.raises(UsageError, match="(?s)needs --source.*has no MySQL or PostgreSQL"):
+        _deploy(aws, ask, dsql=DSQL_ARN, certificate=CERT, **YES)
+    aws.dsql.clear()
+    with pytest.raises(UsageError, match="(?s)needs --dsql.*aws dsql create-cluster --region"):
+        _deploy(aws, ask, source="shop", certificate=CERT, **YES)
+
+
+@pytest.mark.parametrize("ask", [Person(), _nobody()])
+@pytest.mark.parametrize("where", [
+    ("dsql", "list_clusters"), ("rds", "describe_db_clusters"), ("rds", "describe_db_instances"),
+])
+def test_a_list_that_cannot_be_read_leaves_the_error(
+    aws: FakeAws, where: tuple, ask: Person
+) -> None:
+    aws.errors[where] = _error("AccessDenied")
+    given = {"source": "shop"} if where[0] == "dsql" else {"dsql": DSQL_ARN}
+    with pytest.raises(UsageError, match=f"(?s)needs --{'dsql' if where[0] == 'dsql' else 'source'}"
+                                         f".*could not be listed: .*{where[0]}:"):
+        _deploy(aws, ask, certificate=CERT, **given, **YES)
+
+
+def test_a_list_goes_without_what_cannot_be_read(aws: FakeAws) -> None:
+    aws.errors["dsql", "get_cluster"] = _error("AccessDeniedException")
+    aws.errors["rds", "describe_db_subnet_groups"] = _error("AccessDenied")
+    assert [c.text for c in app_deploy.list_dsql_clusters(app_deploy.Aws(aws, REGION))] == [CLUSTER]
+    assert [c.text for c in app_deploy.list_sources(app_deploy.Aws(aws, REGION))] == [
+        "DB cluster aurora (aurora-postgresql)", "DB instance shop (mysql, vpc-1)"]
+
+
+def test_a_long_list_of_clusters_is_not_read_one_by_one(aws: FakeAws) -> None:
+    aws.dsql = {f"{i:026d}": {} for i in range(21)}
+    assert len(app_deploy.list_dsql_clusters(app_deploy.Aws(aws, REGION))) == 21
+    assert "get_cluster" not in aws.names()
+
+
+def test_a_command_line_that_cannot_work_stops_before_the_questions(aws: FakeAws) -> None:
+    for options, text in (
+        ({"public": True, "admin_email": "a@example.com"}, "needs --certificate"),
+        ({"certificate": CERT, "set": {"AlbScheme": "internet-facing"}}, "needs --allow-cidr"),
+    ):
+        with pytest.raises(UsageError, match=text):
+            _deploy(aws, Person(), **options)
+    assert not aws.names("dsql", "rds")
+
+
+def test_a_chosen_database_is_told_apart_from_another_of_its_name(aws: FakeAws) -> None:
+    endpoint = "shop.cluster-x.eu-west-1.rds.amazonaws.com"
+    aws.clusters = {"shop": {**aws.clusters["aurora"], "Endpoint": endpoint}}
+    ask = Person(0, True)
+    result = _deploy(aws, ask, dsql=DSQL_ARN, certificate=CERT)
+    assert aws.sent()["SourceDbPort"] == "5432" and result.inputs["source"] == endpoint
+
+
+def test_a_source_that_is_not_there_is_answered_with_the_ones_that_are(aws: FakeAws) -> None:
+    with pytest.raises(DeployError) as caught:
+        _deploy(aws, _nobody(), **{**FIRST, "source": "nope"}, **YES)
+    assert str(caught.value).endswith(
+        f"The source databases in {REGION}:\n  - DB cluster aurora (aurora-postgresql, vpc-1)\n"
+        "  - DB instance shop (mysql, vpc-1)")
+    # By an endpoint only its own kind is looked up, so the list can still be denied.
+    aws.errors["rds", "describe_db_instances"] = _error("AccessDenied")
+    with pytest.raises(DeployError, match="No RDS DB cluster nope") as caught:
+        _deploy(aws, _nobody(), **{
+            **FIRST, "source": "nope.cluster-x.eu-west-1.rds.amazonaws.com"}, **YES)
+    assert "source databases" not in str(caught.value)
+    aws = FakeAws._with(instances={}, clusters={})
+    with pytest.raises(DeployError, match=f"{REGION} has no MySQL or PostgreSQL database in RDS"):
+        _deploy(aws, _nobody(), **{**FIRST, "source": "nope"}, **YES)
 
 
 # --- What discovery cannot tell --------------------------------------------------------------
@@ -672,13 +826,9 @@ def test_a_source_or_cluster_the_tool_cannot_use(aws: FakeAws) -> None:
     other = DSQL_ARN.replace(ME, "999988887777")
     with pytest.raises(DeployError, match="belongs to account 999988887777"):
         _deploy(aws, Person(), **{**FIRST, "dsql": other})
-    aws.cluster_status = "CREATING"
-    with pytest.raises(DeployError, match="is CREATING"):
-        _deploy(aws, Person(), **FIRST)
-
-
-_NO_VPC = {"VPCNetworkingEnabled": False, "InternetAccessGatewayEnabled": True,
-           "VpcSecurityGroups": []}
+    for aws.cluster_status in ("CREATING", "PENDING_SETUP"):
+        with pytest.raises(DeployError, match=f"is {aws.cluster_status}"):
+            _deploy(aws, Person(), **FIRST)
 
 
 @pytest.mark.parametrize("source", ["aurora", "aurora-1"])

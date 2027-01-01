@@ -82,8 +82,9 @@ def add_parsers(subparsers: Any) -> None:
         help="Deploy the app to AWS, or update it.",
         description=(
             "Deploy the app to AWS, or update a deployed one. Give the Aurora DSQL cluster and "
-            "the source database; the region, VPC, subnets, security group and port are found "
-            "from them. The changes are shown before anything is created."
+            "the source database, or choose them from a list of the region's; the VPC, subnets, "
+            "security group and port are found from them. The changes are shown before anything "
+            "is created."
         ),
         epilog=(
             f"Example: {app_deploy.LAUNCH} deploy --dsql <cluster ARN> --source <RDS identifier>"

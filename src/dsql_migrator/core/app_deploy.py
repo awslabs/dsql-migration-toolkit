@@ -327,16 +327,17 @@ class Aws:
             raise DeployError(f"Could not {doing}: {_first_line(exc)}", code=code) from exc
 
     def pages(
-        self, service: str, operation: str, doing: str, key: str, **kwargs: Any
+        self, service: str, operation: str, doing: str, key: str, *,
+        marker: str = "NextToken", **kwargs: Any,
     ) -> Iterator[dict]:
-        """Every item under ``key`` of a ``NextToken``-paged operation."""
+        """Every item under ``key`` of a paged operation; ``marker`` is its name for the token."""
         token: Optional[str] = None
         while True:
             page = self.call(
-                service, operation, doing, **kwargs, **({"NextToken": token} if token else {})
+                service, operation, doing, **kwargs, **({marker: token} if token else {})
             )
             yield from page.get(key) or []
-            token = page.get("NextToken")
+            token = page.get(marker)
             if not token:
                 return
 
@@ -543,6 +544,12 @@ def _pick_one(ask: Operator, question: str, options: Sequence[str], remedy: str)
     raise UsageError(f"{question} There is more than one candidate:\n{listed}\n{remedy}")
 
 
+# An IDLE or INACTIVE cluster is ready: a connection wakes it.
+_DSQL_NOT_READY = frozenset(
+    {"CREATING", "PENDING_SETUP", "DELETING", "PENDING_DELETE", "DELETED", "FAILED"}
+)
+
+
 def find_dsql_cluster(aws: Aws, ref: DsqlRef, account: str) -> str:
     """The cluster's ARN, once it is known to exist in this account and region."""
     if ref.account and ref.account != account:
@@ -563,11 +570,58 @@ def find_dsql_cluster(aws: Aws, ref: DsqlRef, account: str) -> str:
             ) from exc
         raise
     status = str(info.get("status") or "")
-    if status in {"CREATING", "DELETING", "PENDING_DELETE", "DELETED", "FAILED"}:
+    if status in _DSQL_NOT_READY:
         raise DeployError(
             f"The Aurora DSQL cluster {ref.cluster_id} is {status}. Deploy once it is ACTIVE."
         )
     return str(info["arn"])
+
+
+class Candidate(NamedTuple):
+    """A cluster or database of the region that an option could name."""
+
+    value: str  # what the option takes
+    text: str  # how it is shown
+    problem: str = ""  # why it cannot be used
+
+
+def _bullets(candidates: Sequence[Candidate]) -> str:
+    return "\n".join(
+        f"  - {c.text}{f': it {c.problem}' if c.problem else ''}" for c in candidates
+    )
+
+
+_DESCRIBED_CLUSTERS = 20  # each one's name and state is a request of its own
+
+
+def list_dsql_clusters(aws: Aws) -> list[Candidate]:
+    """The region's Aurora DSQL clusters; a short list with each one's name and state."""
+    ids = [
+        str(row["identifier"])
+        for row in aws.pages(
+            "dsql", "list_clusters", "list the Aurora DSQL clusters", "clusters",
+            marker="nextToken",
+        )
+    ]
+    found = []
+    for cluster_id in ids:
+        info: Mapping[str, Any] = {}
+        if len(ids) <= _DESCRIBED_CLUSTERS:
+            try:
+                info = aws.call(
+                    "dsql", "get_cluster", f"read the Aurora DSQL cluster {cluster_id}",
+                    identifier=cluster_id,
+                )
+            except DeployError:
+                pass  # shown by its identifier; the one that is chosen is read again
+        status, problem = str(info.get("status") or ""), ""
+        if status in _DSQL_NOT_READY:
+            status, problem = "", f"is {status}"
+        known = ", ".join(filter(None, [(info.get("tags") or {}).get("Name"), status]))
+        found.append(
+            Candidate(cluster_id, f"{cluster_id} ({known})" if known else cluster_id, problem)
+        )
+    return found
 
 
 @dataclass(frozen=True)
@@ -611,7 +665,7 @@ def find_source(aws: Aws, source: str, ask: Operator) -> SourceFacts:
         what = " or ".join(f"DB {kind}" for kind in kinds)
         raise DeployError(
             f"No RDS {what} {identifier} in {aws.region} for this account. It has to be in the "
-            f"Aurora DSQL cluster's region. Check --source; {_NOT_IN_RDS}."
+            f"Aurora DSQL cluster's region. Check --source; {_NOT_IN_RDS}.{_sources_there(aws)}"
         )
     if len(found) == 2 and found[0][1].get("DBClusterIdentifier") == identifier:
         found = found[1:]  # the instance is that cluster's own member: the same database
@@ -690,6 +744,61 @@ def _describe_db(aws: Aws, kind: str, identifier: str) -> Optional[tuple[str, di
             return None
         raise
     return (kind, rows[0]) if rows else None
+
+
+def list_sources(aws: Aws) -> list[Candidate]:
+    """The databases of the region the tool can migrate: the clusters, and the instances that
+    belong to none. RDS also lists Neptune and DocumentDB ones, which are left out."""
+    rows = [
+        (kind, row)
+        for kind, operation, key in (
+            ("cluster", "describe_db_clusters", "DBClusters"),
+            ("instance", "describe_db_instances", "DBInstances"),
+        )
+        for row in aws.pages("rds", operation, f"list the DB {kind}s", key, marker="Marker")
+        if row.get("Engine") in _ENGINES
+        and not (kind == "instance" and row.get("DBClusterIdentifier"))
+    ]
+    vpcs: dict[str, str] = {}  # by subnet group: all that a cluster's row names
+    if any(kind == "cluster" for kind, _ in rows):
+        try:
+            vpcs = {
+                str(group["DBSubnetGroupName"]): str(group.get("VpcId") or "")
+                for group in aws.pages(
+                    "rds", "describe_db_subnet_groups", "list the DB subnet groups",
+                    "DBSubnetGroups", marker="Marker",
+                )
+            }
+        except DeployError:
+            pass  # the clusters are shown without their VPC
+    names = [str(row[f"DB{kind.title()}Identifier"]) for kind, row in rows]
+    found = []
+    for name, (kind, row) in zip(names, rows):
+        group, endpoint = row.get("DBSubnetGroup"), row.get("Endpoint")
+        vpc = group.get("VpcId") if isinstance(group, dict) else vpcs.get(str(group))
+        address = endpoint.get("Address") if isinstance(endpoint, dict) else endpoint
+        status = str(row.get("Status") or row.get("DBInstanceStatus") or "")
+        known = [row["Engine"], vpc, status if status != "available" else ""]
+        found.append(
+            Candidate(
+                # An unrelated cluster and instance can share a name; an endpoint is one's own.
+                str(address) if address and names.count(name) > 1 else name,
+                f"DB {kind} {name} ({', '.join(filter(None, known))})",
+                "is in no VPC" if _has_no_vpc(row) else "",
+            )
+        )
+    return found
+
+
+def _sources_there(aws: Aws) -> str:
+    """For a source that was not found: the ones there are, when they can be listed."""
+    try:
+        found = list_sources(aws)
+    except DeployError:
+        return ""
+    if not found:
+        return f"\n{aws.region} has no MySQL or PostgreSQL database in RDS."
+    return f"\nThe source databases in {aws.region}:\n{_bullets(found)}"
 
 
 def find_vpc(aws: Aws, vpc_id: str, account: str) -> list[str]:
@@ -1847,23 +1956,77 @@ def _subnet_values(job: _Deploy, values: dict[str, Value], vpc_id: str) -> None:
     job.notes.extend(network.notes)
 
 
-def _new_values(job: _Deploy) -> dict[str, Value]:
-    """Every parameter value of a new stack, except a certificate still to be made."""
-    request, aws = job.request, job.aws
+def _choose_missing(job: _Deploy) -> None:
+    """Take a first deploy's --dsql and --source from what the region has, where they were not
+    given; with nobody to ask, stop and list it."""
+    request, ask, region = job.request, job.ask, job.aws.region
     has_group = bool(request.set.get("SourceDbSecurityGroupId"))
-    if not request.dsql:
-        raise UsageError(
-            f"There is no stack {job.name} in {aws.region} yet, and a first deploy needs "
-            "--dsql <Aurora DSQL cluster ARN, endpoint or identifier>. To update an existing "
-            "stack, check --stack-name and --region."
-        )
-    if not request.source and not (
+    described = bool(request.vpc_id or request.source_cidr or request.source_port is not None)
+    needs_source = (
+        "A first deploy needs --source <RDS/Aurora identifier or endpoint>, or, for a source "
+        "that is not in RDS, --vpc-id with --source-cidr and --source-port."
+    )
+    if (request.dsql or ask.interactive) and described and not (
         request.vpc_id and request.source_port is not None and (request.source_cidr or has_group)
     ):
-        raise UsageError(
-            "A first deploy needs --source <RDS/Aurora identifier or endpoint>, or, for a source "
-            "that is not in RDS, --vpc-id with --source-cidr and --source-port."
+        raise UsageError(needs_source)
+    if not request.dsql:
+        if ask.interactive:
+            ask.say("(To update an existing stack, stop here and check --stack-name and --region.)")
+        _choose_listed(
+            job, "dsql", "Aurora DSQL cluster", list_dsql_clusters,
+            f"There is no stack {job.name} in {region} yet, and a first deploy needs "
+            "--dsql <Aurora DSQL cluster ARN, endpoint or identifier>. To update an existing "
+            "stack, check --stack-name and --region.",
+            f"{region} has no Aurora DSQL cluster in this account. Create one in the source's "
+            f"region (aws dsql create-cluster --region {region}), or give the --region it is in.",
         )
+    if not (request.source or described):
+        _choose_listed(
+            job, "source", "source database", list_sources, needs_source,
+            f"{region} has no MySQL or PostgreSQL database in RDS for this account. The app runs "
+            "in the source's region: give it with --region.",
+        )
+
+
+def _choose_listed(
+    job: _Deploy, option: str, label: str, find: Callable[[Aws], list[Candidate]],
+    needs: str, none: str,
+) -> None:
+    """Set ``--option`` to the candidate the operator picks, or to the only one. ``needs`` is
+    the stop when nobody can be asked or there is nothing to pick, with the list or ``none``."""
+    ask, region = job.ask, job.aws.region
+    try:
+        found = find(job.aws)
+    except DeployError as exc:
+        raise UsageError(f"{needs}\nThe {label}s in {region} could not be listed: {exc}") from exc
+    usable = [c for c in found if not c.problem]
+    if not (usable and ask.interactive):
+        raise UsageError(
+            f"{needs}\n" + (f"The {label}s in {region}:\n{_bullets(found)}" if found else none)
+        )
+    left_out = [c for c in found if c.problem]
+    if left_out:
+        ask.say(f"Left out, because the app cannot use them:\n{_bullets(left_out)}")
+    if len(usable) == 1:
+        chosen, origin = usable[0], f"the only one in {region}"
+        ask.say(f"Using the {label} {chosen.text}, {origin}.")
+    else:
+        question = f"Which {label} in {region}?"
+        chosen = usable[ask.choose(question, [c.text for c in usable])]
+        origin = "chosen from the list"
+    job.request = replace(
+        job.request, **{option: chosen.value}, origins={**job.request.origins, option: origin}
+    )
+
+
+def _new_values(job: _Deploy) -> dict[str, Value]:
+    """Every parameter value of a new stack, except a certificate still to be made."""
+    # With someone to ask, what is wrong with the command line comes before the questions.
+    # Without, what is missing comes first: it can mean a wrong --stack-name or --region.
+    if not job.ask.interactive:
+        _choose_missing(job)
+    request, aws = job.request, job.aws
     values = _option_values(job)
     _early_certificate_check(job, values)
     if (
@@ -1875,7 +2038,9 @@ def _new_values(job: _Deploy) -> dict[str, Value]:
             "app, such as your own public IP address as x.x.x.x/32. Or use --public, which puts "
             "a Cognito sign-in in front of it."
         )
-    arn = find_dsql_cluster(aws, parse_dsql(request.dsql), job.account)
+    _choose_missing(job)
+    request = job.request
+    arn = find_dsql_cluster(aws, parse_dsql(str(request.dsql)), job.account)
     if request.source:
         source = find_source(aws, request.source, job.ask)
         vpc_id, vpc_origin = source.vpc_id, f"the source DB {source.label}"
