@@ -469,6 +469,47 @@ def test_the_results_name_the_filter_of_the_ddl_list_only_when_it_has_one(
     assert any("Filter by object name" in str(e.props) for e in s.of("Input")) is named
 
 
+def test_an_apply_result_is_said_in_words_on_every_surface(monkeypatch) -> None:
+    """The list, the object's panel and the results table: "Failed", never the stored value."""
+    s = _Screen(monkeypatch, tables=3)
+    results = (
+        (sc.ObjectApplyStatus.CREATED, "Created", "check_circle"),
+        (sc.ObjectApplyStatus.SKIPPED, "Skipped", "radio_button_unchecked"),
+        (sc.ObjectApplyStatus.FAILED, "Failed", "error"),
+    )
+    for i, (status, _word, _icon) in enumerate(results):
+        _finish(s, i, status)
+    s.state.set_edited_target_ddl("app.t0000", 'CREATE TABLE "app"."t0000" ("id" BIGINT)')
+    s.click("Expand all")
+    s.render()
+    (table,) = s.of("Table")
+    assert [r["status"] for r in table.rows] == [word for _status, word, _icon in results]
+    for i, (status, word, icon) in enumerate(results):
+        row = s.rows[f"app.t{i:04d}"]
+        inside = list(row.descendants())
+        assert f"last apply: {word.lower()}" in row._props["caption"]
+        said = [e.text for e in inside if type(e).__name__ == "Label"]
+        assert f"Last apply: {word.lower()}" in said
+        assert ("Edited" in said) is (i == 0)
+        assert icon in [e._props.get("name") for e in inside if type(e).__name__ == "Icon"]
+        assert status.value not in " ".join([*said, row._props["caption"]])
+
+
+def test_a_skip_is_a_warning_only_when_the_edit_may_not_be_on_the_target(monkeypatch) -> None:
+    s = _Screen(monkeypatch, tables=3)
+    for i, status in enumerate(("SKIPPED", "SKIPPED", "CREATED")):
+        _finish(s, i, sc.ObjectApplyStatus(status))
+    for name in ("app.t0000", "app.t0002"):
+        s.state.set_edited_target_ddl(name, f'CREATE TABLE "{name}" ("id" BIGINT)')
+    s.click("Expand all")
+    icons = []
+    for name in _names(0, 3):
+        inside = list(s.rows[name].descendants())
+        said = [str(getattr(e, "text", "")).startswith("Last apply") for e in inside]
+        icons.append(inside[said.index(True) - 1]._props["name"])
+    assert icons == ["warning", "radio_button_unchecked", "check_circle"]
+
+
 def test_a_retried_object_is_the_newest_result() -> None:
     state = sc.SchemaConversionState()
     one = SimpleNamespace(object_name="app.a"), SimpleNamespace(object_name="app.b")

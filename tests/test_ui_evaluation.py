@@ -1186,7 +1186,7 @@ class _Changed:
 
 
 class _ItemUi:
-    """A NiceGUI stand-in that records emitted text, badges, and separators.
+    """A NiceGUI stand-in that records emitted text, icons, and separators.
 
     It also counts every element it creates (``created``) and keeps the handlers the
     browser would trigger -- an expansion opening, a page turning, a filter changing, a
@@ -1195,7 +1195,6 @@ class _ItemUi:
 
     def __init__(self) -> None:
         self.texts: list[str] = []
-        self.badges: list[str] = []
         self.separators = 0
         self.icons: list[str] = []
         self.classes: list[str] = []
@@ -1253,7 +1252,6 @@ class _ItemUi:
 
     def badge(self, text="", *_a, **_k):
         if text:
-            self.badges.append(str(text))
             self.texts.append(str(text))
         return self._el()
 
@@ -1404,10 +1402,10 @@ def test_assessment_row_renders_one_block_per_concern() -> None:
 
 
 def test_each_rendered_concern_shows_its_own_class_and_fix() -> None:
-    """The header badge shows only the GOVERNING class, which hides the others.
+    """The governing class alone hides the others.
 
-    A per-concern badge is what lets a reader see that (say) one finding is UNSUPPORTED
-    while the rest are MANUAL, instead of inferring it from the single worst-case badge.
+    A class per concern is what lets a reader see that (say) one finding is UNSUPPORTED
+    while the rest are MANUAL, instead of inferring it from the single worst case.
     """
     from dsql_migrator.ui.evaluation import _render_assessment_item
 
@@ -1420,16 +1418,15 @@ def test_each_rendered_concern_shows_its_own_class_and_fix() -> None:
     for concern in item.concerns:
         assert concern.risk in body, concern.rule_id
         assert concern.recommendation in body, concern.rule_id
-    # One class badge per NON-ADVISORY concern (an advisory one says RECOMMENDED
-    # instead), plus the header's own badge and the kind badge.
+    # One class per NON-ADVISORY concern; an advisory one says Recommended instead.
     from dsql_migrator.ui.evaluation import classification_label
 
     gaps = [c for c in item.concerns if not c.is_advisory]
     advice = [c for c in item.concerns if c.is_advisory]
     assert gaps and advice, "fixture must cover both kinds"
     label = classification_label(item.classification.value)
-    assert ui.badges.count(label) >= len(gaps)
-    assert ui.badges.count("RECOMMENDED") == len(advice)
+    assert ui.texts.count(label) == len(gaps)
+    assert ui.texts.count("Recommended") == len(advice)
     # Problem and fix are LABELED, not merely arrowed: each carries its own caption and
     # glyph so the reader never has to infer which line is the remedy. An advisory
     # finding is captioned "Note", not "Risk" -- nothing is wrong with the object.
@@ -1437,7 +1434,9 @@ def test_each_rendered_concern_shows_its_own_class_and_fix() -> None:
     assert ui.texts.count("Risk") == len([c for c in gaps if c.risk])
     assert ui.texts.count("Note") == len([c for c in advice if c.risk])
     assert ui.texts.count("Recommendation") == len(fixes)
-    assert ui.icons.count("warning") == len([c for c in gaps if c.risk])
+    # A warning icon at the count in the header, at each such finding and at its risk, and
+    # none for the advice: nothing is wrong there.
+    assert ui.icons.count("warning") == 1 + len(gaps) + len([c for c in gaps if c.risk])
     assert ui.icons.count("lightbulb") == len(fixes)
     # The fix sits on its own tinted panel, which is what separates it from the risk at
     # a glance rather than relying on a fainter text color.
@@ -1562,13 +1561,8 @@ def _mixed_effort_report():
 
 
 def test_effort_summary_sits_with_the_object_list_not_with_the_chart() -> None:
-    """The chart splits by classification, so only classification belongs above it.
-
-    The effort row used to sit directly under the classification row, which put a summary
-    the chart says nothing about beside the one the chart is built from -- and the two
-    looked identical yet did not add up to the same total. Effort is a tool for working the
-    object list, so it belongs with that list and its effort filter.
-    """
+    """The chart says nothing about effort. Effort is a tool for working the object list, so
+    it belongs with that list and its effort filter."""
     from dsql_migrator.ui.evaluation import _render_assessment
 
     report = _mixed_effort_report()
@@ -1581,8 +1575,30 @@ def test_effort_summary_sits_with_the_object_list_not_with_the_chart() -> None:
     list_heading = next(
         i for i, t in enumerate(order) if t.startswith("Objects by importance")
     )
-    assert order.index("Classification") < chart_title, "classification stays above chart"
     assert chart_title < list_heading < effort_label, order[:12]
+
+
+def test_the_classification_counts_stand_once_on_the_score_card() -> None:
+    """They stood twice, on the score card and again above the chart right below it."""
+    from dsql_migrator.ui.evaluation import _render_assessment, _render_score_card
+
+    report = _mixed_effort_report()
+    counts = {c.value: n for c, n in report.summary.items()}
+    assert counts["UNSUPPORTED"] == 0 < min(counts["AUTO"], counts["MANUAL"])
+    ui = _ItemUi()
+    _render_score_card(ui, report)
+    for text in (
+        f"{len(report.items)} objects", f"{counts['AUTO']} Automatic",
+        f"{counts['MANUAL']} Review needed", "0 Unsupported",
+    ):
+        assert ui.texts.count(text) == 1, (text, ui.texts)
+    # "0 Unsupported" reports that nothing is wrong, so it has no severity icon.
+    assert "error" not in ui.icons and ui.icons.count("warning") >= 1
+
+    below = _ItemUi()
+    _render_assessment(below, report)
+    assert "Classification" not in below.texts
+    assert not any(t.endswith(" Unsupported") for t in below.texts)
 
 
 def test_effort_summary_states_how_many_objects_need_work() -> None:
@@ -1622,62 +1638,25 @@ def test_effort_summary_is_omitted_when_no_object_needs_work() -> None:
     assert "Estimated manual effort" not in ui.texts
 
 
-def test_every_effort_badge_uses_the_same_neutral_color() -> None:
-    """Effort must not borrow the compatibility ramp, and must not vary by surface.
-
-    The green/amber/red ramp means COMPATIBILITY on this screen -- the chart, the
-    classification badges and the Risk/Recommendation panels all use it. Effort is a
-    different axis (ordered hours, not severity), and a per-level ramp both diluted that
-    meaning and collided on object rows: an amber "Review needed" badge sat beside an amber
-    "effort: MEDIUM", a red "Unsupported" beside a red "effort: SIGNIFICANT". It was also
-    applied inconsistently -- colored in the summary row, gray on the rows and cards.
-    """
-    from dsql_migrator.ui import evaluation
-
-    # A single constant, not a per-level map: nothing can diverge per level again.
-    assert isinstance(evaluation._EFFORT_BADGE_COLOR, str)
-    # Outside the severity ramp used by classification.
-    assert evaluation._EFFORT_BADGE_COLOR not in set(
-        evaluation._CLASS_BADGE_COLOR.values()
-    )
-    for ramp_color in ("green", "amber", "red", "orange"):
-        assert ramp_color not in evaluation._EFFORT_BADGE_COLOR
-
-    # No surface may hard-code the color: the literal must appear EXACTLY ONCE in the
-    # module -- at the constant's definition. Every badge then references the constant, so
-    # changing it once changes all three. (Grepping badge lines for the literal instead
-    # would pass while the hard-coded value happens to match, then drift silently.)
-    import pathlib
-
-    source = pathlib.Path(evaluation.__file__).read_text()
-    literal = f'"{evaluation._EFFORT_BADGE_COLOR}"'
-    assert source.count(literal) == 1, (
-        f"{literal} appears {source.count(literal)}x; it must only be the constant's "
-        "definition, with every badge referencing _EFFORT_BADGE_COLOR"
-    )
-    # And the badges do reference it. Two surfaces carry an effort badge: the summary row
-    # above the object list, and each finding inside an expanded object. The collapsed
-    # object row deliberately has none -- see
-    # test_collapsed_row_shows_no_object_level_effort_badge.
-    assert source.count("color={_EFFORT_BADGE_COLOR} outline") == 2, source.count(
-        "color={_EFFORT_BADGE_COLOR} outline"
-    )
-
-
-def test_effort_summary_badges_render_without_a_severity_color() -> None:
-    from dsql_migrator.ui import evaluation
-    from dsql_migrator.ui.evaluation import _render_assessment
+def test_the_page_says_the_effort_in_words() -> None:
+    """Not the value the report holds (MEDIUM), in the summary and in the findings alike."""
+    from dsql_migrator.ui.evaluation import _render_assessment, _render_assessment_item
 
     report = _mixed_effort_report()
     ui = _ItemUi()
     _render_assessment(ui, report)
-    # The summary row still renders its counts -- it just does so neutrally.
-    assert any(b.startswith("MEDIUM: ") for b in ui.badges), ui.badges
-    assert evaluation._EFFORT_BADGE_COLOR == "blue-grey-6"
+    for item in report.items:
+        _render_assessment_item(ui, item)
+        ui.open(item.object_name)
+    levels = {c.effort for item in report.items for c in item.concerns if c.effort}
+    for level, count in report.effort_summary.items():
+        assert f"{level.value.capitalize()}: {count}" in ui.texts, ui.texts
+    assert levels and all(f"Effort: {level.value.capitalize()}" in ui.texts for level in levels)
+    assert not [t for t in ui.texts for level in report.effort_summary if level.value in t]
 
 
-def test_collapsed_row_summarises_the_findings_the_badge_hides() -> None:
-    """The header badge names only the governing class, which is silent about the rest.
+def test_collapsed_row_summarises_all_its_findings() -> None:
+    """The governing class is silent about the rest of the findings.
 
     Measured on a real source, 16 of 18 tables carried a mix (a real gap plus the
     AUTO_INCREMENT recommendation) behind one badge, and a header reading "Unsupported"
@@ -1721,11 +1700,11 @@ def test_collapsed_row_summarises_the_findings_the_badge_hides() -> None:
     assert "1 Recommended" in joined, joined
 
 
-def test_collapsed_row_shows_no_object_level_effort_badge() -> None:
+def test_collapsed_row_shows_no_object_level_effort() -> None:
     """Effort belongs to each finding, not to the collapsed row.
 
     A per-object estimate described the object as a whole while the row now summarises its
-    findings; and one SIMPLE fix beside one SIGNIFICANT one does not average into a single
+    findings; and one simple fix beside one significant one does not average into a single
     useful number. Each finding carries its own effort inside, and the schema-wide
     distribution sits in the summary above the list.
     """
@@ -1736,25 +1715,20 @@ def test_collapsed_row_shows_no_object_level_effort_badge() -> None:
 
     ui = _ItemUi()
     _render_assessment_item(ui, item)
-    # Collapsed, the row carries no effort badge at all.
-    assert not [b for b in ui.badges if b.startswith("effort")], ui.badges
+    # Collapsed, the row says no effort at all.
+    assert not [t for t in ui.texts if t.startswith("Effort")], ui.texts
     ui.open(item.object_name)
-    # Exactly one effort badge per finding that has an estimate -- no extra one for the
-    # object itself. Counting is what catches a re-added row badge: the object's governing
+    # Exactly one effort per finding that has an estimate -- no extra one for the
+    # object itself. Counting is what catches a re-added one on the row: the object's governing
     # effort equals some finding's, so checking for the text alone would still pass.
-    per_finding = [b for b in ui.badges if b.startswith("effort")]
+    per_finding = [t for t in ui.texts if t.startswith("Effort")]
     expected = [c for c in item.concerns if c.effort is not None]
     assert expected, "fixture must have findings carrying an effort"
     assert len(per_finding) == len(expected), (per_finding, len(expected))
 
 
-def test_a_single_finding_still_gets_its_own_labeled_badge() -> None:
-    """With no separate governing badge, the one finding IS the row's badge.
-
-    An earlier revision suppressed the breakdown when it would repeat a governing badge.
-    That badge is gone -- the categories replaced it -- so suppressing anything here would
-    leave the row with only a name.
-    """
+def test_a_single_finding_is_still_counted_on_its_row() -> None:
+    """The counts are all the row says, so without this one it would be only a name."""
     from dsql_migrator.core.assessor import CompatibilityAssessor
     from dsql_migrator.core.models import ColumnDef, SourceInventory, TableDef
     from dsql_migrator.ui.evaluation import (
@@ -1781,14 +1755,14 @@ def test_a_single_finding_still_gets_its_own_labeled_badge() -> None:
         )
     ).items[0]
     assert len(item.concerns) == 1
-    assert assessment_concern_counts(item) == [("Review needed", 1, "warning")]
+    assert assessment_concern_counts(item) == [("MANUAL", 1)]
 
     ui = _ItemUi()
     _render_assessment_item(ui, item)
-    assert "1 Review needed" in ui.badges, ui.badges
+    assert "1 Review needed" in ui.texts, ui.texts
 
 
-def test_a_clean_object_falls_back_to_its_classification_badge() -> None:
+def test_a_clean_object_falls_back_to_its_classification() -> None:
     # No findings to count, so the row would otherwise carry nothing but a name.
     from dsql_migrator.core.assessor import CompatibilityAssessor
     from dsql_migrator.core.models import ColumnDef, SourceInventory, TableDef
@@ -1813,42 +1787,38 @@ def test_a_clean_object_falls_back_to_its_classification_badge() -> None:
 
     ui = _ItemUi()
     _render_assessment_item(ui, item)
-    assert classification_label(item.classification.value) in ui.badges, ui.badges
+    assert classification_label(item.classification.value) in ui.texts, ui.texts
 
 
-def test_every_category_badge_carries_its_label_not_a_bare_count() -> None:
-    """Color must not be the only signal -- a bare "1" needs the chart legend to decode.
+@pytest.mark.parametrize(
+    "value, count, text, icon",
+    [
+        ("UNSUPPORTED", 2, "2 Unsupported", "error"),
+        ("MANUAL", 1, "1 Review needed", "warning"),
+        ("MANUAL", None, "Review needed", "warning"),
+        ("AUTO", 1200, "1,200 Automatic", "check_circle"),
+        # Nothing is wrong: a count of zero, and a category that reports no problem.
+        ("UNSUPPORTED", 0, "0 Unsupported", None),
+        ("MANUAL", 0, "0 Review needed", None),
+        ("RECOMMENDED", 3, "3 Recommended", None),
+    ],
+)
+def test_a_severity_icon_only_where_something_has_that_severity(value, count, text, icon) -> None:
+    from dsql_migrator.ui.evaluation import render_classification
 
-    Same rule the diff gutter follows: a monochrome screenshot and a colorblind reader must
-    both still be able to read the row.
-    """
+    ui = _ItemUi()
+    render_classification(ui, value, count=count)
+    assert ui.texts == [text] and ui.icons == ([icon] if icon else [])
+
+
+def test_the_counts_lead_with_the_governing_classification() -> None:
     from dsql_migrator.ui.evaluation import assessment_concern_counts
 
     item = _five_rule_item()
     entries = assessment_concern_counts(item)
-    assert entries, "fixture must produce findings"
-    for label, count, color in entries:
-        assert label and not label.isdigit(), entries
-        assert isinstance(count, int) and count > 0, entries
-        assert color, entries
-    # Advisory findings take the calm info tone, outside the severity ramp.
-    advisory = [e for e in entries if e[0] == "Recommended"]
-    assert advisory and advisory[0][2] == "info", entries
-
-
-def test_category_badges_lead_with_the_governing_classification() -> None:
-    """Worst-first, so the leading badge is what the old single governing badge showed."""
-    from dsql_migrator.ui.evaluation import (
-        assessment_concern_counts,
-        classification_label,
-    )
-
-    item = _five_rule_item()
-    entries = assessment_concern_counts(item)
-    governing = classification_label(item.classification.value)
-    assert entries[0][0] == governing, entries
+    assert entries[0][0] == item.classification.value, entries
     # Its count is the number of non-advisory findings of that class -- advisory ones are
-    # counted separately under "Recommended" even though they carry the same classification.
+    # counted separately as RECOMMENDED even though they carry the same classification.
     expected = len(
         [
             c
@@ -1858,8 +1828,7 @@ def test_category_badges_lead_with_the_governing_classification() -> None:
     )
     assert entries[0][1] == expected, entries
     # Advice sorts after every real gap, matching the order inside the expanded card.
-    labels = [label for label, _count, _color in entries]
-    assert labels.index("Recommended") == len(labels) - 1, labels
+    assert entries[-1][0] == "RECOMMENDED", entries
 
 
 def test_a_cluster_level_row_renders_like_every_table_row() -> None:
@@ -1887,8 +1856,8 @@ def test_a_cluster_level_row_renders_like_every_table_row() -> None:
     ui = _ItemUi()
     _render_assessment_item(ui, cluster)
     ui.open(cluster.object_name)
-    # The category badge treatment, same as a table row.
-    assert "1 Unsupported" in ui.badges, ui.badges
+    # The count per category, same as a table row.
+    assert "1 Unsupported" in ui.texts, ui.texts
     # The card treatment: labeled Risk / Recommendation panels behind a spine. (The caps
     # in the rendered UI come from a `uppercase` class, not from the label text.)
     assert "Risk" in ui.texts and "Recommendation" in ui.texts, ui.texts

@@ -222,7 +222,7 @@ def test_a_views_replace_reads_the_view_and_names_its_trigger(monkeypatch):
     )
     assert "It also drops the triggers on these views: v_ii on shop.v_orders." in detail
     assert s.ui.codes == [("sql", f"{trigger.definition};")]
-    s.ui.click("Confirm REPLACE")
+    s.ui.click("Confirm replace")
     assert s.applier.calls == [(_replace._VIEW, ApplyMode.REPLACE)]
 
 
@@ -235,7 +235,7 @@ def test_apply_all_reads_the_tables_and_views_in_one_read_and_names_both(monkeyp
     s.runner()
     (note,) = s.ui.notifications
     assert note.message == (
-        "Checking the target for triggers on the tables and views this REPLACE drops; the "
+        "Checking the target for triggers on the tables and views this replace drops; the "
         "confirmation opens next"
     )
     s.ui.run_timers()
@@ -254,7 +254,7 @@ def test_apply_all_of_views_only_reads_the_views_and_names_their_triggers(monkey
     s.conv_state.generated_node_ids = [f"{sc.VIEW_PREFIX}{_replace._VIEW}"]
     s.runner()
     (note,) = s.ui.notifications
-    assert note.message.startswith("Checking the target for triggers on the views this REPLACE")
+    assert note.message.startswith("Checking the target for triggers on the views this replace")
     s.ui.run_timers()
     assert s.reads == [[_replace._VIEW]]
     assert "v_ii on shop.v_orders" in _replace._detail(s.ui)

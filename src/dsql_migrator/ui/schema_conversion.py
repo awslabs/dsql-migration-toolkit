@@ -135,6 +135,8 @@ from dsql_migrator.ui.design import (
     radio_tiles,
     render_code,
     render_notice,
+    render_state,
+    render_tag,
 )
 from dsql_migrator.ui.evaluation import (
     OBJECTS_PER_PAGE,
@@ -142,6 +144,7 @@ from dsql_migrator.ui.evaluation import (
     _utc_stamp,
     assessment_page,
     classification_label,
+    render_classification,
     target_inventory_is_stale,
 )
 from dsql_migrator.ui.session import SessionStore
@@ -165,6 +168,7 @@ logger = logging.getLogger(__name__)
 # external/test import (`from dsql_migrator.ui.schema_conversion import run_schema_apply` ...)
 # resolve unchanged.
 from dsql_migrator.ui.schema_conversion_apply import (  # noqa: F401
+    APPLY_STATUS_SHOWN,
     PRIMARY_KEY_STRATEGY_LABELS,
     ApplierFactory,
     ApplyMode,
@@ -1721,13 +1725,6 @@ class SchemaConversionStore:
 # NiceGUI screen
 # ---------------------------------------------------------------------------
 
-# Quasar color names for each per-object apply status badge.
-_APPLY_STATUS_COLORS: dict[ObjectApplyStatus, str] = {
-    ObjectApplyStatus.CREATED: "positive",
-    ObjectApplyStatus.SKIPPED: "grey",
-    ObjectApplyStatus.FAILED: "negative",
-}
-
 # How often the screen polls the background apply job (seconds).
 _POLL_INTERVAL_SECONDS = 0.5
 
@@ -1740,7 +1737,7 @@ CDC_APPLY_UNVERIFIED_HEADER = "CDC may still be streaming — this session hasn'
 CDC_APPLY_UNVERIFIED_BODY = (
     "This migration has CDC connectors recorded, but nothing has read their live state "
     "since the app restarted, so the tool cannot tell you whether the pipeline is still "
-    "running on AWS. Applying conversion here -- especially a REPLACE, which drops and "
+    "running on AWS. Applying conversion here -- especially with Replace, which drops and "
     "recreates tables -- would corrupt what a live sink is writing, and its rows would be "
     "dead-lettered with no replay. Open Data Migration -> CDC first to check (and stop it "
     "if it is live). If CDC was already torn down, this notice is stale and you can "
@@ -1750,7 +1747,7 @@ CDC_APPLY_UNVERIFIED_BODY = (
 CDC_APPLY_BLOCK_HEADER = "CDC is streaming to the target — the schema is already applied"
 CDC_APPLY_BLOCK_BODY = (
     "A CDC pipeline is replicating live changes into the target right now, so "
-    "its tables already exist. Applying conversion here — especially a REPLACE, "
+    "its tables already exist. Applying conversion here — especially with Replace, "
     "which drops and recreates tables — would corrupt or truncate what the sink "
     "is writing (DDL is not replicated). Nothing needs converting: use \"Skip "
     "conversion & continue\" below to proceed. To change the schema, stop CDC "
@@ -1808,7 +1805,7 @@ def _replace_trigger_read_note(tables: "Sequence[str]", views: "Sequence[str]") 
     opens: that read can take a few seconds."""
     dropped = relations_text(bool(tables), bool(views))
     return (
-        f"Checking the target for triggers on the {dropped} this REPLACE drops; the "
+        f"Checking the target for triggers on the {dropped} this replace drops; the "
         "confirmation opens next"
     )
 
@@ -2019,7 +2016,7 @@ def build_schema_conversion_screen(
             return None
         if conv_state.apply_mode is ApplyMode.REPLACE and not conv_state.replace_confirmed:
             conv_state.set_error(
-                "REPLACE is destructive. Confirm REPLACE before applying so "
+                "Replace is destructive. Confirm it before applying so "
                 "existing target objects are recreated intentionally."
             )
             return None
@@ -2277,7 +2274,7 @@ def build_schema_conversion_screen(
             # The dialog's check again: a CDC pipeline can start while the confirmation is open.
             refusal = (
                 cdc_writers_refusal(
-                    session, migration_state, replaced, action="this REPLACE drops"
+                    session, migration_state, replaced, action="this replace drops"
                 )
                 if replaced and migration_state is not None
                 else None
@@ -2548,7 +2545,7 @@ def build_schema_conversion_screen(
         """The REPLACE dialog's place when a CDC pipeline or a Full Load writes to a table it
         would drop."""
         with ui.dialog() as dialog, ui.card().classes("gap-2").style("min-width: 360px"):
-            ui.label("REPLACE is blocked").classes("text-lg font-semibold")
+            ui.label("Replace is blocked").classes("text-lg font-semibold")
             _render_replace_block(writers, in_use)
             with ui.row().classes("justify-end w-full"):
                 ui.button("Close", on_click=dialog.close).props("flat")
@@ -2566,7 +2563,7 @@ def build_schema_conversion_screen(
 
         Created in the click handler so the dialog attaches to the client layout
         (top-level) and survives the workflow shell's post-run refresh. ``Cancel``
-        dismisses without applying; ``Confirm REPLACE`` runs ``on_confirm`` (which
+        dismisses without applying; ``Confirm replace`` runs ``on_confirm`` (which
         may return an awaitable for the per-object path). This replaces the old
         sticky confirmation checkbox so a destructive apply is confirmed at the
         moment it runs, never left armed for an accidental later click.
@@ -2590,7 +2587,7 @@ def build_schema_conversion_screen(
             with ui.dialog() as dialog, ui.card().classes("gap-2").style(
                 "min-width: 360px"
             ):
-                ui.label("Confirm REPLACE").classes("text-lg font-semibold")
+                ui.label("Confirm replace").classes("text-lg font-semibold")
                 # The irreversible impact, as a notice rather than loose red text; the
                 # confirm button below stays color=negative.
                 render_notice(ui, tone="warning", header="This cannot be undone", body=detail)
@@ -2605,7 +2602,7 @@ def build_schema_conversion_screen(
                         if inspect.isawaitable(result):
                             await result
 
-                    ui.button("Confirm REPLACE", on_click=_confirm).props(
+                    ui.button("Confirm replace", on_click=_confirm).props(
                         "color=negative"
                     )
             dialog.open()
@@ -2932,7 +2929,7 @@ def build_schema_conversion_screen(
         Uses exactly the DDL the user reviewed for that object (deterministic or
         edited), applied with the current SKIP/REPLACE mode and confirmation. The
         apply runs off the event loop and the per-object result is stored so the
-        editor can show an inline 'Applied' badge while the rest of the page
+        editor can show an inline result while the rest of the page
         (expansion, scroll position) is preserved. Problems are surfaced via
         notifications rather than a page-level error render. Returns the result,
         or ``None`` when the apply could not be attempted.
@@ -3021,13 +3018,13 @@ def build_schema_conversion_screen(
         if result is not None:
             notify_type = {
                 ObjectApplyStatus.CREATED: "positive",
-                ObjectApplyStatus.SKIPPED: "warning",
+                ObjectApplyStatus.SKIPPED: "info",
                 ObjectApplyStatus.FAILED: "negative",
             }.get(result.status, "info")
             _safe_post_await_ui(
                 client,
                 lambda: ui.notify(
-                    f"{object_name}: {result.status.value}"
+                    f"{object_name}: {APPLY_STATUS_SHOWN[result.status][0].lower()}"
                     + (f" — {result.detail}" if result.detail else ""),
                     type=notify_type,
                 ),
@@ -3266,7 +3263,7 @@ def build_schema_conversion_screen(
         In SKIP mode this is the inline per-object apply (no page rebuild). In
         REPLACE mode it opens the action-time confirmation dialog for just this
         object; on confirm it sets the one-shot confirmation, applies inline, and
-        refreshes so the per-object 'Applied' badge reflects the new state.
+        refreshes so the per-object result reflects the new state.
         """
         if _cdc_blocks_apply():
             return
@@ -5409,6 +5406,10 @@ def _render_browser_and_preview(
         )
 
 
+def _last_apply(applied: ObjectApplyResult) -> str:
+    return f"last apply: {APPLY_STATUS_SHOWN[applied.status][0].lower()}"
+
+
 def _object_header_summary(
     preview: DdlPreview,
     *,
@@ -5450,7 +5451,7 @@ def _object_header_summary(
     if edited:
         parts.append("edited")
     if applied is not None:
-        parts.append(f"applied: {applied.status.value}")
+        parts.append(_last_apply(applied))
     return " · ".join(parts)
 
 
@@ -6428,7 +6429,7 @@ def _render_preview(
             header="Object already exists on target",
             body=(
                 f"'{preview.object_name}' already exists on the target. Choose "
-                "SKIP to keep it or REPLACE (destructive) to recreate it."
+                "Skip to keep it or Replace (destructive) to recreate it."
             ),
         )
     if preview.old_copy_on_target is not None:
@@ -6440,7 +6441,7 @@ def _render_preview(
             header="An earlier version's copy of this view is on the target",
             body=(
                 f"It is {preview.old_copy_on_target} (created without quotes, so stored in "
-                f"lower case). SKIP creates '{preview.object_name}' beside it; REPLACE also "
+                f"lower case). Skip creates '{preview.object_name}' beside it; Replace also "
                 "drops the old copy."
             ),
         )
@@ -6501,14 +6502,6 @@ def _render_preview(
             source_ddl=preview.source_ddl,
             deterministic_ddl=preview.target_ddl,
         )
-
-
-# Quasar badge colors for a conversion warning's classification (severity cue).
-_WARNING_BADGE_COLOR: dict[str, str] = {
-    Classification.UNSUPPORTED.value: "negative",
-    Classification.MANUAL.value: "warning",
-    Classification.AUTO.value: "positive",
-}
 
 
 # The fence languages a target DDL is read from: SQL, or none. A ```mysql block is the
@@ -6794,26 +6787,23 @@ def _render_conversion_warnings(
 
     * **Conversion warnings** -- something could not be carried over or changed
       meaning (a dropped CHECK constraint, a dropped collation, an unmapped type). Keeps
-      the severity badge (MANUAL amber / UNSUPPORTED red): the operator has to decide
+      the severity (Review needed / Unsupported): the operator has to decide
       what to do.
     * **Recommendations** -- the conversion is complete and correct; this is advice
       for running well on DSQL (e.g. a kept AUTO_INCREMENT key works, but a
-      UUID/random or cached-identity key spreads inserts). Rendered in a calm
-      info-blue "RECOMMENDED" badge, never the amber warning treatment, so advice is
+      UUID/random or cached-identity key spreads inserts). On a calm info-blue
+      surface and tagged "Recommended", with no warning icon, so advice is
       not mistaken for a defect. Severity calibration per the design system: things
       that need no action are info, not warning.
 
-    Each row is full-width: badges plus the message in a flexible cell that wraps, so
+    Each row is full-width: class and column, then the message in a flexible cell that wraps, so
     long messages are never cut off on the right (unlike fixed table columns).
     """
     losses, recommendations = split_conversion_notes(warnings)
 
-    def _rows(notes, *, badge_text=None, badge_color=None, advisory=False) -> None:
+    def _rows(notes, *, advisory=False) -> None:
         with ui.column().classes("w-full gap-2"):  # type: ignore[attr-defined]
             for note in notes:
-                color = badge_color or _WARNING_BADGE_COLOR.get(
-                    note.classification.value, "grey"
-                )
                 # Same card treatment the Evaluation findings use: a tinted surface with a
                 # matching *-200 border, tone chosen by what the note IS. A bare ``border``
                 # renders Tailwind's default near-black, which read as an outlined table
@@ -6828,13 +6818,11 @@ def _render_conversion_warnings(
                 with ui.row().classes(  # type: ignore[attr-defined]
                     "items-start gap-2 w-full no-wrap rounded-md border p-3 " + surface
                 ):
-                    ui.badge(badge_text or note.classification.value).props(  # type: ignore[attr-defined]
-                        f"color={color}"
+                    render_classification(
+                        ui, "RECOMMENDED" if advisory else note.classification.value
                     )
                     if note.column_name:
-                        ui.badge(note.column_name).props(  # type: ignore[attr-defined]
-                            "color=blue-grey-6 outline"
-                        )
+                        render_tag(ui, note.column_name)
                     ui.label(note.message).classes(  # type: ignore[attr-defined]
                         "text-sm flex-1 min-w-0 whitespace-normal break-words"
                     )
@@ -6853,7 +6841,7 @@ def _render_conversion_warnings(
         _rows(losses)
     if recommendations:
         # The "these are optional, not problems" explanation lives in a tooltip on a
-        # help glyph rather than as a standing line of text: the RECOMMENDED badge and
+        # help glyph rather than as a standing line of text: the "Recommended" tags and
         # the section title already carry the message, so a permanent paragraph
         # restating it is noise on a screen that repeats this block per object.
         with ui.row().classes(  # type: ignore[attr-defined]
@@ -6866,12 +6854,7 @@ def _render_conversion_warnings(
                 "The conversion is complete — these are optional tuning suggestions "
                 "for Aurora DSQL, not problems to fix."
             )
-        _rows(
-            recommendations,
-            badge_text="RECOMMENDED",
-            badge_color="info",
-            advisory=True,
-        )
+        _rows(recommendations, advisory=True)
 
 
 def _render_copy_ddl_button(ui: object, text, *, label: str) -> None:
@@ -7048,7 +7031,7 @@ def _render_ddl_header(
     read-only by design and editing the wrong side is a plausible misread.
 
     ``trailing`` renders extra content after the copy button (the editor uses it for its
-    "Editing" badge, keeping the state on the same band as the title it qualifies).
+    "Editing" state, keeping it on the same band as the title it qualifies).
     """
     classes = f"{width} items-center gap-2 px-3 py-1.5 no-wrap"
     if divider:
@@ -7276,7 +7259,7 @@ def _render_editable_target(
             if not editing:
                 # Read-only view: side-by-side change-highlighted diff with an
                 # Edit toggle. The caption is shown only here; in editing mode
-                # the "Editing" badge suffices.
+                # the "Editing" state suffices.
                 if read_only_caption:
                     ui.label(read_only_caption).classes(  # type: ignore[attr-defined]
                         "text-xs text-gray-500"
@@ -7299,7 +7282,8 @@ def _render_editable_target(
                         extra_actions()
                     ui.space()  # type: ignore[attr-defined]
                     if user_edited:
-                        ui.badge("Edited").props("color=amber-7")  # type: ignore[attr-defined]
+                        # Be aware: what is applied is not what the tool generated.
+                        render_state(ui, "Edited", tone="warning")
                     if on_apply_object is not None:
                         _apply_btn = ui.button(  # type: ignore[attr-defined]
                             "Apply to target"
@@ -7350,9 +7334,7 @@ def _render_editable_target(
                             # No expand here: the dialog is read-only, and offering it
                             # beside a live editor would invite edits into a copy that is
                             # discarded on close. In Edit the pane is already full width.
-                            trailing=lambda: ui.badge("Editing").props(  # type: ignore[attr-defined]
-                                "color=amber-7"
-                            ),
+                            trailing=lambda: render_state(ui, "Editing", tone="active"),
                         )
                     ui.codemirror(  # type: ignore[attr-defined]
                         create_ddl,
@@ -7383,25 +7365,22 @@ def _render_editable_target(
                     if extra_actions is not None:
                         extra_actions()
 
-            # Inline apply-result badge (set by the inline per-object Apply), so
+            # Inline apply result (set by the inline per-object Apply), so
             # the user sees the outcome without the page being rebuilt.
             if applied is not None:
-                badge_color = {
-                    ObjectApplyStatus.CREATED: "positive",
-                    ObjectApplyStatus.SKIPPED: "warning",
-                    ObjectApplyStatus.FAILED: "negative",
-                }.get(applied.status, "grey")
+                edit_skipped = user_edited and applied.status is ObjectApplyStatus.SKIPPED
                 with ui.row().classes("items-center gap-2"):  # type: ignore[attr-defined]
-                    ui.badge(f"Applied: {applied.status.value}").props(  # type: ignore[attr-defined]
-                        f"color={badge_color}"
+                    render_state(
+                        ui, _last_apply(applied).capitalize(),
+                        tone="warning" if edit_skipped else APPLY_STATUS_SHOWN[applied.status][1],
                     )
                     if applied.detail:
                         ui.label(applied.detail).classes(  # type: ignore[attr-defined]
                             "text-xs text-gray-600"
                         )
 
-    # Always open in read-only mode; a prior edit is shown (with an "Edited"
-    # badge) and the user clicks Edit to modify it again.
+    # Always open in read-only mode; a prior edit is shown (marked "Edited")
+    # and the user clicks Edit to modify it again.
     render(editing=False)
 
 
@@ -7519,10 +7498,10 @@ def _render_apply_controls(
         render_notice(
             ui,
             tone="error",
-            header="REPLACE is destructive",
+            header="Replace is destructive",
             body=(
-                "REPLACE is destructive. When you apply, you'll confirm which "
-                "existing target objects will be dropped and recreated."
+                "When you apply, you'll confirm which existing target objects will "
+                "be dropped and recreated."
             ),
         )
 
@@ -7627,7 +7606,7 @@ def _render_apply_results(
     rows = [
         {
             "object_name": item.object_name,
-            "status": item.status.value,
+            "status": APPLY_STATUS_SHOWN[item.status][0],
             "detail": item.detail,
         }
         for item in results

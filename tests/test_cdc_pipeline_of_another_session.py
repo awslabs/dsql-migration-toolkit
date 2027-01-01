@@ -900,7 +900,7 @@ def test_a_replace_of_a_table_a_pipeline_writes_is_refused(monkeypatch, go) -> N
     assert sc.CDC_APPLY_BLOCK_HEADER in texts and sc.CDC_APPLY_BLOCK_BODY in texts
     assert f"{OTHER} is writing to " in texts and "shop.items now." in texts
     assert f"attach {OTHER}" in texts
-    assert "Confirm REPLACE" not in [b.text for b in s.ui.buttons]
+    assert "Confirm replace" not in [b.text for b in s.ui.buttons]
     assert s.applier.calls == [] and s.jobs.works == []
 
 
@@ -913,14 +913,14 @@ def test_the_apply_job_is_refused_when_the_pipeline_started_after_the_click(
     monkeypatch.setattr(sc, "log_activity", lambda _category, action, *, status, detail: logged.append(
         (action, status.value, detail)))
     go(s)
-    s.ui.click("Confirm REPLACE")
+    s.ui.click("Confirm replace")
     (work,) = s.jobs.works
     s.account.stacks.append(_stack(cluster="c", tables=ORDERS_AND_ITEMS))
     with pytest.raises(sc.SchemaApplyRefusedError) as refused:
         work(SimpleNamespace(job_id="job-1"))
     first = str(refused.value).split("\n", 1)[0]
     assert first == (
-        f"Nothing was dropped. The CDC pipeline {OTHER} is writing to tables this REPLACE "
+        f"Nothing was dropped. The CDC pipeline {OTHER} is writing to tables this replace "
         "drops: attach it in Data Migration and choose Stop CDC first."
     )
     assert s.applier.calls == []
@@ -945,7 +945,7 @@ def test_a_refused_apply_job_leaves_the_step_as_it_was(
     s.session.set_schema_conversion_skipped(skipped)
     go(s)
     for _ in range(confirms):
-        s.ui.click("Confirm REPLACE")
+        s.ui.click("Confirm replace")
     assert get_status(s.session.workflow, step) is StepStatus.IN_PROGRESS
     s.account.stacks.append(_stack(cluster="c", tables=ORDERS_AND_ITEMS))
     jobs, timers = JobManager(), []
@@ -961,7 +961,7 @@ def test_a_refused_apply_job_leaves_the_step_as_it_was(
     assert s.conv_state.apply_results == results
     assert s.session.schema_conversion_skipped is skipped
     assert s.conv_state.error == (
-        f"Nothing was dropped. The CDC pipeline {OTHER} is writing to tables this REPLACE "
+        f"Nothing was dropped. The CDC pipeline {OTHER} is writing to tables this replace "
         "drops: attach it in Data Migration and choose Stop CDC first."
     ) + (
         "" if done
@@ -979,7 +979,7 @@ def test_an_apply_job_that_fails_is_not_put_back_as_a_refused_one(monkeypatch, g
     s.session.set_workflow(with_status(s.session.workflow, step, StepStatus.DONE))
     s.session.set_schema_conversion_skipped(True)
     go(s)
-    s.ui.click("Confirm REPLACE")
+    s.ui.click("Confirm replace")
 
     def _dies(*_a, **_k):
         raise RuntimeError("the target closed the connection")
@@ -1005,13 +1005,13 @@ def test_a_retry_starts_its_progress_at_zero_while_it_asks_for_cdc_pipelines(mon
     for _ in range(45):
         s.conv_state.record_apply_progress(_failed_items()[0])
     _retry_failed(s)
-    s.ui.click("Confirm REPLACE")
+    s.ui.click("Confirm replace")
     assert len(s.jobs.works) == 1
     assert (s.conv_state.apply_done, s.conv_state.apply_total) == (0, 1)
 
 
 @pytest.mark.parametrize("mode,button", [
-    (ApplyMode.REPLACE, "Confirm REPLACE"), (ApplyMode.SKIP_IF_EXISTS, "Replace"),
+    (ApplyMode.REPLACE, "Confirm replace"), (ApplyMode.SKIP_IF_EXISTS, "Replace"),
 ])
 @pytest.mark.parametrize("then", ["cancelled", "refused", "applied"])
 def test_one_object_ends_the_skip_only_when_it_is_applied(monkeypatch, mode, button, then) -> None:
@@ -1029,7 +1029,7 @@ def test_one_object_ends_the_skip_only_when_it_is_applied(monkeypatch, mode, but
 
 
 @pytest.mark.parametrize("mode,button", [
-    (ApplyMode.REPLACE, "Confirm REPLACE"), (ApplyMode.SKIP_IF_EXISTS, "Replace"),
+    (ApplyMode.REPLACE, "Confirm replace"), (ApplyMode.SKIP_IF_EXISTS, "Replace"),
 ])
 def test_one_object_is_refused_when_the_pipeline_started_after_the_click(
     monkeypatch, mode, button
@@ -1040,7 +1040,7 @@ def test_one_object_is_refused_when_the_pipeline_started_after_the_click(
     s.ui.click(button)
     assert s.applier.calls == []
     texts = "\n".join(s.ui.texts[s.ui.dialogs[-1]:])
-    assert "REPLACE is blocked" in texts and f"{OTHER} is writing to shop.items now." in texts
+    assert "Replace is blocked" in texts and f"{OTHER} is writing to shop.items now." in texts
 
 
 def test_an_edited_object_is_refused_in_skip_mode_too(monkeypatch) -> None:
@@ -1073,7 +1073,7 @@ def test_a_replace_a_pipeline_does_not_touch_is_confirmed_as_before(monkeypatch,
     _apply_all(s)
     texts = "\n".join(replace_screen._dialog_texts(s.ui))
     assert sc.CDC_APPLY_BLOCK_HEADER not in texts and UNREAD not in texts
-    s.ui.click("Confirm REPLACE")
+    s.ui.click("Confirm replace")
     assert len(s.jobs.works) == 1
 
 
@@ -1086,7 +1086,7 @@ def test_an_unreadable_account_adds_one_line_to_the_replace_dialog(monkeypatch, 
     go(s)
     texts = replace_screen._dialog_texts(s.ui)
     assert len([t for t in texts if UNREAD in t]) == 1
-    assert {"Confirm REPLACE", "Replace"} & {b.text for b in s.ui.buttons}
+    assert {"Confirm replace", "Replace"} & {b.text for b in s.ui.buttons}
 
 
 @pytest.mark.parametrize("mtype", list(MigrationType))

@@ -391,18 +391,18 @@ def test_the_evaluation_screen_renders_it_as_a_recommendation() -> None:
     from dsql_migrator.ui.evaluation import _render_assessment_item, assessment_concern_counts
 
     item = _item(_assess(["shop.orders.v2", "shop.orders_v2"]), "shop.orders_v2")
-    # The collapsed row: one "Recommended" badge in the calm info tone, as FK_PRESERVED.
-    assert assessment_concern_counts(item) == [("Recommended", 1, "info")]
+    # The collapsed row: one "Recommended", as FK_PRESERVED.
+    assert assessment_concern_counts(item) == [("RECOMMENDED", 1)]
     ui = _ItemUi()
     _render_assessment_item(ui, item)
     ui.open(item.object_name)
     (concern,) = item.concerns
-    # The card: RECOMMENDED, a "Note" (never "Risk"), its recommendation, no effort badge.
-    assert "RECOMMENDED" in ui.badges and RULE in ui.texts
+    # The card: Recommended, a "Note" (never "Risk"), its recommendation, no effort.
+    assert "Recommended" in ui.texts and RULE in ui.texts
     assert "Note" in ui.texts and "Risk" not in ui.texts
     assert concern.risk in ui.texts and concern.recommendation in ui.texts
     assert "Recommendation" in ui.texts
-    assert not [b for b in ui.badges if b.startswith("effort")]
+    assert not [t for t in ui.texts if t.startswith("Effort")]
     assert sum("bg-sky-50" in c for c in ui.classes) == 1
 
 

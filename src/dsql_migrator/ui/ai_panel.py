@@ -713,7 +713,7 @@ def build_ai_panel(
 
     def _render_assessment_event(text: str, data: dict) -> None:
         """A compact VISUAL for a completed assessment: a short headline + a
-        proportional Automatic/Review/Unsupported bar + a count legend (no wall of
+        proportional Automatic/Review needed/Unsupported bar + a count legend (no wall of
         text). ``text`` remains the plain grounding line the AI sees."""
         total = int(data.get("total", 0) or 0)
         conflicts = int(data.get("conflicts", 0) or 0)
@@ -732,7 +732,7 @@ def build_ai_panel(
                     ui,
                     segments=[
                         ("Automatic", int(data.get("auto", 0) or 0), "ok"),
-                        ("Review", int(data.get("manual", 0) or 0), "warning"),
+                        ("Review needed", int(data.get("manual", 0) or 0), "warning"),
                         ("Unsupported", int(data.get("unsupported", 0) or 0), "bad"),
                     ],
                 )

@@ -58,6 +58,7 @@ from dsql_migrator.core.target_connection import (
     granted_dsql_cluster_endpoint,
 )
 from dsql_migrator.ui.design import (
+    EXPANSION_PANEL_CLASSES,
     INLINE_HINT_TEXT,
     inline_hint,
     radio_tiles,
@@ -795,19 +796,28 @@ def build_connect_page(
         state.set_target_verified(False)
         update_next_state()
 
+    def ask_to_test_again(side: str, status: object) -> None:
+        """Say that a test does not count: what it was about was changed meanwhile, in this
+        tab or in another one of the session, so the card is drawn from the session too."""
+        if status.is_deleted:  # type: ignore[attr-defined]
+            return
+        status.set_text(  # type: ignore[attr-defined]
+            f"The {side} connection or the AWS profile was changed during this test. "
+            "Test it again."
+        )
+        status.classes(  # type: ignore[attr-defined]
+            replace=f"text-sm {INLINE_HINT_TEXT['warning']}"
+        )
+        update_next_state()
+
     with ui.column().classes("w-full max-w-3xl gap-4"):
         ui.label("Connect").classes("text-2xl font-bold")
 
         # First-run orientation: a brand-new user lands here with no context.
-        # Collapsed by default so it never slows a returning user, but given a
-        # tinted, bordered, primary-icon header so a new user actually NOTICES the
-        # "New here?" affordance instead of skipping past a plain gray row.
+        # Collapsed by default so it never slows a returning user.
         with ui.expansion(
             "New here? What this tool does & the steps ahead", icon="help_outline"
-        ).classes(
-            "w-full rounded-md border border-blue-200 bg-blue-50 "
-            "text-blue-800 font-medium"
-        ).props("header-class=text-blue-800"):
+        ).classes(f"w-full {EXPANSION_PANEL_CLASSES}"):
             ui.label(
                 "This tool migrates a MySQL or PostgreSQL database (RDS / Aurora) to "
                 "Amazon Aurora DSQL. You connect both ends here, then move through "
@@ -884,12 +894,11 @@ def build_connect_page(
                         # snapshot's profile and would silently revert this switch (the
                         # same lost-change hazard the AI toggle has below).
                         refresh_ai_status()  # the switch just invalidated any verdict
-                        # Those tests failed with the other identity. A source that logs in
-                        # with a password does not use it.
-                        state.target_failure = None
+                        # The connections were tested with the other identity. A source that
+                        # logs in with a password does not use it.
+                        invalidate_target()
                         if source_auth_method.value == AUTH_METHOD_SECRET:
-                            state.source_failure = None
-                        update_next_state()
+                            invalidate_source()
                         if on_state_change is not None:
                             on_state_change()
 
@@ -1105,7 +1114,7 @@ def build_connect_page(
                     getattr(state, "source_secret_id", None) or _granted_secret or "",
                 )
                 if _secret_note:
-                    ui.label(_secret_note).classes("text-xs text-sky-700")
+                    inline_hint(ui, _secret_note, tone="info")
 
             source_status = ui.label().classes("text-sm")
             source_failure_box = ui.column().classes("w-full gap-1")
@@ -1153,14 +1162,15 @@ def build_connect_page(
             async def on_test_source() -> None:
                 state.source_failure = None
                 update_next_state()
+                source_status.classes(replace="text-sm")  # not the color of the last result
                 use_secret = source_auth_method.value == AUTH_METHOD_SECRET
+                # The identity that reads the secret is the one that checks the host.
+                aws_profile = state.aws_profile
                 secret_id = ""
                 # Read once: the host checked below must be the host that gets the password,
                 # and the field can change while the secret is read.
                 host_value = (source_host.value or "").strip()
                 if use_secret:
-                    # The identity that reads the secret is the one that checks the host.
-                    aws_profile = state.aws_profile
                     secret_id = (source_secret_id.value or "").strip()
                     source_status.set_text("Resolving secret...")
                     # For a bare secret NAME (no region in the id), resolve it in the
@@ -1256,14 +1266,12 @@ def build_connect_page(
                     target=f"{config.host}/{config.database}",
                     detail=result.detail,
                 )
-                # The verdict is about this config: another tab of the session may have
-                # connected it to another source meanwhile.
-                if state.source_config is not config:
-                    if not source_status.is_deleted:
-                        source_status.set_text(
-                            "The source connection was changed elsewhere during this test. "
-                            "Test it again."
-                        )
+                # The verdict is about this config and, for a secret, this AWS profile. Both
+                # can change meanwhile: the config in another tab of the session.
+                if state.source_config is not config or (
+                    use_secret and state.aws_profile != aws_profile
+                ):
+                    ask_to_test_again("source", source_status)
                     return
                 # Record the verdict before any UI update (state is always safe).
                 state.set_source_verified(
@@ -1282,10 +1290,12 @@ def build_connect_page(
                     info = await run.io_bound(
                         instance_info_fetcher, config, state.aws_profile
                     )
-                    if state.source_config is config:
-                        state.set_source_instance_class(
-                            info.instance_class if info is not None else None
-                        )
+                    if state.source_config is not config or not state.source_verified:
+                        ask_to_test_again("source", source_status)
+                        return
+                    state.set_source_instance_class(
+                        info.instance_class if info is not None else None
+                    )
                 # The page may have been rebuilt while awaiting; skip UI updates
                 # on a deleted element to avoid touching a stale slot (NiceGUI
                 # #3028). The rebuilt page reflects the persisted state.
@@ -1351,7 +1361,6 @@ def build_connect_page(
                 "Short-lived IAM token auth (no password): the AWS profile / "
                 "credential chain needs dsql:DbConnect[Admin] on this cluster; "
                 "for a specific role use a named profile with role_arn.",
-                "text-sky-600",
             )
             with ui.row().classes("items-center gap-3 no-wrap"):
                 ui.link(
@@ -1373,7 +1382,7 @@ def build_connect_page(
                 "endpoint", _granted_endpoint, tgt_endpoint
             )
             if _endpoint_note:
-                ui.label(_endpoint_note).classes("text-xs text-sky-700")
+                inline_hint(ui, _endpoint_note, tone="info")
             if _granted_endpoint and tgt_endpoint != _granted_endpoint:
                 # The operator is pointing somewhere this deployment cannot authenticate
                 # to. DSQL is IAM-token auth and the token is minted for ONE cluster ARN
@@ -1428,6 +1437,7 @@ def build_connect_page(
             async def on_test_target() -> None:
                 state.target_failure = None
                 update_next_state()
+                target_status.classes(replace="text-sm")  # not the color of the last result
                 try:
                     config = build_target_config(
                         cluster_endpoint=(target_endpoint.value or "").strip(),
@@ -1457,10 +1467,8 @@ def build_connect_page(
                 # Pass the selected AWS profile so the IAM token is generated under
                 # the same identity the rest of the workflow uses (see
                 # check_target_connection); a profile-less test misleads.
-                result = await run.io_bound(target_tester, config, state.aws_profile)
-                state.set_target_verified(
-                    result.success, None if result.success else result
-                )
+                aws_profile = state.aws_profile
+                result = await run.io_bound(target_tester, config, aws_profile)
                 log_activity(
                     ActivityCategory.CONNECTION,
                     "test target connection",
@@ -1472,12 +1480,22 @@ def build_connect_page(
                     target=config.cluster_endpoint,
                     detail=result.detail,
                 )
+                if state.aws_profile != aws_profile:
+                    # The verdict is about an identity that is no longer used.
+                    ask_to_test_again("target", target_status)
+                    return
+                state.set_target_verified(
+                    result.success, None if result.success else result
+                )
                 # Best-effort DSQL cluster "Name" tag for the diagram; only on
                 # success and ignored on any error (falls back to cluster id).
                 if result.success:
                     cluster_name = await run.io_bound(
                         cluster_name_fetcher, config, state.aws_profile
                     )
+                    if not state.target_verified:
+                        ask_to_test_again("target", target_status)
+                        return
                     state.set_target_cluster_name(cluster_name)
                 if target_status.is_deleted:
                     return
@@ -1531,8 +1549,8 @@ def build_connect_page(
             ui.label(
                 "Augment the deterministic workflow with an Amazon Bedrock–backed "
                 "AI DBA across the whole migration — per-object guidance and "
-                "conversion suggestions for objects marked MANUAL or UNSUPPORTED, "
-                "and query-lint and validation help — plus an always-available AI "
+                "conversion suggestions for objects marked Review needed or "
+                "Unsupported, and query-lint and validation help — plus an always-available AI "
                 "chat on every step."
             ).classes("text-sm text-gray-700")
 
@@ -1595,7 +1613,7 @@ def build_connect_page(
                     "verified_user",
                     "Opt-in and off by default -- the deterministic path always "
                     "runs first; AI never replaces it.",
-                    "text-sky-600",
+                    "text-gray-500",
                 )
                 _ai_note(
                     "rate_review",

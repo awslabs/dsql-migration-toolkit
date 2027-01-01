@@ -17,6 +17,7 @@ import pytest
 from dsql_migrator.config import SecretValue
 from dsql_migrator.core.models import ConnectionResult, SourceConnectionConfig
 from dsql_migrator.ui import connect as connect_mod
+from dsql_migrator.ui.design import INLINE_HINT_TEXT
 from dsql_migrator.ui.session import SessionConnectionState, SessionStore
 from tests.test_ui_connect_ai_status import _ai_on, _render
 
@@ -29,6 +30,15 @@ _REFUSED = ConnectionResult(
     driver_text="driver words",
 )
 _OK = ConnectionResult(success=True, detail="Connection successful.")
+_SAID_OK = (_OK.detail, f"text-sm {INLINE_HINT_TEXT['success']}")
+_OTHER_SOURCE = SourceConnectionConfig(host="other.example", port=3306, username="app")
+
+
+def _test_again(side: str) -> tuple:
+    return (
+        f"The {side} connection or the AWS profile was changed during this test. Test it again.",
+        f"text-sm {INLINE_HINT_TEXT['warning']}",
+    )
 
 
 class _Connect:
@@ -37,10 +47,12 @@ class _Connect:
     def __init__(self, *results: ConnectionResult, setup=lambda state: None, **kwargs) -> None:
         self.results = list(results)
         self.during: list = []
+        self.while_testing = self.while_reading = lambda: None
 
         def tester(_config, _login):  # noqa: ANN001, ANN202
             self.during.append([self.badge("source"), self.ui.failure("source"),
                                 self.badge("target"), self.ui.failure("target")])
+            self.while_testing()
             return self.results.pop(0)
 
         def connected(state: SessionConnectionState) -> None:
@@ -55,7 +67,8 @@ class _Connect:
 
         self.ui, self.state = _render(
             connected, source_tester=tester, target_tester=tester,
-            instance_info_fetcher=lambda *_a: None, cluster_name_fetcher=lambda *_a: None,
+            instance_info_fetcher=lambda *_a: self.while_reading(),
+            cluster_name_fetcher=lambda *_a: self.while_reading() or "orders-prod",
             **kwargs,
         )
 
@@ -69,6 +82,15 @@ class _Connect:
 
     def field(self, label: str, kind: str = "input"):  # noqa: ANN201
         return next(el for el in self.ui.els if el.kind == kind and el.text == label)
+
+    def said(self, side: str) -> tuple:
+        """The line above the test button, and its classes."""
+        button = self.ui._index("button", f"Test {side} connection")
+        line = [
+            el for el in self.ui.els[:button]
+            if el.kind == "label" and el.classes_str.startswith("text-sm")
+        ][-1]
+        return line.text, line.classes_str
 
     def labels(self) -> list:
         return [el.text for el in self.ui.els if el.kind == "label"]
@@ -144,6 +166,107 @@ def test_another_aws_profile_keeps_the_failure_of_a_password_login(secret) -> No
     page.ui.profile_select().set_value("dev")
     assert (page.ui.failure("source") is None) is (secret is not None)
     assert page.badge("source") == ("Failed" if secret is None else "Not verified")
+
+
+def _verified(secret):  # noqa: ANN001, ANN202
+    def setup(state: SessionConnectionState) -> None:
+        state.set_source(
+            SourceConnectionConfig(host="db.example", port=3306, username="app"),
+            SecretValue("s3cret"), secret_id=secret, password_typed=secret is None,
+        )
+        state.set_source_verified(True)
+        state.set_target_verified(True)
+    return setup
+
+
+@pytest.mark.parametrize("secret", [None, "my-db"])
+def test_another_aws_profile_needs_a_new_test_of_what_it_connects(secret) -> None:
+    """The target always, and a source that logs in with a secret. As for an edited field,
+    the steps that are open stay open."""
+    page = _Connect(profiles=("dev",), setup=_verified(secret))
+    assert page.badge("source") == page.badge("target") == "Verified"
+    kept = (page.state.source_config, page.state.target_config)
+
+    page.ui.profile_select().set_value("dev")
+    assert page.badge("target") == "Not verified" and not page.state.target_verified
+    assert page.badge("source") == ("Verified" if secret is None else "Not verified")
+    assert page.state.source_verified is (secret is None)
+    assert page.state.workflow_unlocked()
+    assert (page.state.source_config, page.state.target_config) == kept
+
+
+def test_a_target_test_says_nothing_about_a_profile_chosen_while_it_ran() -> None:
+    page = _Connect(_OK, _OK, profiles=("dev",))
+    page.while_testing = lambda: page.ui.profile_select().set_value("dev")
+    page.test("target")
+    assert page.badge("target") == "Not verified" and page.ui.toasts == [
+        ("Using AWS profile: dev.", "positive")
+    ]
+    assert page.said("target") == _test_again("target")
+
+    page.test("target")  # the same profile before and after
+    assert page.badge("target") == "Verified" and page.said("target") == _SAID_OK
+    assert page.state.target_cluster_name == "orders-prod"
+
+
+@pytest.mark.parametrize("side", ["source", "target"])
+def test_a_change_in_another_tab_during_a_test_is_seen_in_this_one(side) -> None:
+    """The session says "not verified", so this tab must not go on saying the opposite."""
+    page = _Connect(_OK, _OK, _OK, profiles=("dev",))
+    for each in ("source", "target"):
+        page.test(each)
+    go_on = "Source and target connections verified. You can continue."
+    assert go_on in page.labels() and page.ui.find_button("Next: Evaluation").enabled
+
+    def another_tab() -> None:
+        # The line is not green while the next test still runs.
+        assert page.said(side) == (f"Testing {side} connection...", "text-sm")
+        if side == "target":
+            page.state.set_aws_profile("dev")
+            page.state.set_target_verified(False)
+        else:
+            page.state.set_source(_OTHER_SOURCE, SecretValue("x"))
+            page.state.set_source_verified(False)
+
+    page.while_testing = another_tab
+    page.test(side)
+    assert page.badge(side) == "Not verified" and page.said(side) == _test_again(side)
+    assert go_on not in page.labels()
+    assert not page.ui.find_button("Next: Evaluation").enabled
+
+
+@pytest.mark.parametrize("side", ["source", "target"])
+@pytest.mark.parametrize("change", ["profile", "profile and back", "field"])
+def test_a_change_after_the_connection_passed_is_no_success(side, change) -> None:
+    """The page then still reads the name of the cluster, or the class of the instance."""
+    told: list = []
+
+    def with_a_secret(state: SessionConnectionState) -> None:  # the source uses the profile too
+        state.set_aws_profile("ops")
+        state.set_source(
+            SourceConnectionConfig(host="localhost", port=3306), SecretValue("x"),
+            secret_id="my-db",
+        )
+
+    page = _Connect(
+        _OK, profiles=("dev", "ops"), setup=with_a_secret,
+        secret_resolver=lambda *_a, **_k: ("app", SecretValue("s3cret")),
+        ai_post_event=lambda **event: told.append(event["text"]),
+    )
+
+    def changed() -> None:
+        if change == "field":
+            page.field("Host" if side == "source" else "AWS region").set_value("us-west-2")
+            return
+        page.ui.profile_select().set_value("dev")
+        if change == "profile and back":
+            page.ui.profile_select().set_value("ops")
+
+    page.while_reading = changed
+    page.test(side)
+    assert page.badge(side) == "Not verified" and page.said(side) == _test_again(side)
+    assert _OK.detail not in [text for text, _type in page.ui.toasts] and told == []
+    assert page.state.target_cluster_name is None and page.state.source_instance_class is None
 
 
 def test_the_failure_is_still_there_when_the_step_is_opened_again() -> None:

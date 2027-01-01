@@ -89,6 +89,8 @@ from dsql_migrator.ui.design import (
     filter_select,
     inline_hint,
     render_notice,
+    render_state,
+    render_tag,
     section_header,
 )
 from dsql_migrator.ui.session import SessionStore
@@ -487,7 +489,7 @@ class AssessmentChartData:
     UNSUPPORTED.
 
     Classification rather than effort, because the chart sits beside the classification
-    summary and a list whose badges read Auto / Review needed / Unsupported -- splitting
+    counts and a list that read Automatic / Review needed / Unsupported -- splitting
     the bars by effort instead made the reader translate between two vocabularies to
     reconcile the two. Effort is still reported, in its own summary and per object; it is
     just not what this bar answers.
@@ -589,6 +591,7 @@ _SCORE_GAUGE_COLOR: dict[str, str] = {
     "warning": "amber",
     "error": "negative",
 }
+_SCORE_STATE_TONE: dict[str, str] = {"success": "ok", "warning": "warning", "error": "bad"}
 
 
 @dataclass(frozen=True)
@@ -728,23 +731,30 @@ def _blocked_summary(blockers: list) -> str:
     )
 
 
-# Quasar badge colors for each classification (importance cue).
-_CLASS_BADGE_COLOR = {
-    "AUTO": "positive",
-    "MANUAL": "warning",
-    "UNSUPPORTED": "negative",
-}
-
 # User-facing labels for each classification. The internal enum values
 # (AUTO/MANUAL/UNSUPPORTED) are kept for logic, filtering, and persistence; only
 # the displayed text is friendlier so the three values read on one axis -- how
 # much human work a conversion needs: "Automatic" -> "Review needed" ->
 # "Unsupported". ("Manual" was ambiguous next to "Unsupported": it named the
-# actor, not the feasibility.)
+# actor, not the feasibility.) An advisory finding is MANUAL by value, and says
+# "Recommended": nothing is wrong, and the change is the operator's choice.
 _CLASS_DISPLAY_LABEL = {
     "AUTO": "Automatic",
     "MANUAL": "Review needed",
     "UNSUPPORTED": "Unsupported",
+    "RECOMMENDED": "Recommended",
+}
+
+# The tone of each classification (``design.STATE_TONES``). "Recommended" has none: it
+# reports no problem, so it is a category and never gets a severity icon.
+_CLASS_TONE = {"AUTO": "ok", "MANUAL": "warning", "UNSUPPORTED": "bad"}
+
+# User-facing labels for the effort estimates, an ordered scale of hours. They are drawn as
+# tags: the severity colors say how badly something is blocked, which is another question.
+_EFFORT_DISPLAY_LABEL = {
+    "SIMPLE": "Simple",
+    "MEDIUM": "Medium",
+    "SIGNIFICANT": "Significant",
 }
 
 
@@ -756,19 +766,25 @@ def classification_label(value: str) -> str:
     """
     return _CLASS_DISPLAY_LABEL.get(value, value)
 
-# Quasar badge color for EVERY effort badge -- one neutral outline, no per-level ramp.
-#
-# Effort deliberately does not use the green/amber/red ramp. In this screen that ramp means
-# COMPATIBILITY: the chart, the classification badges and the Risk/Recommendation panels all
-# use it for "does this move, and how badly is it blocked". Effort is a different axis -- an
-# ordered scale of hours, not a severity -- so painting it with the same three colors both
-# dilutes what the ramp means and collides on the object rows, where an amber "Review
-# needed" badge sat beside an amber "effort: MEDIUM" one and a red "Unsupported" beside a
-# red "effort: SIGNIFICANT". The per-level map that used to live here was applied to the
-# summary badges only, so the same value was colored in one place and gray in the two others
-# (object rows, finding cards); one constant keeps all three consistent.
-_EFFORT_BADGE_COLOR = "blue-grey-6"
 
+def effort_label(value: str) -> str:
+    """Return the user-facing label for an effort value (unknown values unchanged)."""
+    return _EFFORT_DISPLAY_LABEL.get(value, value)
+
+
+def render_classification(ui: object, value: str, *, count: Optional[int] = None) -> None:
+    """A classification, or how many objects or findings have it, at a glance.
+
+    Schema Conversion uses it too, so the same verdict looks the same on both pages. A
+    count of zero reports no problem, so it is a plain tag.
+    """
+    label = classification_label(value)
+    text = label if count is None else f"{count:,} {label}"
+    tone = _CLASS_TONE.get(value)
+    if tone is None or count == 0:
+        render_tag(ui, text)
+    else:
+        render_state(ui, text, tone=tone)
 
 
 def sort_assessment_items(items: list) -> list:
@@ -843,7 +859,7 @@ def filter_assessment_items(
 # however large the source is (the exports still list every object).
 OBJECTS_PER_PAGE = 50
 
-# Target name-conflict badges drawn before "and N more".
+# Target name conflicts drawn before "and N more".
 TARGET_CONFLICT_BADGES = 20
 
 
@@ -936,23 +952,6 @@ def group_assessment_items_by_kind(items: list) -> list[tuple[str, list]]:
     return [(kind, buckets[kind]) for kind in ordered]
 
 
-# Display labels for the per-object findings breakdown. Advisory findings read
-# "Recommended" -- the word their own badge uses inside the expanded card -- rather than the
-# MANUAL classification they technically carry.
-_CONCERN_SUMMARY_LABEL = {
-    "RECOMMENDED": "Recommended",
-}
-
-# Badge color per findings category. The three classifications reuse the classification
-# palette so a row, the chart and the expanded findings all agree; advisory findings take
-# the calm ``info`` tone their own badge uses inside the card, deliberately outside the
-# green/amber/red severity ramp because they report no defect.
-_CONCERN_BADGE_COLOR = {
-    **_CLASS_BADGE_COLOR,
-    "RECOMMENDED": "info",
-}
-
-
 def assessment_kind_summary(items: list) -> str:
     """Return a one-line per-classification count for a kind group.
 
@@ -978,23 +977,21 @@ def assessment_kind_summary(items: list) -> str:
     return " · ".join(parts)
 
 
-def assessment_concern_counts(item) -> list[tuple[str, int, str]]:
-    """Break an object's findings into ``(label, count, badge_color)``, most severe first.
+def assessment_concern_counts(item) -> list[tuple[str, int]]:
+    """Break an object's findings into ``(classification, count)``, most severe first.
 
-    This is what the collapsed object row renders instead of a single governing badge. That
-    badge stated only the most severe classification and was silent about the rest:
-    measured on a real source, 16 of 18 tables carried a mix -- typically a real gap plus
-    the AUTO_INCREMENT recommendation -- behind one badge, and a row reading "Unsupported"
+    This is what the collapsed object row renders (:func:`render_classification`) instead of
+    the governing classification alone. That one was silent about the rest: measured on a
+    real source, 16 of 18 tables carried a mix -- typically a real gap plus
+    the AUTO_INCREMENT recommendation -- behind one label, and a row reading "Unsupported"
     could hide six findings of which four were merely review-needed and one was optional
     advice, so the object looked wholly blocked when most of it was not.
 
-    Every entry carries its own label, so severity is never conveyed by color alone: a bare
-    count badge would need the chart legend, or a hover, to decode.  Advisory findings are
-    labeled ``Recommended`` -- the word their own badge uses inside the expanded card --
-    rather than the ``MANUAL`` they technically carry.
+    Advisory findings count as ``RECOMMENDED`` -- as they do inside the expanded card --
+    rather than as the ``MANUAL`` they technically carry.
 
-    Ordered UNSUPPORTED, MANUAL, RECOMMENDED, AUTO, so the leading badge is the one the
-    governing classification used to show. Returns ``[]`` for an object with no findings.
+    Ordered UNSUPPORTED, MANUAL, RECOMMENDED, AUTO, so the leading entry is the governing
+    classification. Returns ``[]`` for an object with no findings.
     """
     concerns = list(getattr(item, "concerns", None) or [])
     if not concerns:
@@ -1008,22 +1005,9 @@ def assessment_concern_counts(item) -> list[tuple[str, int, str]]:
         )
         counts[key] = counts.get(key, 0) + 1
     order = ["UNSUPPORTED", "MANUAL", "RECOMMENDED", "AUTO"]
-    entries = [
-        (
-            _CONCERN_SUMMARY_LABEL.get(key, classification_label(key)),
-            counts[key],
-            _CONCERN_BADGE_COLOR.get(key, "grey"),
-        )
-        for key in order
-        if counts.get(key)
-    ]
     # Anything unrecognised still shows rather than being silently dropped.
-    entries += [
-        (classification_label(key), count, _CONCERN_BADGE_COLOR.get(key, "grey"))
-        for key, count in counts.items()
-        if key not in order
-    ]
-    return entries
+    order += [key for key in counts if key not in order]
+    return [(key, counts[key]) for key in order if key in counts]
 
 
 def kind_section_label(kind: str) -> str:
@@ -2149,11 +2133,11 @@ def build_evaluation_screen(
                         ui.spinner(size="sm", color="primary")
                         progress_label = ui.label(
                             eval_state.progress_message or "Starting evaluation..."
-                        ).classes("text-sm text-blue-800 font-medium")
+                        ).classes("text-sm text-gray-900 font-medium")
                         ui.space()
                         percent_label = ui.label(
                             f"{eval_state.progress_pct}%"
-                        ).classes("text-sm text-blue-800 font-semibold")
+                        ).classes("text-sm text-gray-900 font-semibold")
                         # Cancelling a read-only run is a normal (secondary) action, as
                         # Validation's "Cancel validation": nothing is half-changed.
                         cancel_button = ui.button(
@@ -2487,8 +2471,9 @@ def _render_score_card(ui: object, report: AssessmentReport) -> None:
 
     Shows a 0-100 circular gauge (colored by the score's tone), the band label,
     the evidence counts the score is built from (total / automatic / review
-    needed / unsupported), and a tone-colored one-line notice explaining the
-    band. Nothing is rendered for an empty report (no objects to score).
+    needed / unsupported; the page shows them here only), and a tone-colored
+    one-line notice explaining the band. Nothing is rendered for an empty report (no
+    objects to score).
     """
     score = compute_migration_score(report)
     if score is None:
@@ -2503,7 +2488,7 @@ def _render_score_card(ui: object, report: AssessmentReport) -> None:
             ).props("thickness=0.22 track-color=grey-3")
             with ui.column().classes("gap-1 flex-1 min-w-0"):  # type: ignore[attr-defined]
                 with ui.row().classes("items-center gap-2"):  # type: ignore[attr-defined]
-                    ui.badge(score.band).props(f"color={color}")  # type: ignore[attr-defined]
+                    render_state(ui, score.band, tone=_SCORE_STATE_TONE.get(score.tone, "neutral"))
                     # Blocked is decided by a database-level limit, not by the gauge, so the
                     # caption says what the number does measure; a bare "99 / 100 readiness"
                     # beside "Blocked" read as a contradiction.
@@ -2515,20 +2500,16 @@ def _render_score_card(ui: object, report: AssessmentReport) -> None:
                     ui.label(f"{score.score} / 100 {caption}").classes(  # type: ignore[attr-defined]
                         "text-sm text-gray-500"
                     )
-                with ui.row().classes("items-center gap-2 flex-wrap"):  # type: ignore[attr-defined]
-                    for lbl, cnt in (
-                        ("Total", score.total),
-                        ("Automatic", score.auto),
-                        ("Review needed", score.manual),
-                        ("Unsupported", score.unsupported),
+                with ui.row().classes("items-center gap-3 flex-wrap"):  # type: ignore[attr-defined]
+                    render_tag(
+                        ui, f"{score.total:,} object{'' if score.total == 1 else 's'}"
+                    )
+                    for value, count in (
+                        ("AUTO", score.auto),
+                        ("MANUAL", score.manual),
+                        ("UNSUPPORTED", score.unsupported),
                     ):
-                        with ui.row().classes(  # type: ignore[attr-defined]
-                            "items-baseline gap-1 rounded bg-gray-100 px-2 py-0.5"
-                        ):
-                            ui.label(str(cnt)).classes(  # type: ignore[attr-defined]
-                                "text-sm font-semibold"
-                            )
-                            ui.label(lbl).classes("text-xs text-gray-600")  # type: ignore[attr-defined]
+                        render_classification(ui, value, count=count)
         render_notice(ui, tone=score.tone, header=score.band, body=score.summary)
 
 
@@ -2715,10 +2696,10 @@ def _build_guidance_drawer(
 def _render_assessment_chart(ui: object, report: AssessmentReport) -> None:
     """Render a stacked horizontal bar chart of per-kind compatibility.
 
-    Per object kind, the bar stacks the three classifications -- Auto-converted /
+    Per object kind, the bar stacks the three classifications -- Automatic /
     Review needed / Unsupported -- in that order, so it reads left-to-right from
     "moves by itself" to "cannot move" and uses the same three words as the
-    classification badges above it and the table below. Nothing is rendered for an
+    score card above it and the list below. Nothing is rendered for an
     empty report.
     """
     data = build_assessment_chart_data(report)
@@ -2726,7 +2707,7 @@ def _render_assessment_chart(ui: object, report: AssessmentReport) -> None:
         return
 
     # Reuse the canonical classification order/labels/colors so the UI chart, the HTML
-    # export and the classification badges all agree (source of truth in core.assessor).
+    # export and the rest of the page all agree (source of truth in core.assessor).
     from dsql_migrator.core.assessor import (
         _CHART_CLASS_COLORS,
         _CHART_ORDER,
@@ -2779,7 +2760,7 @@ def _render_assessment(
     on_ai: Optional[Callable[["AssessmentItem"], object]] = None,
     ai_enabled: bool = False,
 ) -> None:
-    """Render the assessment chart, summary, and an importance-ordered list.
+    """Render the assessment chart, the effort summary, and an importance-ordered list.
 
     Per-object detail is shown as an expandable accordion (not a table) so long
     Risk/Recommendation text is never truncated, ordered most-critical-first and
@@ -2798,32 +2779,9 @@ def _render_assessment(
             "text-lg font-semibold"
         )
 
-    # Classification counts as impactful, color-coded badges so the at-a-glance numbers
-    # stand out instead of reading as plain gray text. These sit here, above the chart,
-    # because the chart splits by exactly these three categories -- header and picture
-    # answer the same question in the same words.
-    #
-    # The effort summary deliberately does NOT sit here. It used to, and that put a row
-    # the chart says nothing about directly beside one the chart is built from; worse, the
-    # two rows looked identical but did not add up to the same total (effort counts only
-    # objects that need work, so an advice-only or AUTO object appears in neither bucket),
-    # which read as missing objects rather than as a different question. Effort is a tool
-    # for working the object list, so it now sits with that list and its filters below.
-    with ui.row().classes("items-center gap-2 flex-wrap"):  # type: ignore[attr-defined]
-        ui.label("Classification").classes(  # type: ignore[attr-defined]
-            "text-sm font-semibold text-gray-700"
-        )
-        for classification, count in report.summary.items():
-            # A zero is not a warning or an error: "Unsupported: 0" stays grey.
-            color = _CLASS_BADGE_COLOR.get(classification.value, "grey") if count else "grey"
-            ui.badge(  # type: ignore[attr-defined]
-                f"{classification_label(classification.value)}: {count:,}"
-            ).props(f"color={color}").classes("text-sm q-px-sm q-py-xs")
-
     # Wrap the chart in solid separators so "Compatibility by object kind" reads as
-    # a distinct section between the summary badges above and the
-    # per-object list below. Only when there is a chart to show (non-empty
-    # report), so an empty report does not render stray rules.
+    # a distinct section above the per-object list. Only when there is a chart to show
+    # (non-empty report), so an empty report does not render stray rules.
     if report.assessed_items:
         ui.separator().classes("my-2")  # type: ignore[attr-defined]
         _render_assessment_chart(ui, report)
@@ -2833,9 +2791,8 @@ def _render_assessment(
 
     # Per-object detail as an expandable list (accordion), ordered by importance
     # so the most critical objects are at the top. Two AWS-style dropdown filters
-    # (Classification / Estimated manual effort — the same color-coded categories
-    # the summary badges show) and a name search let the user focus on actionable
-    # objects in a large schema instead of scrolling past every AUTO object.
+    # (Classification / Estimated manual effort) and a name search let the user focus on
+    # actionable objects in a large schema instead of scrolling past every AUTO object.
     if not report.assessed_items:
         ui.label("Objects by importance (most critical first)").classes(  # type: ignore[attr-defined]
             "text-base font-semibold"
@@ -2856,9 +2813,7 @@ def _render_assessment(
                 "text-sm font-semibold text-gray-700"
             )
             for level, count in report.effort_summary.items():
-                ui.badge(f"{level.value}: {count:,}").props(  # type: ignore[attr-defined]
-                    f"color={_EFFORT_BADGE_COLOR} outline"
-                ).classes("text-sm q-px-sm q-py-xs")
+                render_tag(ui, f"{effort_label(level.value)}: {count:,}")
             needing = sum(report.effort_summary.values())
             ui.label(  # type: ignore[attr-defined]
                 f"({needing:,} of {len(report.assessed_items):,} objects need work)"
@@ -2954,9 +2909,9 @@ def _render_assessment(
                 label="Estimated manual effort",
                 options={
                     "ALL": "All efforts",
-                    "SIMPLE": "Simple (< 2h)",
-                    "MEDIUM": "Medium (2–6h)",
-                    "SIGNIFICANT": "Significant (> 6h)",
+                    "SIMPLE": f"{effort_label('SIMPLE')} (< 2h)",
+                    "MEDIUM": f"{effort_label('MEDIUM')} (2–6h)",
+                    "SIGNIFICANT": f"{effort_label('SIGNIFICANT')} (> 6h)",
                 },
                 value=view.effort_filter,
                 on_change=on_effort,
@@ -3118,7 +3073,7 @@ def _render_kind_group(
             ui.label(kind_section_label(kind)).classes(  # type: ignore[attr-defined]
                 "text-sm font-semibold"
             )
-            ui.badge(f"{len(kind_items):,}").props("color=primary")  # type: ignore[attr-defined]
+            render_tag(ui, f"{len(kind_items):,}")
             ui.label(assessment_kind_summary(kind_items)).classes(  # type: ignore[attr-defined]
                 "text-xs text-gray-500"
             )
@@ -3230,43 +3185,34 @@ def _render_assessment_item(
     built. They used to be built for every row, collapsed or not, so a 1,000-table source
     with five findings per table paid for 5,000 cards nobody had opened.
     """
-    color = _CLASS_BADGE_COLOR.get(item.classification.value, "grey")
 
     def header() -> None:
         with ui.row().classes("items-center gap-2 w-full no-wrap"):  # type: ignore[attr-defined]
             ui.label(item.object_name).classes("font-medium")  # type: ignore[attr-defined]
-            ui.badge(item.kind).props("color=grey-6 outline")  # type: ignore[attr-defined]
-            # ONE BADGE PER FINDINGS CATEGORY, not a single governing badge. That badge
-            # named only the most severe classification and was silent about the rest:
-            # measured on a real source, 16 of 18 tables carried a mix -- typically a
-            # real gap plus the AUTO_INCREMENT recommendation -- behind one badge, and a
-            # row reading "Unsupported" could hide six findings of which four were
-            # merely review-needed and one was optional advice. The object looked wholly
-            # blocked when most of it was not.
+            render_tag(ui, item.kind.capitalize())
+            # ONE COUNT PER FINDINGS CATEGORY, not the governing classification alone. That
+            # one names only the most severe and is silent about the rest: measured on a
+            # real source, 16 of 18 tables carried a mix -- typically a real gap plus the
+            # AUTO_INCREMENT recommendation -- behind one label, and a row reading
+            # "Unsupported" could hide six findings of which four were merely review-needed
+            # and one was optional advice. The object looked wholly blocked when most of it
+            # was not.
             #
-            # Each badge keeps its label rather than showing a bare count, so severity
-            # never rests on color alone (a colorblind reader, or a monochrome
-            # screenshot, would otherwise need the chart legend to decode it). The
-            # leading badge is the classification the old single badge showed, so the
-            # row still reads worst-first at a glance.
+            # The leading one is the governing classification, so the row reads worst-first.
             #
-            # The per-object effort badge is deliberately NOT here. It described the
+            # The per-object effort is deliberately NOT here. It described the
             # object as a whole while this row now summarises its findings, and each
             # finding carries its own effort inside -- which is the number to act on,
-            # since one SIMPLE fix and one SIGNIFICANT one do not average. The effort
+            # since one simple fix and one significant one do not average. The effort
             # distribution for the whole schema stays in the summary above the list.
             counts = assessment_concern_counts(item)
             if counts:
-                for label, count, badge_color in counts:
-                    ui.badge(f"{count} {label}").props(  # type: ignore[attr-defined]
-                        f"color={badge_color}"
-                    )
+                for value, count in counts:
+                    render_classification(ui, value, count=count)
             else:
                 # No findings at all (a clean AUTO object): still say so, rather than
                 # leaving the row with nothing but a name.
-                ui.badge(  # type: ignore[attr-defined]
-                    classification_label(item.classification.value)
-                ).props(f"color={color}")
+                render_classification(ui, item.classification.value)
 
     _lazy_expansion(
         ui,
@@ -3326,32 +3272,19 @@ def _render_assessment_item_body(
                         )
                     ):
                         with ui.row().classes("items-center gap-2 no-wrap w-full"):  # type: ignore[attr-defined]
-                            # Per-concern class: the item's badge shows only the
-                            # governing (most severe) one, which says nothing about
-                            # the others. An advisory finding says "RECOMMENDED"
-                            # rather than repeating the object's severity, because
-                            # its classification is about how much work the CHANGE
-                            # would be, not about anything being wrong.
-                            if advisory:
-                                ui.badge("RECOMMENDED").props(  # type: ignore[attr-defined]
-                                    "color=info outline"
-                                )
-                            else:
-                                ui.badge(  # type: ignore[attr-defined]
-                                    classification_label(
-                                        concern.classification.value
-                                    )
-                                ).props(
-                                    "color="
-                                    + _CLASS_BADGE_COLOR.get(
-                                        concern.classification.value, "grey"
-                                    )
-                                    + " outline"
-                                )
+                            # An advisory finding says "Recommended" rather than repeating
+                            # the object's severity: its classification is about how much
+                            # work the CHANGE would be, not about anything being wrong.
+                            render_classification(
+                                ui,
+                                "RECOMMENDED"
+                                if advisory
+                                else concern.classification.value,
+                            )
                             ui.label(concern.rule_id).classes(  # type: ignore[attr-defined]
                                 "text-xs text-gray-500 font-mono"
                             )
-                            # Push the effort badge + per-finding AI icon to the
+                            # Push the effort + per-finding AI icon to the
                             # right of the concern's header line.
                             ui.space()  # type: ignore[attr-defined]
                             if concern.effort is not None:
@@ -3359,14 +3292,11 @@ def _render_assessment_item_body(
                                 # cost of OPTING IN, not required migration work --
                                 # it is excluded from the object's effort for exactly
                                 # that reason.
-                                ui.badge(  # type: ignore[attr-defined]
-                                    (
-                                        f"effort if you take it: "
-                                        f"{concern.effort.value}"
-                                    )
-                                    if advisory
-                                    else f"effort: {concern.effort.value}"
-                                ).props(f"color={_EFFORT_BADGE_COLOR} outline")
+                                render_tag(
+                                    ui,
+                                    ("Effort if you take it: " if advisory else "Effort: ")
+                                    + effort_label(concern.effort.value),
+                                )
                             # Per-FINDING AI guidance icon: ask AI about THIS
                             # specific finding on this object (one click).
                             _render_item_ai_action(
@@ -3395,7 +3325,7 @@ def _render_assessment_item_body(
                                     "text-sky-600" if advisory else "text-amber-600"
                                 ),
                                 label_class=(
-                                    "text-sky-700" if advisory else "text-amber-700"
+                                    "text-gray-700" if advisory else "text-amber-700"
                                 ),
                                 panel_class=(
                                     "rounded border px-2 py-1.5 "
@@ -3519,19 +3449,19 @@ def _render_target(
             ),
         )
         # Bounded like the object list: a target that already holds 1,000 of the tables
-        # drew 1,000 badges. The exports list every one.
+        # drew 1,000 tags. The exports list every one.
         shown = result.target_conflicts[:TARGET_CONFLICT_BADGES]
         with ui.row().classes("items-center gap-1 flex-wrap"):  # type: ignore[attr-defined]
             for name in shown:
-                ui.badge(name).props("color=amber-7 outline")  # type: ignore[attr-defined]
+                render_tag(ui, name)
             if len(result.target_conflicts) > len(shown):
                 ui.label(  # type: ignore[attr-defined]
                     f"and {len(result.target_conflicts) - len(shown):,} more (every one is "
                     "in the exported report)"
                 ).classes("text-xs text-gray-500")
         ui.label(  # type: ignore[attr-defined]
-            "Resolve these in Schema Conversion: choose SKIP (keep the existing "
-            "object) or REPLACE (recreate it) when you apply."
+            "Resolve these in Schema Conversion: choose Skip (keep the existing "
+            "object) or Replace (recreate it) when you apply."
         ).classes("text-xs text-gray-500")
     blocked = _find_target_blockers(
         result.inventory, target, is_postgres=result.source_type is SourceType.POSTGRES
@@ -3552,7 +3482,7 @@ def _render_target(
         )
         with ui.row().classes("items-center gap-1 flex-wrap"):  # type: ignore[attr-defined]
             for name, holder in blocked:
-                ui.badge(f"{name}: {holder}").props("color=red-7 outline")  # type: ignore[attr-defined]
+                render_tag(ui, f"{name}: {holder}")
     if not result.target_conflicts and not blocked:
         render_notice(
             ui,
@@ -3613,6 +3543,8 @@ __all__ = [
     "assessment_kind_summary",
     "assessment_concern_counts",
     "classification_label",
+    "effort_label",
+    "render_classification",
     "kind_section_label",
     "job_status_to_step_status",
     "ReportDownload",

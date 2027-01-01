@@ -417,6 +417,21 @@ def test_connect_checks_the_host_as_the_identity_that_reads_the_secret(account) 
     assert [client[0] for client in account.clients] == page.read_as == ["work", "other"]
 
 
+@pytest.mark.parametrize("secret", [True, False])
+def test_a_source_test_counts_for_the_profile_that_read_the_secret(account, secret) -> None:
+    page = _Page(lambda state: state.set_aws_profile("work"), profiles=("work", "other"))
+    page.field("Host").set_value(_RDS)
+    if secret:
+        page.use_secret()
+    else:
+        page.field("Password").set_value("Typed-Password")
+    page.on_test = lambda: page.state.set_aws_profile("other")
+    page.test()
+    assert page.state.source_verified is not secret
+    page.test()
+    assert page.state.source_verified
+
+
 def test_connect_asks_aws_off_the_event_loop_and_every_time(monkeypatch, account) -> None:
     monkeypatch.setattr(test_ui_connect_ai_status, "_io_bound", asyncio.to_thread)
     page = _Page()

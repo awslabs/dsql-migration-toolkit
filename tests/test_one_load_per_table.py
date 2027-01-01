@@ -241,8 +241,8 @@ def test_a_replace_of_a_table_another_session_loads_is_refused(monkeypatch, jobs
     s = _replace(monkeypatch, jobs)
     go(s)
     texts = "\n".join(replace_screen._dialog_texts(s.ui))
-    assert "REPLACE is blocked" in texts and BUSY in texts and "shop.items. " + WAIT in texts
-    assert "Confirm REPLACE" not in [b.text for b in s.ui.buttons]
+    assert "Replace is blocked" in texts and BUSY in texts and "shop.items. " + WAIT in texts
+    assert "Confirm replace" not in [b.text for b in s.ui.buttons]
     assert s.applier.calls == [] and len(jobs.list_jobs()) == 1
 
 
@@ -271,7 +271,7 @@ def test_a_load_that_started_while_the_confirmation_was_open_stops_the_replace(
     s.session.set_schema_conversion_skipped(True)
     go(s)
     _load_elsewhere(jobs, "shop.items")
-    s.ui.click("Confirm REPLACE")
+    s.ui.click("Confirm replace")
     assert s.applier.calls == [] and len(jobs.list_jobs()) == 1
     assert get_status(s.session.workflow, step) is StepStatus.DONE
     assert replaced == [] and s.session.schema_conversion_skipped
@@ -298,7 +298,7 @@ def test_a_replace_that_lost_the_tables_at_the_last_moment_changes_nothing(
         _load_elsewhere(jobs, "shop.items")
 
     monkeypatch.setattr(s.conv_state, "start_apply", _late)
-    s.ui.click("Confirm REPLACE")
+    s.ui.click("Confirm replace")
     assert len(jobs.list_jobs()) == 1 and s.conv_state.job_id is None
     assert get_status(s.session.workflow, step) is StepStatus.DONE
     assert s.session.schema_conversion_skipped and s.conv_state.apply_results == results
@@ -322,7 +322,7 @@ def test_a_running_replace_holds_its_tables_against_a_load(monkeypatch, jobs, go
 
     monkeypatch.setattr(sc, "run_schema_apply", _dropping)
     go(s)
-    s.ui.click("Confirm REPLACE")
+    s.ui.click("Confirm replace")
     assert done.wait(5)
     assert asked[0].header == "Schema Conversion is replacing these tables now"
     assert "dropping and re-creating 1 of these tables since" in asked[0].text
@@ -338,10 +338,10 @@ def test_a_second_confirm_leaves_the_running_replace_and_its_progress_alone(
     s = _replace(monkeypatch, jobs)
     monkeypatch.setattr(sc, "run_schema_apply", lambda *_a, **_k: jobs.release.wait(20) and [])
     _apply_all(s)
-    s.ui.click("Confirm REPLACE")
+    s.ui.click("Confirm replace")
     running, total = s.conv_state.job_id, s.conv_state.apply_total
     s.conv_state.record_apply_progress(SimpleNamespace(object_name="shop.orders"))
-    s.ui.click("Confirm REPLACE")
+    s.ui.click("Confirm replace")
     assert s.conv_state.job_id == running and len(jobs.list_jobs()) == 1
     assert (s.conv_state.apply_done, s.conv_state.apply_total) == (1, total)
     assert get_status(
