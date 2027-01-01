@@ -18,6 +18,12 @@ The default stack name is the same in every copy of the app, so the stack with t
 name can be another migration's. One that writes to another cluster is: it is not this
 session's CDC, and nothing here starts, stops, deletes or deploys over it. Start over can,
 because there the operator picks it out of a list that says whose it is.
+
+Two rules, by what an answer can do. What is SHOWN asks :func:`stack_of_another_cluster`,
+which waits for a tested target: a mistyped endpoint must not take the session's own running
+CDC off the screen. What ACTS on a stack, or is kept after it was read (a step that is done, a
+table selection), asks :func:`stack_writes_elsewhere`, which does not wait: it cannot be taken
+back, and a test of the connection settles it in seconds.
 """
 
 from __future__ import annotations
@@ -261,6 +267,9 @@ def attach_cdc_source_block(migration_state, session, name: str) -> Optional[Cdc
             "connected to, so it cannot be attached here.",
             False,
         )
+    untested = _untested_target_block(migration_state, session, name)
+    if untested is not None:
+        return CdcSourceBlock(*untested, False)
     sources = getattr(migration_state, "cdc_other_stack_sources", None) or {}
     return cdc_source_block(
         migration_state, name, sources.get(name), getattr(session, "source_config", None),
@@ -285,15 +294,31 @@ def cluster_of_another_migration(session, arn: object) -> Optional[str]:
     return other_dsql_cluster(arn, getattr(target, "cluster_endpoint", None))
 
 
+def _stack_cluster_arn(migration_state, name: Optional[str]) -> Optional[str]:
+    """The ``DsqlClusterArn`` of the cdc-stack ``name`` (by default the one this session
+    targets), by its last describe."""
+    arns = getattr(migration_state, "cdc_stack_cluster_arns", None) or {}
+    return arns.get(name or getattr(migration_state, "cdc_stack_name", CDC_DEFAULT_STACK_NAME))
+
+
 def stack_of_another_cluster(
     migration_state, session=None, name: Optional[str] = None
 ) -> Optional[str]:
     """:func:`cluster_of_another_migration` for the cdc-stack ``name`` (by default the one this
-    session targets), by its last describe. Pure."""
-    arns = getattr(migration_state, "cdc_stack_cluster_arns", None) or {}
-    name = name or getattr(migration_state, "cdc_stack_name", CDC_DEFAULT_STACK_NAME)
+    session targets), by its last describe. What is shown asks this. Pure."""
     session = session if session is not None else getattr(migration_state, "_session", None)
-    return cluster_of_another_migration(session, arns.get(name))
+    return cluster_of_another_migration(session, _stack_cluster_arn(migration_state, name))
+
+
+def stack_writes_elsewhere(
+    migration_state, session=None, name: Optional[str] = None
+) -> Optional[str]:
+    """The id of the Aurora DSQL cluster that the cdc-stack ``name`` writes to, when it is not
+    the one this session's endpoint names, tested or not; else ``None``. Every action on a stack
+    and everything that is kept of it asks this. Pure."""
+    return other_dsql_cluster(
+        _stack_cluster_arn(migration_state, name), _target_endpoint(migration_state, session)
+    )
 
 
 def cdc_stack_unread(migration_state) -> bool:
@@ -328,26 +353,31 @@ def another_cluster_block(
     )
 
 
-def stack_click_block(migration_state, session) -> "Optional[tuple[str, str]]":
+def _untested_target_block(
+    migration_state, session=None, name: Optional[str] = None
+) -> "Optional[tuple[str, str]]":
+    """``(header, body)`` while the cdc-stack ``name`` can be another migration's: it writes to
+    another cluster than a target that is not tested. ``None`` also once it certainly is."""
+    other = stack_writes_elsewhere(migration_state, session, name)
+    if other is None or stack_of_another_cluster(migration_state, session, name) is not None:
+        return None
+    name = name or getattr(migration_state, "cdc_stack_name", CDC_DEFAULT_STACK_NAME)
+    return (
+        f"Test the target connection first: the CDC stack {name} writes to another cluster",
+        f"It writes to the Aurora DSQL cluster {other}. The target of this session is "
+        f"{parse_dsql_cluster_id(_target_endpoint(migration_state, session))}, and that "
+        "connection is not tested. Test it on the Connect step, then try again.",
+    )
+
+
+def stack_click_block(migration_state, session=None) -> "Optional[tuple[str, str]]":
     """``(header, body)`` while no click may act on the stack this session targets, else
     ``None``: it is another migration's, or it can be, because it writes to another cluster
     than a target that was not tested. A test of the connection tells which. Until then the
     stack is shown as this session's, but a pipeline that was stopped or deleted cannot be
     taken back. Pure."""
-    block = another_cluster_block(migration_state, session)
-    if block is not None or getattr(session, "target_verified", False):
-        return block
-    arns = getattr(migration_state, "cdc_stack_cluster_arns", None) or {}
-    name = getattr(migration_state, "cdc_stack_name", CDC_DEFAULT_STACK_NAME)
-    endpoint = _target_endpoint(migration_state, session)
-    other, connected = other_dsql_cluster(arns.get(name), endpoint), parse_dsql_cluster_id(endpoint)
-    if other is None:
-        return None
-    return (
-        f"Test the target connection first: the CDC stack {name} writes to another cluster",
-        f"It writes to the Aurora DSQL cluster {other}. The target of this session is "
-        f"{connected}, and that connection is not tested. Test it on the Connect step, then try "
-        "again.",
+    return another_cluster_block(migration_state, session) or _untested_target_block(
+        migration_state, session
     )
 
 

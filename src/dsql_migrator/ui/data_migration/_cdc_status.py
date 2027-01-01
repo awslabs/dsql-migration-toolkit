@@ -65,6 +65,7 @@ from dsql_migrator.ui.data_migration._cdc_source_check import (
     cluster_of_another_migration,
     own_cdc_source_block,
     stack_of_another_cluster,
+    stack_writes_elsewhere,
 )
 from dsql_migrator.ui.data_migration._models import MigrationType, format_duration
 
@@ -1756,9 +1757,10 @@ def adopt_deployed_exclusions_if_safe(
     the stack's exclusions unticked and then SENT its own empty set at Start CDC, so the
     stack stopped excluding columns its streamed rows hold as NULL (live, 2026-10-01).
     Runs after the phase probe (the deployed value is only known then) and only when
-    nothing could be overwritten: a probed, startable stack not being torn down, an empty
-    stored set, no pending classification, no Full Load or CDC operation in this session,
-    an inventory, and a value :func:`deployed_capture_exclusions` reproduces exactly.
+    nothing could be overwritten: a probed, startable stack not being torn down that does not
+    write to another cluster (:func:`stack_writes_elsewhere`), an empty stored set, no pending
+    classification, no Full Load or CDC operation in this session, an inventory, and a value
+    :func:`deployed_capture_exclusions` reproduces exactly.
 
     Overlay (NULL) or omit-only is decided per column from the LIVE target, never from the
     value's form, the migration type or the ledger: overlay where it changes nothing that
@@ -1782,6 +1784,8 @@ def adopt_deployed_exclusions_if_safe(
     if not getattr(migration_state, "cdc_stack_phase_checked", False):
         return None
     if getattr(migration_state, "cdc_probe_error", None):
+        return None
+    if stack_writes_elsewhere(migration_state, session) is not None:
         return None
     if getattr(migration_state, "job_id", None) is not None:
         return None
@@ -1874,8 +1878,8 @@ def adopt_stack_tables_if_safe(migration_state, session, inventory) -> "Optional
 
     A session with no history showed "all tables selected" beside a running pipeline, so
     Validation and Cut over covered tables this migration does not move. Only a stack that
-    streams or has streamed, from this session's source: before that its table list is a
-    plan. Returns the activity detail when it changed the selection, else ``None``."""
+    streams or has streamed, from this session's source to its cluster: before that its table
+    list is a plan. Returns the activity detail when it changed the selection, else ``None``."""
     if getattr(migration_state, "migration_type", None) is MigrationType.FULL_LOAD_ONLY:
         return None
     if not getattr(migration_state, "cdc_stack_phase_checked", False) or getattr(
@@ -1888,6 +1892,8 @@ def adopt_stack_tables_if_safe(migration_state, session, inventory) -> "Optional
     ):
         return None
     if own_cdc_source_block(migration_state, session) is not None:
+        return None
+    if stack_writes_elsewhere(migration_state, session) is not None:
         return None
     streamed = set(getattr(migration_state, "cdc_reconciled_table_names", None) or ())
     names = [t.name for t in getattr(inventory, "tables", None) or () if t.name in streamed]

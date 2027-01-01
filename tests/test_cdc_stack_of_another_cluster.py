@@ -31,18 +31,22 @@ from dsql_migrator.ui.data_migration import (
     _cdc_status,
     _cdc_ui,
     cdc_discovery_fingerprint,
+    data_migration_step_after_cdc,
 )
 from dsql_migrator.ui.data_migration._cdc_source_check import stack_of_another_cluster
 from dsql_migrator.ui.data_migration._cdc_state import (
     CdcShown,
     cdc_pipeline_live,
     cdc_shown_state,
+    cdc_streaming_started,
 )
 from dsql_migrator.ui.data_migration._full_load_engine import (
     NEW_START_POINT_HEADER,
     NEW_START_POINT_NAME_HEADER,
+    NEW_START_POINT_TEST_HEADER,
     NEW_START_POINT_UNREAD_HEADER,
     new_start_point_block,
+    new_start_point_refusal,
 )
 from dsql_migrator.ui.data_migration._step_view import cdc_step_view
 from dsql_migrator.ui.data_migration._table_set_lock import (
@@ -238,7 +242,7 @@ def test_an_endpoint_whose_test_failed_does_not_take_the_own_stack_away(monkeypa
     state, session = _found(monkeypatch, MINE)
     names, shown = list(state.cdc_connector_names), cdc_shown_state(state, NO_JOBS)
     _connect(session, _endpoint("typo"), tested=False)
-    assert stack_of_another_cluster(state) is None and cdc_pipeline_live(state)
+    assert stack_of_another_cluster(state) is None and cdc_streaming_started(state, NO_JOBS)
     _discover(monkeypatch, state, session, {STACK: _running(MINE)})
     assert state.cdc_stack_phase == "running" and state.cdc_connector_names == names != []
     assert cdc_shown_state(state, NO_JOBS) is shown
@@ -307,6 +311,66 @@ def test_the_page_is_drawn_again_when_the_owner_of_a_stack_changes(monkeypatch) 
     before = cdc_discovery_fingerprint(state)
     _discover(monkeypatch, state, session, {STACK: _running("z")})
     assert cdc_discovery_fingerprint(state) != before
+
+
+# --- What is kept of a stack while the target is not tested ----------------------------------
+
+
+def _after_a_restart(
+    monkeypatch, cluster, *, mtype=MigrationType.CDC_ONLY, tables="app.orders", **extra
+):
+    """A session that was restored: its target MINE is not tested, and no table is chosen. The
+    page has read a running stack with its name that writes to ``cluster``."""
+    state, session = DataMigrationState(), _untested_session(_config())
+    state.bind_session(session)
+    state.migration_type = mtype
+    _discover(monkeypatch, state, session, {
+        STACK: _running(cluster, TableIncludeList=tables, OffsetCommitted="x", **extra)})
+    return state, session
+
+
+@pytest.mark.parametrize("cluster, own", [(MINE, True), (None, True), (THEIRS, False)])
+@pytest.mark.parametrize("mtype", [MigrationType.CDC_ONLY, MigrationType.FULL_LOAD_AND_CDC])
+def test_only_this_sessions_pipeline_completes_the_step_and_gives_its_tables(
+    monkeypatch, mtype, cluster, own
+) -> None:
+    """FAILS WITHOUT THE FIX: after a restart the running stack of another migration completed
+    this session's Data Migration step and its tables became this session's, for good."""
+    state, session = _after_a_restart(monkeypatch, cluster, mtype=mtype)
+    tables = SimpleNamespace(tables=[SimpleNamespace(name="app.orders")])
+    promoted = data_migration_step_after_cdc(
+        StepStatus.NOT_STARTED, cdc_streaming=cdc_pipeline_live(state))
+    assert promoted is (StepStatus.DONE if own else None)
+    assert bool(_cdc_status.adopt_stack_tables_if_safe(state, session, tables)) is own
+    assert state.selection.selected_tables == (["app.orders"] if own else [])
+    # Until the test tells whose it is, it is shown as this session's.
+    assert cdc_streaming_started(state, NO_JOBS)
+
+
+@pytest.mark.parametrize("cluster, own", [(MINE, True), (THEIRS, False)])
+def test_the_page_keeps_the_step_open_beside_another_migrations_pipeline(
+    monkeypatch, cluster, own
+) -> None:
+    from tests.test_g25_wire_r6b import _screen
+
+    page = _screen(monkeypatch, SourceType.MYSQL, stack="absent")
+    _connect(page.session, _endpoint(MINE), tested=False)
+    _discover(monkeypatch, page.state, page.session, {STACK: _running(cluster)})
+    page.content(lambda: None)
+    done = get_status(page.session.workflow, WorkflowStep.FULL_LOAD) is StepStatus.DONE
+    assert done is own
+
+
+@pytest.mark.parametrize("cluster, own", [(MINE, True), (THEIRS, False)])
+def test_only_this_sessions_stack_gives_its_excluded_columns(monkeypatch, cluster, own) -> None:
+    from tests import test_exclusion_adoption as adoption
+
+    state, session = _after_a_restart(
+        monkeypatch, cluster, ColumnExcludeList=adoption.LIVE_VALUE,
+        tables=",".join(t.name for t in adoption._inventory().tables))
+    adopted = _cdc_status.adopt_deployed_exclusions_if_safe(
+        state, session, adoption._inventory(), facts_reader=adoption._facts())
+    assert bool(adopted) is own and any(state.lob_exclusions().values()) is own
 
 
 # --- The screens ----------------------------------------------------------------------------
@@ -396,13 +460,18 @@ def test_a_migration_that_ended_its_cdc_needs_no_other_name(monkeypatch, kind, s
     ("dsql-cdc-theirs", THEIRS, False), ("dsql-cdc-mine", MINE, True),
     ("dsql-cdc-old", None, True),  # it does not say
 ])
-def test_a_stack_of_another_cluster_cannot_be_attached(monkeypatch, name, cluster, offered):
-    state, session = DataMigrationState(), _session(_config())
+@pytest.mark.parametrize("tested", [True, False])
+def test_a_stack_of_another_cluster_cannot_be_attached(
+    monkeypatch, name, cluster, offered, tested
+) -> None:
+    state, session = DataMigrationState(), _untested_session(_config())
+    session.set_target_verified(tested)
     _discover(monkeypatch, state, session, {name: _running(cluster)})
     ui = _Ui()
     _banner(ui, state, lambda: None, session)
     assert (f"Attach to {name}" in [b.text for b in ui.buttons]) is offered
-    assert (f"{name} belongs to another migration" in ui.texts) is not offered
+    said = f"{name} belongs to another migration" if tested else UNTESTED.replace(STACK, name)
+    assert (said in ui.texts) is not offered
 
 
 # --- The clicks -----------------------------------------------------------------------------
@@ -560,3 +629,44 @@ def test_a_postgresql_load_does_not_take_the_slot_of_that_stack(monkeypatch, eng
         assert state.adopt_cdc_stack("dsql-cdc-orders")
         state.set_cdc_stack_phase("absent")
         assert new_start_point_block(state, engine) is None
+
+
+@pytest.mark.parametrize("cluster, engine, held", [
+    (THEIRS, SourceType.POSTGRES, True),
+    (MINE, SourceType.POSTGRES, False),
+    (None, SourceType.POSTGRES, False),
+    (THEIRS, SourceType.MYSQL, False),  # it creates no slot
+])
+def test_a_postgresql_load_waits_for_the_test_that_tells_whose_the_slot_is(
+    monkeypatch, cluster, engine, held
+) -> None:
+    """FAILS WITHOUT THE FIX: with a target that is not tested the load started, and dropped the
+    replication slot that another migration streams from. Deployed, and not started yet."""
+    state, session = DataMigrationState(), _untested_session(_config(engine=engine))
+    state.bind_session(session)
+    state.migration_type = MigrationType.FULL_LOAD_AND_CDC
+    _discover(monkeypatch, state, session, {
+        STACK: _params(PROD, DsqlClusterArn=_arn(cluster) if cluster else "")})
+    state.set_cdc_connector_names([])
+    block, refusal = new_start_point_block(state, engine), new_start_point_refusal(state, engine)
+    assert (block is not None) is (refusal is not None) is held
+    if held:
+        header, _body, line = block
+        assert header == NEW_START_POINT_TEST_HEADER and len(line) <= 300
+        assert line.startswith("Test the target connection on the Connect step")
+        assert refusal == line
+
+
+@pytest.mark.parametrize("cluster, starts", [(MINE, True), (THEIRS, False)])
+def test_the_start_of_that_load_is_refused_at_the_click(monkeypatch, cluster, starts) -> None:
+    from tests.test_g25_wire_r6b import NEVER_STARTED, _screen, _step_callbacks
+
+    page = _screen(monkeypatch, SourceType.POSTGRES, stack=NEVER_STARTED)
+    callbacks = _step_callbacks(monkeypatch, page)
+    _connect(page.session, _endpoint(MINE), tested=False)  # a field was edited in another tab
+    page.state.set_cdc_stack_cluster_arns({STACK: _arn(cluster)})
+    callbacks["start_full_load"]()
+    assert bool(page.jobs.submitted) is starts
+    toasts = [text for text, _kw in page.ui.notified]
+    assert toasts == ([] if starts else [
+        new_start_point_block(page.state, SourceType.POSTGRES)[2]])
