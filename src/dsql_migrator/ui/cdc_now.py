@@ -74,7 +74,16 @@ def cdc_state_note(
             f"{not_copied} Start CDC on the Data Migration step, let it catch up, then run "
             "validation.",
         )
-    if shown in (CdcShown.BROKEN, CdcShown.STACK_FAILED):
+    if shown is CdcShown.STACK_FAILED:
+        # CDC can have run before it, or never: no word on since when nothing is copied.
+        return (
+            "warning",
+            "CDC infrastructure failed",
+            "Changes made in the source database are not copied. Repair or delete the "
+            "infrastructure on the Data Migration step, start CDC and let it catch up, then run "
+            "validation.",
+        )
+    if shown is CdcShown.BROKEN:
         return (
             "warning",
             "CDC is stopped",
@@ -133,11 +142,27 @@ def render_cdc_now(
         # The stack and the list of its connectors are read until CDC is known to stream:
         # after a restart nothing of them is known. Not while the page's dead-letter check
         # runs: its position in the log is not stored yet, and the new reader starts from it.
+        stack_read_at = migration_state._cdc_discovery_monotonic
         if (
             cdc_shown_state(migration_state, job_manager) is not CdcShown.STREAMING
             and not migration_state.cdc_dlq_check_running
         ):
-            await run.io_bound(_cdc_status._ensure_cdc_controller, migration_state, session)
+            # Detached, so that a poll ends here when its box is gone: a cancelled io_bound
+            # returns as if it had finished, and the poll would go on in a page that was left.
+            await _cdc_status.land_detached(
+                lambda: run.io_bound(
+                    _cdc_status._ensure_cdc_controller, migration_state, session
+                )
+            )
+        if (
+            migration_state.cdc_controller is None
+            and migration_state._cdc_discovery_monotonic == stack_read_at
+        ):
+            # Nothing read the stack here: that check runs, or the read of a box that was
+            # drawn before this one does. That is not a reading that failed: ask again soon.
+            with lines:
+                ui.timer(_FIRST_READ_SECONDS, _poll, once=True)
+            return
         # Without the logs: the page's own dead-letter check reads and counts those.
         await read_cdc_status(
             migration_state,
@@ -177,6 +202,9 @@ def render_cdc_now(
                         + "The tool tries again every few seconds."
                     ),
                 )
+                # Only these two need that reading: a stopped or starting CDC is still said.
+                if shown not in (CdcShown.STREAMING, CdcShown.UNREAD):
+                    _render_note(ui, session, shown)
             elif expects_reading and not current:
                 render_state(ui, "Reading the state of CDC", tone="active")
             else:
@@ -211,7 +239,7 @@ def _read_problem(migration_state, shown: CdcShown) -> Optional[str]:
     return None
 
 
-def _render_shown(ui, session, migration_state, shown: CdcShown, now: datetime) -> None:
+def _render_note(ui, session, shown: CdcShown) -> None:
     note = (
         None
         if shown in (CdcShown.STREAMING, CdcShown.UNREAD)
@@ -222,10 +250,14 @@ def _render_shown(ui, session, migration_state, shown: CdcShown, now: datetime) 
     else:
         tone, header, body = note
         render_notice(ui, tone=tone, header=header, body=body)
+
+
+def _render_shown(ui, session, migration_state, shown: CdcShown, now: datetime) -> None:
+    _render_note(ui, session, shown)
     if not migration_state.cdc_connector_names:
         return
     _render_connectors(ui, migration_state)
-    _render_lag(ui, migration_state, now)
+    _render_lag(ui, migration_state, shown, now)
     ui.label(f"Read at {migration_state.cdc_status_read_at:%H:%M:%S} UTC").classes(
         "text-xs text-gray-500"
     )
@@ -251,7 +283,7 @@ def _render_connectors(ui, migration_state) -> None:
             render_state(ui, text, tone=tone)
 
 
-def _render_lag(ui, migration_state, now: datetime) -> None:
+def _render_lag(ui, migration_state, shown: CdcShown, now: datetime) -> None:
     lags = migration_state.cdc_replication_lag_by_table
     if _cdc_status.sink_not_applying(migration_state):
         render_state(
@@ -262,6 +294,8 @@ def _render_lag(ui, migration_state, now: datetime) -> None:
         )
     elif migration_state.cdc_lag_read_failed:
         render_state(ui, "Stream lag could not be read", tone="warning")
+    elif shown is not CdcShown.STREAMING:
+        pass  # the last lag of a sink that stopped still counts as fresh for a few minutes
     elif lags:
         ui.label(f"Stream lag now: {lag_span_text(max(lags.values()))}").classes("text-sm")
     else:

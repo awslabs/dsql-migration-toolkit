@@ -7,15 +7,20 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import time
 import types
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
-from dsql_migrator.core.cdc import cdc_expected_connector_names
+from dsql_migrator.core.cdc import CdcConnectorError, cdc_expected_connector_names
 from dsql_migrator.core.models import StepStatus
-from dsql_migrator.core.msk_connect_controller import LagPoint, MskConnectController
+from dsql_migrator.core.msk_connect_controller import (
+    DlqReadState,
+    LagPoint,
+    MskConnectController,
+)
 from dsql_migrator.ui import cdc_now
 from dsql_migrator.ui.data_migration import MigrationType, _cdc_status
 from dsql_migrator.ui.data_migration._cdc_state import CdcShown
@@ -54,21 +59,23 @@ def test_every_state_of_cdc_has_a_note_with_the_right_weight(shown) -> None:
         CdcShown.DID_NOT_START_BY_ITSELF: "CDC is not running",
         CdcShown.START_FAILED: "CDC is not running",
         CdcShown.BROKEN: "CDC is stopped",
-        CdcShown.STACK_FAILED: "CDC is stopped",
+        CdcShown.STACK_FAILED: "CDC infrastructure failed",
     }
     assert tone == ("warning" if shown in not_copying else "info")
     if shown in not_copying:  # and where to put it right
         assert header == not_copying[shown] and "on the Data Migration step" in body
     assert ("may be lag, not loss" in header) is (shown is CdcShown.STREAMING)
+    # Only a connector that stopped copied everything until then.
+    assert ("since it stopped" in body) is (shown is CdcShown.BROKEN)
     # Nothing was to be copied in a migration without CDC.
     alone = cdc_now.cdc_state_note(LOAD_ONLY, shown)
     assert (alone is not None) is (shown is CdcShown.STREAMING)
 
 
-def _validation_page(monkeypatch, prepare) -> str:
+def _validation_page(monkeypatch, prepare, *, cdc=True) -> str:
     ui = _Tree()
     s = _g1_screen(monkeypatch, _Fixed(_report(_table("orders"), _table("customers"))),
-                   ledger_tables=(), ui=ui, cdc=True)
+                   ledger_tables=(), ui=ui, cdc=cdc)
     prepare(s.mstate)
     s.run()
     s.session.set_workflow(
@@ -105,17 +112,45 @@ def test_validation_keeps_its_note_while_cdc_streams(monkeypatch) -> None:
     assert "CDC is not running" not in body and "CDC is stopped" not in body
 
 
-@pytest.mark.parametrize("streams", [True, False])
-def test_new_source_writes_are_expected_only_while_cdc_copies_them(monkeypatch, streams) -> None:
+def _stopped(state) -> None:
+    state.set_cdc_deploy_job_id("stop-job", kind="stop")
+    state.set_cdc_stack_phase("infra", status="UPDATE_COMPLETE")
+    state.set_cdc_connector_names([])
+    state.set_cdc_controller(object())
+    state.set_cdc_connector_running_names([])
+
+
+def _starts_by_itself(state) -> None:
+    state.set_cdc_stack_phase("infra", status="CREATE_COMPLETE")
+    state.cdc_auto_start.arm()
+
+
+def _unread(state) -> None:
+    state.set_cdc_ops_window_start(datetime(2026, 12, 1, tzinfo=timezone.utc))
+
+
+@pytest.mark.parametrize("prepare, shown, header", [
+    (_runs, CdcShown.STREAMING, "expected with CDC"),
+    (_stopped, CdcShown.STOPPED, "not replicated now"),
+    (_starts_by_itself, CdcShown.STARTS_BY_ITSELF, "not replicated now"),
+    (lambda _state: None, CdcShown.NOT_STARTED, "not replicated now"),
+    (_unread, CdcShown.UNREAD, "Source has advanced since the snapshot"),
+])
+def test_new_source_writes_are_expected_only_while_cdc_copies_them(
+    monkeypatch, prepare, shown, header
+) -> None:
     """The section on the source's changes must not say the opposite of the note."""
     from dsql_migrator.ui import validation
+    from tests.test_ui_validation import _drifted_display
 
-    seen = []
-    monkeypatch.setattr(
-        validation, "_render_drift", lambda _ui, _drift, *, cdc_in_use: seen.append(cdc_in_use)
-    )
-    _validation_page(monkeypatch, _runs if streams else lambda _state: None)
-    assert seen == [streams]
+    monkeypatch.setattr(validation, "format_drift", lambda *_a, **_k: _drifted_display())
+    body = _validation_page(monkeypatch, prepare)
+    assert cdc_now.cdc_state_note(BOTH_PHASES, shown)[1] in body
+    assert header in body
+    assert ("CDC is replicating them" in body) is (shown is CdcShown.STREAMING)
+    # Without CDC in the migration nothing else will copy them.
+    body = _validation_page(monkeypatch, lambda _state: None, cdc=False)
+    assert "this migration has no CDC stream" in body
 
 
 # ---------------------------------------------------------------------------
@@ -160,9 +195,11 @@ class _Box:
             self.state, _Jobs("DONE"), open_step=open_step,
         )
 
-    def poll(self) -> None:
-        self.state._cdc_discovery_monotonic = None  # its throttle is as long as the interval
+    def poll(self, *, stack_read_at=None) -> None:
+        # Nothing read the stack just before: the throttle is as long as the interval.
+        self.state._cdc_discovery_monotonic = stack_read_at
         (timer,) = self.ui.nodes("timer")
+        timer.parent.children.remove(timer)  # it runs once
         asyncio.run(timer.on_click())
 
     @property
@@ -202,31 +239,49 @@ def test_an_idle_sink_is_not_called_drained(monkeypatch) -> None:
 
 @pytest.mark.parametrize("call", ["ListConnectors", "GetMetricData"])
 def test_a_reading_that_fails_is_said_with_its_reason(monkeypatch, call) -> None:
+    """Also of the tasks alone: MSK lists a connector as running whose task has stopped."""
     box = _Box(monkeypatch)
     box.poll()
     assert "CDC is streaming" in box.ui.texts
     read_at = box.state.cdc_status_read_at
     box.account.denied = {call}
-    if call == "GetMetricData":
-        box.lags = None
     box.poll()
-    if call == "ListConnectors":
-        assert "The state of CDC could not be read" in box.ui.texts
-        assert f"ThrottlingException. Last read at {read_at:%H:%M:%S} UTC." in box.body
-        assert "CDC is streaming" not in box.ui.texts and "Running" not in box.ui.texts
-    else:
-        assert "Stream lag could not be read" in box.ui.texts
+    assert "The state of CDC could not be read" in box.ui.texts
+    assert f"ThrottlingException. Last read at {read_at:%H:%M:%S} UTC." in box.body
+    assert box.state.cdc_status_read_at == read_at
+    assert "CDC is streaming" not in box.ui.texts and "Running" not in box.ui.texts
     # It goes on trying, and a good reading ends the notice.
-    box.account.denied, box.lags = set(), {}
+    box.account.denied = set()
     box.poll()
     assert "CDC is streaming" in box.ui.texts
     assert "could not be read" not in box.body
 
 
-def test_after_a_restart_the_box_reads_cdc_itself(monkeypatch) -> None:
+def test_a_lag_that_cannot_be_read_leaves_the_state_of_the_connectors(monkeypatch) -> None:
+    box = _Box(monkeypatch)
+    box.lags = None
+    box.poll()
+    assert "Stream lag could not be read" in box.ui.texts
+    assert "CDC is streaming" in box.ui.texts and box.ui.texts.count("Running") == 2
+
+
+@pytest.mark.parametrize("sink, header", [
+    ("FAILED", "CDC is stopped"), ("CREATING", "CDC is not copying changes yet"),
+])
+def test_a_reading_that_fails_does_not_hide_what_is_known(monkeypatch, sink, header) -> None:
+    box = _Box(monkeypatch)
+    box.account.listed[SINK] = sink
+    box.account.denied = {"GetMetricData"}
+    box.poll()
+    assert "The state of CDC could not be read" in box.ui.texts
+    assert header in box.ui.texts
+
+
+@pytest.mark.parametrize("call", ["ListConnectors", "GetMetricData"])
+def test_after_a_restart_the_box_reads_cdc_itself(monkeypatch, call) -> None:
     box = _Box(monkeypatch, _after_a_restart(_streaming()))
     assert "Reading the state of CDC" in box.ui.texts and "Running" not in box.ui.texts
-    box.account.denied = {"ListConnectors"}
+    box.account.denied = {call}
     box.poll()
     assert "The state of CDC could not be read" in box.ui.texts
     assert "ThrottlingException" in box.body and "Running" not in box.ui.texts
@@ -242,21 +297,67 @@ def test_the_stack_is_not_read_while_the_dead_letter_check_runs(monkeypatch) -> 
     assert box.state.begin_cdc_dlq_check()
     box.poll()
     assert "_ensure_cdc_controller" not in box.threads
+    # Nothing was tried, so nothing failed.
+    assert "Reading the state of CDC" in box.ui.texts and "could not be read" not in box.body
     box.state.finish_cdc_dlq_check()
     box.poll()
-    assert "_ensure_cdc_controller" in box.threads
+    assert "_ensure_cdc_controller" in box.threads and "CDC is streaming" in box.ui.texts
+
+
+def test_the_stack_read_of_the_box_before_this_one_is_waited_for(monkeypatch) -> None:
+    """The page's own checks redraw it while the box reads the stack. The new box does not
+    read it again so soon, and has nothing to show yet."""
+    box = _Box(monkeypatch, _after_a_restart(_streaming()))
+    box.poll(stack_read_at=time.monotonic())
+    assert box.account.stack_reads == 0
+    assert "Reading the state of CDC" in box.ui.texts and "could not be read" not in box.body
+    box.poll()
+    assert "CDC is streaming" in box.ui.texts
+
+
+def test_a_poll_ends_when_its_box_is_gone(monkeypatch) -> None:
+    """NiceGUI cancels the poll of a box that is redrawn or left, and its ``io_bound`` then
+    returns as if it had finished. Going on, the poll would start a timer that nothing ends."""
+    box = _Box(monkeypatch, _after_a_restart(_streaming()))
+    (timer,) = box.ui.nodes("timer")
+
+    async def _leave_during_the_stack_read() -> None:
+        reads = asyncio.Event()
+
+        async def io_bound(_fn, *_args):
+            reads.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return None
+
+        monkeypatch.setattr(sys.modules["nicegui"].run, "io_bound", io_bound)
+        poll = asyncio.create_task(timer.on_click())
+        await reads.wait()
+        drawn = list(box.ui.nodes())
+        poll.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await poll
+        assert list(box.ui.nodes()) == drawn
+
+    asyncio.run(_leave_during_the_stack_read())
 
 
 def test_a_connector_that_stops_is_seen_without_a_redraw_of_the_page(monkeypatch) -> None:
     opened: list = []
     box = _Box(monkeypatch, open_step=opened.append)
     (button,) = box.ui.nodes("button")
+    box.lags = {"shop.orders": _ago(seconds=70)}
     box.poll()
+    assert "Stream lag now: 2.5s" in box.ui.texts
     box.account.stopped_tasks = {SINK}
     box.poll()
     texts = box.ui.texts
     assert "CDC is stopped" in texts and "CDC is streaming" not in texts
     assert "Failed" in texts and texts.count("Running") == 1
+    # A sink that applies nothing has no lag of now, however fresh its last one is.
+    assert "Stream lag now" not in box.body
+    assert "Last change applied: under 1 min ago" in texts
     # The button was not drawn again under the operator's click.
     assert list(box.ui.nodes("button")) == [button]
     box.ui.click("Open the CDC step")
@@ -313,6 +414,31 @@ def test_the_cdc_step_still_reads_the_logs(monkeypatch) -> None:
     box = _Box(monkeypatch)
     _cdc_status._fetch_cdc_status(box.state, ["shop.orders"])
     assert box.log_reads == ["dlq_errors", "value_conversion_failures"]
+
+
+def test_a_poll_without_the_logs_does_not_publish_the_dead_letter_read_of_another(
+    monkeypatch,
+) -> None:
+    """The poll of the CDC step that was left is still between its two log reads when the
+    box's poll lands: the dead letters it found are not counted yet."""
+    box = _Box(monkeypatch)
+    seen: list = []
+    dead = CdcConnectorError(table="shop.orders", message="DLQ offset=1: boom", error_code="42804")
+    monkeypatch.setattr(MskConnectController, "dlq_errors", lambda *_a, **_k: [dead])
+    monkeypatch.setattr(
+        MskConnectController, "dlq_read_state", lambda *_a: DlqReadState(ok=True)
+    )
+
+    def _box_polls(_self, *_a, **_k):
+        box.poll()
+        seen.append((box.state.cdc_dlq_last_read, dict(box.state.cdc_dlq_ledger)))
+        return []
+
+    monkeypatch.setattr(MskConnectController, "value_conversion_failures", _box_polls)
+    fetched = _cdc_status._fetch_cdc_status(box.state, ["shop.orders"])
+    assert seen == [(None, {})]
+    _cdc_status._apply_cdc_status(box.state, fetched)
+    assert box.state.cdc_dlq_last_read.ok and "shop.orders" in box.state.cdc_dlq_ledger
 
 
 def test_an_operation_on_cdc_forgets_the_last_reading() -> None:

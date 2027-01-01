@@ -3380,7 +3380,7 @@ def _render_cutover_section(
             ui,
             tone="info" if restored else "success",
             header=(
-                row_counts_only_header(restored=restored)
+                row_counts_only_header(summary, restored=restored)
                 if summary.ready_for_cutover and summary.row_counts_only
                 else f"{found} - now follow the steps below to switch"
                 if cdc_in_use or restored

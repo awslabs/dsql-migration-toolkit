@@ -2497,8 +2497,8 @@ def _fetch_cdc_status(migration_state, tables=None, logs=True):
     metrics read; omitted (non-UI callers) -> skipped. The value-conversion read uses
     it to tell a table name holding a '.' from its column, else the reconciled tables.
     ``logs`` off skips the dead-letter and the value-conversion read: a page with its own
-    dead-letter check would count a record twice. Whether the connectors could be read, and
-    when, goes to ``note_cdc_status_read``.
+    dead-letter check would count a record twice. Whether the connectors and their tasks could
+    be read, and when, goes to ``note_cdc_status_read``.
     """
     controller = getattr(migration_state, "cdc_controller", None)
     names = list(getattr(migration_state, "cdc_connector_names", []) or [])
@@ -2658,7 +2658,7 @@ def _fetch_cdc_status(migration_state, tables=None, logs=True):
             migration_state.cdc_value_conversion_failures = known
     migration_state.note_cdc_status_read(
         datetime.now(timezone.utc),
-        None
+        getattr(controller, "health_error", None)
         if statuses is not None
         else getattr(controller, "list_error", None) or "The connectors could not be listed.",
     )
@@ -3273,7 +3273,7 @@ def _fold_cdc_dlq_errors(migration_state, dlq_errors) -> str:
     return job_id
 
 
-def _apply_cdc_status(migration_state, fetched) -> None:
+def _apply_cdc_status(migration_state, fetched, logs=True) -> None:
     """Build the CDC status view from a fetched ``(statuses, health)`` and store it.
 
     Pure/in-memory (no network): folds CloudWatch errored-task counts into the
@@ -3281,7 +3281,7 @@ def _apply_cdc_status(migration_state, fetched) -> None:
     degraded -> FAILED, :func:`_folded_connector_state`), settles the held connector stop
     causes (:func:`_settle_cdc_connector_diagnoses`) and writes the view + throughput onto
     ``migration_state``. Safe to call on the event loop after :func:`_fetch_cdc_status`
-    returns.
+    returns; ``logs`` as it was given there.
     """
     if fetched is None:
         return
@@ -3388,8 +3388,10 @@ def _apply_cdc_status(migration_state, fetched) -> None:
     job_id = _fold_cdc_dlq_errors(migration_state, dlq_errors)
     # The read's outcome becomes visible only NOW, after its records are folded: a render
     # in between would otherwise see an "ok" read whose dead letters are not counted yet.
+    # A poll without the logs leaves it: it is then the outcome of another page's poll, which
+    # still reads and has not folded its records.
     _pending = getattr(migration_state, "cdc_dlq_pending_read", None)
-    if _pending is not None:
+    if _pending is not None and logs:
         _promote = getattr(migration_state, "promote_cdc_dlq_read", None)
         if callable(_promote):
             _promote(_pending)

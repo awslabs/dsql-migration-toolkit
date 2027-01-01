@@ -59,6 +59,7 @@ from dsql_migrator.ui.validation import (
     summarize_validation,
     validation_download,
 )
+from dsql_migrator.ui.data_migration._cdc_state import CdcShown
 from dsql_migrator.ui.validation import build_validation_screen
 
 
@@ -4437,7 +4438,7 @@ def test_drift_with_cdc_is_info_not_a_warning() -> None:
     """
     from dsql_migrator.ui.validation import drift_verdict
 
-    tone, header, body = drift_verdict(_drifted_display(), cdc_in_use=True)
+    tone, header, body = drift_verdict(_drifted_display(), cdc=CdcShown.STREAMING)
     assert tone == "info"
     assert "expected with CDC" in header
     # Says why it is fine AND what the pre-cut-over step is.
@@ -4450,7 +4451,7 @@ def test_drift_without_cdc_warns_that_those_rows_are_not_on_the_target() -> None
     # now would lose them. Real but non-blocking -> warning, not error.
     from dsql_migrator.ui.validation import drift_verdict
 
-    tone, header, body = drift_verdict(_drifted_display(), cdc_in_use=False)
+    tone, header, body = drift_verdict(_drifted_display(), cdc=None)
     assert tone == "warning"
     assert "not replicated" in header
     assert "NOT on the target" in body
@@ -4460,10 +4461,8 @@ def test_drift_without_cdc_warns_that_those_rows_are_not_on_the_target() -> None
 def test_no_drift_is_success_regardless_of_cdc() -> None:
     from dsql_migrator.ui.validation import drift_verdict
 
-    for cdc in (True, False):
-        tone, header, _body = drift_verdict(
-            _drifted_display(drifted=False), cdc_in_use=cdc
-        )
+    for cdc in (*CdcShown, None):
+        tone, header, _body = drift_verdict(_drifted_display(drifted=False), cdc=cdc)
         assert tone == "success", cdc
         assert "No source changes" in header
 
@@ -4474,7 +4473,7 @@ def test_undeterminable_drift_is_info_and_says_what_to_do() -> None:
     from dsql_migrator.ui.validation import drift_verdict
 
     tone, header, body = drift_verdict(
-        _drifted_display(determinable=False), cdc_in_use=False
+        _drifted_display(determinable=False), cdc=None
     )
     assert tone == "info"
     assert "Could not tell whether the source changed" == header
@@ -4490,7 +4489,7 @@ def test_no_watermark_is_described_as_a_live_comparison_not_a_missing_gtid() -> 
     from dsql_migrator.ui.validation import drift_verdict
 
     tone, header, body = drift_verdict(
-        _drifted_display(available=False, determinable=False), cdc_in_use=False
+        _drifted_display(available=False, determinable=False), cdc=None
     )
     assert tone == "info"
     assert "live source" in header
@@ -4520,7 +4519,7 @@ def test_drift_section_keeps_the_gtids_available_but_collapsed() -> None:
             return self._El(self)
 
     ui = _Ui()
-    _render_drift(ui, _drifted_display(), cdc_in_use=True)
+    _render_drift(ui, _drifted_display(), cdc=CdcShown.STREAMING)
 
     # The verdict is rendered as a notice (its header text lands in the recorder).
     assert any("expected with CDC" in t for t in ui.texts)
@@ -4530,17 +4529,9 @@ def test_drift_section_keeps_the_gtids_available_but_collapsed() -> None:
     assert {"Compared using", "At snapshot", "Now"} <= fields
 
 
-def test_cdc_in_use_is_actually_threaded_from_the_screen_to_the_drift_section() -> None:
-    """The verdict is only correct if the screen passes the real migration type down.
-
-    drift_verdict can be perfect and the section still wrong if cdc_in_use never
-    reaches it, so assert the whole chain: the CDC-only / Full-Load-and-CDC types
-    resolve to True, and _render_result forwards it to the drift notice.
-    """
-    import inspect
-
+def test_the_migration_type_says_whether_cdc_is_part_of_it() -> None:
     from dsql_migrator.ui.data_migration import MigrationType
-    from dsql_migrator.ui.validation import _cdc_in_use, _render_result
+    from dsql_migrator.ui.validation import _cdc_in_use
 
     class _Session:
         def __init__(self, migration_type) -> None:
@@ -4551,14 +4542,20 @@ def test_cdc_in_use_is_actually_threaded_from_the_screen_to_the_drift_section() 
     assert _cdc_in_use(_Session(MigrationType.FULL_LOAD_ONLY)) is False
     assert _cdc_in_use(object()) is False  # unresolvable -> the safer Full-Load path
 
-    # _render_result accepts it and hands it to the drift section.
-    assert "cdc_in_use" in inspect.signature(_render_result).parameters
-    body = inspect.getsource(_render_result)
-    assert "_render_drift(ui, drift, cdc_in_use=cdc_in_use)" in body
 
-    # ...and the screen supplies it from the session (not a hardcoded default).
-    screen_src = inspect.getsource(inspect.getmodule(_render_result))
-    assert "cdc_in_use=_cdc_in_use(session)" in screen_src
+@pytest.mark.parametrize("cdc", [c for c in CdcShown if c is not CdcShown.STREAMING])
+def test_drift_is_not_called_replicated_while_cdc_does_not_stream(cdc) -> None:
+    from dsql_migrator.ui.validation import drift_verdict
+
+    tone, header, body = drift_verdict(_drifted_display(), cdc=cdc)
+    assert "is replicating them" not in body and "expected" not in header
+    if cdc is CdcShown.UNREAD:  # nothing read says that they arrive, or that they do not
+        assert tone == "info" and "is not known" in body and "NOT on the target" not in body
+        return
+    assert "not replicated now" in header and "NOT on the target" in body
+    # A start that is on its way needs nothing from the operator.
+    starting = cdc in (CdcShown.STARTS_BY_ITSELF, CdcShown.STARTING)
+    assert tone == ("info" if starting else "warning")
 
 
 def test_drift_panel_works_on_a_source_without_gtid() -> None:
@@ -4594,8 +4591,8 @@ def test_drift_panel_works_on_a_source_without_gtid() -> None:
     assert "GTID" not in display.summary
 
     # And the verdict still reads through the CDC lens.
-    assert drift_verdict(display, cdc_in_use=True)[0] == "info"
-    assert drift_verdict(display, cdc_in_use=False)[0] == "warning"
+    assert drift_verdict(display, cdc=CdcShown.STREAMING)[0] == "info"
+    assert drift_verdict(display, cdc=None)[0] == "warning"
 
 
 def test_drift_detail_leads_with_the_coordinate_that_was_compared() -> None:
@@ -4614,7 +4611,7 @@ def test_drift_detail_leads_with_the_coordinate_that_was_compared() -> None:
             return self._El(self)
 
     _render_drift(
-        _Ui(), _drifted_display(basis="binlog"), cdc_in_use=False
+        _Ui(), _drifted_display(basis="binlog"), cdc=None
     )
     rows = tables[0]
     assert rows[0]["field"] == "Compared using"
@@ -8674,7 +8671,7 @@ def test_postgres_drift_explains_why_it_is_not_compared() -> None:
     display = v.format_drift(report, postgres_source=True)
     assert display.postgres_source is True and display.determinable is False
     assert "PostgreSQL" in display.summary and "did not report" not in display.summary
-    tone, _header, body = v.drift_verdict(display, cdc_in_use=True)
+    tone, _header, body = v.drift_verdict(display, cdc=CdcShown.STREAMING)
     assert tone == "info"
     assert "advances its WAL LSN on its own" in body
     assert "did not report" not in body
@@ -8691,7 +8688,7 @@ def test_mysql_undeterminable_drift_no_longer_mentions_a_wal_lsn() -> None:
     from dsql_migrator.ui.validation import drift_verdict
 
     _tone, _header, body = drift_verdict(
-        _drifted_display(determinable=False), cdc_in_use=False
+        _drifted_display(determinable=False), cdc=None
     )
     assert "WAL LSN" not in body
     assert "GTID or binlog position" in body

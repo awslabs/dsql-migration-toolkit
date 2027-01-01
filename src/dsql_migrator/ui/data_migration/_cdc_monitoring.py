@@ -266,7 +266,7 @@ async def read_cdc_status(migration_state, tables, *, logs: bool = True) -> None
         except Exception:  # noqa: BLE001 - keep the last good view on any error
             fetched = None
         if fetched is not None:
-            _apply_cdc_status(migration_state, fetched)
+            _apply_cdc_status(migration_state, fetched, logs)
         elif _cdc_is_streaming(migration_state):
             migration_state.record_cdc_lag_read(None)  # nothing was read at all
 

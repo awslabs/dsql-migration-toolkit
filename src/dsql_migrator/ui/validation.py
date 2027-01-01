@@ -146,6 +146,7 @@ from dsql_migrator.ui.cutover_objects import CutoverObjectsCheck
 from dsql_migrator.ui.connect import make_source_engine_factory
 from dsql_migrator.ui.data_migration import DataMigrationStore
 from dsql_migrator.ui.data_migration._cdc_state import (
+    CdcShown,
     cdc_running_connectors,
     cdc_shown_state,
 )
@@ -4574,10 +4575,8 @@ def build_validation_screen(
             # zero loss. Info, not warning — running mid-CDC is expected and fine. A CDC that
             # does not run is the opposite case: the difference is real and grows.
             active = cdc_active_connector_names(migration_state)
-            note = cdc_state_note(
-                getattr(session, "migration_type", None),
-                cdc_shown_state(migration_state, job_manager),
-            )
+            cdc_shown = cdc_shown_state(migration_state, job_manager)
+            note = cdc_state_note(getattr(session, "migration_type", None), cdc_shown)
             if note is not None:
                 tone, header, body = note
                 render_notice(ui, tone=tone, header=header, body=body)
@@ -4862,10 +4861,8 @@ def build_validation_screen(
                     rechecking_tables=rechecking,
                     rechecked_tables=validation_state.rechecked_tables,
                     rechecked_at=validation_state.rechecked_at,
-                    # A CDC that does not run copies nothing: the source's new writes are
-                    # then missing on the target, whatever the migration type.
-                    cdc_in_use=_cdc_in_use(session)
-                    and not (note is not None and note[0] == "warning"),
+                    # Whether the source's new writes reach the target: as the note says.
+                    cdc=cdc_shown if note is not None else None,
                     postgres_source=_source_engine_word(session) == "PostgreSQL",
                     cdc_stack_streamed=_cdc_stack_streamed(migration_state),
                     cdc_state_unread=_cdc_state_unread(migration_state),
@@ -5817,7 +5814,7 @@ def _render_result(
     rechecking_tables: "Sequence[str]" = (),
     rechecked_tables: "Sequence[str]" = (),
     rechecked_at: "Optional[datetime]" = None,
-    cdc_in_use: bool = False,
+    cdc: Optional[CdcShown] = None,
     identity_sync: "Optional[dict[str, int]]" = None,
     identity_sync_failed: "Optional[dict[str, str]]" = None,
     excluded_values_remedy: str = "",
@@ -5957,7 +5954,7 @@ def _render_result(
     # is the tool's internal name for the watermark. The section answers "did the
     # source keep changing while/after we compared?", so it is titled that way.
     with _section(ui, icon="schedule", title="Source changes since the comparison"):
-        _render_drift(ui, drift, cdc_in_use=cdc_in_use)
+        _render_drift(ui, drift, cdc=cdc)
     # The readiness checklist is a roll-up of everything above (row-count parity,
     # orphans, drift), so it reads as a final tally right before Export rather than a
     # preamble before the evidence exists on screen.
@@ -6240,12 +6237,14 @@ def _render_verdict(ui: object, summary: ValidationSummary, drift: DriftDisplay,
     return verdict.cdc_hold
 
 
-def row_counts_only_header(*, restored: bool) -> str:
+def row_counts_only_header(summary: ValidationSummary, *, restored: bool) -> str:
     """What a matching run that did not compare every value still needs, on Validation and on
-    Cut over."""
+    Cut over. The same run again, with Fast sweep on, would compare no more than this one."""
     return (
         ("Row counts matched in the last session" if restored else "Row counts match")
-        + " - run Row count + checksum before you cut over"
+        + " - run Row count + checksum "
+        + ("with Fast sweep off " if summary.count_only_tables else "")
+        + "before you cut over"
     )
 
 
@@ -6369,7 +6368,7 @@ def report_verdict(
                 f"The row counts of all {summary.total_tables} table(s) match as-of "
                 f"{summary.as_of}."
             )
-            header = row_counts_only_header(restored=restored)
+            header = row_counts_only_header(summary, restored=restored)
             label = header.partition(" - ")[0]
         else:
             body = (
@@ -6403,7 +6402,7 @@ def report_verdict(
         elif summary.count_only_tables:
             caveats.append(
                 f"Fast sweep compared only the row counts of "
-                f"{len(summary.count_only_tables)} table(s), so turn it off for that run"
+                f"{len(summary.count_only_tables)} table(s)"
             )
         if drift.available and drift.determinable and drift.drifted:
             caveats.append(
@@ -8379,21 +8378,21 @@ def _render_orphans(ui: object, report: ValidationReport) -> None:
 
 
 def drift_verdict(
-    drift: DriftDisplay, *, cdc_in_use: bool
+    drift: DriftDisplay, *, cdc: Optional[CdcShown]
 ) -> tuple[str, str, str]:
     """Return the ``(tone, header, body)`` notice for the drift section.
 
     The raw fact -- "the source GTID differs from the watermark" -- is not what the
     user needs; what they need is whether it threatens the cut-over, and THAT depends
-    on whether CDC is replicating. The section used to state the fact with no regard
-    for the migration type, so a perfectly healthy CDC run was told its source "has
-    advanced since the snapshot", which reads as a problem when it is the normal,
-    expected state. Per the design system's severity calibration an expected state is
+    on whether CDC is replicating: ``cdc``, its state now, or ``None`` in a migration
+    without CDC. Per the design system's severity calibration an expected state is
     ``info``, never ``warning``.
 
-    * drift + CDC        -> ``info``: normal, CDC is carrying those writes across.
-    * drift, no CDC      -> ``warning``: real, non-blocking -- post-snapshot writes
-      are NOT on the target, so a cut-over now would lose them.
+    * drift, CDC streams -> ``info``: normal, CDC is carrying those writes across.
+    * drift, CDC unread  -> ``info``: nothing tells whether CDC carries them.
+    * drift, CDC does not copy, or no CDC -> ``warning``: real, non-blocking --
+      post-snapshot writes are NOT on the target, so a cut-over now would lose them
+      (``info`` while CDC is about to start: nothing is wrong).
     * no drift           -> ``success``: the comparison is still current.
     * undeterminable     -> ``info``: no comparable coordinate; say what to do
       instead of alarming.
@@ -8435,7 +8434,7 @@ def drift_verdict(
             "The source has not advanced since the consistency point, so this "
             "comparison still reflects the live source.",
         )
-    if cdc_in_use:
+    if cdc is CdcShown.STREAMING:
         return (
             "info",
             "Source has advanced since the snapshot — expected with CDC",
@@ -8443,6 +8442,24 @@ def drift_verdict(
             "is replicating them to the target, so this is the normal steady state, "
             "not a gap. Before the final cut-over check, freeze source writes and let CDC "
             "drain, then re-validate.",
+        )
+    if cdc is CdcShown.UNREAD:
+        return (
+            "info",
+            "Source has advanced since the snapshot",
+            "New writes have landed on the source since the consistency point. Whether CDC "
+            "copies them to the target is not known: its state is not read yet. Open the Data "
+            "Migration step to read it. Before the final cut-over check, freeze source writes "
+            "and let CDC drain, then re-validate.",
+        )
+    if cdc is not None:
+        return (
+            "info" if cdc in (CdcShown.STARTS_BY_ITSELF, CdcShown.STARTING) else "warning",
+            "Source has advanced since the snapshot — not replicated now",
+            "New writes have landed on the source since the consistency point, and CDC copies "
+            "none now. Writes that it has not copied are NOT on the target: cutting over now "
+            "would lose them. See the note about CDC above. When CDC streams and has caught "
+            "up, re-validate.",
         )
     return (
         "warning",
@@ -8454,7 +8471,7 @@ def drift_verdict(
     )
 
 
-def _render_drift(ui: object, drift: DriftDisplay, *, cdc_in_use: bool = False) -> None:
+def _render_drift(ui: object, drift: DriftDisplay, *, cdc: Optional[CdcShown] = None) -> None:
     """Render the drift-since-watermark verdict, with the GTIDs as opt-in detail.
 
     The verdict notice carries the meaning (see :func:`drift_verdict`). The raw GTID
@@ -8462,7 +8479,7 @@ def _render_drift(ui: object, drift: DriftDisplay, *, cdc_in_use: bool = False) 
     not a distance) and every actionable conclusion is already in the notice -- so it
     is collapsed rather than presented as the primary content.
     """
-    tone, header, body = drift_verdict(drift, cdc_in_use=cdc_in_use)
+    tone, header, body = drift_verdict(drift, cdc=cdc)
     render_notice(ui, tone=tone, header=header, body=body)
     with ui.expansion(  # type: ignore[attr-defined]
         "Technical detail (replication coordinates)", icon="fingerprint"

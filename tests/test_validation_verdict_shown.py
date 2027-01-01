@@ -368,6 +368,19 @@ def test_the_title_of_the_runbook_says_what_is_still_to_do() -> None:
     assert "You accepted the known gap - now follow the steps below" in accepted
 
 
+@pytest.mark.parametrize("mode", [CHECKSUM, COUNTS])
+def test_a_fast_sweep_is_to_be_turned_off_for_the_next_run(mode) -> None:
+    """The same run again would compare only the row counts again."""
+    swept = _report(_table(checksum=None, deep_checks_skipped=True), mode=mode)
+    header = "Row counts match - run Row count + checksum with Fast sweep off before you cut over"
+    assert header in _runbook(swept, cdc_in_use=True)
+    ((_tone, shown, _body),) = report_verdict(
+        summarize_validation(swept), format_drift(swept)
+    ).notices
+    assert shown == header
+    assert "Fast sweep" not in _runbook(_report(_table(checksum=None), mode=COUNTS))
+
+
 def test_the_gates_did_not_change(monkeypatch) -> None:
     """A run of the row counts only still opens the runbook."""
     s = _blocked(monkeypatch, _report(_table(checksum=None), mode=COUNTS))
