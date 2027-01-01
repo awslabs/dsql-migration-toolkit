@@ -428,14 +428,19 @@ def test_the_step_header_says_it_once_the_load_is_done(monkeypatch) -> None:
     assert view.tone == "warning" and view.action.label == "Continue to CDC"
 
 
-@pytest.mark.parametrize("kind, shown", [
-    ("delete", CdcShown.DELETED),
-    ("stop", CdcShown.STOPPED),
-    (None, CdcShown.DELETED),           # a Delete before the app restarted
-    ("start", CdcShown.NAME_IN_USE),    # it should still run
-    ("infra", CdcShown.NAME_IN_USE),    # deployed again, to start again
+@pytest.mark.parametrize("kind, ended, shown", [
+    ("delete", "DONE", CdcShown.DELETED),
+    ("stop", "DONE", CdcShown.STOPPED),
+    # A Stop or a Delete before the app restarted: the stack can still be there.
+    (None, None, CdcShown.STOPPED),
+    ("delete", "FAILED", CdcShown.NAME_IN_USE),  # it should still run
+    ("stop", "FAILED", CdcShown.NAME_IN_USE),
+    ("start", "DONE", CdcShown.NAME_IN_USE),
+    ("infra", "DONE", CdcShown.NAME_IN_USE),     # deployed again, to start again
 ])
-def test_a_migration_that_ended_its_cdc_needs_no_other_name(monkeypatch, kind, shown) -> None:
+def test_a_migration_that_ended_its_cdc_needs_no_other_name(
+    monkeypatch, kind, ended, shown
+) -> None:
     """FAILS WITHOUT THE FIX: a finished migration deleted its CDC and another one took the
     default stack name; it was then told that its changes were never copied, and to deploy."""
     state, session = _found(monkeypatch, MINE)
@@ -445,9 +450,10 @@ def test_a_migration_that_ended_its_cdc_needs_no_other_name(monkeypatch, kind, s
     state.set_cdc_ops_window_start(datetime(2026, 1, 1, tzinfo=timezone.utc))
     if kind is not None:
         state.set_cdc_deploy_job_id("ended", kind=kind)
+    jobs = udm._StubJobManager({"ended": SimpleNamespace(status=ended)})
     _discover(monkeypatch, state, session, {STACK: _running(THEIRS)})
-    assert cdc_shown_state(state, NO_JOBS) is shown
-    view = cdc_step_view(session, state, NO_JOBS)
+    assert cdc_shown_state(state, jobs) is shown
+    view = cdc_step_view(session, state, jobs)
     tone, _header, body = cdc_state_note(state.migration_type, shown)
     if shown is CdcShown.NAME_IN_USE:
         assert view.tone == tone == "warning"

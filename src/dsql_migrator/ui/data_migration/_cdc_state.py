@@ -468,18 +468,22 @@ def _running_job_kind(migration_state, job_manager) -> Optional[str]:
     return None
 
 
-def _ended_by_the_operator(migration_state) -> Optional[CdcShown]:
+def _ended_by_the_operator(migration_state, job_manager) -> Optional[CdcShown]:
     """How the operator ended this migration's own CDC, or ``None``: it was never started, or
-    it should still run. For a finished migration whose stack name was used again since: it
-    needs no CDC and no other name. Pure.
+    it should still run, also because the Stop or Delete failed. For a finished migration
+    whose stack name was used again since: it needs no CDC and no other name. Pure.
 
-    A restored session does not know its last Stop or Delete any more, only that CDC ran; it
-    does know a last Start (session_persistence)."""
+    A restored session does not know any more whether its CDC was stopped or deleted, only
+    that it ran; it does know a last Start (session_persistence). Stopped is true of both, and
+    "deleted" would hide a stack that is still there and bills."""
     kind = getattr(migration_state, "cdc_action_kind", None)
-    if kind == "stop":
-        return CdcShown.STOPPED
-    ran = getattr(migration_state, "cdc_ops_window_start", None) is not None
-    return CdcShown.DELETED if kind == "delete" or (kind is None and ran) else None
+    if kind is None:
+        ran = getattr(migration_state, "cdc_ops_window_start", None) is not None
+        return CdcShown.STOPPED if ran else None
+    job = _current_job(job_manager, getattr(migration_state, "cdc_deploy_job_id", None))
+    if getattr(job, "status", None) in ("FAILED", "CANCELLED"):
+        return None
+    return {"stop": CdcShown.STOPPED, "delete": CdcShown.DELETED}.get(kind)
 
 
 def cdc_shown_state(migration_state, job_manager) -> CdcShown:
@@ -496,7 +500,7 @@ def cdc_shown_state(migration_state, job_manager) -> CdcShown:
     if by_job is not None:
         return by_job
     if stack_of_another_cluster(migration_state) is not None:
-        return _ended_by_the_operator(migration_state) or CdcShown.NAME_IN_USE
+        return _ended_by_the_operator(migration_state, job_manager) or CdcShown.NAME_IN_USE
     operation = _stack_operation(migration_state)
     if operation not in (None, CdcShown.STARTING):
         return operation
