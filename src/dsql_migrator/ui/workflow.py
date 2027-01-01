@@ -36,6 +36,7 @@ from dsql_migrator.core.models import (
     StepStatus,
     WorkflowState,
 )
+from dsql_migrator.core.update_check import CHANGELOG_URL
 from dsql_migrator.ui.ai_assist import (
     AI_AVAILABLE,
     AI_OFF,
@@ -1411,6 +1412,8 @@ def build_workflow_sidebar(
     *,
     app_title: str,
     version: str,
+    # A newer published version, or None. Read while the page is drawn: it must not wait.
+    new_version_getter: Optional[Callable[[], Optional[str]]] = None,
     connect_builder: Callable[[Callable[[], None], Callable[[], None]], None],
     step_content: Optional[
         dict[WorkflowStep, Callable[[Callable[[], None]], None]]
@@ -1527,6 +1530,7 @@ def build_workflow_sidebar(
         # Re-render both the nav (status badges) and the main content.
         render_nav.refresh()
         render_main.refresh()
+        render_new_version.refresh()  # found while the page was open
         # Persist the session snapshot (dirty-checked by the caller) so progress
         # survives an app restart (resumability, Property 4).
         if on_state_change is not None:
@@ -2016,6 +2020,18 @@ def build_workflow_sidebar(
                     ui.item_label("Reset this session").props("caption")
         # App version: small and dim at the very bottom of the drawer.
         ui.label(f"version {version}").classes("text-xs text-grey-6 px-4 pt-1 pb-2")
+
+        @ui.refreshable
+        def render_new_version() -> None:
+            newer = new_version_getter() if new_version_getter is not None else None
+            if newer:
+                ui.link(
+                    f"Version {newer} is available", CHANGELOG_URL, new_tab=True
+                ).props("rel=noopener").classes("text-xs px-4 pb-2").tooltip(
+                    "Finish or stop running jobs before you update."
+                )
+
+        render_new_version()
 
     # --- Main content area ----------------------------------------------------
     with ui.column().classes("w-full max-w-6xl gap-4 px-2 pb-4"):

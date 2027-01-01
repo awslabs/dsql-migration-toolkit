@@ -38,6 +38,10 @@ import pytest
 
 from dsql_migrator.core import aws_session
 
+# No test reads the latest release from GitHub. The app reads it only in main(), which the
+# tests run as a subprocess: those that build its environment from nothing set this again.
+os.environ["DSQL_MIGRATOR_UPDATE_CHECK"] = "false"
+
 _DUMMY_CREDENTIALS = {
     "aws_access_key_id": "testing",
     "aws_secret_access_key": "testing",

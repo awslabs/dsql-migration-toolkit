@@ -67,6 +67,7 @@ def test_every_page_load_renews_the_session_cookie(tmp_path: Path) -> None:
             "DB_PASSWORD": "",
             f"{ENV_PREFIX}JOB_STATE_PATH": str(tmp_path / "job.sqlite"),
             f"{ENV_PREFIX}SESSION_STATE_PATH": str(tmp_path / "session.sqlite"),
+            f"{ENV_PREFIX}UPDATE_CHECK": "false",
             f"{ENV_PREFIX}ACTIVITY_LOG_PATH": str(tmp_path / "activity.log"),
         }
     )

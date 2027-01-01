@@ -47,6 +47,7 @@ from dsql_migrator.core.assessment_strategist import (
 )
 from dsql_migrator.core.job_manager import JobManager, job_is_live
 from dsql_migrator.core.models import MigrationContext, SourceType
+from dsql_migrator.core.update_check import newer_version, start_update_check
 from dsql_migrator.ui.ai_assist import ai_is_usable
 from dsql_migrator.ui.connect import build_connect_page
 from dsql_migrator.ui.conversion_memo import (
@@ -1009,6 +1010,7 @@ def build_page(
         session_id,
         app_title="Aurora DSQL Migration Toolkit",
         version=__version__,
+        new_version_getter=lambda: newer_version(__version__),
         connect_builder=lambda go_to_first_step, on_connection_change: (
             build_connect_page(
                 SESSION_STORE,
@@ -1870,6 +1872,9 @@ def main() -> None:
                 build_page(config, session_id, connect_defaults, saved)
 
         await build_when_connected(client, _build)
+
+    if config.update_check:
+        start_update_check()
 
     restrict_allowed_hosts(app, config)
     # Around the whole app, not with add_middleware: the 500 page is sent outside every

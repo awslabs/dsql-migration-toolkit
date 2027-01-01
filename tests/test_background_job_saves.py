@@ -582,6 +582,7 @@ def test_the_apps_shutdown_writes_the_last_job_and_session_state(tmp_path: Path)
         NICEGUI_USER_SIMULATION="true",
         DSQL_MIGRATOR_JOB_STATE_BUCKET="b",
         DSQL_MIGRATOR_SESSION_STATE_BUCKET="b",
+        DSQL_MIGRATOR_UPDATE_CHECK="false",
         DSQL_MIGRATOR_ACTIVITY_LOG_PATH=str(tmp_path / "activity.log"),
         DSQL_MIGRATOR_STORAGE_SECRET="exit-test-secret",
         DB_PASSWORD="",

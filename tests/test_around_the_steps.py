@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """What is around the steps: the main button of the step header, the way back from Connect after
-a restart."""
+a restart, and the newer version in the sidebar."""
 
 from __future__ import annotations
 
@@ -178,3 +178,18 @@ def test_connects_last_button_says_where_it_goes(back_to, label) -> None:
     state.source_verified = state.target_verified = True
     button.click()
     assert went == [1]
+
+
+# --- a newer version -------------------------------------------------------------------------
+
+
+def test_the_sidebar_names_a_newer_version_found_while_the_page_is_open(monkeypatch) -> None:
+    newer: list = [None]
+    sessions = _session(*_BEFORE)
+    ui = _shell(monkeypatch, sessions, new_version_getter=lambda: newer[0])
+    assert not [el for el in ui.els if el.kind == "link"]
+    newer[0] = "0.1.700"
+    next(el for el in ui.els if el.kind == "button" and el.text.startswith("Re-run")
+         or el.text == "Start migration").click()  # any redraw
+    (link,) = [el for el in ui.els if el.kind == "link"]
+    assert link.text == "Version 0.1.700 is available" and link.props_str == "rel=noopener"
