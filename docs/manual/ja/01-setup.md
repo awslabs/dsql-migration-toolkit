@@ -87,7 +87,7 @@ Aurora DSQL クラスターが必要です。ツールはクラスターを作�
 1. リポジトリを取得し、依存関係をインストールします。
 
    ```bash
-   git clone https://github.com/awslabs/dsql-migration-toolkit.git
+   git clone --filter=blob:none https://github.com/awslabs/dsql-migration-toolkit.git
    cd dsql-migration-toolkit
    uv sync
    ```

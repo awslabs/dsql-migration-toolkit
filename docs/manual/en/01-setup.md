@@ -108,7 +108,7 @@ smaller migration.
 1. Get the repository and install the dependencies:
 
    ```bash
-   git clone https://github.com/awslabs/dsql-migration-toolkit.git
+   git clone --filter=blob:none https://github.com/awslabs/dsql-migration-toolkit.git
    cd dsql-migration-toolkit
    uv sync
    ```

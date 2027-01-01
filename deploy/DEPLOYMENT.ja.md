@@ -139,7 +139,7 @@ DSQL リージョンへのアウトバウンド HTTPS + AWS 認証情報が必�
 コマンド 1 つでスタックを作成します。このリポジトリの v0.1.603 以降のチェックアウトで実行してください。
 
 ```bash
-git clone https://github.com/awslabs/dsql-migration-toolkit.git
+git clone --filter=blob:none https://github.com/awslabs/dsql-migration-toolkit.git
 cd dsql-migration-toolkit
 uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<RDS 識別子>"
 ```
@@ -512,7 +512,7 @@ ECR も ALB もありません。UI には **SSM ポートフォワード**で�
 このリポジトリの v0.1.603 以降のチェックアウトで実行してください。
 
 ```bash
-git clone https://github.com/awslabs/dsql-migration-toolkit.git
+git clone --filter=blob:none https://github.com/awslabs/dsql-migration-toolkit.git
 cd dsql-migration-toolkit
 uv run dsql-migration-toolkit deploy --target ec2 --dsql "<クラスター ARN>" --source "<RDS 識別子>"
 ```

@@ -103,7 +103,7 @@ Aurora DSQL 클러스터가 필요합니다. 도구가 대신 만들어 주지�
 1. 저장소를 받고 의존성을 설치합니다.
 
    ```bash
-   git clone https://github.com/awslabs/dsql-migration-toolkit.git
+   git clone --filter=blob:none https://github.com/awslabs/dsql-migration-toolkit.git
    cd dsql-migration-toolkit
    uv sync
    ```

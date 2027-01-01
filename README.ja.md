@@ -59,7 +59,7 @@ Amazon RDS / Aurora の **MySQL** または **PostgreSQL** を、分散型の Po
 ローカルで実行するには、シェルに AWS 認証情報があり、両方のデータベースにネットワークで到達できる必要があります。
 
 ```bash
-git clone https://github.com/awslabs/dsql-migration-toolkit.git
+git clone --filter=blob:none https://github.com/awslabs/dsql-migration-toolkit.git
 cd dsql-migration-toolkit
 uv sync
 uv run dsql-migration-toolkit ui

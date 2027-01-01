@@ -135,7 +135,7 @@ AWS 자격증명이 있어야 합니다. 인프라 없음 — 평가 / 소규모
 명령 하나로 스택을 만듭니다. 이 저장소의 v0.1.603 이상 체크아웃에서 실행하세요.
 
 ```bash
-git clone https://github.com/awslabs/dsql-migration-toolkit.git
+git clone --filter=blob:none https://github.com/awslabs/dsql-migration-toolkit.git
 cd dsql-migration-toolkit
 uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" --source "<RDS 식별자>"
 ```
@@ -504,7 +504,7 @@ ALB도 없습니다. UI에는 **SSM 포트포워드**로 접속합니다(호스�
 이 저장소의 v0.1.603 이상 체크아웃에서 실행하세요.
 
 ```bash
-git clone https://github.com/awslabs/dsql-migration-toolkit.git
+git clone --filter=blob:none https://github.com/awslabs/dsql-migration-toolkit.git
 cd dsql-migration-toolkit
 uv run dsql-migration-toolkit deploy --target ec2 --dsql "<클러스터 ARN>" --source "<RDS 식별자>"
 ```

@@ -59,7 +59,7 @@ converts what converts deterministically, loads the data, optionally keeps it in
 To run it locally, with AWS credentials in your shell and network access to both databases:
 
 ```bash
-git clone https://github.com/awslabs/dsql-migration-toolkit.git
+git clone --filter=blob:none https://github.com/awslabs/dsql-migration-toolkit.git
 cd dsql-migration-toolkit
 uv sync
 uv run dsql-migration-toolkit ui

@@ -143,7 +143,7 @@ a laptop outside the VPC**, and a deployed stack cannot switch between internal 
 One command creates the stack. Run it from a checkout of this repository, v0.1.603 or later:
 
 ```bash
-git clone https://github.com/awslabs/dsql-migration-toolkit.git
+git clone --filter=blob:none https://github.com/awslabs/dsql-migration-toolkit.git
 cd dsql-migration-toolkit
 uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" --source "<RDS identifier>"
 ```
@@ -522,7 +522,7 @@ Template: **`deploy/cloudformation-ec2.yaml`**.
 Run this from a checkout of this repository, v0.1.603 or later:
 
 ```bash
-git clone https://github.com/awslabs/dsql-migration-toolkit.git
+git clone --filter=blob:none https://github.com/awslabs/dsql-migration-toolkit.git
 cd dsql-migration-toolkit
 uv run dsql-migration-toolkit deploy --target ec2 --dsql "<cluster ARN>" --source "<RDS identifier>"
 ```

@@ -59,7 +59,7 @@ Amazon RDS / Aurora **MySQL** 또는 **PostgreSQL**을 분산형 PostgreSQL 호�
 로컬에서 실행하려면 셸에 AWS 자격증명이 있고 두 데이터베이스에 네트워크로 닿을 수 있어야 합니다.
 
 ```bash
-git clone https://github.com/awslabs/dsql-migration-toolkit.git
+git clone --filter=blob:none https://github.com/awslabs/dsql-migration-toolkit.git
 cd dsql-migration-toolkit
 uv sync
 uv run dsql-migration-toolkit ui
