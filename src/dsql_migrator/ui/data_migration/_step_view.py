@@ -18,6 +18,7 @@ from dsql_migrator.ui.data_migration._cdc_status import _current_job
 from dsql_migrator.ui.data_migration._full_load_engine import full_load_phase_status
 from dsql_migrator.ui.data_migration._full_load_ui import (
     CHECKING_TARGET,
+    _incomplete_is_quarantine_only,
     _quarantined_row_count,
     _view_tables,
 )
@@ -154,6 +155,20 @@ def _finished_load_view(
     if stopped and status is not StepStatus.DONE:
         return StepView("Stopped", "warning")
     return None
+
+
+def rows_dropped_by_a_complete_load(migration_state, job_manager) -> int:
+    """The rows a finished Full Load dropped when it left nothing else open, otherwise 0."""
+    job = _current_job(job_manager, migration_state.job_id)
+    if job is None or job.status != "FAILED":
+        return 0
+    shown = scoped_full_load_view(
+        migration_state, job_manager, migration_state.drawn_selection(), job=job
+    )
+    log, tables = migration_state.error_log, _view_tables(job, shown)
+    if not _incomplete_is_quarantine_only(shown, log, tables):
+        return 0
+    return _quarantined_row_count(shown, log, tables)
 
 
 def _count(number: int, noun: str) -> str:

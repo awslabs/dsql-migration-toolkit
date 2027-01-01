@@ -1774,6 +1774,7 @@ def build_data_migration_screen(
                     error,
                     migration_type=migration_type,
                     error_migration_type=migration_state.error_migration_type,
+                    dropped_rows=rows_dropped_by_a_complete_load(migration_state, job_manager),
                     # Accepting the quarantine RESOLVES this error; the step's own
                     # "complete -- with an accepted gap" notice carries the facts.
                     quarantine_accepted=migration_state.accept_quarantined_rows,
@@ -5943,7 +5944,10 @@ from dsql_migrator.ui.data_migration._cdc_state import (  # noqa: E402
     classify_cdc_card_phase,
 )
 from dsql_migrator.ui.data_migration._cdc_auto_start import follow_job  # noqa: E402
-from dsql_migrator.ui.data_migration._step_view import data_migration_step_view  # noqa: E402
+from dsql_migrator.ui.data_migration._step_view import (  # noqa: E402
+    data_migration_step_view,
+    rows_dropped_by_a_complete_load,
+)
 from dsql_migrator.ui.data_migration._cdc_monitoring import _render_cdc_dlq_panel  # noqa: E402
 from dsql_migrator.ui.data_migration._table_set_lock import (  # noqa: E402
     exclusion_lock_state,

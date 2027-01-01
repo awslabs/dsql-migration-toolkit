@@ -11,6 +11,7 @@
 * The foreign key card said "The load itself succeeded" above a failed load, with a button
   that puts the keys in place before their rows.
 * The same failure text stood at the top and again at the bottom of the page.
+* A load that only dropped rows said "Migration failed" above its own "3 rows dropped".
 
 Doubles only: no source, no Aurora DSQL, no AWS.
 """
@@ -329,3 +330,56 @@ def test_the_failure_text_is_shown_once(monkeypatch, above, repeated) -> None:
     assert sum(t.count(ERROR) for t in s.ui.texts) == 1
     assert ("Migration failed" in s.ui.texts) is (above is not None)
     assert ("Load failed" in s.ui.texts) is repeated
+
+
+# ---------------------------------------------------------------------------
+# 4. A load that only dropped rows did not fail
+# ---------------------------------------------------------------------------
+
+
+def _dropped(b: int, **chunk):
+    return _job("FAILED", [_c("app.a"), _c("app.b", rows_quarantined=b, **chunk)])
+
+
+def _refused(rows: int) -> str:
+    from dsql_migrator.ui.data_migration._full_load_engine import incomplete_load_message
+
+    return "FullLoadIncompleteError: " + incomplete_load_message(
+        incomplete=1, total=2, quarantined_rows=rows, quarantine_only=True
+    )
+
+
+def _notice(monkeypatch, job, error) -> "tuple[str, str, str]":
+    """The tone, the header and the text of the notice at the top of the page."""
+    from dsql_migrator.ui import data_migration as dm
+
+    notices: list = []
+    monkeypatch.setattr(
+        dm, "render_notice",
+        lambda _ui, *, tone, header, body="", **_k: notices.append((tone, header, body)),
+    )
+    s = _page(monkeypatch, job, FAILED, error=error)
+    s.state.set_error(error)
+    _draw(s)
+    return notices[0]
+
+
+@pytest.mark.parametrize("rows, header", [
+    (1, "Every table is loaded, but 1 row was dropped"),
+    (1200, "Every table is loaded, but 1,200 rows were dropped"),
+])
+def test_a_load_that_only_dropped_rows_is_not_called_failed(monkeypatch, rows, header) -> None:
+    tone, shown, body = _notice(monkeypatch, _dropped(rows), _refused(rows))
+    assert (tone, shown) == ("warning", header)
+    assert "accept the missing row" in body and "reload the table" in body  # the next action
+    assert "FullLoadIncompleteError" not in body
+
+
+@pytest.mark.parametrize("job, error", [
+    (_failed_b(), ERROR),  # a table is not loaded
+    # Rows were dropped and something else went wrong too: that text is the news.
+    (_dropped(3), "FullLoadIncompleteError: 1 view was not created again: app.v."),
+    (_dropped(3, indexes_pending=True), _refused(3)),
+], ids=["a table failed", "another error", "secondary indexes left"])
+def test_any_other_failure_keeps_its_own_text(monkeypatch, job, error) -> None:
+    assert _notice(monkeypatch, job, error) == ("error", "Migration failed", error)
