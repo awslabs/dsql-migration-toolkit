@@ -162,7 +162,7 @@ def test_an_unreadable_ssl_cert_file_is_named(
     monkeypatch.setenv("SSL_CERT_FILE", str(broken))
     received, detail = _connect(certificate(_ENDPOINT))
     assert received == []
-    assert f"the CA certificates in {broken} could not be read" in detail
+    assert f"The CA certificates in {broken} could not be read" in detail
 
 
 def test_the_environment_cannot_switch_the_verification_off(

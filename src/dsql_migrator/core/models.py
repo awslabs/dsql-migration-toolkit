@@ -83,7 +83,7 @@ class ConnectionResult(BaseModel):
     """Outcome of a connection check.
 
     ``detail`` is a human-readable, log-safe message describing success or the
-    failure reason. It must never contain plaintext credentials
+    failure reason. No text here may contain plaintext credentials
     (Requirement 1.4 / 9.2 / Property 7).
     """
 
@@ -91,6 +91,14 @@ class ConnectionResult(BaseModel):
 
     success: bool
     detail: str = ""
+    header: str = Field(
+        default="", description="On a failure: what happened, as a short header."
+    )
+    body: str = Field(default="", description="On a failure: what to do next.")
+    driver_text: str = Field(
+        default="",
+        description="On a failure that ``body`` explains: the driver's own text, redacted.",
+    )
     server_version: Optional[str] = Field(
         default=None,
         description=(

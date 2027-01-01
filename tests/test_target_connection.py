@@ -460,19 +460,22 @@ def test_failure_hint_iam_for_auth_errors() -> None:
     assert result.success is False
     # The raw reason is preserved AND an actionable IAM hint is appended.
     assert "password authentication failed" in result.detail
-    assert "IAM/auth" in result.detail
-    assert "dsql:DbConnectAdmin" in result.detail
+    assert result.driver_text == "FATAL: password authentication failed for user admin"
+    assert result.header == "Access denied by Aurora DSQL"
+    assert "dsql:DbConnectAdmin" in result.body and result.body in result.detail
 
 
 def test_failure_hint_network_for_unreachable_endpoint() -> None:
     result = _fail_with('could not translate host name "bad.dsql" to address')
-    assert "network/endpoint" in result.detail
-    assert "reachable" in result.detail
+    assert result.header == "Cluster endpoint not found"
+    result = _fail_with("connection timeout expired")
+    assert result.header == "The cluster cannot be reached"
+    assert "port 5432" in result.body and "PrivateLink" in result.body
 
 
 def test_failure_hint_tls_for_ssl_errors() -> None:
     result = _fail_with("server does not support SSL, but SSL was required")
-    assert "TLS" in result.detail
+    assert result.header == "The server does not offer TLS"
 
 
 def test_failure_hint_absent_for_unclassifiable_error() -> None:
@@ -480,6 +483,10 @@ def test_failure_hint_absent_for_unclassifiable_error() -> None:
     result = _fail_with("some entirely unexpected internal error xyz")
     assert "Connection failed: some entirely unexpected internal error xyz" in result.detail
     assert "—" not in result.detail  # no hint separator appended
+    # The page shows it under a header that only says that it failed, once.
+    assert result.header == "Could not connect to Aurora DSQL"
+    assert result.body == "Some entirely unexpected internal error xyz"
+    assert result.driver_text == ""
 
 
 # ---------------------------------------------------------------------------
@@ -626,11 +633,12 @@ def test_granted_cluster_endpoint_is_derived_from_the_arn(monkeypatch) -> None:
 def test_an_unmanaged_run_keeps_the_original_iam_wording(monkeypatch) -> None:
     from dsql_migrator.core.target_connection import (
         GRANTED_CLUSTER_ENV,
-        _failure_hint,
+        explain_target_error,
     )
 
     monkeypatch.delenv(GRANTED_CLUSTER_ENV, raising=False)
-    hint = _failure_hint(_DENIED)
+    header, hint = explain_target_error(_DENIED, _target_config())
+    assert header == "Access denied by Aurora DSQL"
     assert "dsql:DbConnectAdmin on this cluster" in hint
     assert "DsqlClusterArn" not in hint
 
@@ -644,14 +652,15 @@ def test_a_different_cluster_is_named_instead_of_sending_them_to_iam(monkeypatch
     """
     from dsql_migrator.core.target_connection import (
         GRANTED_CLUSTER_ENV,
-        _failure_hint,
+        explain_target_error,
     )
 
     monkeypatch.setenv(
         GRANTED_CLUSTER_ENV,
         "arn:aws:dsql:us-east-1:123456789012:cluster/exampleclusterbbbbbbbbbbbb",
     )
-    hint = _failure_hint(_DENIED)
+    header, hint = explain_target_error(_DENIED, _target_config())
+    assert header == "Access denied by Aurora DSQL"
     assert "exampleclusterbbbbbbbbbbbb.dsql.us-east-1.on.aws" in hint, hint
     assert "DsqlClusterArn" in hint, hint
     assert "cannot be widened by hand" in hint, hint
@@ -661,11 +670,12 @@ def test_a_different_cluster_is_named_instead_of_sending_them_to_iam(monkeypatch
 def test_no_cluster_granted_at_all_says_so(monkeypatch) -> None:
     from dsql_migrator.core.target_connection import (
         GRANTED_CLUSTER_ENV,
-        _failure_hint,
+        explain_target_error,
     )
 
     monkeypatch.setenv(GRANTED_CLUSTER_ENV, "")
-    hint = _failure_hint(_DENIED)
+    header, hint = explain_target_error(_DENIED, _target_config())
+    assert header == "Access denied by Aurora DSQL"
     assert "not granted access to ANY" in hint, hint
     assert "DsqlClusterArn parameter is empty" in hint, hint
 
@@ -674,13 +684,14 @@ def test_a_wildcard_grant_falls_back_to_the_iam_wording(monkeypatch) -> None:
     """With cluster/* the cluster SHOULD be reachable, so this is a real IAM/region bug."""
     from dsql_migrator.core.target_connection import (
         GRANTED_CLUSTER_ENV,
-        _failure_hint,
+        explain_target_error,
     )
 
     monkeypatch.setenv(
         GRANTED_CLUSTER_ENV, "arn:aws:dsql:us-east-1:123456789012:cluster/*"
     )
-    hint = _failure_hint(_DENIED)
+    header, hint = explain_target_error(_DENIED, _target_config())
+    assert header == "Access denied by Aurora DSQL"
     assert "dsql:DbConnectAdmin on this cluster" in hint
     assert "different one" not in hint
 
