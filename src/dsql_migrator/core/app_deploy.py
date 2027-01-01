@@ -1273,7 +1273,43 @@ def _not_ours(name: str) -> DeployError:
     )
 
 
-def _no_stack(name: str, region: str) -> DeployError:
+def _app_stacks(aws: Aws) -> list[dict]:
+    """This tool's app stacks in the region; none when this identity may not list them."""
+    try:
+        return [
+            stack
+            for stack in aws.pages(
+                "cloudformation", "describe_stacks", "read the region's stacks", "Stacks"
+            )
+            if identify(stack)
+        ]
+    except DeployError:
+        return []
+
+
+def _named(
+    stacks: Sequence[Mapping[str, Any]], verb: str, region: str, profile: Optional[str]
+) -> str:
+    """Each app stack on a line with its state and the command line for it."""
+    lines = []
+    for stack in stacks:
+        app = identify(stack)
+        line = command(verb, str(stack["StackName"]), region, profile)
+        if verb == "deploy" and app is APP_STACKS[EC2]:
+            line += f" --target {EC2}"
+        label = app.label if app else ""
+        lines.append(f"  - {stack['StackName']} ({label}, {stack.get('StackStatus')}): {line}")
+    return "\n".join(lines)
+
+
+def _no_stack(
+    name: str, region: str, found: Sequence[Mapping[str, Any]], verb: str, profile: Optional[str]
+) -> DeployError:
+    if found:
+        return DeployError(
+            f"No stack {name} in {region}. This tool's app stacks there:\n"
+            f"{_named(found, verb, region, profile)}"
+        )
     return DeployError(
         f"No stack {name} in {region}. Check --stack-name, --region and --profile. On a single "
         f"EC2 host the default name is {APP_STACKS[EC2].default_name}. An app stack from an "
@@ -1681,6 +1717,13 @@ def deploy(
                 raise DeployError(f"The stack {name} is {status}. {step}")
             else:
                 job.previous = stack_parameters(existing)
+    if existing is None and not (request.dsql or request.source):  # an update was meant
+        found = _app_stacks(aws)
+        if found:
+            raise UsageError(
+                f"{_no_stack(name, aws.region, found, 'deploy', request.profile)}\n"
+                "For a new app, give --dsql and --source."
+            )
     if job.previous is None:
         check_stack_name(name, stack, new=True)
     # After the stack is identified: a missing --target must not read as an unknown parameter.
@@ -2240,6 +2283,14 @@ def _apply(
             "The update can restart the app: a Full Load or Validation running in it is "
             "interrupted. Finish or stop running jobs first."
         )
+    if job.previous is None:
+        others = [s for s in _app_stacks(aws) if s.get("StackStatus") in _UPDATABLE]
+        if others:
+            ask.say(
+                f"Note: this tool already has an app in {aws.region}, and this deploy makes "
+                "another one. To update the one that is there instead of this:\n"
+                f"{_named(others, 'deploy', aws.region, request.profile)}"
+            )
     if request.dry_run:
         ask.say("Dry run: stopped here.")
         return None
@@ -2592,7 +2643,12 @@ def status(
     name = stack_name or APP_STACKS[FARGATE].default_name
     stack = describe_stack(aws, name)
     if stack is None:
-        raise _no_stack(name, aws.region)
+        found = _app_stacks(aws)
+        if stack_name or len(found) != 1:
+            raise _no_stack(name, aws.region, found, "status", profile)
+        stack = found[0]
+        ask.say(f"No stack {name} in {aws.region}. This is the tool's only app stack there:")
+        name = str(stack["StackName"])
     state = str(stack.get("StackStatus"))
     app = identify(stack)
     if app is None and state != "REVIEW_IN_PROGRESS":
@@ -2639,7 +2695,7 @@ def destroy(
     account = _caller_account(aws)
     stack = describe_stack(aws, name)
     if stack is None:
-        raise _no_stack(name, aws.region)
+        raise _no_stack(name, aws.region, _app_stacks(aws), "destroy", profile)
     state = str(stack.get("StackStatus"))
     aws_tail = f"--stack-name {name} --region {aws.region}" + (
         f" --profile {profile}" if profile else ""

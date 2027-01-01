@@ -262,8 +262,11 @@ class FakeAws:
                 return stack
         raise _error("ValidationError", "DescribeStacks", f"Stack with id {name} does not exist")
 
-    def cloudformation_describe_stacks(self, StackName: str) -> dict:
-        return {"Stacks": [self._stack(StackName)]}
+    def cloudformation_describe_stacks(self, StackName: str = "", NextToken: str = "") -> dict:
+        if StackName:
+            return {"Stacks": [self._stack(StackName)]}
+        every = list(self.stacks.values())
+        return {"Stacks": every[1:]} if NextToken else {"Stacks": every[:1], "NextToken": "2"}
 
     def cloudformation_list_stacks(self) -> dict:
         return {"StackSummaries": list(self.stacks.values())}
@@ -350,7 +353,7 @@ class FakeAws:
 
     # --- setup ---
     def event(self, logical: str, status: str, reason: str, stack: bool = False) -> None:
-        arn = next(iter(self.stacks.values()))["StackId"]
+        arn = (self.stacks.get(logical) or next(iter(self.stacks.values())))["StackId"]
         self.events.append({
             "EventId": f"e{len(self.events)}", "LogicalResourceId": logical,
             "ResourceType": "AWS::CloudFormation::Stack" if stack else "AWS::X::Y",
@@ -1218,7 +1221,8 @@ def test_a_change_set_still_being_made_is_waited_for(aws: FakeAws) -> None:
 
 
 def test_unreadable_outputs_do_not_fail_a_finished_deploy(aws: FakeAws) -> None:
-    aws.errors["cloudformation", "describe_stacks"] = [None, _error("ExpiredToken")]
+    # Before: this stack, and two pages of the region's stacks.
+    aws.errors["cloudformation", "describe_stacks"] = [None, None, None, _error("ExpiredToken")]
     ask = Person(True)
     assert _deploy(aws, ask, **FIRST).created
     assert "could not be read" in ask.text and f"status --stack-name {NAME}" in ask.text
@@ -2142,6 +2146,88 @@ def test_status_of_a_wrong_name(aws: FakeAws) -> None:
         _status(aws)
 
 
+# --- Finding the stack -----------------------------------------------------------------------
+
+
+def _two_apps(aws: FakeAws) -> None:
+    aws.add_stack("someone-elses", "CREATE_COMPLETE", {"VpcId": "vpc-1"})
+    _deployed(aws, "app-one")
+    _host(aws, "app-two")["StackStatus"] = "UPDATE_ROLLBACK_COMPLETE"
+
+
+def test_status_without_a_name_shows_the_only_app_stack(aws: FakeAws) -> None:
+    aws.add_stack("someone-elses", "CREATE_COMPLETE", {"VpcId": "vpc-1"})
+    _host(aws)
+    text = _status(aws)
+    assert f"No stack {NAME} in {REGION}. This is the tool's only app stack there:" in text
+    assert f"Stack: {HOST} in {REGION} (single EC2 host app stack)" in text and FORWARD in text
+    # A name that was typed is never replaced by another stack.
+    with pytest.raises(DeployError, match=f"(?s)No stack mine .*- {HOST} .*status --stack-name"):
+        _status(aws, "mine")
+
+
+@pytest.mark.parametrize("verb", ["status", "destroy", "deploy"])
+def test_a_stack_not_found_names_every_app_stack_with_its_command(
+    aws: FakeAws, verb: str
+) -> None:
+    _two_apps(aws)
+    run = {"status": lambda: _status(aws), "destroy": lambda: _destroy(aws, Person()),
+           "deploy": lambda: _deploy(aws, Person())}[verb]
+    with pytest.raises(DeployError) as caught:
+        run()
+    lines = str(caught.value).splitlines()
+    assert lines[0] == f"No stack {NAME} in {REGION}. This tool's app stacks there:"
+    base = f"uv run {NAME} {verb} --stack-name"
+    target = " --target ec2" if verb == "deploy" else ""
+    assert lines[1:3] == [
+        f"  - app-one (ECS Fargate app stack, CREATE_COMPLETE): {base} app-one --region {REGION}",
+        "  - app-two (single EC2 host app stack, UPDATE_ROLLBACK_COMPLETE): "
+        f"{base} app-two --region {REGION}{target}"]
+    assert caught.value.exit_code == (2 if verb == "deploy" else 1)
+    assert _changed_nothing(aws)
+
+
+def test_destroy_never_picks_the_only_app_stack(aws: FakeAws) -> None:
+    _host(aws)
+    with pytest.raises(DeployError, match=f"- {HOST} .*destroy --stack-name {HOST}"):
+        _destroy(aws, _nobody(), yes=True)
+    assert "delete_stack" not in aws.names()
+
+
+def test_without_the_right_to_list_stacks_the_answer_is_the_plain_one(aws: FakeAws) -> None:
+    _two_apps(aws)
+    gone = _error("ValidationError", "DescribeStacks", "Stack with id x does not exist")
+    for run, text in (
+        (lambda: _status(aws), "Check --stack-name, --region"),
+        (lambda: _destroy(aws, Person()), "Check --stack-name, --region"),
+        (lambda: _deploy(aws, Person()), "first deploy needs --dsql"),
+    ):
+        aws.errors["cloudformation", "describe_stacks"] = [gone, _error("AccessDenied")]
+        with pytest.raises(DeployError, match=text) as caught:
+            run()
+        assert "app-one" not in str(caught.value)
+
+
+def test_a_second_app_in_the_region_is_said_before_the_question(aws: FakeAws) -> None:
+    _deployed(aws, "app-one")
+    _deployed(aws, "undone", status="ROLLBACK_COMPLETE")
+    ask = Person(False)
+    with pytest.raises(Declined):
+        _deploy(aws, ask, **FIRST)
+    assert ask.asked == [f"Apply this to {NAME}?"]
+    note = ask.text[ask.text.index("Note: this tool already has an app"):]
+    assert f"uv run {NAME} deploy --stack-name app-one --region {REGION}" in note
+    assert "undone" not in note  # nothing to update there
+    # Neither an update nor the first app of a region says it.
+    for stacks in (["app-one", NAME], []):
+        aws = FakeAws()
+        for name in stacks:
+            _deployed(aws, name)
+        ask = Person(True)
+        _deploy(aws, ask, **({} if stacks else FIRST))
+        assert "already has an app" not in ask.text
+
+
 def _destroy(aws: FakeAws, ask: Person, name: Optional[str] = None, yes: bool = False) -> None:
     app_deploy.destroy(
         session=aws, ask=ask, stack_name=name, region=None, yes=yes, sleep=lambda _: None)
@@ -2357,6 +2443,75 @@ def test_no_file_is_written_with_config(shell: FakeAws, tmp_path: Path) -> None:
     assert main(["deploy", "--config", "my.toml", "--yes"]) == 0
     assert not (tmp_path / "deploy.toml").exists()
     assert shell.sent()["EnableActivityLogCloudWatch"] == "true"
+
+
+def _from_file(tmp_path: Path, text: str) -> None:
+    (tmp_path / "deploy.toml").write_text(text)
+
+
+def test_the_first_deploys_file_says_which_stack_is_meant(
+    shell: FakeAws, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    seen: list[Optional[str]] = []
+    monkeypatch.setattr(cli, "_session", lambda profile: seen.append(profile) or shell)
+    shell.region_name = "us-west-2"  # FakeAws.client asserts the file's region
+    assert main(["deploy", "--target", "ec2", *ARGS[1:5], "--stack-name", "mine", "--profile",
+                 "work", "--yes"]) == 0
+    shell.stacks["mine"] = {**_host(shell, "mine")}
+    shell.events.clear()
+    capsys.readouterr()
+    said = f"From ./deploy.toml: the stack mine in {REGION}, profile work. For another one, give"
+    for command in (["status"], ["deploy", "--yes"]):
+        seen.clear()
+        assert main(command) == 0
+        assert said in capsys.readouterr().out and seen == ["work"]
+    assert shell.sent()["SourceDbSecurityGroupId"] is ...  # only which stack, not its values
+    monkeypatch.setattr(_Tty, "isatty", lambda self: True)
+    monkeypatch.setattr("builtins.input", lambda text: "")
+    assert main(["destroy"]) == 1
+    out, err = capsys.readouterr()
+    assert said in out and "Deleting the single EC2 host app stack mine" in out
+    assert "nothing was deleted" in err
+
+
+@pytest.mark.parametrize("command", [
+    ["status", "--stack-name", "x"], ["status", "--region", REGION], ["destroy", "--yes"],
+    ["deploy", "--yes", "--target", "ec2"], ["deploy", "--yes", "--stack-name", "x"],
+    ["deploy", "--yes", "--region", REGION], [*ARGS, "--dry-run"],
+    ["deploy", "--yes", "--source", "shop"],
+])
+def test_the_file_is_not_used_when_the_command_says_what_it_means(
+    shell: FakeAws, tmp_path: Path, capsys: pytest.CaptureFixture, command: list[str]
+) -> None:
+    _from_file(tmp_path, f"stack-name = 'mine'\nregion = '{REGION}'\n")
+    main(command)
+    out, err = capsys.readouterr()
+    assert "deploy.toml" not in out + err and "mine" not in out + err
+
+
+def test_the_profile_of_the_command_line_beats_the_files(
+    shell: FakeAws, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    seen: list[Optional[str]] = []
+    monkeypatch.setattr(cli, "_session", lambda profile: seen.append(profile) or shell)
+    _from_file(tmp_path, "target = 'ec2'\nprofile = 'file'\nregion = 'eu-west-1'\n")
+    _host(shell)
+    for command in (["status", "--profile", "p"], ["deploy", "--yes", "--profile", "p"]):
+        assert main(command) == 0  # no stack-name in the file: the default one of its target
+        assert f"the stack {HOST} in {REGION}, profile p." in capsys.readouterr().out
+    assert seen == ["p", "p"]
+
+
+@pytest.mark.parametrize("text", ["app = 'another program'\n", "not toml", "source = 'shop'\n"])
+def test_a_file_that_names_no_stack_does_not_stop_status(
+    shell: FakeAws, tmp_path: Path, capsys: pytest.CaptureFixture, text: str
+) -> None:
+    _from_file(tmp_path, text)
+    _deployed(shell)
+    assert main(["status"]) == 0
+    out = capsys.readouterr().out
+    assert f"Stack: {NAME} in {REGION}" in out
+    assert ("./deploy.toml is not used: deploy.toml" in out) is ("source" not in text)
 
 
 def test_deploy_toml_is_git_ignored() -> None:
