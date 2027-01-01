@@ -757,7 +757,7 @@ def test_change_flow_renders_the_stall_instead_of_streaming_all_clear() -> None:
     assert "Sink stalled" in text
     assert "NOT reaching DSQL" in text
     # Actionable, per the project's "what happened, what to do next" rule.
-    assert "RUNNING is not evidence" in text
+    assert "Running is not evidence" in text
     assert "Commit of offsets timed out" in text
     assert "do NOT cut over" in text or "not cut over" in text.lower()
     # Both rate bars still render, so the operator sees the numbers behind the verdict.
@@ -845,7 +845,7 @@ def test_the_idle_line_and_the_empty_lag_line_are_not_green_all_clears() -> None
     src = inspect.getsource(_cdc_monitoring)
     # The idle icon must not carry the Quasar `positive` tone.
     assert 'ui.icon("pause_circle", color="positive")' not in src
-    assert 'ui.icon("pause_circle").classes("text-base text-sky-600")' in src
+    assert 'ui.icon("pause_circle").classes("text-base text-gray-500")' in src
     # "no datapoint" must not be rendered as "no lag", and not in green.
     assert "No replication-lag datapoint in the recent window " in src
     assert "Caught up — no replication lag" not in src

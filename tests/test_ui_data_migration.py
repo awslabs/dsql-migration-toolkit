@@ -5180,7 +5180,7 @@ def test_cdc_state_unknown_notice_names_the_probe_error() -> None:
         _cdc_ui.render_notice = monkeypatch_target  # type: ignore[assignment]
 
     body = " ".join(recorded["bodies"])
-    assert "FAILED" in body and "AccessDenied" in body
+    assert "the live CDC state failed" in body and "AccessDenied" in body
     assert "Re-verifying the target will not help" in body
     assert any("Re-check CDC state" in b for b in recorded["buttons"])
 
@@ -8822,12 +8822,12 @@ def test_the_monitoring_legend_never_turns_a_live_metric_into_a_cutover_verdict(
     # It must say what "caught up" can also mean, and disclaim the cut-over reading.
     assert "snapshot has not reached this table" in lag
     assert "not a cut-over signal on its own" in lag
-    # The reciprocal, on the badge the operator actually scans.
+    # The reciprocal, on the state the operator actually scans.
     assert "does not prove the snapshot has reached this table" in legend
     # Both must point at the authority that IS gated on.
     assert "Validation" in legend and "cut over is gated on it" in legend
     # ...and the one-directional reading it used to be is still there.
-    assert "any non-green badge means investigate" in legend
+    assert "anything but “consistent” means investigate" in legend
 
 
 def test_a_measured_lag_outranks_equal_counts_in_the_consistency_verdict() -> None:
@@ -10048,18 +10048,25 @@ def test_cdc_unstable_message_of_an_update_not_undone_gives_the_command() -> Non
 
 
 @pytest.mark.parametrize("surface", ["card", "preparation"])
-def test_a_stuck_stack_of_this_session_gives_its_own_name_and_region(surface) -> None:
+def test_a_stuck_stack_of_this_session_gives_its_own_name_and_region(
+    monkeypatch, surface
+) -> None:
     # The defaults of cdc_unstable_message name another stack, in no Region.
     from types import SimpleNamespace
 
     from dsql_migrator.ui.data_migration import _cdc_ui
 
     class _Ui(_RecordingUi):
-        def badge(self, text="", *a, color=None, **k):
-            badges[text] = color, (el := super().badge(text, *a, **k))
+        def badge(self, text="", *a, **k):
+            badges[text] = el = super().badge(text, *a, **k)
             return el
 
     badges: dict = {}
+    states: dict = {}
+    monkeypatch.setattr(
+        _cdc_ui, "render_state",
+        lambda _ui, text, *, tone="neutral", **_k: states.update({text: tone}),
+    )
     ui = _Ui()
     state = DataMigrationState()
     state.set_cdc_stack_name("dsql-cdc-a")
@@ -10075,9 +10082,11 @@ def test_a_stuck_stack_of_this_session_gives_its_own_name_and_region(surface) ->
     assert [t for t in ui.texts if "continue-update-rollback" in t and (
         "--stack-name dsql-cdc-a --region eu-west-1 " in t
     )], ui.texts
-    # The colour of the error notice under it, given as an argument or as a prop.
-    color, el = badges["Stuck"]
-    assert color == "negative" or "color=negative outline" in el.props_seen
+    # As serious as the error notice under it.
+    if surface == "card":
+        assert states["Stuck"] == "bad"
+    else:
+        assert "color=negative outline" in badges["Stuck"].props_seen
 
 
 @pytest.mark.parametrize("panel", ["plan", "adopt"])
@@ -14481,11 +14490,13 @@ def test_quarantine_count_reaches_the_row_from_the_job_chunk() -> None:
 
 
 class _SummaryChipUi:
-    """Records badge labels and their tooltips for the state-summary row."""
+    """Records the texts of the state-summary row, their tooltips, and the icon of each text
+    that is a state (None for a plain count)."""
 
     def __init__(self) -> None:
-        self.badges: list[str] = []
+        self.icon_of: dict = {}
         self.tooltips: list[str] = []
+        self._icon = None
 
     class _El:
         def __init__(self, ui):
@@ -14505,9 +14516,12 @@ class _SummaryChipUi:
         def __getattr__(self, _name):
             return lambda *_a, **_k: self
 
-    def badge(self, text="", *_a, **_k):
-        if text:
-            self.badges.append(str(text))
+    def icon(self, name="", *_a, **_k):
+        self._icon = name
+        return self._El(self)
+
+    def label(self, text="", *_a, **_k):
+        self.icon_of[str(text)], self._icon = self._icon, None
         return self._El(self)
 
     def __getattr__(self, _name):
@@ -14526,13 +14540,13 @@ def test_state_summary_chips_flag_dropped_rows() -> None:
     """"Done: 8" alone made a run that permanently dropped rows look clean.
 
     A quarantining table settles as DONE, so the at-a-glance chips were identical to a
-    flawless run's -- the reported screenshot showed exactly that. An amber chip now
-    appears whenever anything was dropped.
+    flawless run's -- the reported screenshot showed exactly that. The count of the dropped
+    rows now appears, as a warning, whenever anything was dropped.
     """
     ui = _summary_chips(_screenshot_rows(1))
 
-    assert any(b.startswith("Done:") for b in ui.badges)
-    assert "Dropped: 1 row" in ui.badges
+    assert any(text.startswith("Done:") for text in ui.icon_of)
+    assert ui.icon_of["Dropped: 1 row"] == "warning"
     tip = " ".join(ui.tooltips)
     assert "permanently dropped" in tip
     assert "the rest of their rows loaded normally" in tip
@@ -14541,8 +14555,20 @@ def test_state_summary_chips_flag_dropped_rows() -> None:
 def test_state_summary_chips_are_unchanged_on_a_clean_run() -> None:
     ui = _summary_chips(_screenshot_rows(0))
 
-    assert any(b.startswith("Done:") for b in ui.badges)
-    assert not any(b.startswith("Dropped:") for b in ui.badges)
+    assert any(text.startswith("Done:") for text in ui.icon_of)
+    assert not any(text.startswith("Dropped:") for text in ui.icon_of)
+
+
+def test_state_summary_marks_only_the_counts_that_need_the_operator() -> None:
+    from dsql_migrator.ui.data_migration import FullLoadTableRow
+
+    def table(name, state):
+        return FullLoadTableRow(table=name, state=state, rows_loaded=0, expected_rows=5,
+                                attempts=1, errors=0, rows_quarantined=0)
+
+    ui = _summary_chips([table("a", "DONE"), table("b", "PENDING"), table("c", "FAILED")])
+    # No count of 0 at all, so none of them can look like a failure.
+    assert ui.icon_of == {"Done: 1": None, "Failed: 1": "error", "Pending: 1": None}
 
 
 def test_state_summary_chip_pluralizes_rows_and_tables() -> None:
@@ -14556,7 +14582,7 @@ def test_state_summary_chip_pluralizes_rows_and_tables() -> None:
     ]
     ui = _summary_chips(many)
 
-    assert "Dropped: 5 rows" in ui.badges
+    assert "Dropped: 5 rows" in ui.icon_of
     assert "across 2 tables" in " ".join(ui.tooltips)
 
 
@@ -14586,26 +14612,36 @@ def test_progress_row_carries_the_dropped_badge_data() -> None:
     assert _quarantined_cell_tooltip(rows["ecommerce.orders"]) == ""
 
 
-def test_status_cell_slot_renders_the_dropped_badge_from_row_data() -> None:
-    # The badge lives in a Quasar slot template, so a wrong row key renders nothing at
-    # runtime with the suite still green. Pin the template's contract: it must be
-    # conditional on the count and read only keys the row mapping supplies.
-    import inspect
+def test_status_cell_slot_renders_the_dropped_rows_from_row_data() -> None:
+    # The cell is a Quasar slot template, so a wrong row key renders nothing at runtime with
+    # the suite still green. Pin the template's contract: it reads only keys the row has, and
+    # a table that dropped nothing has nothing to draw.
     import re
 
+    from dsql_migrator.core.models import ChunkState, MigrationJob
     from dsql_migrator.ui import data_migration as dm
 
-    src = inspect.getsource(dm._render_full_load_progress)
-    start = src.index('"body-cell-state"')
-    template = src[start : start + 800]
+    job = MigrationJob(job_id="j1")
+    job.chunks = [
+        ChunkState(chunk_id="a.media", status="DONE", rows_loaded=12, rows_quarantined=3),
+        ChunkState(chunk_id="a.orders", status="FAILED", rows_loaded=0),
+    ]
+    ui = _DetailRowUi()
+    dm._render_full_load_progress(ui, job, dm.build_full_load_table_rows(job))
 
-    assert 'v-if="props.row.quarantined > 0"' in template, (
-        "the dropped badge must be conditional, not always rendered"
+    template = ui.slots["body-cell-state"]
+    media, orders = ui.rows
+    for key, field in re.findall(r"props\.row\.(\w+)(?:\.(\w+))?", template):
+        value = media[key]
+        assert not field or value[field], f"slot reads props.row.{key}.{field}"
+    assert 'v-if="props.row.quarantined"' in template  # null: nothing drawn
+    assert (media["state"]["text"], media["state"]["icon"]) == ("Done", "check_circle")
+    assert (media["quarantined"]["text"], media["quarantined"]["icon"]) == (
+        "3 dropped", "warning",
     )
-    assert "props.row.quarantined_tooltip" in template
-    # Every row key the template reads must be produced by the row mapping above.
-    for key in set(re.findall(r"props\.row\.(\w+)", template)):
-        assert f'"{key}":' in src, f"slot reads props.row.{key} but no row supplies it"
+    assert "<q-tooltip>{{ props.row.quarantined_tooltip }}</q-tooltip>" in template
+    assert (orders["state"]["text"], orders["state"]["icon"]) == ("Failed", "error")
+    assert orders["quarantined"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -15268,12 +15304,14 @@ _QUAR_MSG = (
 
 
 class _DetailRowUi:
-    """Records labels/badges/icons emitted by the quarantine detail row."""
+    """Records the labels (a state and a tag are labels too) and icons of the quarantine
+    detail row, and the rows and the slots of the table of the load."""
 
     def __init__(self) -> None:
         self.labels: list[str] = []
-        self.badges: list[str] = []
         self.icons: list[str] = []
+        self.rows: list = []
+        self.slots: dict = {}
 
     class _El:
         def __init__(self, ui):
@@ -15293,15 +15331,17 @@ class _DetailRowUi:
             self.labels.append(str(text))
         return self._El(self)
 
-    def badge(self, text="", *_a, **_k):
-        if text:
-            self.badges.append(str(text))
-        return self._El(self)
-
     def icon(self, text="", *_a, **_k):
         if text:
             self.icons.append(str(text))
         return self._El(self)
+
+    def table(self, *_a, rows=(), **_k):
+        self.rows = list(rows)
+        el = self._El(self)
+        el.props = el.classes = lambda *_a, **_k: el
+        el.add_slot = self.slots.__setitem__
+        return el
 
     def __getattr__(self, _name):
         return lambda *_a, **_k: _DetailRowUi._El(self)
@@ -15330,8 +15370,8 @@ def test_quarantine_message_is_split_into_table_pk_and_reason() -> None:
     )
 
     assert "ecommerce.product_media" in ui.labels  # WHICH table, given prominence
-    assert "id=3" in ui.badges  # WHICH row, as its own chip
-    assert "1 row dropped" in ui.badges  # the count leads (it covers truncation too)
+    assert "id=3" in ui.labels  # WHICH row, as its own chip
+    assert "1 row dropped" in ui.labels  # the count leads (it covers truncation too)
     # WHY -- the technical reason, without the redundant "quarantined row pk[...]" stem.
     reason = next(l for l in ui.labels if "1048576" in l)
     assert not reason.startswith("quarantined row pk[")
@@ -15386,7 +15426,7 @@ def test_quarantine_section_has_no_duplicate_header() -> None:
         quarantine_only=True,
     )
 
-    joined = " ".join(ui.labels + ui.badges)
+    joined = " ".join(ui.labels)
     # No header notice -- neither the old table-count wording nor a row-count restatement.
     assert "Quarantined rows (1)" not in joined
     assert "permanently dropped across" not in joined
@@ -15959,14 +15999,14 @@ def test_every_dropped_row_is_listed_not_one_per_table() -> None:
         quarantine_records=records,
     )
 
-    shown = [b for b in ui.badges if b.startswith("id=")]
+    shown = [b for b in ui.labels if b.startswith("id=")]
     assert shown == ["id=3", "id=7", "id=9"], shown
     # GROUPED into one card per table: the table name and the shared reason are stated
     # ONCE, not repeated per row. A card per row also meant three identical "Reload"
     # buttons, since Reload acts on the whole table.
     assert ui.labels.count("ecommerce.product_media") == 1
     assert len([l for l in ui.labels if "1048576" in l]) == 1
-    assert "3 rows dropped" in ui.badges
+    assert "3 rows dropped" in ui.labels
 
 
 def test_quarantine_reload_is_gated_on_a_verified_connection() -> None:
@@ -16064,7 +16104,7 @@ def test_quarantine_detail_falls_back_to_per_table_without_records() -> None:
         ui, job, rows, reload_table=lambda _n: None, quarantine_only=True,
     )
 
-    assert [b for b in ui.badges if b.startswith("id=")] == ["id=3"]
+    assert [b for b in ui.labels if b.startswith("id=")] == ["id=3"]
 
 
 def test_error_log_download_sits_with_the_detail_not_under_the_accept_button() -> None:
@@ -16263,13 +16303,13 @@ def test_grouped_card_offers_one_reload_per_table_not_per_row() -> None:
 
     assert ui.buttons == ["Reload"]  # ONE, not three
     assert ui.labels.count("t") == 1
-    assert "3 rows dropped" in ui.badges
+    assert "3 rows dropped" in ui.labels
 
 
 def test_grouped_card_truncates_a_long_primary_key_list() -> None:
     """Many dropped rows must not produce an unbounded wall of chips.
 
-    The count badge still reports the true total, and the full list is always in the
+    The count still reports the true total, and the full list is always in the
     downloadable error log -- so truncating the chips loses nothing.
     """
     from dsql_migrator.ui.data_migration import (
@@ -16285,11 +16325,11 @@ def test_grouped_card_truncates_a_long_primary_key_list() -> None:
     ):
         _quarantine_detail_row(ui, table=table, primary_keys=pks, reasons=reasons)
 
-    chips = [b for b in ui.badges if b.startswith("id=")]
+    chips = [b for b in ui.labels if b.startswith("id=")]
     assert len(chips) == _QUARANTINE_PK_CHIP_LIMIT
     assert f"+{total - _QUARANTINE_PK_CHIP_LIMIT} more" in ui.labels
-    # The badge reports the REAL total, so the truncation cannot under-report.
-    assert f"{total} rows dropped" in ui.badges
+    # The count is the REAL total, so the truncation cannot under-report.
+    assert f"{total} rows dropped" in ui.labels
 
 
 # ---------------------------------------------------------------------------
@@ -19421,7 +19461,7 @@ def test_delete_in_flight_replaces_the_streaming_badge() -> None:
 
     assert cdc_teardown_badge(state, _TeardownJobManager("RUNNING")) == (
         "Deleting…",
-        "primary",
+        "active",
     )
 
 
@@ -19435,7 +19475,7 @@ def test_stop_in_flight_is_named_distinctly_from_delete() -> None:
 
     assert cdc_teardown_badge(state, _TeardownJobManager("RUNNING")) == (
         "Stopping…",
-        "primary",
+        "active",
     )
 
 
@@ -25392,6 +25432,9 @@ def test_prereq_table_shows_the_observed_value_and_the_remediation() -> None:
                     # prerequisite table now sets one (wrap-cells) after .classes().
                     return self
 
+                def add_slot(self, *_a, **_k):
+                    return self
+
             return _E()
 
     dm._render_prereq_table(
@@ -26094,7 +26137,7 @@ def test_a_failed_unique_index_is_reported_as_a_missing_constraint() -> None:
 
 def _index_failures_panel(monkeypatch, failures_by_table):
     """Record each table's post-load index failures as the Full Load does, then render the
-    Full Load panel for those DONE tables: ``(stored messages, notices, badges)``."""
+    Full Load panel for those DONE tables: ``(stored messages, notices, labels)``."""
     from dsql_migrator.core.error_log import ErrorLogStore
     from dsql_migrator.core.models import ChunkState, MigrationJob
     from dsql_migrator.ui.data_migration import _full_load_ui as flu
@@ -26119,7 +26162,7 @@ def _index_failures_panel(monkeypatch, failures_by_table):
         ui, job, build_full_load_table_rows(job, None, messages), reload_table=lambda _n: None
     )
     index_notices = [n for n in notices if "ndex" in str(n.get("header", ""))]
-    return messages, index_notices, ui.badges
+    return messages, index_notices, ui.labels
 
 
 def test_g22_an_unconfirmed_unique_index_is_reported_not_confirmed_never_missing(
@@ -30586,7 +30629,7 @@ def test_a_not_checked_group_does_not_read_not_applicable() -> None:
         skip(PrerequisiteCheckId.BINLOG_RETENTION, not_checked=False),
         skip(PrerequisiteCheckId.GTID_MODE, not_checked=False),
     ]
-    assert _category_summary(mixed) == "1 not checked · 3 skipped"
+    assert _category_summary(mixed) == "1 not checked · 3 not applicable"
     # Unchanged when nothing is not_checked.
     assert _category_summary(mixed[1:]) == "Not applicable for this mode"
 

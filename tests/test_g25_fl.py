@@ -582,7 +582,7 @@ def test_an_unconfirmed_unique_index_beside_a_missing_plain_one_is_no_missing_co
     # FAILS WITHOUT THE FIX: "Unique index NOT created (2) -- the data loaded, but a
     # constraint is missing ... the target now does not [enforce it] ... create it BEFORE
     # cutting over", for a unique index that exists and a missing index that is not unique.
-    _messages, notices, badges = _index_failures_panel(
+    _messages, notices, labels = _index_failures_panel(
         monkeypatch, {"shop.orders": _unconfirmed(), "shop.items": _PLAIN_MISSING}
     )
     (notice,) = notices
@@ -594,14 +594,14 @@ def test_an_unconfirmed_unique_index_beside_a_missing_plain_one_is_no_missing_co
     assert "constraint is missing" not in notice["header"]
     assert "the target now does not" not in notice["body"]
     assert "one of them is a UNIQUE index, so check BEFORE cutting over." in notice["body"]
-    assert "shop.orders · Done — index not confirmed" in badges
-    assert "shop.items · Done — index missing" in badges
+    assert "shop.orders · Done — index not confirmed" in labels
+    assert "shop.items · Done — index missing" in labels
 
 
 def test_a_missing_unique_index_beside_an_unconfirmed_plain_one_still_says_not_created(
     monkeypatch,
 ) -> None:
-    _messages, notices, _badges = _index_failures_panel(
+    _messages, notices, _labels = _index_failures_panel(
         monkeypatch,
         {"shop.orders": _unconfirmed("CREATE INDEX ASYNC ix_a ON t (a)"),
          "shop.items": _UNIQUE_MISSING},
@@ -617,7 +617,7 @@ def test_a_missing_unique_index_beside_an_unconfirmed_plain_one_still_says_not_c
 
 
 def test_a_mix_of_unique_indexes_names_both_remedies(monkeypatch) -> None:
-    _messages, notices, _badges = _index_failures_panel(
+    _messages, notices, _labels = _index_failures_panel(
         monkeypatch, {"shop.orders": _unconfirmed(), "shop.items": _UNIQUE_MISSING}
     )
     (notice,) = notices
@@ -628,7 +628,7 @@ def test_a_mix_of_unique_indexes_names_both_remedies(monkeypatch) -> None:
 
 def test_a_mix_of_plain_indexes_names_both_groups_as_an_info(monkeypatch) -> None:
     # FAILS WITHOUT THE FIX: "Indexes not created (2)" for an index that may exist.
-    _messages, notices, _badges = _index_failures_panel(
+    _messages, notices, _labels = _index_failures_panel(
         monkeypatch,
         {"shop.orders": _unconfirmed("CREATE INDEX ASYNC ix_a ON t (a)"),
          "shop.items": _PLAIN_MISSING},
@@ -661,7 +661,7 @@ def _as_the_step_renders_it(monkeypatch, failures_by_table, *, then=None):
     DDL order), then render the panel exactly as ``_live_detail`` does: one row per table
     from its LATEST message, and EVERY record as ``quarantine_records``. ``then`` records
     ``{table: message}`` after them, that table's chunk FAILED. Returns ``(index notices,
-    badges, labels)``."""
+    labels)``."""
     from datetime import datetime, timezone
 
     from dsql_migrator.core.error_log import ErrorLogStore
@@ -701,7 +701,7 @@ def _as_the_step_renders_it(monkeypatch, failures_by_table, *, then=None):
             (str(r.table), str(r.message)) for r in full_load_error_records_for(log, job)
         ],
     )
-    return [n for n in notices if "ndex" in str(n.get("header", ""))], ui.badges, ui.labels
+    return [n for n in notices if "ndex" in str(n.get("header", ""))], ui.labels
 
 
 def test_two_unconfirmed_indexes_on_one_table_keep_the_unique_warning(monkeypatch) -> None:
@@ -709,14 +709,14 @@ def test_two_unconfirmed_indexes_on_one_table_keep_the_unique_warning(monkeypatc
     # message (ix_b) the table read "Indexes not confirmed (1) -- the data loaded
     # completely" (info), with no word of the unique index.
     failures = _index_pass(_IndexCatalog(failures=[("XX000", False)] * 6))
-    notices, badges, labels = _as_the_step_renders_it(monkeypatch, {"shop.orders": failures})
+    notices, labels = _as_the_step_renders_it(monkeypatch, {"shop.orders": failures})
     (notice,) = notices
     assert notice["tone"] == "warning"
     assert notice["header"] == (
         "Indexes not confirmed (2, 1 unique) — the data loaded; check that the unique index "
         "exists before cutting over"
     )
-    assert badges.count("shop.orders · Done — index not confirmed") == 2
+    assert labels.count("shop.orders · Done — index not confirmed") == 2
     # Each index is listed, the unique one too, so the operator knows which to check.
     assert [m.split(":")[1].strip() for m in labels if m.startswith("index not")] == [
         "UNIQUE ux_a", "ix_b"
@@ -727,14 +727,14 @@ def test_two_missing_indexes_on_one_table_keep_the_missing_constraint(monkeypatc
     # FAILS WITHOUT THE FIX: "Indexes not created (1) -- the data loaded completely" (info)
     # for a table whose UNIQUE index is known missing. Both names were another table's.
     failures = _index_pass(_IndexCatalog(existing={"ux_a", "ix_b"}))
-    notices, badges, _labels = _as_the_step_renders_it(monkeypatch, {"shop.orders": failures})
+    notices, labels = _as_the_step_renders_it(monkeypatch, {"shop.orders": failures})
     (notice,) = notices
     assert notice["tone"] == "warning"
     assert notice["header"] == (
         "Indexes NOT created (2, 1 unique) — the data loaded, but a constraint is missing"
     )
     assert "create it BEFORE cutting over" in notice["body"]
-    assert badges.count("shop.orders · Done — index missing") == 2
+    assert labels.count("shop.orders · Done — index missing") == 2
 
 
 _PLAIN_DDLS = tuple(f"CREATE INDEX ASYNC ix_{c} ON t ({c})" for c in "bcd")
@@ -746,20 +746,20 @@ def test_one_unique_among_four_unconfirmed_indexes_is_counted_apart(monkeypatch)
     # THE FIX: "Unique index not confirmed (4)" -- four unique indexes, where one exists.
     failures = _index_pass(_IndexCatalog(failures=[("XX000", False)] * 12),
                            ddls=(_UNIQUE_DDL, *_PLAIN_DDLS))
-    (notice,), badges, _labels = _as_the_step_renders_it(monkeypatch, {"shop.orders": failures})
+    (notice,), labels = _as_the_step_renders_it(monkeypatch, {"shop.orders": failures})
     assert notice["tone"] == "warning"
     assert notice["header"] == (
         "Indexes not confirmed (4, 1 unique) — the data loaded; check that the unique index "
         "exists before cutting over"
     )
-    assert badges.count("shop.orders · Done — index not confirmed") == 4
+    assert labels.count("shop.orders · Done — index not confirmed") == 4
 
 
 def test_one_unique_among_four_missing_indexes_is_counted_apart(monkeypatch) -> None:
     # Every name was another table's. FAILS WITHOUT THE FIX: "Unique index NOT created (4)".
     failures = _index_pass(_IndexCatalog(existing={"ux_a", "ix_b", "ix_c", "ix_d"}),
                            ddls=(_UNIQUE_DDL, *_PLAIN_DDLS))
-    (notice,), _badges, _labels = _as_the_step_renders_it(
+    (notice,), _labels = _as_the_step_renders_it(
         monkeypatch, {"shop.orders": failures}
     )
     assert notice["tone"] == "warning"
@@ -771,7 +771,7 @@ def test_one_unique_among_four_missing_indexes_is_counted_apart(monkeypatch) -> 
 def test_the_unique_count_spans_the_tables(monkeypatch) -> None:
     # One unique index on one table, a plain one on each of two others. FAILS WITHOUT THE
     # FIX: "Unique index NOT created (3)".
-    _messages, (notice,), _badges = _index_failures_panel(
+    _messages, (notice,), _labels = _index_failures_panel(
         monkeypatch,
         {"shop.orders": _UNIQUE_MISSING, "shop.items": _PLAIN_MISSING,
          "shop.users": ["ix_name: more than 24 indexes per table are not allowed"]},
@@ -784,7 +784,7 @@ def test_the_unique_count_spans_the_tables(monkeypatch) -> None:
 def test_two_unique_among_three_unconfirmed_indexes_are_named_in_the_plural(monkeypatch):
     failures = _index_pass(_IndexCatalog(failures=[("XX000", False)] * 9),
                            ddls=(_UNIQUE_DDL, _IX_B, _UX_E))
-    (notice,), _badges, _labels = _as_the_step_renders_it(
+    (notice,), _labels = _as_the_step_renders_it(
         monkeypatch, {"shop.orders": failures}
     )
     assert notice["header"] == (
@@ -806,7 +806,7 @@ def test_the_unconfirmed_unique_indexes_of_a_mix_are_counted(monkeypatch, second
     # WITHOUT THE FIX (two-unique): "check that the unique index exists" and "one of them is
     # a UNIQUE index", so an operator checked one constraint and could cut over with the
     # other one missing.
-    _messages, (notice,), badges = _index_failures_panel(
+    _messages, (notice,), labels = _index_failures_panel(
         monkeypatch,
         {"shop.orders": _unconfirmed(), "shop.users": _unconfirmed(second),
          "shop.items": _PLAIN_MISSING},
@@ -819,7 +819,7 @@ def test_the_unconfirmed_unique_indexes_of_a_mix_are_counted(monkeypatch, second
     assert notice["body"].endswith(
         f"create only the ones that are missing — {note}, so check BEFORE cutting over."
     )
-    assert [b for b in badges if "· Done — index" in b] == [
+    assert [b for b in labels if "· Done — index" in b] == [
         "shop.orders · Done — index not confirmed",
         "shop.users · Done — index not confirmed",
         "shop.items · Done — index missing",
@@ -830,7 +830,7 @@ def test_two_unconfirmed_unique_indexes_beside_a_missing_unique_one_are_counted(
     # The missing UNIQUE index keeps the "constraint is missing" header and its create; the
     # check names both unconfirmed UNIQUE indexes. FAILS WITHOUT THE FIX: "one of them is a
     # UNIQUE index".
-    _messages, (notice,), _badges = _index_failures_panel(
+    _messages, (notice,), _labels = _index_failures_panel(
         monkeypatch,
         {"shop.orders": _unconfirmed(), "shop.users": _unconfirmed(_UX_E),
          "shop.items": _UNIQUE_MISSING},
@@ -857,7 +857,7 @@ def test_two_unconfirmed_unique_indexes_beside_a_missing_unique_one_are_counted(
 ], ids=["missing", "not-confirmed"])
 def test_only_unique_indexes_keep_the_unique_index_header(monkeypatch, catalog, header):
     failures = _index_pass(catalog(), ddls=(_UNIQUE_DDL, _UX_E))
-    (notice,), _badges, _labels = _as_the_step_renders_it(
+    (notice,), _labels = _as_the_step_renders_it(
         monkeypatch, {"shop.orders": failures}
     )
     assert (notice["tone"], notice["header"]) == ("warning", header)
@@ -868,14 +868,14 @@ def test_a_missing_unique_then_an_unconfirmed_index_on_one_table_names_both(monk
     # was false whenever both were on one table.
     # ux_a is refused outright (0A000); ix_b's XX000 landed, its retry found the name taken.
     failures = _index_pass(_IndexCatalog(failures=[("0A000", False), ("XX000", True)]))
-    notices, badges, _labels = _as_the_step_renders_it(monkeypatch, {"shop.orders": failures})
+    notices, labels = _as_the_step_renders_it(monkeypatch, {"shop.orders": failures})
     (notice,) = notices
     assert notice["tone"] == "warning"
     assert notice["header"] == (
         "Indexes NOT created (1), not confirmed (1) — the data loaded, but a constraint is "
         "missing"
     )
-    assert [b for b in badges if "· Done — index" in b] == [
+    assert [b for b in labels if "· Done — index" in b] == [
         "shop.orders · Done — index missing", "shop.orders · Done — index not confirmed"
     ]
 
@@ -884,14 +884,14 @@ def test_an_unconfirmed_unique_then_a_missing_index_on_one_table_names_both(monk
     # ux_a's XX000 landed (its retry then found the name taken); ix_b's name was another
     # table's from the start.
     failures = _index_pass(_IndexCatalog(failures=[("XX000", True)], existing={"ix_b"}))
-    notices, badges, _labels = _as_the_step_renders_it(monkeypatch, {"shop.orders": failures})
+    notices, labels = _as_the_step_renders_it(monkeypatch, {"shop.orders": failures})
     (notice,) = notices
     assert notice["tone"] == "warning"
     assert notice["header"] == (
         "Indexes not created (1), not confirmed (1) — the data loaded; check that the unique "
         "index exists before cutting over"
     )
-    assert [b for b in badges if "· Done — index" in b] == [
+    assert [b for b in labels if "· Done — index" in b] == [
         "shop.orders · Done — index not confirmed", "shop.orders · Done — index missing"
     ]
 
@@ -899,7 +899,7 @@ def test_an_unconfirmed_unique_then_a_missing_index_on_one_table_names_both(monk
 def test_a_table_listed_among_the_failures_gets_no_index_entry(monkeypatch) -> None:
     # Its latest record is a real failure: it is not "Done", so its earlier index records
     # are not reported as a Done table's (as before: it was never judged by them).
-    notices, badges, _labels = _as_the_step_renders_it(
+    notices, labels = _as_the_step_renders_it(
         monkeypatch,
         {"shop.orders": _index_pass(_IndexCatalog(existing={"ux_a", "ix_b"})),
          "shop.items": _PLAIN_MISSING},
@@ -907,8 +907,8 @@ def test_a_table_listed_among_the_failures_gets_no_index_entry(monkeypatch) -> N
     )
     (notice,) = notices
     assert notice["header"] == "Indexes not created (1) — the data loaded completely"
-    assert badges.count("shop.items · Done — index missing") == 1
-    assert not any(b.startswith("shop.orders · Done") for b in badges)
+    assert labels.count("shop.items · Done — index missing") == 1
+    assert not any(b.startswith("shop.orders · Done") for b in labels)
 
 
 def test_the_live_step_judges_the_index_notice_from_every_record(monkeypatch) -> None:
@@ -1022,7 +1022,7 @@ def test_a_create_whose_connection_dropped_after_it_landed_is_not_confirmed(
     )
     assert is_unconfirmed_index_failure(failure)
     assert UNCONFIRMED_INDEX_NOTE not in failure  # no XX000 claimed
-    messages, notices, badges = _index_failures_panel(monkeypatch, {"shop.orders": failures})
+    messages, notices, labels = _index_failures_panel(monkeypatch, {"shop.orders": failures})
     assert messages["shop.orders"].startswith("index not confirmed: UNIQUE ux_a: ")
     (notice,) = notices
     assert notice["header"] == (
@@ -1030,7 +1030,7 @@ def test_a_create_whose_connection_dropped_after_it_landed_is_not_confirmed(
         "cutting over"
     )
     assert "or the connection dropped" in notice["body"]
-    assert "shop.orders · Done — index not confirmed" in badges
+    assert "shop.orders · Done — index not confirmed" in labels
 
 
 def test_a_drop_whose_create_never_landed_is_simply_created_on_the_retry() -> None:

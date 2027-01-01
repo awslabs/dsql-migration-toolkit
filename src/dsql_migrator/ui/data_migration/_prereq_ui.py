@@ -6,7 +6,7 @@
 The prerequisite-check panel Full Load, CDC and the combined Full load + CDC type share
 (``_render_prerequisites_panel``: the intro, the Check button and the results), the results
 it renders by category (``_render_prereq_results``, ``_render_prereq_category``,
-``_render_prereq_table`` and the status colors and icons they use), the combined panel's
+``_render_prereq_table`` and the words and tones they use), the combined panel's
 per-phase verdicts (``_CDC_ONLY_CHECK_IDS``, ``prereq_phase_tag``, ``PrereqPhaseVerdict``,
 ``prereq_phase_verdicts``, ``_render_prereq_phase_verdicts``), and the PostgreSQL
 gapless-handoff choice the panel shows beside a failure a re-snapshot resolves
@@ -41,7 +41,12 @@ from dsql_migrator.core.models import (
     PrerequisiteResult,
     PrerequisiteStatus,
 )
-from dsql_migrator.ui.design import WRAP_CELLS_PROP, notice_container, render_notice
+from dsql_migrator.ui.design import (
+    WRAP_CELLS_PROP,
+    notice_container,
+    render_notice,
+    render_state,
+)
 from dsql_migrator.ui.data_migration._models import (
     MigrationType,
     PrereqCategoryGroup,
@@ -50,6 +55,7 @@ from dsql_migrator.ui.data_migration._models import (
     prereq_scope_gap,
     resnapshot_resolvable_failures,
 )
+from dsql_migrator.ui.data_migration._state_cell import state_cell, state_cell_html
 
 
 # Checks that only CDC requires (MySQL binlog/GTID, PostgreSQL WAL/replication, MSK).
@@ -496,25 +502,21 @@ def _render_gapless_choice(
             )
 
 
-# Quasar color names for each prerequisite check status badge. INFO is a calm
-# blue (an optional recommendation / expected state), distinct from the amber
-# WARN (something is off).
-_PREREQ_STATUS_COLORS: dict[PrerequisiteStatus, str] = {
-    PrerequisiteStatus.PASS: "positive",
-    PrerequisiteStatus.FAIL: "negative",
-    PrerequisiteStatus.WARN: "warning",
-    PrerequisiteStatus.INFO: "info",
-    PrerequisiteStatus.SKIP: "grey",
+# What the page says of a check's result, worst first: its word, and the tone of its state.
+# The list stands in this order, so that what has to be fixed is read first.
+_PREREQ_RESULT_STATES: dict[PrerequisiteStatus, tuple[str, str]] = {
+    PrerequisiteStatus.FAIL: ("Failed", "bad"),
+    PrerequisiteStatus.WARN: ("Warning", "warning"),
+    PrerequisiteStatus.INFO: ("Recommendation", "neutral"),
+    PrerequisiteStatus.PASS: ("Passed", "ok"),
+    PrerequisiteStatus.SKIP: ("Not applicable", "neutral"),
 }
 
-# Material icon name for each prerequisite status, shown on the category header.
-_PREREQ_STATUS_ICONS: dict[PrerequisiteStatus, str] = {
-    PrerequisiteStatus.PASS: "check_circle",
-    PrerequisiteStatus.FAIL: "error",
-    PrerequisiteStatus.WARN: "warning",
-    PrerequisiteStatus.INFO: "info",
-    PrerequisiteStatus.SKIP: "remove_circle_outline",
-}
+
+def _worst_first(items: Sequence) -> list:
+    """Checks, or categories of checks, by their result. Equal results keep their order."""
+    order = list(_PREREQ_RESULT_STATES)
+    return sorted(items, key=lambda item: order.index(item.status))
 
 
 def _render_prereq_results(
@@ -535,29 +537,33 @@ def _render_prereq_results(
         label = "Full Load"
     else:
         label = "CDC"
-    verdict = "Can proceed" if report.can_proceed else "Blocked"
-    color = "positive" if report.can_proceed else "negative"
     with ui.row().classes("items-center gap-2"):
         ui.label(f"{label} prerequisites").classes("text-sm font-semibold")
-        ui.badge(verdict).props(f"color={color}")
+        render_state(
+            ui,
+            "Can proceed" if report.can_proceed else "Blocked",
+            tone="ok" if report.can_proceed else "bad",
+        )
     # In the combined panel, also show a PER-PHASE verdict so a CDC-only failure
     # (e.g. binlog not ROW) reads as "Full Load can proceed, CDC blocked" instead
     # of a single ambiguous "Blocked" that looks like the Full Load itself failed.
     if combined:
         _render_prereq_phase_verdicts(ui, report)
     with ui.column().classes("w-full gap-1"):
-        for group in group_prereq_results(report.results):
+        for group in _worst_first(group_prereq_results(report.results)):
             _render_prereq_category(ui, group, combined=combined)
 
 
 def _render_prereq_phase_verdicts(ui, report) -> None:
-    """Render the Full Load / CDC per-phase verdict badges + a clarifying note."""
+    """Render the Full Load / CDC per-phase verdicts + a clarifying note."""
     verdicts = prereq_phase_verdicts(report)
     with ui.row().classes("items-center gap-3 flex-wrap"):
         for v in verdicts:
-            color = "positive" if v.can_proceed else "negative"
-            text = f"{v.phase}: {'Can proceed' if v.can_proceed else 'Blocked'}"
-            ui.badge(text).props(f"color={color} outline")
+            render_state(
+                ui,
+                f"{v.phase}: {'Can proceed' if v.can_proceed else 'Blocked'}",
+                tone="ok" if v.can_proceed else "bad",
+            )
     full = next((v for v in verdicts if v.phase == "Full Load"), None)
     cdc = next((v for v in verdicts if v.phase == "CDC"), None)
     # When only the CDC phase is blocked, spell out that the Full Load can still
@@ -584,8 +590,6 @@ def _render_prereq_category(
     ui, group: PrereqCategoryGroup, *, combined: bool = False
 ) -> None:
     """Render one category as a collapsible section with a status header."""
-    color = _PREREQ_STATUS_COLORS[group.status]
-    icon = _PREREQ_STATUS_ICONS[group.status]
     # Draw attention to sections that need action; collapse the rest.
     expanded = group.status in (PrerequisiteStatus.FAIL, PrerequisiteStatus.WARN)
     with ui.expansion(value=expanded).classes("w-full").props(
@@ -593,9 +597,9 @@ def _render_prereq_category(
     ) as exp:
         with exp.add_slot("header"):
             with ui.row().classes("items-center gap-2 w-full no-wrap"):
-                ui.icon(icon).props(f"color={color}")
                 ui.label(group.category.value).classes("text-sm font-semibold")
-                ui.badge(group.summary).props(f"color={color} outline")
+                _word, tone = _PREREQ_RESULT_STATES[group.status]
+                render_state(ui, group.summary, tone=tone)
         _render_prereq_table(ui, group.results, combined=combined)
         # NOTE: no cdc-stack deploy guide inside a category. MSK/MSK Connect are not
         # prerequisites: the cdc-stack (MSK) is deployed on this step -- offered at
@@ -607,7 +611,7 @@ def _render_prereq_category(
 def _render_prereq_table(
     ui, results: Sequence[PrerequisiteResult], *, combined: bool = False
 ) -> None:
-    """Render one category's checks as a compact results table.
+    """Render one category's checks as a compact results table, the worst results first.
 
     In the combined "Full load + CDC" panel an extra "Phase" column tags each
     check with the phase that needs it (Full Load + CDC vs CDC), so the single
@@ -615,7 +619,7 @@ def _render_prereq_table(
     """
     columns = [
         {"name": "check", "label": "Check", "field": "check", "align": "left"},
-        {"name": "status", "label": "Status", "field": "status"},
+        {"name": "status", "label": "Status", "field": "status", "align": "left"},
         {
             "name": "detail",
             "label": "Detail / remediation",
@@ -628,11 +632,17 @@ def _render_prereq_table(
         columns.insert(
             1, {"name": "phase", "label": "Phase", "field": "phase", "align": "left"}
         )
+
+    def _state(result: PrerequisiteResult) -> dict[str, str]:
+        word, tone = _PREREQ_RESULT_STATES[result.status]
+        # The source did not answer: the check applies, it was only not asked.
+        return state_cell("Not checked" if result.not_checked else word, tone)
+
     rows = [
         {
             "check": result.title
             + (f" ({result.target})" if result.target else ""),
-            "status": result.status.value,
+            "status": _state(result),
             # BOTH, not "remediation or detail". ``detail`` carries the OBSERVED value and
             # ``remediation`` the instruction, and preferring remediation dropped the
             # measurement on every FAIL/WARN row -- so SLOT_WAL_RETENTION told the operator
@@ -647,7 +657,7 @@ def _render_prereq_table(
                 else {}
             ),
         }
-        for result in results
+        for result in _worst_first(results)
     ]
     # WRAP the cells. "Detail / remediation" is by far the widest column -- a failed
     # PostgreSQL replication-objects check carries ~800 characters of detail plus
@@ -655,6 +665,9 @@ def _render_prereq_table(
     # clipped ("The connector does n...") and only reachable through a horizontal
     # scrollbar. The longest remediation is the one the operator most needs and was the
     # least visible. Costs row height, which the page can scroll; see WRAP_CELLS_PROP.
-    ui.table(columns=columns, rows=rows, row_key="check").classes("w-full").props(
+    table = ui.table(columns=columns, rows=rows, row_key="check").classes("w-full").props(
         WRAP_CELLS_PROP
+    )
+    table.add_slot(
+        "body-cell-status", f'<q-td :props="props">{state_cell_html("status")}</q-td>'
     )

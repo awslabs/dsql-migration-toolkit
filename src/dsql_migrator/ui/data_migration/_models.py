@@ -2281,7 +2281,7 @@ def _category_summary(results: Sequence[PrerequisiteResult]) -> str:
     """Return a short per-status count line for a category (e.g. ``1 failed · 2 passed``).
 
     A SKIP that stands in for a check NOT RUN because the source was unreachable
-    (``not_checked``) counts as "not checked", never as "skipped": an all-SKIP Source
+    (``not_checked``) counts as "not checked", never as "not applicable": an all-SKIP Source
     Configuration group read "Not applicable for this mode" for checks that very much
     apply, they just could not be asked.
     """
@@ -2299,7 +2299,7 @@ def _category_summary(results: Sequence[PrerequisiteResult]) -> str:
         (PrerequisiteStatus.WARN, "warning"),
         (PrerequisiteStatus.INFO, "recommendation"),
         (PrerequisiteStatus.PASS, "passed"),
-        (PrerequisiteStatus.SKIP, "skipped"),
+        (PrerequisiteStatus.SKIP, "not applicable"),
     )
     # Statuses whose label pluralizes by adding 's' (e.g. 2 warnings, 2
     # recommendations); the rest read the same singular/plural (passed, failed).

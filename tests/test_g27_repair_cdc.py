@@ -438,7 +438,7 @@ _MANUAL_REMEDY = (
     "\"Resume from the Full Load's slot instead\" on the CDC start point card."
 )
 _UNFINISHED_RECOPIED_REMEDY = (
-    "Retry the failed tables first: once the load reaches DONE the slot is honoured again and the "
+    "Retry the failed tables first: once the load is complete the slot is honoured again and the "
     "resume from it comes back on its own, with no re-read -- gapless only if this Full Load did "
     "not append to rows already on the target. If it did, {rerun} instead{note}."
 )
@@ -550,7 +550,7 @@ def test_the_pg_unfinished_load_states_the_condition(monkeypatch) -> None:
     brief = _deploy_brief(monkeypatch, state, job)
     assert (
         "Retry the failed tables first — the resume from the slot comes back on its own once the "
-        "load reaches DONE, gapless only if this Full Load did not append to rows already on the "
+        "load is complete, gapless only if this Full Load did not append to rows already on the "
         "target."
     ) in brief
     assert "the gapless resume comes back on its own" not in brief
@@ -573,7 +573,7 @@ def test_the_pg_unfinished_first_copy_keeps_todays_text(monkeypatch) -> None:
     texts = " ".join(_card(state, job, session=_pg_session()).texts)
     assert "the gapless resume comes back on its own, with no re-read." in texts
     brief = _deploy_brief(monkeypatch, state, job)
-    assert "the gapless resume comes back on its own once the load reaches DONE." in brief
+    assert "the gapless resume comes back on its own once the load is complete." in brief
 
 
 # --- [GTID-only] the re-run that takes a new copy names Drop & reload --------------------------

@@ -3555,7 +3555,7 @@ def _log_sink_stall_transition(previous, current) -> None:
                 detail=(
                     "The source is producing changes but the sink has applied none "
                     f"({rates}), so changes are not reaching DSQL. The connector can "
-                    "still report RUNNING with no errored task while this happens. Do "
+                    "still report Running with no errored task while this happens. Do "
                     "not cut over until the sink send rate recovers."
                 ),
             )
@@ -4012,16 +4012,6 @@ def read_source_version_once(session) -> Optional[str]:
     finally:
         if engine is not None:
             engine.dispose()
-
-
-# Tailwind tone -> (border, background, icon-color, icon) for the health cards.
-_CDC_TONE_STYLE = {
-    "ok": ("border-green-200", "bg-green-50", "positive", "check_circle"),
-    "warn": ("border-amber-300", "bg-amber-50", "warning", "warning"),
-    "neutral": ("border-gray-200", "bg-gray-50", "grey", "help_outline"),
-    "bad": ("border-red-300", "bg-red-50", "negative", "error"),
-    "alarm": ("border-red-300", "bg-red-50", "negative", "error"),
-}
 
 
 def cdc_discovery_fingerprint(migration_state) -> tuple:

@@ -12,7 +12,7 @@ Pinned here:
   as ``dm.<name>`` (``migratable_table_names``, ``target_existing_table_names``,
   ``default_migration_selection``, ``effective_migration_selection``), and no test reads
   several of the private ones there (``_split_migration_schema``, ``_render_gapless_choice``,
-  ``_PREREQ_STATUS_COLORS``, ...): without this check, dropping one from the re-export would
+  ``_PREREQ_RESULT_STATES``, ...): without this check, dropping one from the re-export would
   leave the suite green;
 * the one-directional imports both docstrings state: neither module imports the package
   ``__init__``, or ``_cdc_ui`` (which reads two of the package's helpers, each inside a
@@ -87,7 +87,7 @@ def test_the_package_re_exports_every_name_the_two_modules_define() -> None:
     assert {
         "_CDC_ONLY_CHECK_IDS",
         "PrereqPhaseVerdict",
-        "_PREREQ_STATUS_COLORS",
+        "_PREREQ_RESULT_STATES",
         "_render_gapless_choice",
         "_render_prerequisites_panel",
     } <= set(moved["_prereq_ui"])
