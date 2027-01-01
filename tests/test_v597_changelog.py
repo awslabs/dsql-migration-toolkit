@@ -43,13 +43,17 @@ from __future__ import annotations
 
 import dataclasses
 import re
-import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import yaml
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 from dsql_migrator.core.converter import TableConversion, table_type_index
 from dsql_migrator.core.models import (

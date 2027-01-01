@@ -1182,6 +1182,11 @@ _TIME_TEXT_RE = re.compile(r"(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?")
 # timestamptz is read in the session's zone, which DsqlConnector pins to UTC. What
 # ``datetime`` cannot hold stays text, spelled the same on both ends (ISO DateStyle, UTC).
 _DATE_KEY_OIDS = (DATE_OID, TIMESTAMP_OID, TIMESTAMPTZ_OID)
+# PostgreSQL's ISO text of a timestamp. Python 3.10's ``fromisoformat`` reads a fraction of 3 or
+# 6 digits only, and no offset of hours alone ("+00", what a timestamptz always ends with in UTC).
+_TIMESTAMP_TEXT_RE = re.compile(
+    r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?([+-]\d{2})?(:\d{2}(?::\d{2})?)?"
+)
 
 # uuid keys, by the same type report. A CHAR(36) key whose target type was changed to uuid
 # arrives as text while the SELECT reads psycopg's ``uuid.UUID``: never equal. PostgreSQL
@@ -1344,12 +1349,21 @@ def same_key_error(
     return f"{same} in the Aurora DSQL type of {keys}"
 
 
+def _parse_timestamp(text: str) -> datetime:
+    """A timestamp's text as ``datetime.fromisoformat`` reads it from Python 3.11 on."""
+    match = _TIMESTAMP_TEXT_RE.fullmatch(text)
+    if match and (match[3] or not match[4]):
+        offset = f"{match[3]}{match[4] or ':00'}" if match[3] else ""
+        text = f"{match[1]}.{(match[2] or '').ljust(6, '0')}{offset}"
+    return datetime.fromisoformat(text)
+
+
 def _date_key_value(value: object, type_code: object) -> object:
     """A date / timestamp / timestamptz key as one Python value (see :data:`_DATE_KEY_OIDS`)."""
     if type_code != DATE_OID and type(value) is date:
         value = datetime(value.year, value.month, value.day)  # a MySQL DATE: its midnight is stored
     if isinstance(value, str):
-        parse = date.fromisoformat if type_code == DATE_OID else datetime.fromisoformat
+        parse = date.fromisoformat if type_code == DATE_OID else _parse_timestamp
         try:
             value = parse(value)
         except ValueError:

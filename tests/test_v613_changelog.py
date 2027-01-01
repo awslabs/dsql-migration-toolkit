@@ -8,13 +8,17 @@ fix."""
 from __future__ import annotations
 
 import re
-import tomllib
 from pathlib import Path
 
 import pytest
 
 from dsql_migrator.core import cdc
 from dsql_migrator.ui.data_migration._cdc_source_check import _NOT_IN_A_URL
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 _ROOT = Path(__file__).resolve().parents[1]
 _CHANGELOG = {"en": "CHANGELOG.md", "ko": "CHANGELOG.ko.md", "ja": "CHANGELOG.ja.md"}

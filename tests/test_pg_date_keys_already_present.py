@@ -305,6 +305,9 @@ def test_date_and_timestamp_keys_are_compared_by_value_not_spelling() -> None:
         (date_column, "2024-01-02", date(2024, 1, 2)),
         (ts_column, "2024-01-02 03:04:05.1", datetime(2024, 1, 2, 3, 4, 5, 100000)),
         (ts_column, "2024-01-02 03:04:05.1", "2024-01-02 03:04:05.100000"),
+        (ts_column, "2024-01-02 03:04:05.12345", datetime(2024, 1, 2, 3, 4, 5, 123450)),
+        (tz_column, "2024-01-02 03:04:05.12+05:30",
+         datetime(2024, 1, 1, 21, 34, 5, 120000, tzinfo=_UTC)),
         (tz_column, "2024-01-02 03:04:05+00", datetime(2024, 1, 2, 3, 4, 5, tzinfo=_UTC)),
         # The same instant in another zone, and a naive value read in the session's UTC.
         (tz_column, "2024-01-02 03:04:05+00",

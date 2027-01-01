@@ -24,7 +24,6 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import re
-import tomllib
 from pathlib import Path
 
 import pytest
@@ -41,6 +40,11 @@ from dsql_migrator.core.target_introspector import TargetTrigger
 from dsql_migrator.ui.data_migration import _full_load_engine as engine
 from dsql_migrator.ui.trigger_notices import dropped_notice, trigger_log_detail
 from dsql_migrator.ui.validation import _failure_reasons
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 LANGUAGES = ("en", "ko", "ja")
 _ROOT = Path(__file__).resolve().parents[1]

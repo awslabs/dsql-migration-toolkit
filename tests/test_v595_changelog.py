@@ -33,13 +33,17 @@ the code fails here rather than leaving the entry wrong.
 from __future__ import annotations
 
 import re
-import tomllib
 from pathlib import Path
 
 import pytest
 
 from dsql_migrator.core.models import Classification, ColumnDef, SourceType, TableDef
 from dsql_migrator.core.query_converter import QueryConverter
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 LANGUAGES = ("en", "ko", "ja")
 _ROOT = Path(__file__).resolve().parents[1]

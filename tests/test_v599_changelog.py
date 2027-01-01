@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import dataclasses
 import re
-import tomllib
 from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
@@ -41,6 +40,11 @@ from dsql_migrator.core.target_connection import DATE_OID, TIME_OID, TIMESTAMP_O
 from dsql_migrator.core.value_range import column_range, columns_from_reason, unfit_column_note
 from dsql_migrator.core.value_range import unfit_columns
 from dsql_migrator.ui.schema_conversion import SchemaConversionState, _ReportRequest
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 LANGUAGES = ("en", "ko", "ja")
 _ROOT = Path(__file__).resolve().parents[1]

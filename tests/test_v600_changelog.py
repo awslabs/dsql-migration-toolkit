@@ -22,7 +22,6 @@ the code fails here rather than leaving the entry wrong.
 from __future__ import annotations
 
 import re
-import tomllib
 from pathlib import Path
 
 import pytest
@@ -32,6 +31,11 @@ from dsql_migrator.core.cdc_dlq import value_fit_columns_from_reason
 from dsql_migrator.core.models import Classification, SourceType
 from dsql_migrator.core.query_converter import QueryConverter
 from dsql_migrator.core.value_range import unfit_column_note
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 
 LANGUAGES = ("en", "ko", "ja")
 _ROOT = Path(__file__).resolve().parents[1]

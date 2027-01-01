@@ -35,7 +35,6 @@ from __future__ import annotations
 
 import inspect
 import re
-import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -59,6 +58,11 @@ from dsql_migrator.core.target_introspector import (
     TargetTrigger,
 )
 from dsql_migrator.ui import cutover as uic
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
 from dsql_migrator.ui.cutover_objects import (
     STATUS_DISABLED,
     STATUS_ENABLED,
