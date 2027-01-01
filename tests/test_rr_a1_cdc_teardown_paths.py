@@ -93,6 +93,12 @@ def _connect(session) -> None:
             cluster_endpoint=f"abc.dsql.{REGION}.on.aws", region=REGION
         )
     )
+    session.set_target_verified(True)
+
+
+def every_stack(cdc_stacks, kind: str) -> dict:
+    """Start over's answer that asks for ``kind`` on every cdc-stack it lists."""
+    return {stack.name: kind for stack in cdc_stacks()}
 
 
 def _stub_teardown(monkeypatch, residue: list) -> dict:
@@ -172,6 +178,7 @@ def page(monkeypatch, request):
     state = app_module.DATA_MIGRATION_STORE.get_or_create(session_id)
     assert state.set_cdc_stack_name(STACK)
     state.set_cdc_stack_phase("running", status="UPDATE_COMPLETE")
+    state.set_cdc_stack_clusters({STACK: "abc"})  # it writes to the connected cluster
     try:
         yield SimpleNamespace(
             hooks=hooks, jm=jm, calls=calls, events=events, residue=residue,
@@ -184,7 +191,7 @@ def page(monkeypatch, request):
 
 def _start_over(page, mode: str) -> str:
     """Start over with the given CDC choice, in the dialog's order; return the job id."""
-    page.hooks["on_reset_cdc"](mode)
+    page.hooks["on_reset_cdc"](every_stack(page.hooks["cdc_stacks_getter"], mode))
     page.hooks["on_reset"]()
     # The reset wiped the session's password, so a lookup made when the job runs gets None.
     assert page.session.source_password is None
@@ -275,7 +282,7 @@ def test_start_over_hands_the_credentials_only_to_the_sessions_own_stack(page) -
     server it was never entered for and left that source's slot pinning WAL.
     """
     page.state.set_cdc_other_stacks([(OTHER, "UPDATE_COMPLETE")])
-    page.hooks["on_reset_cdc"]("delete")
+    page.hooks["on_reset_cdc"](every_stack(page.hooks["cdc_stacks_getter"], "delete"))
     page.hooks["on_reset"]()
 
     assert _creds_by_stack(page) == {STACK: (USER, PW), OTHER: None}
@@ -284,7 +291,7 @@ def test_start_over_hands_the_credentials_only_to_the_sessions_own_stack(page) -
 def test_start_over_with_only_a_discovered_stack_passes_no_credentials(page) -> None:
     page.state.set_cdc_stack_phase("absent", status=None)
     page.state.set_cdc_other_stacks([(OTHER, "UPDATE_COMPLETE")])
-    page.hooks["on_reset_cdc"]("delete")
+    page.hooks["on_reset_cdc"](every_stack(page.hooks["cdc_stacks_getter"], "delete"))
     page.hooks["on_reset"]()
 
     assert _creds_by_stack(page) == {OTHER: None}
@@ -395,6 +402,7 @@ def _on_the_default_stack(page) -> None:
 
     assert page.state.set_cdc_stack_name(CDC_DEFAULT_STACK_NAME)
     page.state.set_cdc_stack_phase("running", status="UPDATE_COMPLETE")
+    page.state.set_cdc_stack_clusters({CDC_DEFAULT_STACK_NAME: "abc"})
 
 
 def test_retry_after_start_over_and_a_reconnect_to_another_source_passes_no_credentials(
@@ -470,7 +478,7 @@ def test_retry_of_a_discovered_default_named_stack_after_start_over_passes_no_cr
 
 def test_the_teardown_marker_and_the_activity_log_never_hold_the_password(page) -> None:
     page.residue.append(SLOT_LEFT)
-    page.hooks["on_reset_cdc"]("delete")
+    page.hooks["on_reset_cdc"](every_stack(page.hooks["cdc_stacks_getter"], "delete"))
     assert PW not in _teardown_fields(page.state)
     assert set(page.state.cdc_teardown_ctx) == {
         "region", "role_arn", "profile", "cleanup_secret", "source",

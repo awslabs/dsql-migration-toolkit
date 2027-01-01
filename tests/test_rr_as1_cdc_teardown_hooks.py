@@ -44,6 +44,7 @@ from tests.test_rr_a1_cdc_teardown_paths import (  # noqa: F401 - page is a fixt
     _capture_events,
     _connect,
     _stub_teardown,
+    every_stack,
     page,
 )
 from tests.test_rr_int_teardown_retry_source import _JM
@@ -56,7 +57,7 @@ _SIDEBAR_HOOKS = {
     "on_reset_cdc": "cdc_teardown_on_reset",
     "cdc_deployed_getter": "cdc_deployed",
     "cdc_stack_name_getter": "cdc_stack_name",
-    "cdc_stack_names_getter": "cdc_teardown_stack_names",
+    "cdc_stacks_getter": "cdc_stacks",
     "cdc_teardown_in_flight_getter": "cdc_teardown_in_flight",
     "cdc_teardown_banner_getter": "cdc_teardown_banner",
     "cdc_teardown_retry": "cdc_teardown_retry",
@@ -107,6 +108,7 @@ def _hooks(monkeypatch) -> SimpleNamespace:
     state = migrations.get_or_create(SESSION)
     assert state.set_cdc_stack_name(STACK)
     state.set_cdc_stack_phase("running", status="UPDATE_COMPLETE")
+    state.set_cdc_stack_clusters({STACK: "abc"})  # it writes to the connected cluster
     return SimpleNamespace(hooks=hooks, jm=jm, calls=calls, session=session, state=state)
 
 
@@ -130,7 +132,7 @@ def start_over_delete(monkeypatch, *, source_secret_id=None) -> "tuple[dict, dic
         return real_submit(*args, **kwargs)
 
     monkeypatch.setattr(cdc_ui, "submit_cdc_teardown", _spy)
-    rig.hooks.cdc_teardown_on_reset("delete")
+    rig.hooks.cdc_teardown_on_reset(every_stack(rig.hooks.cdc_stacks, "delete"))
     (job_id,) = rig.jm.works
     rig.jm.run(job_id)
     (submit,) = submitted
@@ -142,7 +144,7 @@ def _start_over_two_stacks(monkeypatch) -> SimpleNamespace:
     """Start over's delete with the session's own stack and a discovered one."""
     rig = _hooks(monkeypatch)
     rig.state.set_cdc_other_stacks([(OTHER, "UPDATE_COMPLETE")])
-    rig.hooks.cdc_teardown_on_reset("delete")
+    rig.hooks.cdc_teardown_on_reset(every_stack(rig.hooks.cdc_stacks, "delete"))
     rig.first, rig.second = rig.jm.works
     return rig
 
@@ -191,7 +193,7 @@ def test_the_banner_moves_past_stacks_that_finished_first_to_the_first_still_del
     rig = _hooks(monkeypatch)
     discovered = ["dsql-cdc-as1-second", "dsql-cdc-as1-third", "dsql-cdc-as1-fourth"]
     rig.state.set_cdc_other_stacks([(name, "UPDATE_COMPLETE") for name in discovered])
-    rig.hooks.cdc_teardown_on_reset("delete")
+    rig.hooks.cdc_teardown_on_reset(every_stack(rig.hooks.cdc_stacks, "delete"))
     stacks, jobs = [STACK, *discovered], list(rig.jm.works)
     assert rig.state.cdc_teardown_queue == list(zip(jobs, stacks))
 
@@ -244,7 +246,7 @@ def _start_over_three_stacks(monkeypatch) -> SimpleNamespace:
         }
     )
     rig.state.set_cdc_other_stack_sources({name: source for name in discovered})
-    rig.hooks.cdc_teardown_on_reset("delete")
+    rig.hooks.cdc_teardown_on_reset(every_stack(rig.hooks.cdc_stacks, "delete"))
     rig.stacks, rig.jobs = [STACK, *discovered], list(rig.jm.works)
     assert rig.state.cdc_teardown_queue == list(zip(rig.jobs, rig.stacks))
     return rig
@@ -376,7 +378,7 @@ def test_a_hook_reads_its_sessions_state_when_it_is_called(monkeypatch) -> None:
     assert state is not None
     state.set_cdc_other_stacks([(OTHER, "UPDATE_COMPLETE")])
     assert hooks.cdc_deployed() is True
-    assert hooks.cdc_teardown_stack_names() == [OTHER]
+    assert [stack.name for stack in hooks.cdc_stacks()] == [OTHER]
 
 
 def test_the_page_hands_the_sidebar_each_hook_under_its_kwarg(page) -> None:
@@ -391,7 +393,7 @@ def test_the_page_hands_the_sidebar_each_hook_under_its_kwarg(page) -> None:
     # Built for this page's session, over the app's stores and job manager.
     page.state.set_cdc_teardown_done(kind="stop", stacks=[STACK])
     assert page.hooks["cdc_teardown_done_getter"]() == {"kind": "stop", "stacks": [STACK]}
-    page.hooks["on_reset_cdc"]("stop")  # the session's region, its stack, the app's jobs
+    page.hooks["on_reset_cdc"](every_stack(page.hooks["cdc_stacks_getter"], "stop"))  # the session's region, its stack, the app's jobs
     (job_id,) = page.jm.works
     page.jm.run(job_id)
     assert [kwargs["stack_name"] for kwargs in page.calls["stop"]] == [STACK]

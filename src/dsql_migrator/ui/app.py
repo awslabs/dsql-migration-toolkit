@@ -975,7 +975,7 @@ def build_page(
     # session's state when it is called.
     (
         _cdc_deployed,
-        _cdc_teardown_stack_names,
+        _cdc_stacks,
         _cdc_stack_name,
         _cdc_teardown_in_flight,
         _cdc_teardown_banner,
@@ -1056,7 +1056,7 @@ def build_page(
         on_reset_cdc=_cdc_teardown_on_reset,
         cdc_deployed_getter=_cdc_deployed,
         cdc_stack_name_getter=_cdc_stack_name,
-        cdc_stack_names_getter=_cdc_teardown_stack_names,
+        cdc_stacks_getter=_cdc_stacks,
         cdc_teardown_in_flight_getter=_cdc_teardown_in_flight,
         cdc_teardown_banner_getter=_cdc_teardown_banner,
         cdc_teardown_retry=_cdc_teardown_retry,

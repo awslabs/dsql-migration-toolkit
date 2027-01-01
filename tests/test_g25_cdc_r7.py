@@ -622,10 +622,12 @@ def test_a_rolled_back_binlog_purge_and_gtid_only_card_name_new_topics(monkeypat
 def test_start_over_and_the_exclusion_runbooks_name_the_new_topics_order() -> None:
     from tests.test_workflow import _render_start_over_dialog
 
+    from dsql_migrator.ui.data_migration._cdc_status import ListedCdcStack
     from dsql_migrator.ui.start_over import _cdc_teardown_banner_copy
 
     ui = _render_start_over_dialog(
-        cdc_deployed=True, on_reset_cdc=lambda *_a: None, cdc_stack_name="dsql-cdc-x",
+        cdc_deployed=True, on_reset_cdc=lambda *_a: None,
+        cdc_stacks=[ListedCdcStack("dsql-cdc-x", "abc", "", ours=True)],
     )
     tiles = " ".join(ui.texts)
     assert "Recommended." not in tiles  # FAILS WITHOUT THE FIX

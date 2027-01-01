@@ -29,7 +29,7 @@ import logging
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
-from typing import Mapping, Optional, Sequence
+from typing import Mapping, NamedTuple, Optional, Sequence
 
 _logger = logging.getLogger(__name__)
 
@@ -726,21 +726,18 @@ def cdc_teardown_stack_names(
     connector_names: "Sequence[str]" = (),
     other_stacks: "Sequence[tuple[str, str]]" = (),
 ) -> "list[str]":
-    """The cdc-stack name(s) a Start-over teardown would act on, in order.
+    """The names of the cdc-stacks that exist, as Start over lists them, in order.
 
-    One list, used by BOTH the offer and the teardown, so the two can never disagree
-    about which stacks exist. Start over previously resolved a SINGLE name and adopted a
-    discovered stack only when there was exactly one: with two or more it fell back to
-    this session's own name, which in that branch does not exist -- so the dialog offered
-    "Delete all CDC infrastructure", the delete found nothing, and the operator was left
-    with MSK / NAT billing and a success toast. Returning every name it would really
-    touch removes that whole class of mismatch and lets the tiles NAME them, which is
-    the only way an operator can tell a pipeline they must not delete from one they can.
+    Start over previously resolved a SINGLE name and adopted a discovered stack only when
+    there was exactly one: with two or more it fell back to this session's own name, which in
+    that branch does not exist -- so the delete found nothing, and the operator was left with
+    MSK / NAT billing and a success toast. Which of them a teardown acts on is the
+    operator's choice (:func:`listed_cdc_stacks` says whose each one is).
 
     ``own_stack_name`` is included when this session actually targets a live stack --
     i.e. the probe found a non-``absent`` phase, or connectors exist under that name.
     Discovered stacks under other names (``other_stacks``) follow, de-duplicated and
-    order-stable so the UI listing and the teardown iterate identically. Pure.
+    order-stable. Pure.
     """
     names: list[str] = []
     own = (own_stack_name or "").strip()
@@ -754,6 +751,43 @@ def cdc_teardown_stack_names(
         if candidate and candidate not in names:
             names.append(candidate)
     return names
+
+
+class ListedCdcStack(NamedTuple):
+    """A cdc-stack of the Region, as Start over lists it."""
+
+    name: str
+    cluster: str  # the id of the Aurora DSQL cluster it writes to; "" when not read
+    source: str  # the source database it reads; "" when not known
+    ours: bool  # it writes to the cluster this session is connected to
+
+
+def listed_cdc_stacks(
+    names: "Sequence[str]",
+    *,
+    clusters: "Mapping[str, str]",
+    sources: "Mapping[str, object]",
+    cluster_id: "Optional[str]",
+) -> "list[ListedCdcStack]":
+    """``names`` with what each stack replicates, and whether it is this session's.
+
+    The target cluster decides that, not the name: the default stack name is the same in
+    every copy of the app, so a stack with this session's name can belong to another
+    migration. A stack that was not read, and every stack while no target is connected
+    (``cluster_id`` ``None``), is not this session's. Pure."""
+    connected = (cluster_id or "").strip().lower()
+    listed: list[ListedCdcStack] = []
+    for name in names:
+        cluster = clusters.get(name, "")
+        listed.append(
+            ListedCdcStack(
+                name=name,
+                cluster=cluster,
+                source=getattr(sources.get(name), "label", ""),
+                ours=bool(cluster) and cluster == connected,
+            )
+        )
+    return listed
 
 
 def next_unfinished_teardown(
@@ -825,8 +859,7 @@ def cdc_teardown_plan(
 ) -> "list[tuple[str, bool]]":
     """Per-stack teardown plan: ``[(stack_name, cleanup_secret), ...]``.
 
-    One entry per stack the offer covered -- tearing down only the first would contradict
-    the dialog, which now LISTS the stacks by name for the operator to confirm.
+    One entry per stack the operator chose.
 
     ``cleanup_secret`` applies to every stack: the source-credentials secret is named for its
     stack (``core.secrets.cdc_source_secret_name``), and CloudFormation does not own it.
@@ -1048,6 +1081,13 @@ def cdc_stack_tables(parameters: "Optional[Mapping[str, str]]") -> "list[str]":
     return [unescape_include_entry(n.strip()) for n in raw.split(",") if n.strip()]
 
 
+def cdc_stack_cluster(parameters: "Optional[Mapping[str, str]]") -> str:
+    """The id of the Aurora DSQL cluster a described cdc-stack was deployed for (its
+    ``DsqlClusterArn``), ``""`` when its parameters do not say. Pure."""
+    arn = str((parameters or {}).get("DsqlClusterArn") or "").strip()
+    return arn.rsplit("/", 1)[-1].lower()
+
+
 def cdc_stack_writes_to(discovery, cluster_id: "Optional[str]") -> "Optional[bool]":
     """Does this described cdc-stack write to the Aurora DSQL cluster ``cluster_id`` now?
 
@@ -1060,8 +1100,7 @@ def cdc_stack_writes_to(discovery, cluster_id: "Optional[str]") -> "Optional[boo
     if discovery is None or not cluster_id:
         return False
     params = getattr(discovery, "current_parameters", None) or {}
-    arn = str(params.get("DsqlClusterArn") or "").strip()
-    if arn.rsplit("/", 1)[-1].lower() != cluster_id.lower():
+    if cdc_stack_cluster(params) != cluster_id.lower():
         return False
     phase, status = _classify_cdc_stack_phase(discovery)
     brokers = bool(params.get("MskBootstrapServers"))
@@ -1618,6 +1657,7 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
     candidate_sources: "dict[str, tuple]" = {}
     candidate_writers: "set[str]" = set()
     lambda_stacks = {mine} if stack_has_seeder_lambda(_deployed_params) else set()
+    clusters = {mine: cdc_stack_cluster(_deployed_params)}
     cluster_id = parse_dsql_cluster_id(getattr(target, "cluster_endpoint", None) or "")
     for name, _status in others:
         try:
@@ -1629,6 +1669,7 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
         if candidate_source is not None:
             candidate_sources[name] = candidate_source
         candidate_tables[name] = cdc_stack_tables(candidate_params)
+        clusters[name] = cdc_stack_cluster(candidate_params)
         if cdc_stack_writes_to(candidate, cluster_id):
             candidate_writers.add(name)
         if stack_has_seeder_lambda(candidate_params):
@@ -1643,6 +1684,9 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
     _set_lambda_stacks = getattr(migration_state, "set_cdc_lambda_stacks", None)
     if callable(_set_lambda_stacks):
         _set_lambda_stacks(lambda_stacks)
+    _set_clusters = getattr(migration_state, "set_cdc_stack_clusters", None)
+    if callable(_set_clusters):
+        _set_clusters(clusters)
 
 
 def _list_connectors_checked(controller) -> "tuple[bool, list]":

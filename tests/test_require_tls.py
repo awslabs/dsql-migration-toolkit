@@ -49,7 +49,7 @@ from dsql_migrator.ui.connect import check_source_connection
 
 from tests.test_cdc_deploy_stages import SINK, SRC, STACK, _FakeDeployer, _FakeHandle, _watermark
 from tests.test_cdc_exact_table_include import _resolve, _template
-from tests.test_rr_a1_cdc_teardown_paths import _reconnect
+from tests.test_rr_a1_cdc_teardown_paths import _reconnect, every_stack
 from tests.test_rr_int_teardown_retry_source import SOURCE_A, _retry, page  # noqa: F401
 from tests.test_ui_connect_ai_status import _render
 
@@ -437,7 +437,7 @@ def test_start_over_and_its_retries_keep_the_sessions_setting(page) -> None:
     page.session.source_config = page.session.source_config.model_copy(
         update={"require_tls": True}
     )
-    page.hooks["on_reset_cdc"]("delete")
+    page.hooks["on_reset_cdc"](every_stack(page.hooks["cdc_stacks_getter"], "delete"))
     job = page.state.cdc_teardown_job_id
     page.hooks["on_reset"]()
     page.jm.run(job)

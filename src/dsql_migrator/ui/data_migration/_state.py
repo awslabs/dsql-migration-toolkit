@@ -712,7 +712,11 @@ class DataMigrationState:
         # queue's only writer runs in the same handler as the reset, so every entry was
         # lost the moment it was written).
         self.cdc_teardown_queue: list[tuple[str, str]] = []
-        # A FINISHED teardown the operator has not dismissed yet: {"kind", "stacks"}.
+        # What each of those teardowns does ("stop"|"delete"), by stack name: Start over can
+        # stop this migration's CDC and delete another stack. Kept and cleared with the queue.
+        self.cdc_teardown_kinds: dict[str, str] = {}
+        # A FINISHED teardown the operator has not dismissed yet: {"kind", "stacks"}, with
+        # "stopped": the stacks that only lost their connectors, when others were deleted.
         # Completion used to be signalled only by a ui.notify toast, which hangs off a
         # ui.timer and so is gone after a refresh -- leaving no way to tell "finished"
         # from "never ran", for an operation that takes 15-45 min and is expected to be
@@ -795,6 +799,9 @@ class DataMigrationState:
         self.cdc_other_stack_sources: "dict[str, tuple]" = {}
         # The attach candidates that write to this session's target cluster now.
         self.cdc_other_stack_writers: "frozenset[str]" = frozenset()
+        # The Aurora DSQL cluster id each cdc-stack of the Region was deployed for, this
+        # session's own included: how Start over tells this migration's CDC from another's.
+        self.cdc_stack_clusters: "dict[str, str]" = {}
         # The cdc-stacks, this session's own included, whose deployed parameters say that they
         # hold the Lambda of an older stack: only their teardown takes ~20 minutes. Kept across
         # Start over, whose teardowns outlive it (reset_in_place).
@@ -1431,13 +1438,14 @@ class DataMigrationState:
         stacks from those two), so its next result is reported. Another stack's result
         stays. The in-flight teardown marker and queue are not touched.
         """
-        done = self.cdc_teardown_done or {}
-        stacks = list(done.get("stacks") or [])
-        remaining = [s for s in stacks if s not in self._cdc_redeployed_stacks]
-        if len(remaining) == len(stacks):
-            return
-        # Nothing left to report: clear it, or the copy falls back to "the cdc-stack".
-        self.cdc_teardown_done = {**done, "stacks": remaining} if remaining else {}
+        done = dict(self.cdc_teardown_done or {})
+        for key in ("stacks", "stopped"):
+            named = list(done.get(key) or [])
+            remaining = [s for s in named if s not in self._cdc_redeployed_stacks]
+            if len(remaining) != len(named):
+                done[key] = remaining
+                # Nothing left to report: clear it, or the copy falls back to "the cdc-stack".
+                self.cdc_teardown_done = done if done.get("stacks") else {}
 
     def set_cdc_redeploy_confirmed(self, confirmed: bool) -> None:
         """Record that the operator asked to (re)deploy CDC infrastructure.
@@ -1475,12 +1483,20 @@ class DataMigrationState:
             self.cdc_teardown_kind = kind if job_id is not None else None
             self.cdc_teardown_stack = stack if job_id is not None else None
             self.cdc_teardown_ctx = dict(ctx) if (job_id is not None and ctx) else {}
+            if stack in self.cdc_teardown_kinds:
+                self.cdc_teardown_kinds[stack] = kind
             if job_id is not None and stack:
                 # A deploy or Start before this teardown is older: its result is reported.
                 self._cdc_redeployed_stacks.discard(stack)
 
-    def set_cdc_teardown_queue(self, entries: "list[tuple[str, str]]") -> None:
-        """Record every ``(job_id, stack)`` this teardown launched, in teardown order.
+    def set_cdc_teardown_queue(
+        self,
+        entries: "list[tuple[str, str]]",
+        *,
+        kinds: "Optional[Mapping[str, str]]" = None,
+    ) -> None:
+        """Record every ``(job_id, stack)`` this teardown launched, in teardown order, and
+        what each does (``kinds``: ``"stop"`` or ``"delete"`` by stack name).
 
         Start over can tear down several cdc-stacks at once, but the durable marker is a
         single slot -- so the banner tracked only the first and disappeared when it
@@ -1491,12 +1507,15 @@ class DataMigrationState:
             self.cdc_teardown_queue = [
                 (str(job_id), str(stack)) for job_id, stack in entries if job_id
             ]
+            self.cdc_teardown_kinds = dict(kinds or {})
             # As in set_cdc_teardown: every stack this teardown launched is reported.
             self._cdc_redeployed_stacks.difference_update(
                 stack for _job_id, stack in self.cdc_teardown_queue
             )
 
-    def requeue_cdc_teardown(self, entries: "list[tuple[str, str]]") -> None:
+    def requeue_cdc_teardown(
+        self, entries: "list[tuple[str, str]]", *, kinds: "Mapping[str, str]"
+    ) -> None:
         """The queue after one of its stacks was retried or dismissed.
 
         Not :meth:`set_cdc_teardown_queue`: the other stacks are not torn down again, so one
@@ -1504,16 +1523,18 @@ class DataMigrationState:
         """
         with self._lock:
             self.cdc_teardown_queue = list(entries)
+            self.cdc_teardown_kinds = dict(kinds)
 
     def advance_cdc_teardown(self, job_id: str, stack: str) -> None:
         """Re-point the durable marker at another still-running teardown in the queue.
 
         Used when the tracked stack finishes while later ones are still going: the marker
         (and therefore the banner + the Start-over race guard) follows the next unfinished
-        stack instead of being cleared. Keeps ``kind`` and the AWS half of ``ctx``
-        (region, role, profile, cleanup_secret): the same operation and the same deployer
-        apply to every stack in one teardown. NOT ``ctx["source"]``: it is the source the
-        session's credentials were entered for, recorded for the session's OWN stack only
+        stack instead of being cleared, and takes that stack's own ``kind``: a retry must do
+        to it what was asked for it. Keeps the AWS half of ``ctx`` (region, role, profile,
+        cleanup_secret): the same deployer applies to every stack in one teardown. NOT
+        ``ctx["source"]``: it is the source the session's credentials were entered for,
+        recorded for the session's OWN stack only
         (``_cdc_ui.submit_cdc_teardown``), and the next stack may be a discovered one that
         captures another source. Kept, it let a Retry cleanup of that stack, after the
         operator reconnected to their own source, send that source's password to the
@@ -1524,8 +1545,17 @@ class DataMigrationState:
                 self.cdc_teardown_ctx = {**self.cdc_teardown_ctx, "source": None}
             self.cdc_teardown_job_id = job_id
             self.cdc_teardown_stack = stack
+            self.cdc_teardown_kind = self.cdc_teardown_kinds.get(
+                stack, self.cdc_teardown_kind
+            )
 
-    def set_cdc_teardown_done(self, *, kind: Optional[str], stacks: "list[str]") -> None:
+    def set_cdc_teardown_done(
+        self,
+        *,
+        kind: Optional[str],
+        stacks: "list[str]",
+        stopped: "Sequence[str]" = (),
+    ) -> None:
         """Record a teardown that FINISHED, so the banner can report it until dismissed.
 
         The completion signal was a ``ui.notify`` toast, which dies with the page: after a
@@ -1542,6 +1572,7 @@ class DataMigrationState:
             self.cdc_teardown_done = {
                 "kind": kind,
                 "stacks": [str(s) for s in stacks if s],
+                **({"stopped": list(stopped)} if stopped else {}),
             }
             self._drop_redeployed_teardown_done_locked()
 
@@ -1559,6 +1590,7 @@ class DataMigrationState:
             self.cdc_teardown_stack = None
             self.cdc_teardown_ctx = {}
             self.cdc_teardown_queue = []
+            self.cdc_teardown_kinds = {}
 
     def _connected_source(self) -> Optional[CdcSource]:
         """The source the bound session is connected to, or ``None``."""
@@ -1856,6 +1888,12 @@ class DataMigrationState:
         """Cache which attach candidates write to this session's target cluster now."""
         with self._lock:
             self.cdc_other_stack_writers = frozenset(names or ())
+
+    def set_cdc_stack_clusters(self, clusters: "Mapping[str, str]") -> None:
+        """Cache the Aurora DSQL cluster each listed cdc-stack writes to, by stack name
+        (``""``, or no entry: its parameters could not be read)."""
+        with self._lock:
+            self.cdc_stack_clusters = dict(clusters or {})
 
     def set_cdc_lambda_stacks(self, names: "Iterable[str]") -> None:
         """Cache which cdc-stacks hold the Lambda of an older stack."""
@@ -3555,7 +3593,7 @@ class DataMigrationStore:
             # The multi-stack QUEUE must survive too --
             # its own docstring claimed it did, and it did not. The queue's only
             # writer runs in the SAME synchronous Start-over handler as this reset (the
-            # dialog calls on_reset_cdc(mode) and then on_reset()), so it was written and
+            # dialog calls on_reset_cdc(choices) and then on_reset()), so it was written and
             # wiped in one event, EVERY time: the banner never showed "1 of 3", the
             # advance to the next stack was gated on len(queue) > 1 and so never ran, and
             # a multi-stack teardown announced "MSK / NAT billing has stopped" after only
@@ -3563,6 +3601,7 @@ class DataMigrationStore:
             # teardown_queue_progress / next_unfinished_teardown / advance_cdc_teardown
             # dead code in production, reachable only from tests that seed the queue.
             teardown_queue = list(getattr(state, "cdc_teardown_queue", []) or [])
+            teardown_kinds = dict(getattr(state, "cdc_teardown_kinds", {}) or {})
             # What a delete still has to clean up is not part of the journey this resets.
             cleanup_records = dict(getattr(state, "cdc_cleanup_records", {}) or {})
             cleanup_tracked = getattr(state, "_cdc_cleanup_tracked", False)
@@ -3582,6 +3621,6 @@ class DataMigrationStore:
                     teardown[0], kind=teardown[1], stack=teardown[2], ctx=teardown[3]
                 )
             if teardown_queue:
-                state.set_cdc_teardown_queue(teardown_queue)
+                state.set_cdc_teardown_queue(teardown_queue, kinds=teardown_kinds)
             state.cdc_cleanup_records = cleanup_records
             state._cdc_cleanup_tracked = cleanup_tracked

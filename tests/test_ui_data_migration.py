@@ -16472,15 +16472,10 @@ def test_start_over_offers_teardown_for_a_stack_under_another_name() -> None:
     assert "cdc_stack_phase" in body
 
 
-def test_start_over_teardown_acts_on_every_stack_it_offered() -> None:
-    """The offer, the tile listing, and the teardown must resolve the SAME stacks.
-
-    The previous resolver returned a SINGLE name and adopted a discovered stack only when
-    there was exactly one. With two or more it fell back to this session's own name --
-    which, in that branch, is precisely the name that does NOT exist (the branch is
-    reached only when the probe found no stack under it). So Start over offered "Delete
-    all CDC infrastructure", the delete found nothing, and the operator was left paying
-    for MSK / NAT behind a success toast.
+def test_start_over_lists_every_stack_that_exists() -> None:
+    """The resolver once returned a SINGLE name: with two or more discovered stacks it fell
+    back to this session's own name, which in that branch does NOT exist, so the delete found
+    nothing and the operator kept paying for MSK / NAT behind a success toast.
     """
     from dsql_migrator.ui.data_migration._cdc_status import cdc_teardown_stack_names
 
@@ -16491,7 +16486,7 @@ def test_start_over_teardown_acts_on_every_stack_it_offered() -> None:
         connector_names=[],
         other_stacks=[("cdc-a", "CREATE_COMPLETE"), ("cdc-b", "CREATE_COMPLETE")],
     )
-    assert two == ["cdc-a", "cdc-b"], "both discovered stacks must be torn down"
+    assert two == ["cdc-a", "cdc-b"], "both discovered stacks must be listed"
     assert "mysql-dsql-cdc-stack" not in two, (
         "must not target a name the probe did not find"
     )
@@ -16548,56 +16543,25 @@ def test_cdc_teardown_plan_covers_every_stack_and_its_secret() -> None:
     assert cdc_teardown_plan([], cleanup_secret=True) == []
 
 
-def test_start_over_offer_and_teardown_share_one_resolver() -> None:
-    """Structural guard: both paths must call the shared resolver.
-
-    The offer (``_cdc_deployed``) and the teardown are in different functions, so a change
-    to one can silently desynchronise them -- which is how the no-op delete arose. The
-    teardown must also iterate ALL names, since the dialog now lists them by name and the
-    operator confirmed that list.
-    """
+def test_start_over_lists_what_makes_it_offer_a_teardown() -> None:
+    """Structural guard: the offer (``_cdc_deployed``) and the list (``_cdc_stacks``) are
+    different functions, so a change to one can silently desynchronise them -- which is how
+    an offer with nothing to delete arose. The list reads all three signals the offer reads."""
     import ast
     import inspect
 
     from dsql_migrator.ui.data_migration import _cdc_teardown
 
-    tree = ast.parse(inspect.getsource(_cdc_teardown))
     by_name = {
         node.name: node
-        for node in ast.walk(tree)
+        for node in ast.walk(ast.parse(inspect.getsource(_cdc_teardown)))
         if isinstance(node, ast.FunctionDef)
     }
-
     resolver = ast.unparse(by_name["_cdc_teardown_stack_names"])
-    # It reads all three signals the offer reads, and delegates to the pure helper.
     for signal in ("cdc_stack_phase", "cdc_connector_names", "cdc_other_stacks"):
         assert signal in resolver, signal
     assert "cdc_teardown_stack_names(" in resolver
-
-    teardown = ast.unparse(by_name["_cdc_teardown_on_reset"])
-    assert "_cdc_teardown_stack_names()" in teardown, (
-        "the teardown must resolve stacks the same way the offer did"
-    )
-    # It must hand the WHOLE resolved list to the plan builder. The failure mode is silent
-    # (extra stacks keep billing behind a success toast), so the call shape is pinned as
-    # well: cdc_teardown_plan(stack_names, ...) with stack_names passed unsliced
-    # (tests/test_rr_as1_cdc_teardown_hooks.py runs the hook over two stacks).
-    plan_calls = [
-        node
-        for node in ast.walk(by_name["_cdc_teardown_on_reset"])
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "cdc_teardown_plan"
-    ]
-    assert len(plan_calls) == 1, "expected exactly one cdc_teardown_plan call"
-    first_arg = plan_calls[0].args[0]
-    assert isinstance(first_arg, ast.Name) and first_arg.id == "stack_names", (
-        "the teardown must pass every resolved stack to the plan, unsliced "
-        f"(got {ast.unparse(first_arg)})"
-    )
-    assert "getattr(migration_state, 'cdc_stack_name', None)" not in teardown, (
-        "the teardown must not fall back to the session's own name directly"
-    )
+    assert "_cdc_teardown_stack_names()" in ast.unparse(by_name["_cdc_stacks"])
 
 
 # ---------------------------------------------------------------------------

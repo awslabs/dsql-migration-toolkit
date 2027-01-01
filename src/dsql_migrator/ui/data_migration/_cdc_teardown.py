@@ -6,8 +6,9 @@
 :func:`build_cdc_teardown_hooks` builds them for one browser session, and ``build_page``
 (``ui/app.py``) hands them to ``build_workflow_sidebar``. Start over refreshes the session's
 CDC state with a read-only probe, asks them whether any CDC infrastructure exists, which
-cdc-stacks a teardown would act on and whether a teardown or a deploy is still running, and
-submits the stop or delete the operator confirms (``on_reset_cdc``). The banner that follows a
+cdc-stacks there are and which of them write to the connected cluster, and whether a teardown
+or a deploy is still running, and submits the stop or delete of exactly the stacks the
+operator chose (``on_reset_cdc``). The banner that follows a
 teardown on every view, and the notice it leaves once the teardown finishes, read it from them;
 their Retry cleanup and dismiss buttons call them.
 
@@ -28,7 +29,7 @@ patch it here, not on ``core.cdc``.
 
 from __future__ import annotations
 
-from typing import Callable, NamedTuple, Optional
+from typing import Callable, Mapping, NamedTuple, Optional
 
 from dsql_migrator.core.cdc import cdc_teardown_estimate
 
@@ -40,7 +41,7 @@ class CdcTeardownHooks(NamedTuple):
     """
 
     cdc_deployed: Callable[[], bool]
-    cdc_teardown_stack_names: Callable[[], list]
+    cdc_stacks: Callable[[], list]
     cdc_stack_name: Callable[[], Optional[str]]
     cdc_teardown_in_flight: Callable[[], bool]
     cdc_teardown_banner: Callable[[], Optional[dict]]
@@ -48,7 +49,7 @@ class CdcTeardownHooks(NamedTuple):
     cdc_teardown_done_dismiss: Callable[[], None]
     cdc_op_in_flight: Callable[[], Optional[str]]
     cdc_probe: Callable[[], None]
-    cdc_teardown_on_reset: Callable[[str], None]
+    cdc_teardown_on_reset: Callable[[Mapping[str, str]], None]
     cdc_teardown_retry: Callable[[], None]
     cdc_teardown_dismiss: Callable[[], None]
     cdc_leftover_slot: Callable[[], Optional[dict]]
@@ -107,18 +108,8 @@ def build_cdc_teardown_hooks(
         return bool(getattr(migration_state, "cdc_other_stacks", None))
 
     def _cdc_teardown_stack_names() -> list:
-        """EVERY cdc-stack a Start-over teardown would act on, in teardown order.
-
-        Delegates to the pure :func:`cdc_teardown_stack_names` so the offer
-        (:func:`_cdc_deployed`), the dialog's tile listing, and the teardown itself all
-        read one resolution -- they must never disagree about which stacks exist.
-
-        This used to resolve a SINGLE name and adopt a discovered stack only when there
-        was exactly one; with two or more it fell back to this session's own name, which
-        in that branch does not exist. So the dialog offered "Delete all CDC
-        infrastructure", the delete found nothing, and the operator kept paying for MSK /
-        NAT behind a success toast. Every discovered stack is now returned and torn down.
-        """
+        """EVERY cdc-stack Start over lists, in teardown order (the pure
+        :func:`cdc_teardown_stack_names`)."""
         from dsql_migrator.ui.data_migration._cdc_status import cdc_teardown_stack_names
 
         migration_state = DATA_MIGRATION_STORE.get_or_create(session_id)
@@ -129,11 +120,31 @@ def build_cdc_teardown_hooks(
             other_stacks=getattr(migration_state, "cdc_other_stacks", None) or [],
         )
 
+    def _cdc_stacks() -> list:
+        """Every cdc-stack Start over lists: what each replicates, and whether it writes to
+        the Aurora DSQL cluster this session is connected to (:func:`listed_cdc_stacks`).
+        Only a tested connection counts. Cached reads; the probe refreshes them."""
+        from dsql_migrator.core.dsql_metadata import parse_dsql_cluster_id
+        from dsql_migrator.ui.data_migration._cdc_status import listed_cdc_stacks
+
+        migration_state = DATA_MIGRATION_STORE.get_or_create(session_id)
+        session = SESSION_STORE.get_or_create(session_id)
+        target = session.target_config if session.target_verified else None
+        return listed_cdc_stacks(
+            _cdc_teardown_stack_names(),
+            clusters=migration_state.cdc_stack_clusters,
+            sources={
+                **migration_state.cdc_other_stack_sources,
+                migration_state.cdc_stack_name: migration_state.cdc_deployed_source,
+            },
+            cluster_id=parse_dsql_cluster_id(getattr(target, "cluster_endpoint", "")),
+        )
+
     def _cdc_teardown_stack_name() -> Optional[str]:
         """The FIRST cdc-stack a teardown would act on (or the session's own name).
 
         Kept for the single-stack callers (the orphan-billing caution's custom-name
-        wording). Prefer :func:`_cdc_teardown_stack_names` anywhere the full set matters.
+        wording). Prefer :func:`_cdc_stacks` anywhere the full set matters.
         """
         names = _cdc_teardown_stack_names()
         if names:
@@ -305,8 +316,16 @@ def build_cdc_teardown_hooks(
         )
         _clean = [s for s in _finished if not _stack_cleanup_open(migration_state, s)]
         if _clean or not _finished:
+            _stopped = [
+                s for s in _clean if _teardown_kind_of(migration_state, s) != "delete"
+            ]
+            _deleted = [s for s in _clean if s not in _stopped]
             migration_state.set_cdc_teardown_done(
-                kind=getattr(migration_state, "cdc_teardown_kind", None), stacks=_clean
+                kind="delete"
+                if _deleted
+                else getattr(migration_state, "cdc_teardown_kind", None),
+                stacks=_deleted or _stopped,
+                stopped=_stopped if _deleted else (),
             )
         migration_state.clear_cdc_teardown()
         return _cdc_cleanup_open(migration_state)
@@ -363,10 +382,16 @@ def build_cdc_teardown_hooks(
                 pass
             if job_status is not None:
                 return job_id, stack, {"state": "failed"}
-            if status and migration_state.cdc_teardown_kind == "delete":
+            if status and _teardown_kind_of(migration_state, stack) == "delete":
                 state = settled_teardown_banner_state(status) or "failed"
                 return job_id, stack, {"state": state, "status": status}
         return None
+
+    def _teardown_kind_of(migration_state, stack: Optional[str]) -> Optional[str]:
+        """What the tracked teardown does to ``stack``: ``"stop"`` or ``"delete"``."""
+        return migration_state.cdc_teardown_kinds.get(
+            stack, migration_state.cdc_teardown_kind
+        )
 
     def _note_stack_gone(migration_state) -> None:
         """The tracked stack does not exist any more, whoever deleted it."""
@@ -523,6 +548,9 @@ def build_cdc_teardown_hooks(
         migration_state = DATA_MIGRATION_STORE.get_or_create(session_id)
         session = SESSION_STORE.get_or_create(session_id)
         migration_state._cdc_discovery_monotonic = None  # bypass the render throttle
+        # Which stack writes to which cluster decides what Start over may tear down: only
+        # what this probe reads counts, never an earlier answer.
+        migration_state.set_cdc_stack_clusters({})
         try:
             _ensure_cdc_controller(migration_state, session)
         except Exception:  # noqa: BLE001 - leave cached state; dialog opens regardless
@@ -778,12 +806,13 @@ def build_cdc_teardown_hooks(
         )
         return job_id if claimed else None
 
-    def _cdc_teardown_on_reset(mode: str) -> None:
-        """Submit a CDC teardown as part of Start over (called BEFORE the reset).
+    def _cdc_teardown_on_reset(choices: Mapping[str, str]) -> None:
+        """Submit the CDC teardowns chosen in Start over (called BEFORE the reset).
 
-        ``mode`` is ``"stop"`` (delete only the 2 MSK connectors, keep MSK/VPC/IAM
-        for a fast restart) or ``"delete"`` (tear down the whole cdc-stack). All
-        config is captured now (into the durable marker's retry ctx and the job
+        ``choices``: by stack name, ``"stop"`` (delete only the 2 MSK connectors, keep
+        MSK/VPC/IAM for a fast restart) or ``"delete"`` (tear down the whole cdc-stack).
+        Exactly those stacks are touched: another one that exists may be another
+        migration's. All config is captured now (into the durable marker's retry ctx and the job
         closure; the session's source credentials into the job closure only), so the
         imminent session reset cannot race it; the teardown runs in the background and
         stays visible/retryable via the persistent banner.
@@ -791,14 +820,12 @@ def build_cdc_teardown_hooks(
         migration_state = DATA_MIGRATION_STORE.get_or_create(session_id)
         session = SESSION_STORE.get_or_create(session_id)
         region = _target_region(session)
-        # Act on EVERY stack the offer was made about -- the dialog now lists them by
-        # name, so tearing down only the first would contradict what the operator just
-        # read and confirmed. Reading cdc_stack_name directly here (or resolving a single
-        # name) targeted a non-existent stack whenever two or more were discovered:
-        # delete nothing, leave MSK / NAT billing, report success.
-        stack_names = _cdc_teardown_stack_names()
-        if not region or not stack_names:
+        if not choices:
             return
+        if not region:
+            # The dialog says so: returning would let the operator believe it runs.
+            raise RuntimeError("the target's Region is not known")
+        ours = {stack.name for stack in _cdc_stacks() if stack.ours}
         aws_profile = getattr(session, "aws_profile", None)
         role_arn = getattr(migration_state, "cdc_deploy_role_arn", None)
         # The session's source username/password, read ONCE and NOW: the Start-over reset
@@ -806,8 +833,10 @@ def build_cdc_teardown_hooks(
         # None -- and on Fargate the app's identity cannot read the CDC secret instead, so
         # a PostgreSQL teardown could not drop the replication slot (it keeps pinning
         # source WAL). Held only by the job closures until they finish (Property 7), and
-        # handed only to this session's own stack: submit_cdc_teardown gives a discovered
-        # stack None, so it reads its own secret (it may capture a different source).
+        # handed only to this session's own stack: one that writes to another cluster gets
+        # None here, also under this session's stack name, and submit_cdc_teardown gives a
+        # stack with another name None, so it reads its own secret (it may capture a
+        # different source).
         # The source they were entered for is read with them (the reset wipes it too) and
         # recorded, non-secret, in the marker: a Retry cleanup after the operator has
         # connected another source must not hand that source's password to this stack.
@@ -830,14 +859,17 @@ def build_cdc_teardown_hooks(
         job_id = None
         launched_queue: list[tuple[str, str]] = []
         for stack_name, stack_cleanup_secret in cdc_teardown_plan(
-            stack_names,
-            cleanup_secret=mode == "delete",
+            list(choices),
+            cleanup_secret=True,
             without_secret=(
                 migration_state.cdc_stack_name
                 if getattr(session, "source_secret_id", None)
+                and migration_state.cdc_stack_name in ours
                 else None
             ),
         ):
+            mode = choices[stack_name]
+            own = stack_name in ours
             launched = _launch_cdc_teardown(
                 migration_state,
                 mode=mode,
@@ -845,10 +877,10 @@ def build_cdc_teardown_hooks(
                 region=region,
                 role_arn=role_arn,
                 aws_profile=aws_profile,
-                cleanup_secret=stack_cleanup_secret,
-                source_credentials=source_credentials,
-                source_identity=source_identity,
-                source_require_tls=source_require_tls,
+                cleanup_secret=stack_cleanup_secret and mode == "delete",
+                source_credentials=source_credentials if own else None,
+                source_identity=source_identity if own else None,
+                source_require_tls=source_require_tls if own else None,
                 # Only the first claims the single durable marker; the queue below is
                 # what keeps the rest visible.
                 track_in_queue=launched_queue,
@@ -860,29 +892,37 @@ def build_cdc_teardown_hooks(
         # first stack and went silent while the others were still deleting -- MSK / NAT
         # billing on, nothing on screen.
         if launched_queue:
-            migration_state.set_cdc_teardown_queue(launched_queue)
+            migration_state.set_cdc_teardown_queue(launched_queue, kinds=choices)
         # The teardown runs in the background after the session resets; surface a
         # completion toast (the persistent banner also tracks it). If the marker was
         # not claimed (another teardown already running), poll whatever is tracked.
         from nicegui import ui
 
+        # The stack whose job the toast below follows.
+        polled = next(iter(choices))
         if job_id is None:
             job_id = getattr(migration_state, "cdc_teardown_job_id", None)
-        if mode == "delete":
+            polled = migration_state.cdc_teardown_stack
+        started = []
+        if "stop" in choices.values():
+            started.append("Removing the CDC connectors in the background…")
+        deleted = [name for name, kind in choices.items() if kind == "delete"]
+        if deleted:
             from dsql_migrator.ui.data_migration._models import cdc_stack_has_lambda
 
             has_lambda = any(
-                cdc_stack_has_lambda(migration_state, name) for name in stack_names
+                cdc_stack_has_lambda(migration_state, name) for name in deleted
             )
-            started = (
+            started.append(
                 "Deleting CDC infrastructure in the background "
                 f"({cdc_teardown_estimate(has_seeder_lambda=has_lambda)})…"
             )
-            done = "CDC infrastructure deleted — MSK/NAT billing stopped."
-        else:
-            started = "Removing the CDC connectors in the background…"
-            done = "CDC connectors removed — you can start a new migration."
-        ui.notify(started, type="info", position="top", timeout=6000)  # type: ignore[attr-defined]
+        done = (
+            "CDC infrastructure deleted — MSK/NAT billing stopped."
+            if _teardown_kind_of(migration_state, polled) == "delete"
+            else "CDC connectors removed — you can start a new migration."
+        )
+        ui.notify(" ".join(started), type="info", position="top", timeout=6000)  # type: ignore[attr-defined]
 
         timer_ref: dict = {"t": None}
 
@@ -895,8 +935,8 @@ def build_cdc_teardown_hooks(
                 return
             if timer_ref["t"] is not None:
                 timer_ref["t"].active = False
-            if status == "DONE" and any(
-                _stack_cleanup_open(migration_state, name) for name in stack_names
+            if status == "DONE" and polled in deleted and _stack_cleanup_open(
+                migration_state, polled
             ):
                 ui.notify(  # type: ignore[attr-defined]
                     "The cdc-stack is deleted, but something is left to clean up — see "
@@ -964,6 +1004,7 @@ def build_cdc_teardown_hooks(
         # a different, settled one, so it would allow the write anyway).
         failed_job = migration_state.cdc_teardown_job_id
         queue = list(migration_state.cdc_teardown_queue)
+        kinds = dict(migration_state.cdc_teardown_kinds)
         migration_state.clear_cdc_teardown()
         from dsql_migrator.ui.data_migration._cdc_ui import (
             _session_source_credentials,
@@ -1020,7 +1061,8 @@ def build_cdc_teardown_hooks(
         )
         # The other stacks of this Start over stay tracked behind the retried one.
         migration_state.requeue_cdc_teardown(
-            [(retried if job == failed_job else job, stack) for job, stack in queue]
+            [(retried if job == failed_job else job, stack) for job, stack in queue],
+            kinds=kinds,
         )
         ui.notify("Retrying CDC cleanup…", type="info", position="top")  # type: ignore[attr-defined]
 
@@ -1057,7 +1099,9 @@ def build_cdc_teardown_hooks(
 
             following = next_unfinished_teardown(JOB_MANAGER, rest) or rest[0]
             migration_state.advance_cdc_teardown(*following[:2])
-            migration_state.requeue_cdc_teardown(rest)
+            migration_state.requeue_cdc_teardown(
+                rest, kinds=migration_state.cdc_teardown_kinds
+            )
         else:
             migration_state.clear_cdc_teardown()
         if record is None:
@@ -1118,7 +1162,7 @@ def build_cdc_teardown_hooks(
 
     return CdcTeardownHooks(
         cdc_deployed=_cdc_deployed,
-        cdc_teardown_stack_names=_cdc_teardown_stack_names,
+        cdc_stacks=_cdc_stacks,
         cdc_stack_name=_cdc_stack_name,
         cdc_teardown_in_flight=_cdc_teardown_in_flight,
         cdc_teardown_banner=_cdc_teardown_banner,
