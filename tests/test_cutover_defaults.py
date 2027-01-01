@@ -321,7 +321,7 @@ def test_a_settle_refusal_restores_nothing(probe):
     restore = _Restore()
     outcome = _job(ledger, items, restore, probe=probe)
     assert restore.calls == [] and outcome.refused_by_settle and outcome.refused.startswith("not restored: ")
-    assert "Wait until both CDC connectors are RUNNING" in outcome.refused
+    assert "Wait until both CDC connectors are running" in outcome.refused
 
 
 def test_the_units_run_serially_and_the_ledger_is_written_once():

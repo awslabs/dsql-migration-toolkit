@@ -22,7 +22,7 @@ from dsql_migrator.core.msk_connect_controller import (
     MskConnectController,
 )
 from dsql_migrator.ui import cdc_now
-from dsql_migrator.ui.data_migration import MigrationType, _cdc_status
+from dsql_migrator.ui.data_migration import MigrationType, _cdc_monitoring, _cdc_status
 from dsql_migrator.ui.data_migration._cdc_state import CdcShown
 from dsql_migrator.ui.workflow import WorkflowStep, with_status
 from tests.test_cdc_shown_state import (
@@ -189,6 +189,10 @@ class _Box:
         nicegui = types.ModuleType("nicegui")
         nicegui.run = SimpleNamespace(io_bound=io_bound)
         monkeypatch.setitem(sys.modules, "nicegui", nicegui)
+        self.draw(open_step)
+
+    def draw(self, open_step=None) -> None:
+        """The box of a page that is drawn, and drawn again."""
         self.ui = _Tree()
         cdc_now.render_cdc_now(
             self.ui, SimpleNamespace(**{**vars(SESSION), "migration_type": BOTH_PHASES}),
@@ -238,20 +242,32 @@ def test_an_idle_sink_is_not_called_drained(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize("call", ["ListConnectors", "GetMetricData"])
-def test_a_reading_that_fails_is_said_with_its_reason(monkeypatch, call) -> None:
+def test_a_reading_that_fails_leaves_the_last_good_one_for_a_minute(monkeypatch, call) -> None:
     """Also of the tasks alone: MSK lists a connector as running whose task has stopped."""
     box = _Box(monkeypatch)
+    box.lags = {"shop.orders": _ago(seconds=30)}
     box.poll()
-    assert "CDC is streaming" in box.ui.texts
-    read_at = box.state.cdc_status_read_at
-    box.account.denied = {call}
+    texts, read_at = box.ui.texts, box.state.cdc_status_read_at
+    assert "CDC is streaming" in texts and "Stream lag now: 2.5s" in texts
+    assert f"Read at {read_at:%H:%M:%S} UTC" in texts
+    box.account.denied, box.lags = {call}, None
+    for _ in range(3):
+        box.poll()  # and each of them asks for the next one
+        assert box.ui.texts == texts
+    assert box.state.cdc_status_read_error and box.state.cdc_status_read_at == read_at
+    # A page that is drawn again now shows that reading too.
+    box.draw()
+    assert "CDC is streaming" in box.ui.texts and box.ui.texts.count("Running") == 2
+    assert f"Read at {read_at:%H:%M:%S} UTC" in box.ui.texts
+    # Then it is no longer the state of now.
+    read_at -= timedelta(minutes=1)
+    box.state.cdc_status_read_at = read_at
     box.poll()
     assert "The state of CDC could not be read" in box.ui.texts
     assert f"ThrottlingException. Last read at {read_at:%H:%M:%S} UTC." in box.body
-    assert box.state.cdc_status_read_at == read_at
     assert "CDC is streaming" not in box.ui.texts and "Running" not in box.ui.texts
     # It goes on trying, and a good reading ends the notice.
-    box.account.denied = set()
+    box.account.denied, box.lags = set(), {}
     box.poll()
     assert "CDC is streaming" in box.ui.texts
     assert "could not be read" not in box.body
@@ -273,8 +289,19 @@ def test_a_reading_that_fails_does_not_hide_what_is_known(monkeypatch, sink, hea
     box.account.listed[SINK] = sink
     box.account.denied = {"GetMetricData"}
     box.poll()
-    assert "The state of CDC could not be read" in box.ui.texts
-    assert header in box.ui.texts
+    assert header in box.ui.texts and "could not be read" not in box.body
+    box.poll()
+    assert header in box.ui.texts and "The state of CDC could not be read" in box.ui.texts
+
+
+def test_a_connector_that_stops_is_seen_although_its_tasks_cannot_be_read(monkeypatch) -> None:
+    box = _Box(monkeypatch)
+    box.poll()
+    assert "CDC is streaming" in box.ui.texts
+    box.account.listed[SINK] = "FAILED"
+    box.account.denied = {"GetMetricData"}
+    box.poll()
+    assert "CDC is stopped" in box.ui.texts and "CDC is streaming" not in box.ui.texts
 
 
 @pytest.mark.parametrize("call", ["ListConnectors", "GetMetricData"])
@@ -282,12 +309,114 @@ def test_after_a_restart_the_box_reads_cdc_itself(monkeypatch, call) -> None:
     box = _Box(monkeypatch, _after_a_restart(_streaming()))
     assert "Reading the state of CDC" in box.ui.texts and "Running" not in box.ui.texts
     box.account.denied = {call}
+    box.poll()  # one that fails is not news yet, and nothing is shown as healthy
+    assert "Reading the state of CDC" in box.ui.texts and "Running" not in box.ui.texts
+    assert "could not be read" not in box.body
     box.poll()
     assert "The state of CDC could not be read" in box.ui.texts
     assert "ThrottlingException" in box.body and "Running" not in box.ui.texts
     box.account.denied = set()
     box.poll()
     assert "CDC is streaming" in box.ui.texts and box.ui.texts.count("Running") == 2
+
+
+NOT_READ = "The state of CDC could not be read"
+
+
+def _nothing_readable(monkeypatch, *, names: bool) -> _Box:
+    """After a restart, without the permission to list the connectors. A session that was
+    saved before they were created knows no ``names`` of them."""
+    state = _after_a_restart(_streaming())
+    if not names:
+        state.cdc_connector_names = []
+    box = _Box(monkeypatch, state)
+    box.account.denied = {"ListConnectors"}
+    return box
+
+
+@pytest.mark.parametrize("names", [True, False])
+def test_the_notice_stays_while_the_page_is_drawn_again(monkeypatch, names) -> None:
+    """Each job of the page draws it again every second or two, and the box with it: the
+    notice came and went, or never came. What failed before counts for the new box too."""
+    box = _nothing_readable(monkeypatch, names=names)
+    box.poll()
+    for _ in range(3):
+        box.draw()  # which is not one more reading
+        assert NOT_READ not in box.ui.texts and "Reading the state of CDC" in box.ui.texts
+    box.poll()
+    assert NOT_READ in box.ui.texts
+    for _ in range(2):
+        box.draw()
+        assert NOT_READ in box.ui.texts and "ThrottlingException." in box.body
+    # A good reading ends the row: one that fails much later is the first again.
+    box.account.denied = set()
+    box.poll()
+    box.draw()
+    assert "CDC is streaming" in box.ui.texts
+    box.state.cdc_status_read_at -= timedelta(minutes=2)
+    box.account.denied = {"ListConnectors"}
+    box.poll()
+    assert NOT_READ not in box.ui.texts and "Reading the state of CDC" in box.ui.texts
+
+
+def test_one_failed_reading_of_the_stack_is_counted_once(monkeypatch) -> None:
+    """The box of a page that is drawn again asks at once, and is given what the box before
+    it read a second ago."""
+    box = _nothing_readable(monkeypatch, names=False)
+    box.poll()
+    for _ in range(3):
+        box.draw()
+        box.poll(stack_read_at=time.monotonic())
+    assert NOT_READ not in box.ui.texts and box.account.stack_reads == 1
+    box.poll()
+    assert NOT_READ in box.ui.texts
+
+
+@pytest.mark.parametrize("names", [True, False])
+def test_a_reading_that_fails_after_its_box_is_gone_is_counted(monkeypatch, names) -> None:
+    """One that takes longer than the page stays as it is: no box would see two of them."""
+    box = _nothing_readable(monkeypatch, names=names)
+    if names:  # the stack was read, the connectors are asked
+        box.state.set_cdc_controller(box.account.controller(), ("us-east-1", None))
+
+    async def _drawn_again_during_the_read() -> None:
+        asked, answer = asyncio.Event(), asyncio.Event()
+        slow = "_fetch_cdc_status" if names else "_ensure_cdc_controller"
+
+        async def io_bound(fn, *args):
+            if fn.__name__ == slow:
+                asked.set()
+                await answer.wait()
+            return fn(*args)
+
+        monkeypatch.setattr(sys.modules["nicegui"].run, "io_bound", io_bound)
+        for _ in range(2):
+            asked.clear()
+            answer.clear()
+            box.state._cdc_discovery_monotonic = None
+            (timer,) = box.ui.nodes("timer")
+            poll = asyncio.create_task(timer.on_click())
+            await asked.wait()
+            poll.cancel()
+            box.draw()
+            answer.set()
+            await asyncio.wait(asyncio.all_tasks() - {asyncio.current_task()})
+
+    asyncio.run(_drawn_again_during_the_read())
+    box.draw()
+    assert NOT_READ in box.ui.texts
+
+
+def test_a_reading_that_breaks_is_one_that_failed(monkeypatch) -> None:
+    box = _Box(monkeypatch)
+
+    def _fetch_cdc_status(*_a):
+        raise TypeError("unexpected answer")
+
+    monkeypatch.setattr(_cdc_monitoring, "_fetch_cdc_status", _fetch_cdc_status)
+    box.poll()
+    box.poll()
+    assert NOT_READ in box.ui.texts and "The connectors could not be read." in box.body
 
 
 def test_the_stack_is_not_read_while_the_dead_letter_check_runs(monkeypatch) -> None:
@@ -450,5 +579,7 @@ def test_an_operation_on_cdc_forgets_the_last_reading() -> None:
         state.note_cdc_status_read(datetime.now(timezone.utc), None)
         state.note_cdc_status_read(datetime.now(timezone.utc), "denied")
         assert state.cdc_status_read_at is not None and state.cdc_status_read_error == "denied"
+        assert state.cdc_status_read_failures == 1
         forget(state)
         assert state.cdc_status_read_at is None and state.cdc_status_read_error is None
+        assert state.cdc_status_read_failures == 0

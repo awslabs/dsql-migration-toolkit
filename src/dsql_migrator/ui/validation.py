@@ -159,8 +159,10 @@ from dsql_migrator.ui.data_migration._models import (
     session_source_type,
 )
 from dsql_migrator.ui.design import (
+    FIT_TABLE_CLASS,
+    STATE_TONES,
     badge_classes,
-    chip_group_text_class,
+    fit_table_css,
     inline_hint,
     render_notice,
     section_header,
@@ -821,8 +823,10 @@ class ValidationSummary:
 
     @property
     def differing_tables(self) -> tuple[str, ...]:
-        """Failed tables in which the comparison found a difference."""
-        return tuple(t for t in self.failed_tables if t not in self.uncompared_tables)
+        """Failed tables in which the comparison found a difference that the load did not
+        report: those with "Differs" in the result table (:func:`_table_result`)."""
+        others = {*self.uncompared_tables, *self.quarantine_explained_tables}
+        return tuple(t for t in self.failed_tables if t not in others)
 
     @property
     def reconcile_inapplicable_for_all(self) -> bool:
@@ -5416,15 +5420,15 @@ def _render_object_filter(
     status: StepStatus,
     refresh: Callable[[], None],
 ) -> None:
-    """Render the object filter as clickable, schema-colored object chips.
+    """Render the object filter as clickable object chips.
 
-    Every in-scope object starts INCLUDED (chip ON, filled in its schema color);
+    Every in-scope object starts INCLUDED (chip ON, blue with a check);
     clicking a chip toggles it OFF (excluded, quiet gray) or back ON, so the
     on-screen ON/OFF state always matches exactly what will be validated -- no
     confusing "everything is validated but every chip looks off" inversion, and
     re-including an object is just another click. Exclusions are stored in
     ``validation_state.table_exclude`` (empty == validate all). Chips are grouped
-    and colored by schema; disabled while a run is in flight. Uses ``ui.button``
+    by schema; disabled while a run is in flight. Uses ``ui.button``
     (not a label) so the click reliably toggles in both directions.
     """
     disabled = status is StepStatus.IN_PROGRESS
@@ -5487,7 +5491,7 @@ def _render_object_filter(
             with ui.column().classes("gap-1 w-full"):  # type: ignore[attr-defined]
                 if multi_schema:
                     ui.label(schema).classes(  # type: ignore[attr-defined]
-                        "text-[11px] font-mono " + chip_group_text_class(schema)
+                        "text-[11px] font-mono text-gray-700"
                     )
                 with ui.row().classes("items-center gap-1.5 flex-wrap"):  # type: ignore[attr-defined]
                     for name in names:
@@ -5575,6 +5579,11 @@ _MODE_TILES: tuple[tuple[ValidationMode, str, str, str], ...] = (
         "the data itself is equal — not just the totals.",
     ),
 )
+
+
+def _mode_title(mode: str) -> str:
+    """The name of a report's comparison mode, as its tile says it."""
+    return {tile.value: title for tile, _icon, title, _desc in _MODE_TILES}[mode.upper()]
 
 
 def _render_mode_tiles(
@@ -6315,9 +6324,9 @@ def report_verdict(
                     f"{summary.as_of}, but record-level reconciliation could not run for "
                     "any table (none has a single-column integer primary key). A row-count "
                     "match does NOT prove the record sets match -- a same-count-but-"
-                    "different-rows divergence would go undetected. Re-run in CHECKSUM mode "
-                    "(it value-compares every row) or verify the records another way before "
-                    "cutting over. Reconcile inapplicable for all "
+                    "different-rows divergence would go undetected. Re-run in Row count + "
+                    "checksum mode (it value-compares every row) or verify the records "
+                    "another way before cutting over. Reconcile inapplicable for all "
                     f"{len(summary.reconcile_inapplicable_tables)} table(s): "
                     f"{', '.join(summary.reconcile_inapplicable_tables)}."
                 ),
@@ -6392,7 +6401,7 @@ def report_verdict(
             # itself could not run. Say so plainly rather than claiming it was "off".
             caveats.append(
                 "record-level PK reconciliation could not run (no single integer "
-                "primary key), but CHECKSUM mode value-compared every row"
+                "primary key), but the checksum value-compared every row"
             )
         elif not summary.reconcile_performed and _is_checksum:
             caveats.append(
@@ -6490,9 +6499,7 @@ def report_verdict(
     differing = len(summary.differing_tables)
     # Nothing unexplained was found: what is left is to compare the rest.
     only_uncompared = (
-        bool(summary.uncompared_tables)
-        and not summary.orphan_count
-        and set(summary.differing_tables) <= set(explained_tables)
+        bool(summary.uncompared_tables) and not summary.orphan_count and not differing
     )
     if only_uncompared:
         label = (
@@ -7003,7 +7010,7 @@ def _render_recovery_steps(ui: object, title: str, steps: "Sequence[str]") -> No
         for num, text in enumerate(steps, start=1):
             with ui.row().classes("items-start gap-2 no-wrap w-full"):  # type: ignore[attr-defined]
                 ui.label(str(num)).classes(  # type: ignore[attr-defined]
-                    "shrink-0 w-5 h-5 rounded-full bg-blue-100 text-blue-700 "
+                    "shrink-0 w-5 h-5 rounded-full bg-gray-100 text-gray-700 "
                     "text-[11px] font-semibold flex items-center justify-center"
                 )
                 ui.label(text).classes("text-xs text-gray-700 leading-snug")  # type: ignore[attr-defined]
@@ -7297,13 +7304,24 @@ def _render_readiness_checks(
     # below is the one that fails for it.
     orphan_only = len(summary.orphan_check_only_tables)
     data_mismatched = summary.mismatched_tables - orphan_only
+    differing = len(summary.differing_tables)
     _check(
         passed=data_mismatched == 0,
         label=_match_label,
         detail=(
             f"{summary.matched_tables}/{summary.total_tables} tables matched"
-            + (f", {data_mismatched} mismatched" if data_mismatched else "")
-            + f" (mode: {summary.mode})."
+            + (f", {differing} {'differs' if differing == 1 else 'differ'}" if differing else "")
+            + (
+                f", {summary.errored_tables} could not be compared"
+                if summary.errored_tables
+                else ""
+            )
+            + (
+                f", {len(explained_tables)} with missing rows explained"
+                if explained_tables
+                else ""
+            )
+            + f" (mode: {_mode_title(summary.mode)})."
             + (
                 f" The comparison of {orphan_only} more "
                 + (
@@ -7377,8 +7395,8 @@ def _render_readiness_checks(
             detail=(
                 "Record-level reconciliation could not run for any table: none has a "
                 "single-column integer primary key, so a row-count match does NOT prove "
-                "the record sets match. Re-run in CHECKSUM mode (it value-compares every "
-                "row) or verify these tables' records another way before cut-over. "
+                "the record sets match. Re-run in Row count + checksum mode (it value-compares "
+                "every row) or verify these tables' records another way before cut-over. "
                 f"Reconcile inapplicable for all {len(summary.reconcile_inapplicable_tables)} "
                 f"table(s): {', '.join(summary.reconcile_inapplicable_tables)}."
             ),
@@ -7390,7 +7408,7 @@ def _render_readiness_checks(
             label="No missing or extra records",
             detail=(
                 "Record-level PK reconciliation could not run (no single integer primary "
-                "key), but CHECKSUM mode value-compared every row, so a missing or extra "
+                "key), but the checksum value-compared every row, so a missing or extra "
                 "record would change the checksum and be caught."
             ),
             neutral=True,
@@ -7774,8 +7792,9 @@ def _render_failing_table(
     Aurora DSQL triggers on a table whose CHECKSUM differs) follows the reasons, in
     their style: a likely cause, not a verdict.
     """
+    icon, color, _ = STATE_TONES[_table_result(item)[1]]
     with ui.row().classes("items-start gap-2 no-wrap w-full"):  # type: ignore[attr-defined]
-        ui.icon("cancel", color="red-6").classes("text-base mt-0.5")  # type: ignore[attr-defined]
+        ui.icon(icon, color=color).classes("text-base mt-0.5")  # type: ignore[attr-defined]
         with ui.column().classes("gap-0 min-w-0 flex-1"):  # type: ignore[attr-defined]
             with ui.row().classes("items-center gap-2 no-wrap w-full"):  # type: ignore[attr-defined]
                 ui.label(item.table).classes(  # type: ignore[attr-defined]
@@ -8044,20 +8063,55 @@ def _sample_pk_lines(
     return lines
 
 
-# Per-table result-cell metadata: (display text, badge tone) for the colored
-# Quasar body-cell badges, so a match/mismatch reads at a glance (no plain text).
 def _cell(text: str, tone: str) -> dict[str, str]:
-    """Return a ``{text, color}`` cell payload for a colored Quasar badge."""
-    return {"text": text, "color": _QUASAR_BADGE_COLOR.get(tone, "grey-5")}
+    """A state in a cell of the result table: what ``design.render_state`` shows of one."""
+    icon, color, text_class = STATE_TONES[tone]
+    return {"text": text, "icon": icon, "color": color, "text_class": text_class}
 
 
-# Map our semantic tone to a Quasar badge color (kept local; the per-cell badges
-# are rendered by Quasar, which wants its own color names).
-_QUASAR_BADGE_COLOR: dict[str, str] = {
-    "ok": "green-6",
-    "bad": "red-6",
-    "neutral": "grey-5",
-}
+def _table_result(item: TableValidationResult) -> "tuple[str, str]":
+    """``(word, tone)`` of one table, as the verdict names and weighs it. Pure.
+
+    A table whose comparison or orphan check did not finish is not one that differs, and rows
+    that the load already reported as dropped are not a new difference.
+    """
+    if item.error is not None:
+        return "Could not be compared", "warning"
+    if item.matched:
+        return "Match", "ok"
+    if item.orphan_check_only:
+        return "Orphan check could not run", "warning"
+    if item.deficit_explained_by_quarantine:
+        return "Missing rows explained", "warning"
+    return "Differs", "bad"
+
+
+# The order of the rows: what differs first, then what is still open.
+_RESULT_ORDER = {"bad": 0, "warning": 1, "ok": 2}
+
+# A table cell that holds a :func:`_cell`. It wraps, but only between words: that leaves the
+# figures beside it the room they need.
+_STATE_CELL = r"""
+<q-td :props="props">
+  <div v-if="props.row[props.col.name]" class="row items-center no-wrap" style="gap:4px">
+    <q-icon :name="props.row[props.col.name].icon" :color="props.row[props.col.name].color"
+            size="16px" />
+    <span :class="props.row[props.col.name].text_class"
+          style="white-space:normal; overflow-wrap:normal">
+      {{ props.row[props.col.name].text }}
+    </span>
+  </div>
+  <span v-else>—</span>
+</q-td>
+"""
+
+
+def _state_column(name: str, label: str, **options: object) -> dict[str, object]:
+    """A column of :func:`_cell` states; the filter box finds a row by the words in it."""
+    return {
+        "name": name, "label": label, ":field": f"row => (row.{name} || {{}}).text",
+        "align": "left", **options,
+    }
 
 
 def _render_tables(
@@ -8069,10 +8123,9 @@ def _render_tables(
 ) -> None:
     """Render the per-table comparison results, sortable + filterable (6.1, 6.2).
 
-    Failed tables sort first by default and a search box filters to a table name
-    or status, so a reviewer can isolate problems instead of scrolling. Status
-    cells render as colored Quasar badges (no plain colored text), and counts are
-    thousands-separated.
+    Tables that differ come first, and a search box filters to a table name or a
+    status, so a reviewer can isolate problems instead of scrolling. A status is an
+    icon and a word, and counts are thousands-separated.
 
     ``recheck_provider`` (when given) also lets the fast-sweep footnote offer a
     deep re-check of the tables that were verified by ROW COUNT only -- the one
@@ -8090,14 +8143,16 @@ def _render_tables(
          "align": "right", "sortable": True},
         {"name": "target_rows", "label": "Target rows", "field": "target_rows",
          "align": "right", "sortable": True},
-        {"name": "row_count", "label": "Row count", "field": "row_count"},
-        {"name": "checksum", "label": "Checksum", "field": "checksum"},
+        _state_column("row_count", "Row count"),
+        _state_column("checksum", "Checksum"),
         {"name": "missing", "label": "Missing", "field": "missing",
          "align": "right", "sortable": True},
         {"name": "extra", "label": "Extra", "field": "extra",
          "align": "right", "sortable": True},
-        {"name": "result", "label": "Result", "field": "result_sort",
-         "sortable": True},
+        _state_column(
+            "result", "Result", sortable=True,
+            **{":sort": "(a, b, rowA, rowB) => rowA.result_sort - rowB.result_sort"},
+        ),
     ]
     # The excluded-columns proof, only when some table carries one (a render without
     # exclusions is unchanged).
@@ -8105,63 +8160,27 @@ def _render_tables(
         item.proof_state is not None or item.proof_absent_columns for item in report.items
     )
     if has_proof:
-        columns.insert(-1, {"name": "excluded", "label": "Excluded", "field": "excluded"})
+        columns.insert(-1, _state_column("excluded", "Excluded"))
     rows = [_table_row(item) for item in report.items]
     if has_proof:
         for row, item in zip(rows, report.items):
             row["excluded"] = _excluded_cell(item)
+    rows.sort(key=lambda row: row["result_sort"])
+    fit_table_css(ui)
     table = ui.table(  # type: ignore[attr-defined]
         columns=columns,
         rows=rows,
         row_key="table",
         pagination=20,
-    ).classes("w-full")
-    # Default sort: failures first (result_sort: 0=fail/error, 1=pass).
-    table.props("sort-by=result_sort")  # type: ignore[attr-defined]
+    ).classes(f"w-full {FIT_TABLE_CLASS}")
     # Search box filters by any visible value (table name or status text).
     with table.add_slot("top-left"):  # type: ignore[attr-defined]
         ui.input(placeholder="Filter tables…").props(  # type: ignore[attr-defined]
             "dense outlined clearable"
         ).classes("min-w-64").bind_value(table, "filter")
-    # Colored status badges (match/mismatch/error) instead of plain text. The slot
-    # reads props.value, i.e. the column's ``field`` value -- fine for row_count /
-    # checksum, whose field IS the {text,color} badge payload. The Result column is
-    # different: its field is ``result_sort`` (an int, so "failures first" sorting
-    # works), NOT the payload, so props.value has no ``.text`` and the badge always
-    # fell through to "—". Result therefore gets its OWN slot that reads the payload
-    # off ``props.row.result`` directly, leaving the sort key untouched.
-    for col in ("row_count", "checksum"):
-        table.add_slot(  # type: ignore[attr-defined]
-            f"body-cell-{col}",
-            r"""
-            <q-td :props="props">
-              <q-badge v-if="props.value && props.value.text"
-                       :color="props.value.color" :label="props.value.text" />
-              <span v-else>—</span>
-            </q-td>
-            """,
-        )
-    if has_proof:
-        table.add_slot(  # type: ignore[attr-defined]
-            "body-cell-excluded",
-            r"""
-            <q-td :props="props">
-              <q-badge v-if="props.value && props.value.text"
-                       :color="props.value.color" :label="props.value.text" />
-              <span v-else>—</span>
-            </q-td>
-            """,
-        )
-    table.add_slot(  # type: ignore[attr-defined]
-        "body-cell-result",
-        r"""
-        <q-td :props="props">
-          <q-badge v-if="props.row.result && props.row.result.text"
-                   :color="props.row.result.color" :label="props.row.result.text" />
-          <span v-else>—</span>
-        </q-td>
-        """,
-    )
+    for column in columns:
+        if ":field" in column:
+            table.add_slot(f"body-cell-{column['name']}", _STATE_CELL)  # type: ignore[attr-defined]
     # Footnote: explain the "n/a" missing/extra cells when reconciliation ran but
     # could not cover every table (composite / non-integer PK).
     skipped = reconcile_skipped_tables(report)
@@ -8172,7 +8191,7 @@ def _render_tables(
         _by = (
             "count and checksum"
             if str(report.mode).upper().endswith("CHECKSUM")
-            else "row count ONLY (no value comparison in this mode)"
+            else "row count only (no value comparison in this mode)"
         )
         ui.label(  # type: ignore[attr-defined]
             f"“n/a” in Missing/Extra: {len(skipped)} table(s) have a composite or "
@@ -8233,52 +8252,48 @@ def _render_tables(
 
 
 def _table_row(item: TableValidationResult) -> dict[str, object]:
-    """Build one per-table row, with colored-badge cells + sortable scalars."""
+    """Build one per-table row, with state cells + sortable scalars."""
+    word, tone = _table_result(item)
+    row = {"table": item.table, "result": _cell(word, tone), "result_sort": _RESULT_ORDER[tone]}
     if item.error is not None:
-        # An errored table cannot offer counts; flag it clearly and sort first.
+        # An errored table cannot offer counts.
         return {
-            "table": item.table,
+            **row,
             "source_rows": "—",
             "target_rows": "—",
-            "row_count": _cell("error", "bad"),
-            "checksum": None,
+            "row_count": _compared_cell(None, tone),
+            "checksum": _compared_cell(None, tone),
             "missing": "—",
             "extra": "—",
-            "result": _cell("ERROR", "bad"),
-            "result_sort": 0,
         }
     return {
-        "table": item.table,
+        **row,
         "source_rows": f"{item.source_row_count:,}",
         "target_rows": f"{item.target_row_count:,}",
-        "row_count": _cell(
-            "match" if item.row_count_match else "mismatch",
-            "ok" if item.row_count_match else "bad",
-        ),
-        "checksum": _checksum_cell(item),
+        "row_count": _compared_cell(item.row_count_match, tone),
+        "checksum": _compared_cell(item.checksum_match, tone),
         "missing": _reconcile_cell(item, "missing"),
         "extra": _reconcile_cell(item, "extra"),
-        "result": _cell(
-            # G141: beside a row count and a checksum that match, "mismatch" would claim a
-            # data difference the comparison did not find.
-            "match" if item.matched
-            else "orphan check could not run" if item.orphan_check_only
-            else "mismatch",
-            "ok" if item.matched else "bad",
-        ),
-        "result_sort": 1 if item.matched else 0,
     }
 
 
+def _compared_cell(equal: Optional[bool], tone: str) -> dict[str, str]:
+    """What one comparison of a table found; ``None``: it did not run. A difference weighs
+    what the result of the table does (``tone``)."""
+    if equal is None:
+        return _cell("Not compared", "neutral")
+    return _cell("Match", "ok") if equal else _cell("Differs", tone)
+
+
 def _excluded_cell(item: TableValidationResult) -> object:
-    """The per-table excluded-columns proof badge (``None`` renders as a dash)."""
+    """The per-table excluded-columns proof (``None`` renders as a dash)."""
     if item.proof_state == "not_determined":
-        return _cell("not determined", "neutral")
+        return _cell("Not determined", "neutral")
     if item.proof_state == "complete":
         values = sum(item.excluded_nonnull_counts.values())
         if values:
             return _cell(
-                f"{values:,} non-NULL", "bad" if item.excluded_values_block else "neutral"
+                f"{values:,} non-NULL", "bad" if item.excluded_values_block else "warning"
             )
         if item.excluded_nonnull_counts:
             return _cell("NULL", "ok")
@@ -8299,16 +8314,6 @@ def _reconcile_cell(item: TableValidationResult, which: str) -> object:
         else item.reconcile.extra_on_target
     )
     return f"{value:,}"
-
-
-def _checksum_cell(item: TableValidationResult) -> Optional[dict[str, str]]:
-    """Return the per-table checksum badge cell (``None`` => ``—`` in row-count mode)."""
-    if item.checksum_match is None:
-        return None
-    return _cell(
-        "match" if item.checksum_match else "mismatch",
-        "ok" if item.checksum_match else "bad",
-    )
 
 
 def _render_orphans(ui: object, report: ValidationReport) -> None:

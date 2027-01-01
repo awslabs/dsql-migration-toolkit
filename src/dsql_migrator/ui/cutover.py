@@ -2126,7 +2126,7 @@ def build_cutover_screen(
                 body=(
                     "DSQL_MIGRATOR_DEV_UNLOCK_STEPS is on, so the cut-over runbook "
                     "below is shown for UI review only. In real use it appears only "
-                    "after Validation reports a clean MATCH."
+                    "after Validation reports a clean match."
                 ),
             )
             summary = summary or _cutover_summary_for_preview()
@@ -2245,9 +2245,9 @@ def build_cutover_screen(
                         "but record-level reconciliation could not run for any table "
                         "(none has a single-column integer primary key), so a "
                         "same-count-but-different-rows divergence would go undetected. "
-                        "Re-run Validation in CHECKSUM mode (it value-compares every row) "
-                        "before cutting over — the cut-over runbook appears here once the "
-                        "records are verified. Reconcile inapplicable for "
+                        "Re-run Validation in Row count + checksum mode (it value-compares "
+                        "every row) before cutting over — the cut-over runbook appears here "
+                        "once the records are verified. Reconcile inapplicable for "
                         f"{len(_inapplicable)} table(s): {', '.join(_inapplicable)}."
                     ),
                 )
@@ -2260,7 +2260,7 @@ def build_cutover_screen(
                     tone="warning",
                     header=blocked_header(summary),
                     body=(
-                        "Cut over only when Validation reports a clean MATCH, or when "
+                        "Cut over only when Validation reports a clean match, or when "
                         "every difference is explained by rows the migration already "
                         "reported dropping (you can then acknowledge that gap here). The "
                         "Validation step says how to recover; run it again after that. The "
@@ -2270,7 +2270,7 @@ def build_cutover_screen(
                         else
                         "No validation result yet. Run the Validation step first — "
                         "the cut-over runbook appears here once it reports a clean "
-                        "MATCH."
+                        "match."
                     ),
                 )
                 if open_step is not None:
@@ -3101,7 +3101,7 @@ def _render_cdc_dlq_gate(
             for num, text in enumerate(steps, start=1):
                 with ui.row().classes("items-start gap-2 no-wrap w-full"):  # type: ignore[attr-defined]
                     ui.label(str(num)).classes(  # type: ignore[attr-defined]
-                        "shrink-0 w-5 h-5 rounded-full bg-blue-100 text-blue-700 "
+                        "shrink-0 w-5 h-5 rounded-full bg-gray-100 text-gray-700 "
                         "text-[11px] font-semibold flex items-center justify-center"
                     )
                     ui.label(text).classes("text-sm text-gray-700 leading-snug")  # type: ignore[attr-defined]
@@ -3243,6 +3243,11 @@ def blocked_header(summary: "Optional[ValidationSummary]") -> str:
             summary.uncompared_tables,
             "table it could not compare completely",
             "tables it could not compare completely",
+        ),
+        (
+            summary.quarantine_explained_tables,
+            "table with missing rows explained",
+            "tables with missing rows explained",
         ),
         (
             summary.orphan_keys,
@@ -3430,7 +3435,7 @@ def _render_cutover_section(
                  "not show an UPDATE that never arrived; the checksum does. It reads "
                  "every row on both sides while writes are stopped, so plan the "
                  "maintenance window for it when tables are very large. Cut over only on "
-                 "a clean MATCH (or differences "
+                 "a clean match (or differences "
                  "you can fully explain). This final run also advances the sequence "
                  "of each identity key (only sequences a column owns) past the rows "
                  "CDC delivered, so the app's first insert after cut-over cannot "
@@ -3463,8 +3468,8 @@ def _render_cutover_section(
                 ("2", "If the source took writes since the snapshot, Re-run Full Load "
                  "choosing 'Drop & reload' (the default Append only adds missing rows "
                  "and applies no update or delete made since), then re-run validation "
-                 "here in CHECKSUM mode."),
-                ("3", "Confirm a clean MATCH on this screen — that's the go/no-go "
+                 "here in Row count + checksum mode."),
+                ("3", "Confirm a clean match on this screen — that's the go/no-go "
                  "gate."),
                 ("4", prepare),
                 ("5", "Repoint your application to the Aurora DSQL endpoint "
@@ -3484,7 +3489,7 @@ def _render_cutover_section(
             for num, text in steps:
                 with ui.row().classes("items-start gap-2 no-wrap w-full"):  # type: ignore[attr-defined]
                     ui.label(num).classes(  # type: ignore[attr-defined]
-                        "shrink-0 w-6 h-6 rounded-full bg-green-100 text-green-700 "
+                        "shrink-0 w-6 h-6 rounded-full bg-gray-100 text-gray-700 "
                         "text-xs font-semibold flex items-center justify-center"
                     )
                     ui.label(text).classes("text-sm text-gray-700 leading-snug")  # type: ignore[attr-defined]
@@ -3544,7 +3549,7 @@ def _render_cutover_section(
                 _apply_drained_gate()
 
             ui.checkbox(  # type: ignore[attr-defined]
-                "I have frozen source writes, both CDC connectors are RUNNING, and CDC "
+                "I have frozen source writes, both CDC connectors are running, and CDC "
                 "has drained",
                 value=bool(cdc_drained_confirmed),
                 on_change=_drained_toggle,
@@ -4477,7 +4482,7 @@ def _render_cutover_defaults_block(
             ).classes("text-xs text-gray-600 leading-snug")
             if cdc_in_use:
                 ui.label(  # type: ignore[attr-defined]
-                    "Tick the confirmation above only once both connectors are RUNNING and "
+                    "Tick the confirmation above only once both connectors are running and "
                     "caught up. A DEFAULT restored before a connector finishes its snapshot "
                     "or replay gives those rows the DEFAULT."
                 ).classes("text-xs text-gray-600 leading-snug")

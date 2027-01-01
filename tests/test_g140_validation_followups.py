@@ -440,7 +440,7 @@ def test_a_failed_orphan_check_does_not_hide_a_real_mismatch() -> None:
     assert reasons[-1].startswith("The orphan check could not run: foreign key fk_order")
     row = _table_row(item)
     assert (row["source_rows"], row["target_rows"]) == ("23", "22")
-    assert row["row_count"]["text"] == "mismatch" and row["result"]["text"] == "mismatch"
+    assert row["row_count"]["text"] == "Differs" and row["result"]["text"] == "Differs"
     assert report.is_match is False
 
 

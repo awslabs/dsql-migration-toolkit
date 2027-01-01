@@ -554,9 +554,11 @@ class DataMigrationState:
         self.cdc_tasks_read: frozenset[str] = frozenset()
         # When the connectors were last read by a poll, and why the latest poll could not read
         # them (None: it could). A failed read keeps the earlier view, so only these tell a
-        # screen that what it shows is old.
+        # screen that what it shows is old. The failed ones in a row are counted here and not
+        # by the screen, which a redraw of its page starts anew.
         self.cdc_status_read_at: Optional[datetime] = None
         self.cdc_status_read_error: Optional[str] = None
+        self.cdc_status_read_failures = 0
         # Table set reconciled from the live cdc-stack's ``TableIncludeList`` param
         # (the source connector's table.include.list = each table's ``.name``). This
         # lets an ADOPTED / out-of-band pipeline -- one this session did not itself
@@ -1422,6 +1424,9 @@ class DataMigrationState:
             self.cdc_status_read_error = error
             if error is None:
                 self.cdc_status_read_at = at
+                self.cdc_status_read_failures = 0
+            else:
+                self.cdc_status_read_failures += 1
 
     def note_cdc_tasks_read(self, names: "Iterable[str]") -> None:
         """Record that the task health of these connectors was read."""
@@ -1471,6 +1476,7 @@ class DataMigrationState:
                 self.cdc_activity = None
                 self.cdc_status_view = None
                 self.cdc_status_read_at = self.cdc_status_read_error = None
+                self.cdc_status_read_failures = 0
                 self.cdc_connectors_read = False
                 self.cdc_tasks_read = frozenset()
                 self._cdc_discovery_monotonic = None
@@ -2000,6 +2006,7 @@ class DataMigrationState:
             self.cdc_replication_lag_series = []
             self.cdc_activity = None
             self.cdc_status_read_at = self.cdc_status_read_error = None
+            self.cdc_status_read_failures = 0
             # Slot health belongs to the previously-targeted stack's slot.
             self.cdc_slot_health = None
             self.cdc_slot_health_at = None

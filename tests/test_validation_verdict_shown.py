@@ -23,6 +23,9 @@ from dsql_migrator.ui.session import SessionStore
 from dsql_migrator.ui.validation import (
     ValidationState,
     _render_cutover_section,
+    _render_failing_tables,
+    _render_readiness_checks,
+    _table_row,
     format_drift,
     report_verdict,
     summarize_validation,
@@ -103,7 +106,7 @@ REPORTS = [
     ("dropped rows only", _report(_dropped("a"), _table("b")),
      StepView("Missing rows explained", "warning")),
     ("dropped rows and a difference", _report(_dropped("a"), _differs("b")),
-     StepView("2 tables differ", "bad")),
+     StepView("1 table differs", "bad")),
     ("unread table", _report(_unread("a"), _table("b")),
      StepView("1 table could not be compared", "warning")),
     ("unread table and dropped rows", _report(_unread("a"), _dropped("b")),
@@ -137,6 +140,26 @@ def test_the_box_has_the_tone_of_the_state(report) -> None:
         {"ok": ("Ready for cut-over", "Row counts match - run Row count + checksum"),
          "bad": "Not ready for cut-over"}.get(verdict.tone, "")
     )
+
+
+def test_each_table_counts_as_what_its_row_says() -> None:
+    """"2 tables differ" sends the operator to look for a second one that says "Differs"."""
+    report = _report(_unread("a"), _dropped("b"), _differs("c"), _table("d"))
+    rows = [_table_row(item)["result"] for item in report.items]
+    assert [row["text"] for row in rows] == [
+        "Could not be compared", "Missing rows explained", "Differs", "Match",
+    ]
+    assert _shown(_state(report)) == StepView("1 table differs", "bad")
+    summary = summarize_validation(report)
+    checks, failing = _Tree(), _Tree()
+    _render_readiness_checks(checks, summary, format_drift(report))
+    assert checks.texts[checks.texts.index("Data identical") + 2].startswith(
+        "1/4 tables matched, 1 differs, 1 could not be compared, 1 with missing rows "
+        "explained (mode: Row count + checksum)."
+    )
+    _render_failing_tables(failing, report, summary)
+    (_title, *icons) = [node.text for node in failing.nodes("icon")]
+    assert icons == [row["icon"] for row in rows[:3]] == ["warning", "warning", "error"]
 
 
 @pytest.mark.parametrize("status", [s for s in StepStatus if s is not StepStatus.DONE])
@@ -332,6 +355,9 @@ def _blocked(monkeypatch, report, opened=None):
         (_report(_differs("a"), _unread("b")),
          "The last validation found 1 table that differs: a; 1 table it could not compare "
          "completely: b"),
+        (_report(_differs("a"), _dropped("b")),
+         "The last validation found 1 table that differs: a; 1 table with missing rows "
+         "explained: b"),
         (_report(_table(), orphans=[_ORPHANS]),
          "The last validation found 1 foreign key with orphan rows: a.fk -> p (2 row(s))"),
         (None, "Get a clean validation before you cut over"),

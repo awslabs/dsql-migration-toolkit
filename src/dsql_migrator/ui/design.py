@@ -528,35 +528,6 @@ def render_status_pill(ui, text: str, *, tone: str = "neutral") -> None:
 
 
 # ---------------------------------------------------------------------------
-# The heading of a group of tables, colored by the group (e.g. schema)
-# ---------------------------------------------------------------------------
-
-# A group keeps its color between renders and restarts: it is picked by a stable hash of its
-# name. No Quasar numeric shades, and every one is readable on white.
-CHIP_GROUP_TEXT: tuple[str, ...] = (
-    "text-sky-700",
-    "text-violet-700",
-    "text-teal-700",
-    "text-amber-700",
-    "text-rose-700",
-    "text-indigo-700",
-    "text-emerald-700",
-    "text-fuchsia-700",
-)
-
-
-def chip_group_text_class(group: str) -> str:
-    """The Tailwind text color of ``group``, the same one on every render.
-
-    Python's own ``hash`` is salted per process, so it is not used.
-    """
-    total = 0
-    for ch in group:
-        total = (total * 31 + ord(ch)) & 0xFFFFFFFF
-    return CHIP_GROUP_TEXT[total % len(CHIP_GROUP_TEXT)]
-
-
-# ---------------------------------------------------------------------------
 # Tables that fit their card
 # ---------------------------------------------------------------------------
 
@@ -905,8 +876,6 @@ __all__ = [
     "render_tag",
     "STATUS_PILL_TONES",
     "render_status_pill",
-    "CHIP_GROUP_TEXT",
-    "chip_group_text_class",
     "EXPANSION_PANEL_CLASSES",
     "WRAP_CELLS_PROP",
     "FILTER_SELECT_PROPS",

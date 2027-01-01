@@ -225,12 +225,12 @@ def test_full_load_only_cut_over_takes_a_fresh_copy_with_drop_and_reload() -> No
     assert step2.startswith("If the source took writes since the snapshot, " + _DROP_RELOAD)
     assert ("the default Append only adds missing rows and applies no update or delete made "
             "since") in step2
-    assert "re-run validation here in CHECKSUM mode" in step2
+    assert "re-run validation here in Row count + checksum mode" in step2
     for phrase in _APPEND_IS_SAFE + ("once more",):
         assert phrase not in step2, phrase
     # The neighbours are unchanged.
     assert steps["1"].startswith("Freeze writes on the source")
-    assert steps["3"].startswith("Confirm a clean MATCH")
+    assert steps["3"].startswith("Confirm a clean match")
 
 
 def test_the_cut_over_step_matches_the_manual() -> None:

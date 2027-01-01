@@ -37,8 +37,9 @@ from dsql_migrator.ui.workflow import WorkflowStep
 #: After the page's own dead-letter check has taken its turn, so that the two do not read the
 #: same stack at once.
 _FIRST_READ_SECONDS = 0.3
-#: An older reading is not shown as the state of now: the page was not open to refresh it.
-_READING_IS_OLD = timedelta(seconds=30)
+#: An older reading is not shown as the state of now: the page was not open to refresh it, or
+#: the readings since then failed.
+_READING_IS_OLD = timedelta(minutes=1)
 
 _ROW_TONES = {"ok": "ok", "warn": "warning", "bad": "bad"}
 
@@ -132,13 +133,18 @@ def render_cdc_now(
     It never says that CDC has drained: an idle sink reports no lag, so nothing here can tell
     that every change arrived. Only the lines are drawn again after a reading: the button is
     outside them, and so is the rest of the page, so no click is lost.
+
+    AWS throttles a reading now and then, and the next one a few seconds later works. So a
+    reading that failed leaves the lines as they are, with the time of the last good one. Only
+    when that is a minute ago, or there was none, two that failed in a row are told of. They
+    are counted on the session: a job of this page redraws it, and this box with it, every
+    second or two.
     """
     polled = False
+    drawn: Optional[CdcShown] = None  # by the last good reading, while it is on the page
 
     async def _poll() -> None:
         nonlocal polled
-        from nicegui import run
-
         # The stack and the list of its connectors are read until CDC is known to stream:
         # after a restart nothing of them is known. Not while the page's dead-letter check
         # runs: its position in the log is not stored yet, and the new reader starts from it.
@@ -150,9 +156,7 @@ def render_cdc_now(
             # Detached, so that a poll ends here when its box is gone: a cancelled io_bound
             # returns as if it had finished, and the poll would go on in a page that was left.
             await _cdc_status.land_detached(
-                lambda: run.io_bound(
-                    _cdc_status._ensure_cdc_controller, migration_state, session
-                )
+                lambda: _read_stack(migration_state, session, job_manager)
             )
         if (
             migration_state.cdc_controller is None
@@ -178,42 +182,48 @@ def render_cdc_now(
         lines = ui.column().classes("w-full gap-2")
 
     def _draw() -> None:
-        lines.clear()
-        with lines:
-            now = datetime.now(timezone.utc)
-            shown = cdc_shown_state(migration_state, job_manager)
-            expects_reading = bool(migration_state.cdc_connector_names) or (
-                shown is CdcShown.UNREAD
-            )
-            read_at = migration_state.cdc_status_read_at
-            age = now - read_at if read_at is not None else None
-            current = age is not None and age < _READING_IS_OLD
-            problem = _read_problem(migration_state, shown) if expects_reading else None
-            if expects_reading and problem is None and not current and polled:
-                problem = "The connectors could not be read."
-            if problem is not None:
-                render_notice(
-                    ui,
-                    tone="warning",
-                    header="The state of CDC could not be read",
-                    body=(
-                        f"{problem.rstrip('.')}. "
-                        + (f"Last read at {read_at:%H:%M:%S} UTC. " if read_at else "")
-                        + "The tool tries again every few seconds."
-                    ),
-                )
+        nonlocal drawn
+        now = datetime.now(timezone.utc)
+        shown = cdc_shown_state(migration_state, job_manager)
+        expects_reading = bool(migration_state.cdc_connector_names) or (
+            shown is CdcShown.UNREAD
+        )
+        read_at = migration_state.cdc_status_read_at
+        age = now - read_at if read_at is not None else None
+        current = age is not None and age < _READING_IS_OLD
+        problem = migration_state.cdc_status_read_error if expects_reading else None
+        failures = migration_state.cdc_status_read_failures if problem is not None else 0
+        if not (failures and current and shown is drawn):
+            drawn = None
+            lines.clear()
+            with lines:
+                if current or not expects_reading:
+                    _render_shown(ui, session, migration_state, shown, now)
+                    drawn = shown
+                elif failures < 2:
+                    render_state(ui, "Reading the state of CDC", tone="active")
+                else:
+                    render_notice(
+                        ui,
+                        tone="warning",
+                        header="The state of CDC could not be read",
+                        body=(
+                            f"{problem.rstrip('.')}. "
+                            + (f"Last read at {read_at:%H:%M:%S} UTC. " if read_at else "")
+                            + "The tool tries again every few seconds."
+                        ),
+                    )
                 # Only these two need that reading: a stopped or starting CDC is still said.
-                if shown not in (CdcShown.STREAMING, CdcShown.UNREAD):
+                if drawn is None and failures and shown not in (
+                    CdcShown.STREAMING, CdcShown.UNREAD
+                ):
                     _render_note(ui, session, shown)
-            elif expects_reading and not current:
-                render_state(ui, "Reading the state of CDC", tone="active")
-            else:
-                _render_shown(ui, session, migration_state, shown, now)
-            if expects_reading or shown.tone == "active":
-                delay = _CDC_POLL_INTERVAL_SECONDS
-                if not polled:
-                    passed = age.total_seconds() if age is not None else delay
-                    delay = max(_FIRST_READ_SECONDS, delay - passed)
+        if expects_reading or shown.tone == "active":
+            delay = _CDC_POLL_INTERVAL_SECONDS
+            if not polled:
+                passed = age.total_seconds() if age is not None else delay
+                delay = max(_FIRST_READ_SECONDS, delay - passed)
+            with lines:
                 ui.timer(delay, _poll, once=True)
 
     _draw()
@@ -228,15 +238,29 @@ def render_cdc_now(
             ui.button("Open the CDC step", on_click=_open_cdc).props("no-caps outline")
 
 
-def _read_problem(migration_state, shown: CdcShown) -> Optional[str]:
-    """Why the latest reading failed, in AWS's own words; ``None``: it did not fail."""
-    if migration_state.cdc_connector_names and migration_state.cdc_status_read_error:
-        return migration_state.cdc_status_read_error
-    if shown is CdcShown.UNREAD:
-        return migration_state.cdc_probe_error or getattr(
-            migration_state.cdc_controller, "list_error", None
+async def _read_stack(migration_state, session, job_manager) -> None:
+    """Read the stack and the list of its connectors, on a worker thread.
+
+    When that leaves no connector to ask, this was the whole reading: its failure is recorded
+    here, as the reading of the connectors records its own. Not when the stack was read just
+    before: that failure is counted already.
+    """
+    from nicegui import run
+
+    stack_read_at = migration_state._cdc_discovery_monotonic
+    await run.io_bound(_cdc_status._ensure_cdc_controller, migration_state, session)
+    controller = migration_state.cdc_controller
+    if (
+        migration_state._cdc_discovery_monotonic != stack_read_at
+        and not (controller is not None and migration_state.cdc_connector_names)
+        and cdc_shown_state(migration_state, job_manager) is CdcShown.UNREAD
+    ):
+        migration_state.note_cdc_status_read(
+            datetime.now(timezone.utc),
+            migration_state.cdc_probe_error
+            or getattr(controller, "list_error", None)
+            or "The connectors could not be read.",
         )
-    return None
 
 
 def _render_note(ui, session, shown: CdcShown) -> None:
