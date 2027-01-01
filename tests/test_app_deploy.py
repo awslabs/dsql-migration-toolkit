@@ -1319,6 +1319,97 @@ def test_a_service_that_gave_up_without_a_readable_cause_still_fails_clearly(aws
     assert f"{BREAKER}\n" in _service_fails(FakeAws(), [])
 
 
+SERVICE = f"arn:aws:ecs:{REGION}:{ME}:service/{NAME}-cluster/{NAME}-Service-1"
+LOGS = f"/ecs/{NAME}-mysql-dsql-migrator"
+
+
+def _task(number: int, minutes: int, reason: str, **more: Any) -> dict:
+    """A stopped task of the app's service, made ``minutes`` after :data:`NOW`."""
+    made = NOW + timedelta(minutes=minutes)
+    return {"taskArn": f"t{number}", "group": f"service:{NAME}-Service-1", "createdAt": made,
+            "stoppedAt": made + timedelta(minutes=1), "stoppedReason": reason, **more}
+
+
+def _watch_service(aws: FakeAws, stack: str, steps: dict[int, Any], *, polls: int = 60) -> Person:
+    """Follow a stack whose ECS service is starting; ``steps`` happen at those polls."""
+    arn = (aws.stacks.get(NAME) or aws.add_stack(NAME, stack, {}))["StackId"]
+    aws.stacks[NAME]["_resources"] = [
+        {"LogicalResourceId": "LogGroup", "ResourceType": "AWS::Logs::LogGroup",
+         "PhysicalResourceId": LOGS}]
+    aws.event(NAME, stack, "", stack=True)
+    for physical in ("", SERVICE):  # the first event of a create has no physical ID yet
+        aws.event("Service", stack, "")
+        aws.events[-1] |= {"ResourceType": "AWS::ECS::Service", "PhysicalResourceId": physical}
+    waits: list[int] = []
+
+    def sleep(_: float) -> None:
+        waits.append(1)
+        if len(waits) in steps:
+            steps[len(waits)]()
+        if len(waits) == polls:
+            aws.event(NAME, "ROLLBACK_COMPLETE", "", stack=True)
+
+    ask = Person()
+    app_deploy.follow(
+        app_deploy.Aws(aws, REGION), NAME, arn, set(), ask, profile="work", sleep=sleep)
+    return ask
+
+
+@pytest.mark.parametrize(("stack", "stop"), [
+    ("CREATE_IN_PROGRESS", "delete-stack"), ("UPDATE_IN_PROGRESS", "cancel-update-stack")])
+def test_the_first_failed_task_is_reported_while_the_service_starts(
+    aws: FakeAws, stack: str, stop: str
+) -> None:
+    # FAILS WITHOUT THE FIX: nothing was said until the circuit breaker gave up.
+    pull = "CannotPullContainerError: not found"
+    aws.stopped = [  # of the version before: stopped by this update, and a crash before it
+        _task(1, -60, "Scaling activity initiated by (deployment x)"), _task(2, -30, "crashed")]
+    ask = _watch_service(aws, stack, {
+        10: lambda: aws.stopped.append(_task(3, 1, pull, containers=[{"reason": pull}])),
+        20: lambda: aws.stopped.append(_task(4, 3, pull, containers=[{"reason": pull}])),
+        30: lambda: aws.stopped.append(_task(5, 5, "ResourceInitializationError: no route")),
+    })
+    said = [line for line in ask.lines if "The app's task stopped" in line]
+    assert said == [f"  The app's task stopped: {pull}",
+                    "  The app's task stopped: ResourceInitializationError: no route"]
+    (next_line,) = [line for line in ask.lines if "two failed tasks in a row" in line]
+    tail = f"--stack-name {NAME} --region {REGION} --profile work"
+    assert f"To stop it now: aws cloudformation {stop} {tail}" in next_line
+    assert ask.lines.index(said[0]) + 1 == ask.lines.index(next_line)
+    assert "aws logs" not in ask.text  # no container of them ever started
+    # Every 15 seconds, not on every poll.
+    assert aws.names().count("list_tasks") <= 60 / 3
+
+
+def test_a_crashed_container_shows_its_exit_code_and_the_log(aws: FakeAws) -> None:
+    aws.stopped = [_task(1, 1, "Essential container in task exited",
+                         stopCode="EssentialContainerExited", containers=[{"exitCode": 1}])]
+    ask = _watch_service(aws, "CREATE_IN_PROGRESS", {})
+    assert "  The app's task stopped: Essential container in task exited (exit code 1)" in ask.lines
+    assert (f"  Its log: aws logs tail {LOGS} --since 15m --region {REGION} --profile work"
+            in ask.lines)
+    # ECS stopped this one itself: the code is the signal's, but it ran, so it has a log.
+    aws.stopped = [_task(1, 1, "Task failed ELB health checks", containers=[{"exitCode": 143}])]
+    aws.errors["cloudformation", "list_stack_resources"] = _error("AccessDenied")
+    aws.events.clear()
+    ask = _watch_service(aws, "UPDATE_IN_PROGRESS", {})
+    assert "  The app's task stopped: Task failed ELB health checks" in ask.lines
+    assert "exit code" not in ask.text and "Its log" not in ask.text
+
+
+def test_a_watch_that_may_not_read_the_tasks_goes_on_without_them(aws: FakeAws) -> None:
+    aws.errors["ecs", "list_tasks"] = _error("AccessDeniedException")
+    ask = _watch_service(aws, "CREATE_IN_PROGRESS", {}, polls=200)
+    assert aws.names().count("list_tasks") == 1
+    assert "task stopped" not in ask.text and "No news for 10 minutes" in ask.text
+    other = FakeAws()
+    other.errors["ecs", "list_tasks"] = [_error("ThrottlingException"), None]
+    other.stopped = [_task(1, 1, "crashed")]
+    ask = _watch_service(other, "CREATE_IN_PROGRESS", {}, polls=200)
+    assert ask.text.count("The app's task stopped: crashed") == 1
+    assert "No news for 10 minutes" not in ask.text  # its guess is no longer needed
+
+
 @pytest.mark.parametrize("stack", ["CREATE_IN_PROGRESS", "UPDATE_IN_PROGRESS",
                                    "UPDATE_ROLLBACK_IN_PROGRESS"])
 def test_a_long_silence_says_where_to_look_and_how_to_stop(aws: FakeAws, stack: str) -> None:

@@ -255,6 +255,7 @@ _POLL_SECONDS = 5.0
 _READ_FAILURES_TOLERATED = 5
 _CHANGE_SET_POLLS = 120
 _QUIET_POLLS = 120  # 10 minutes without an event: longer than a normal start of the app's task
+_TASK_POLLS = 3  # every 15 seconds while the service starts: has a task of it stopped?
 
 
 # --- AWS access ------------------------------------------------------------------------------
@@ -1346,8 +1347,11 @@ def follow(
     look = f"To look at it: {command('status', name, aws.region, profile)}"
     events: list[dict] = []
     shown: dict[str, str] = {}
-    failures = quiet = 0
-    service = ""
+    failures = quiet = polls = 0
+    service = service_arn = ""
+    since: Any = None  # when this operation reached the service: an older task is not its
+    told: set[str] = set()  # why tasks stopped, as said already
+    blind = False  # this identity may not read the tasks
     try:
         while True:
             try:
@@ -1373,7 +1377,9 @@ def follow(
                 clock = f"{stamp:%H:%M:%S}  " if isinstance(stamp, datetime) else ""
                 if event.get("ResourceType") == "AWS::ECS::Service":
                     service = str(event.get("LogicalResourceId"))
-                    _add_why_no_task(aws, event)
+                    service_arn = str(event.get("PhysicalResourceId") or service_arn)
+                    since = since or stamp
+                    _add_why_no_task(aws, event, since)
                 reason = event.get("ResourceStatusReason")
                 tail = f"  {reason}" if reason and status.endswith("_FAILED") else ""
                 # CloudFormation repeats a resource's IN_PROGRESS event once it has an ID.
@@ -1386,12 +1392,33 @@ def follow(
                 ):
                     return status, events
             quiet = 0 if fresh else quiet + 1
-            if quiet == _QUIET_POLLS and {shown.get(name), shown.get(service)} <= {
+            polls += 1
+            starting = {shown.get(name), shown.get(service)} <= {
                 "CREATE_IN_PROGRESS", "UPDATE_IN_PROGRESS",
-            }:
+            }
+            if starting and not blind and polls % _TASK_POLLS == 0:
+                try:
+                    stops = _why_tasks_stopped(aws, service_arn, since)
+                except DeployError as exc:  # a help only: the deploy goes on without it
+                    stops, blind = [], exc.code in _DENIED
+                for stop in stops:
+                    if stop.why in told:
+                        continue
+                    ask.say(f"  The app's task stopped: {stop.why}")
+                    if stop.ran and (log := _log_command(aws, stack_id, "15m", profile)):
+                        ask.say(f"  Its log: {log}")
+                    if not told:
+                        ask.say(
+                            "  ECS starts another one. After two failed tasks in a row it gives "
+                            "up, and CloudFormation undoes this. "
+                            + next_step(shown[name], name, aws.region, profile).replace(
+                                "\n", "\n  ")
+                        )
+                    told.add(stop.why)
+            if quiet == _QUIET_POLLS and starting and not told:
                 ask.say(
                     "  No news for 10 minutes: the app's task may be failing to start. ECS gives "
-                    "up after a few tries, and CloudFormation then undoes this. The service's "
+                    "up after two tries, and CloudFormation then undoes this. The service's "
                     f"events and stopped tasks say why: open the cluster {name}-cluster in the "
                     f"ECS console. {next_step(shown[name], name, aws.region, profile)}"
                 )
@@ -1402,36 +1429,86 @@ def follow(
         ) from None
 
 
-def _add_why_no_task(aws: Aws, event: dict) -> None:
-    """Add to a failed ECS service's reason why its last task stopped. CloudFormation says only
-    that the circuit breaker was triggered, and a first create then deletes the cluster."""
-    reason = str(event.get("ResourceStatusReason") or "")
+class _Stop(NamedTuple):
+    why: str
+    ran: bool  # its container had started, so the app's log can say more
+
+
+def _why_tasks_stopped(aws: Aws, service: str, since: Any = None) -> list[_Stop]:
+    """Why tasks of the ECS service (an ARN) stopped, oldest first. Failures only: not the task
+    of the version before, which a deployment stops ("Scaling activity ..."), and none that was
+    made before ``since``."""
     # arn:aws:ecs:<region>:<account>:service/<cluster>/<service>
-    parts = str(event.get("PhysicalResourceId")).split("/")
-    if "circuit breaker" not in reason.lower() or len(parts) != 3:
-        return
+    parts = service.split("/")
+    if len(parts) != 3:
+        return []
     doing = "read why the app's task stopped"
-    try:
-        arns = aws.call(
-            "ecs", "list_tasks", doing, cluster=parts[1], desiredStatus="STOPPED"
-        ).get("taskArns")
-        tasks = arns and aws.call(
-            "ecs", "describe_tasks", doing, cluster=parts[1], tasks=arns
-        ).get("tasks")
-    except DeployError:
-        return
-    # Not the task of the version before, which the deployment stopped ("Scaling activity ...").
+    arns = aws.call(
+        "ecs", "list_tasks", doing, cluster=parts[1], desiredStatus="STOPPED"
+    ).get("taskArns")
+    tasks = arns and aws.call(
+        "ecs", "describe_tasks", doing, cluster=parts[1], tasks=arns
+    ).get("tasks")
     failed = [
         t for t in tasks or ()
         if t.get("stoppedAt") and t.get("group") == f"service:{parts[2]}"
         and "Scaling activity" not in str(t.get("stoppedReason"))
+        and not (since and t.get("createdAt") and t["createdAt"] < since)
     ]
-    if failed:
-        last = max(failed, key=lambda t: t["stoppedAt"])
-        why = [last.get("stoppedReason"), *(c.get("reason") for c in last.get("containers") or ())]
-        event["ResourceStatusReason"] = " ".join(
-            [reason, "The app's task stopped:", *dict.fromkeys(w for w in why if w)]
+    stops = []
+    for task in sorted(failed, key=lambda t: t["stoppedAt"]):
+        containers = task.get("containers") or ()
+        codes = [c["exitCode"] for c in containers if c.get("exitCode") is not None]
+        why = [task.get("stoppedReason"), *(c.get("reason") for c in containers)]
+        # Not for a container that ECS stopped itself: its code is that of the stop signal.
+        if codes and task.get("stopCode") == "EssentialContainerExited":
+            why.append(f"(exit code {codes[0]})")
+        stops.append(_Stop(" ".join(dict.fromkeys(w for w in why if w)), bool(codes)))
+    return stops
+
+
+def _add_why_no_task(aws: Aws, event: dict, since: Any = None) -> None:
+    """Add to a failed ECS service's reason why its last task stopped. CloudFormation says only
+    that the circuit breaker was triggered, and a first create then deletes the cluster."""
+    reason = str(event.get("ResourceStatusReason") or "")
+    if "circuit breaker" not in reason.lower():
+        return
+    try:
+        stops = _why_tasks_stopped(aws, str(event.get("PhysicalResourceId")), since)
+    except DeployError:
+        return
+    if stops:
+        event["ResourceStatusReason"] = f"{reason} The app's task stopped: {stops[-1].why}"
+
+
+def _resources_by_type(aws: Aws, stack: str) -> dict[str, str]:
+    """The physical ID of the stack's resources, by type. Only for a type it has one of."""
+    return {
+        str(row.get("ResourceType")): str(row.get("PhysicalResourceId") or "")
+        for row in aws.pages(
+            "cloudformation", "list_stack_resources", "list the stack's resources",
+            "StackResourceSummaries", StackName=stack,
         )
+        if row.get("ResourceStatus") != "DELETE_COMPLETE"
+    }
+
+
+def _log_command(aws: Aws, stack: str, since: str, profile: Optional[str]) -> str:
+    """The command that prints the app's log; ``""`` when the log group is not known."""
+    try:
+        group = _resources_by_type(aws, stack).get("AWS::Logs::LogGroup")
+    except DeployError:
+        return ""
+    return _tail_log(aws, group, since, profile) if group else ""
+
+
+def _tail_log(aws: Aws, group: str, since: str, profile: Optional[str]) -> str:
+    return f"aws logs tail {group} --since {since} {_aws_options(aws.region, profile)}"
+
+
+def _aws_options(region: str, profile: Optional[str]) -> str:
+    """How an ``aws`` command line of this region and profile ends."""
+    return f"--region {region}{f' --profile {profile}' if profile else ''}"
 
 
 def root_causes(events: Sequence[Mapping[str, Any]], stack_id: str) -> list[str]:
