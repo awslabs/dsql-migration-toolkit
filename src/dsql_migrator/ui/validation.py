@@ -128,7 +128,7 @@ from dsql_migrator.ui.cdc_catalog_drift_gate import (
     catalog_drift_verdict_hold,
     schedule_catalog_drift_probe,
 )
-from dsql_migrator.ui.cdc_now import cdc_state_note
+from dsql_migrator.ui.cdc_now import cdc_ran_before, cdc_state_note
 from dsql_migrator.ui.cdc_replica_identity_gate import (
     cdc_checksum_forced_tables,
     cdc_evidence,
@@ -4838,7 +4838,10 @@ def build_validation_screen(
             # does not run is the opposite case: the difference is real and grows.
             active = cdc_active_connector_names(migration_state)
             cdc_shown = cdc_shown_state(migration_state, job_manager)
-            note = cdc_state_note(getattr(session, "migration_type", None), cdc_shown)
+            note = cdc_state_note(
+                getattr(session, "migration_type", None), cdc_shown,
+                ran_before=cdc_ran_before(migration_state),
+            )
             if note is not None:
                 tone, header, body = note
                 render_notice(ui, tone=tone, header=header, body=body)

@@ -2262,7 +2262,7 @@ SINK_PLUGIN_BUMPS: "tuple[tuple[str, Optional[str]], ...]" = (
     ("v63", None),  # writes JSON, bit varying, arrays, money and domains in the source's text
     ("v64", ""),
     ("v65", ""),  # creates the CDC topics itself
-    ("v66", ""),  # ...with a longer retention
+    ("v66", ""),  # ...with a longer retention; topics that exist keep theirs
 )
 # v60: an inet value held as text gets its netmask. v64: a primary key can have INCLUDE columns.
 POSTGRES_WRITE_BUMPS = frozenset({"v60", "v64"})
@@ -2474,13 +2474,21 @@ def plugins_update_in_place(
 
 
 def start_updates_plugins(
-    parameters: "Optional[Mapping[str, object]]", bundled: object
+    parameters: "Optional[Mapping[str, object]]",
+    bundled: object,
+    *,
+    stack_status: object = None,
 ) -> bool:
     """Does the next Start CDC give the stack with these deployed ``parameters`` the ``bundled``
     plugins? Only while it has no connectors (``MskBootstrapServers`` is blank): they keep
-    their names, and CloudFormation cannot replace a resource under its own name. Pure."""
-    return plugins_update_in_place(parameters, bundled) and not (parameters or {}).get(
-        "MskBootstrapServers"
+    their names, and CloudFormation cannot replace a resource under its own name. Pure.
+
+    Not after a start that CloudFormation rolled back (``stack_status``): the cause can be the
+    new plugins, and then the stack's own ones are the way to run CDC again."""
+    return (
+        plugins_update_in_place(parameters, bundled)
+        and not (parameters or {}).get("MskBootstrapServers")
+        and not str(stack_status or "").startswith("UPDATE_ROLLBACK")
     )
 
 

@@ -3623,7 +3623,9 @@ def _start_updates_plugins(migration_state) -> bool:
     from dsql_migrator.core.s3_provision import PLUGIN_VERSION
 
     return start_updates_plugins(
-        getattr(migration_state, "cdc_deployed_parameters", None), PLUGIN_VERSION
+        getattr(migration_state, "cdc_deployed_parameters", None),
+        PLUGIN_VERSION,
+        stack_status=getattr(migration_state, "cdc_stack_phase_status", None),
     )
 
 
@@ -3632,6 +3634,7 @@ class _AsStopped:
     that Start continues from the committed position. Everything else is read from ``state``."""
 
     cdc_stack_phase = "infra"
+    cdc_stack_phase_status = "UPDATE_COMPLETE"
     cdc_connector_names: tuple = ()
     cdc_has_committed_offset = True
     cdc_deployed_snapshot_mode = None
@@ -3675,7 +3678,8 @@ async def _open_plugin_update_dialog(
             f"CDC stops and starts again with the plugins {PLUGIN_VERSION}. It continues from "
             "where it stopped, so no change is lost. Until it runs again, which usually takes "
             f"{CDC_PLUGIN_UPDATE_TIME}, new changes do not reach Aurora DSQL. You can close the "
-            "browser."
+            "browser. If the app itself restarts before CDC runs again, choose Start CDC: it "
+            "updates the plugins too."
             + (
                 " If the source connector still takes its first snapshot, it begins that again."
                 if _cdc_source_type(session) is SourceType.POSTGRES
@@ -3717,13 +3721,14 @@ def cdc_plugin_advisory(migration_state, session=None) -> Optional[tuple[str, st
     ``None`` for a stopped stack that Start CDC updates
     (:func:`~dsql_migrator.core.cdc.start_updates_plugins`). One whose connectors run keeps its
     plugins until they are stopped and started again, and one of version 0.1.617 or earlier
-    until Delete + Deploy CDC infrastructure. The version is the one
+    until Delete + Deploy CDC infrastructure. One whose last start was rolled back starts with
+    its own plugins next. The version is the one
     the stack-phase probe read (no AWS call here); unknown says nothing. A stack whose
     plugin already writes every change as the bundled one does (only dead-letter reasons
     gained detail since, core.cdc ``plugin_writes_as_bundled``) gets an ``info`` notice that
     says the redeploy is optional: that redeploy also drops the stream position. It names
-    those changes in the words of core.cdc ``SINK_PLUGIN_BUMPS``; without any, there is no
-    notice. The ``session``'s source engine counts: a bump can change what the sink writes from
+    those changes in the words of core.cdc ``SINK_PLUGIN_BUMPS``; without any, only a stack
+    that can be updated in place gets one. The ``session``'s source engine counts: a bump can change what the sink writes from
     PostgreSQL only.
     """
     from dsql_migrator.core.cdc import (
@@ -3742,23 +3747,31 @@ def cdc_plugin_advisory(migration_state, session=None) -> Optional[tuple[str, st
     changes = dead_letter_changes_since(deployed, PLUGIN_VERSION)
     postgres = _cdc_source_type(session) is SourceType.POSTGRES
     writes_the_same = plugin_writes_as_bundled(deployed, postgres=postgres) and changes is not None
-    if writes_the_same and not changes:
-        return None
     if _plugins_update_in_place(migration_state):
+        bundles = f"this version of the tool bundles {PLUGIN_VERSION}"
+        if not (migration_state.cdc_deployed_parameters or {}).get("MskBootstrapServers"):
+            return (
+                "info",
+                "Start CDC keeps the older CDC plugins",
+                f"The last start of CDC was rolled back, so the next one uses the plugins "
+                f"{deployed} again, and {bundles}. You can update them here when CDC runs.",
+            )
+        difference = (
+            "The fixes made since then do not reach this pipeline yet."
+            if not writes_the_same
+            else "No action is needed: the new ones write every change the same way"
+            + (f", and only add detail to dead-letter reasons ({'; '.join(changes)})."
+               if changes else ".")
+        )
         return (
             "info" if writes_the_same else "warning",
             "This CDC infrastructure runs older CDC plugins",
-            f"CDC runs with the plugins {deployed}, and this version of the tool bundles "
-            f"{PLUGIN_VERSION}. "
-            + (
-                "No action is needed: the new ones write every change the same way, and only "
-                f"add detail to dead-letter reasons ({'; '.join(changes)})."
-                if writes_the_same
-                else "The fixes made since then do not reach this pipeline yet."
-            )
-            + f" CDC gets {PLUGIN_VERSION} when it is stopped and started again, and it "
-            "continues from where it stopped.",
+            f"CDC runs with the plugins {deployed}, and {bundles}. {difference} CDC gets "
+            f"{PLUGIN_VERSION} when it is stopped and started again, and it continues from "
+            "where it stopped.",
         )
+    if writes_the_same and not changes:
+        return None
     if writes_the_same:
         return (
             "info",
@@ -9166,6 +9179,9 @@ async def cdc_start_hold(
     source_block = own_cdc_source_block(migration_state, session)
     if source_block is not None:
         return source_block.header, source_block.body
+    restoring = cutover_restore_block_reason(migration_state)
+    if restoring:
+        return "Start CDC is waiting for cut over", restoring
     report = migration_state.get_prereq_report(MigrationMode.CDC)
     checks_passed = (
         getattr(migration_state, "prereq_gated_mode", None) is MigrationMode.CDC
@@ -9208,6 +9224,12 @@ async def cdc_start_hold(
     if advisory is not None and advisory[0] != "info":
         return advisory[1:]
     capture = cdc_capture_exclusions(migration_state, inventory, captured)
+    refused = _captured_tables_refusal(
+        migration_state, job_manager, session=session, inventory=inventory,
+        tables=captured, capture=capture,
+    )
+    if refused is not None:
+        return refused["header"], refused["body"]
     ambiguity = capture_ambiguity_warning(capture)
     if ambiguity:
         return "CDC capture needs attention", ambiguity
@@ -10751,6 +10773,162 @@ def _cdc_target_region(ui, session):
         return None, None
     return target, region
 
+def _captured_tables_refusal(
+    migration_state, job_manager, *, session, inventory, tables, capture
+) -> Optional[dict]:
+    """Why Start CDC refuses the captured ``tables`` or what it sends about them (``capture``:
+    :func:`cdc_capture_exclusions`), as ``render_notice`` takes it; else ``None``.
+
+    One function for the click and for what an automatic start, and Update CDC plugins before
+    it stops CDC, look at first (:func:`cdc_start_hold`). Pure apart from job reads."""
+    # Retry CDC skips the dialog, so the Start section's refusal is repeated here: a set
+    # that differs from what a streamed stack excludes would change capture mid-stream.
+    _exclusion_mismatch = capture_exclusion_mismatch(
+        migration_state, inventory, capture, tables
+    )
+    if _exclusion_mismatch:
+        return dict(
+            tone="error",
+            header="The excluded columns cannot be sent to CDC",
+            body=_exclusion_mismatch,
+        )
+    # Guard: a CDC sink requires at least one table (empty -> SinkTopics="" ->
+    # connector create fails later with an opaque HTTP 400, ~minutes into a
+    # billable deploy). Stop here with an actionable message before submitting.
+    if not tables:
+        return dict(
+            tone="warning",
+            header="Select at least one table before starting CDC",
+            body=(
+                "No tables are selected for replication, so the CDC sink would have "
+                "no topics to write. Choose the tables to migrate, then start CDC."
+            ),
+        )
+    # Composite-PK re-key: scope the stored key map to the tables actually being
+    # replicated, then gate the ONE precondition -- a composite key column must not
+    # be dropped at capture (column.exclude.list), or CDC can't build the composite key
+    # (Debezium's record key, or the sink's from the row image on a v51+ stack).
+    # The same scoping the connector-config builder sends (_cdc_start_connector_params).
+    message_key_columns = _cdc_scoped_message_key_columns(migration_state, tables)
+    if capture.error:
+        return dict(
+            tone="error",
+            header="The excluded columns cannot be sent to CDC",
+            body=capture_error_with_remedy(
+                migration_state, job_manager, capture,
+                table_lock=_table_lock(migration_state, job_manager, session),
+            ),
+        )
+    # Retry CDC skips the dialog and the Start button: the table lists this Start sends
+    # must each fit one stack parameter, refused before any parameter is built.
+    _tables_refusal = cdc_table_list_refusal(
+        [t.name for t in tables], deploy=False
+    )
+    if _tables_refusal:
+        return dict(
+            tone="error",
+            header=CDC_TABLE_LIST_HEADER,
+            body=_table_list_hold_remedy(
+                _tables_refusal, migration_state, job_manager,
+                _table_lock(migration_state, job_manager, session),
+            ),
+        )
+    # ...and each captured table's name must be one CDC can stream on the deployed stack's
+    # sink plugin -- refused before the submit below stamps the CDC operations window, which
+    # fixes the table set (G16).
+    _topic_refusal = cdc_topic_name_refusal(
+        [t.name for t in tables],
+        **_topic_name_context(migration_state, deploy=False),
+    )
+    if _topic_refusal:
+        return dict(
+            tone="error",
+            header=CDC_TOPIC_NAME_HEADER,
+            body=_topic_name_hold_remedy(
+                _topic_refusal, migration_state, job_manager,
+                _table_lock(migration_state, job_manager, session), deploy=False,
+            ),
+        )
+    # ...and a captured table with an inet, cidr, macaddr or macaddr8 column CDC sends must be
+    # one the deployed stack's sink plugin streams: an older one would dead-letter its every
+    # change. On PostgreSQL only a table the catalog read holds with one is refused here; one
+    # judged by its applied DDL alone is left to the job's read of the live target (below).
+    _network_context = _network_type_context(
+        migration_state, deploy=False, uncaptured=cdc_uncaptured_columns(capture)
+    )
+    _network_catalog_only = _network_type_live_read_decides(session)
+    _network_refusal = cdc_network_type_refusal(
+        [t.name for t in tables], **_network_context,
+        catalog_only=_network_catalog_only,
+    )
+    if _network_refusal:
+        return dict(
+            tone="error",
+            header=CDC_NETWORK_TYPE_HEADER,
+            body=_network_type_hold_remedy(
+                _network_refusal, migration_state, job_manager,
+                _table_lock(migration_state, job_manager, session),
+                [t.name for t in tables], _network_context,
+                catalog_only=_network_catalog_only,
+            ),
+        )
+    # ...and a captured table whose database, table or a column CDC sends has a name over 63
+    # bytes: the CDC sink would write its values unchecked.
+    _long_name_refusal = _long_name_refused(
+        migration_state, job_manager, session, tables, capture
+    )
+    if _long_name_refusal:
+        return dict(tone="error", header=CDC_LONG_NAME_HEADER, body=_long_name_refusal)
+    _missing = missing_column_block_reason(
+        migration_state, inventory, job_manager=job_manager
+    )
+    if _missing:
+        return dict(
+            tone="error",
+            header="A source column is missing from the Aurora DSQL table",
+            body=_missing,
+        )
+    # Judged on the STRUCTURED set: the formatted entries are escaped / case-flagged /
+    # grouped, so comparing strings against them would miss an excluded key column.
+    bad_key_cols = composite_cdc_excluded_key_columns(
+        message_key_columns,
+        [f"{t}.{c}" for t, cols in capture.structured.items() for c in cols],
+    )
+    # A KEPT 0.1.561 value (the stack was deployed with it) can still exclude a key column
+    # the exact form drops -- 0.1.561 refused to Start with it, and so does this. Its
+    # remedy is not "remove it from the selection" (the card is locked while the stack
+    # exists): a new stack gets a capture list without key columns.
+    if not bad_key_cols and capture.sent == capture.legacy != capture.value:
+        _legacy_bad = composite_cdc_excluded_key_columns(
+            message_key_columns, capture.legacy.split(",")
+        )
+        if _legacy_bad:
+            return dict(
+                tone="error",
+                header="The deployed capture list excludes a composite key column",
+                body=(
+                    "The deployed CDC stack keeps the capture list it was deployed with, "
+                    "which excludes these composite primary-key columns, so Debezium "
+                    "cannot build the record key: " + ", ".join(_legacy_bad) + ". Delete "
+                    "the CDC infrastructure on the CDC step, then deploy it again and "
+                    "Start CDC: a new stack gets a capture list without key columns."
+                ),
+            )
+    if bad_key_cols:
+        return dict(
+            tone="error",
+            header="Composite key column is excluded from capture",
+            body=(
+                "These composite primary-key columns are in the column exclude list, "
+                "so CDC cannot build the composite primary key of their changes: "
+                + ", ".join(bad_key_cols)
+                + ". Remove them from the LOB-exclusion selection before starting CDC "
+                "(a key column is small and safe to capture)."
+            ),
+        )
+    return None
+
+
 def _start_cdc_deploy(
     ui, migration_state, job_manager, refresh, *, inventory=None, session=None,
     on_refused: "Optional[Callable[[str, str], None]]" = None,
@@ -10872,155 +11050,17 @@ def _start_cdc_deploy(
     # The exact-match form; Start CDC re-chooses against the LIVE stack's value
     # (core.cdc.apply_column_exclude_chooser), Deploy has no stack to keep.
     exclude_list = split_column_exclude_value(_capture.value) or None
-    # Retry CDC skips the dialog, so the Start section's refusal is repeated here: a set
-    # that differs from what a streamed stack excludes would change capture mid-stream.
-    _exclusion_mismatch = capture_exclusion_mismatch(
-        migration_state, inventory, _capture, tables_for_config
-    )
-    if _exclusion_mismatch:
-        return _refuse(
-            tone="error",
-            header="The excluded columns cannot be sent to CDC",
-            body=_exclusion_mismatch,
-        )
     # The builder below reads the same signal for the connector config (pure; no await
     # between): Start's activity line says whether it forces a snapshot.
     _force_initial_snapshot = _cdc_resume_signal(migration_state, session)[1]
     mode = migration_state.cdc_start_mode()
-    # Guard: a CDC sink requires at least one table (empty -> SinkTopics="" ->
-    # connector create fails later with an opaque HTTP 400, ~minutes into a
-    # billable deploy). Stop here with an actionable message before submitting.
-    if not tables_for_config:
-        return _refuse(
-            tone="warning",
-            header="Select at least one table before starting CDC",
-            body=(
-                "No tables are selected for replication, so the CDC sink would have "
-                "no topics to write. Choose the tables to migrate, then start CDC."
-            ),
-        )
-    # Composite-PK re-key: scope the stored key map to the tables actually being
-    # replicated, then gate the ONE precondition -- a composite key column must not
-    # be dropped at capture (column.exclude.list), or CDC can't build the composite key
-    # (Debezium's record key, or the sink's from the row image on a v51+ stack).
-    # The same scoping the connector-config builder sends (_cdc_start_connector_params).
+    _tables_refused = _captured_tables_refusal(
+        migration_state, job_manager, session=session, inventory=inventory,
+        tables=tables_for_config, capture=_capture,
+    )
+    if _tables_refused is not None:
+        return _refuse(**_tables_refused)
     message_key_columns = _cdc_scoped_message_key_columns(migration_state, tables_for_config)
-    if _capture.error:
-        return _refuse(
-            tone="error",
-            header="The excluded columns cannot be sent to CDC",
-            body=capture_error_with_remedy(
-                migration_state, job_manager, _capture,
-                table_lock=_table_lock(migration_state, job_manager, session),
-            ),
-        )
-    # Retry CDC skips the dialog and the Start button: the table lists this Start sends
-    # must each fit one stack parameter, refused before any parameter is built.
-    _tables_refusal = cdc_table_list_refusal(
-        [t.name for t in tables_for_config], deploy=False
-    )
-    if _tables_refusal:
-        return _refuse(
-            tone="error",
-            header=CDC_TABLE_LIST_HEADER,
-            body=_table_list_hold_remedy(
-                _tables_refusal, migration_state, job_manager,
-                _table_lock(migration_state, job_manager, session),
-            ),
-        )
-    # ...and each captured table's name must be one CDC can stream on the deployed stack's
-    # sink plugin -- refused before the submit below stamps the CDC operations window, which
-    # fixes the table set (G16).
-    _topic_refusal = cdc_topic_name_refusal(
-        [t.name for t in tables_for_config],
-        **_topic_name_context(migration_state, deploy=False),
-    )
-    if _topic_refusal:
-        return _refuse(
-            tone="error",
-            header=CDC_TOPIC_NAME_HEADER,
-            body=_topic_name_hold_remedy(
-                _topic_refusal, migration_state, job_manager,
-                _table_lock(migration_state, job_manager, session), deploy=False,
-            ),
-        )
-    # ...and a captured table with an inet, cidr, macaddr or macaddr8 column CDC sends must be
-    # one the deployed stack's sink plugin streams: an older one would dead-letter its every
-    # change. On PostgreSQL only a table the catalog read holds with one is refused here; one
-    # judged by its applied DDL alone is left to the job's read of the live target (below).
-    _network_context = _network_type_context(
-        migration_state, deploy=False, uncaptured=cdc_uncaptured_columns(_capture)
-    )
-    _network_catalog_only = _network_type_live_read_decides(session)
-    _network_refusal = cdc_network_type_refusal(
-        [t.name for t in tables_for_config], **_network_context,
-        catalog_only=_network_catalog_only,
-    )
-    if _network_refusal:
-        return _refuse(
-            tone="error",
-            header=CDC_NETWORK_TYPE_HEADER,
-            body=_network_type_hold_remedy(
-                _network_refusal, migration_state, job_manager,
-                _table_lock(migration_state, job_manager, session),
-                [t.name for t in tables_for_config], _network_context,
-                catalog_only=_network_catalog_only,
-            ),
-        )
-    # ...and a captured table whose database, table or a column CDC sends has a name over 63
-    # bytes: the CDC sink would write its values unchecked.
-    _long_name_refusal = _long_name_refused(
-        migration_state, job_manager, session, tables_for_config, _capture
-    )
-    if _long_name_refusal:
-        return _refuse(tone="error", header=CDC_LONG_NAME_HEADER, body=_long_name_refusal)
-    _missing = missing_column_block_reason(
-        migration_state, inventory, job_manager=job_manager
-    )
-    if _missing:
-        return _refuse(
-            tone="error",
-            header="A source column is missing from the Aurora DSQL table",
-            body=_missing,
-        )
-    # Judged on the STRUCTURED set: the formatted entries are escaped / case-flagged /
-    # grouped, so comparing strings against them would miss an excluded key column.
-    bad_key_cols = composite_cdc_excluded_key_columns(
-        message_key_columns,
-        [f"{t}.{c}" for t, cols in _capture.structured.items() for c in cols],
-    )
-    # A KEPT 0.1.561 value (the stack was deployed with it) can still exclude a key column
-    # the exact form drops -- 0.1.561 refused to Start with it, and so does this. Its
-    # remedy is not "remove it from the selection" (the card is locked while the stack
-    # exists): a new stack gets a capture list without key columns.
-    if not bad_key_cols and _capture.sent == _capture.legacy != _capture.value:
-        _legacy_bad = composite_cdc_excluded_key_columns(
-            message_key_columns, _capture.legacy.split(",")
-        )
-        if _legacy_bad:
-            return _refuse(
-                tone="error",
-                header="The deployed capture list excludes a composite key column",
-                body=(
-                    "The deployed CDC stack keeps the capture list it was deployed with, "
-                    "which excludes these composite primary-key columns, so Debezium "
-                    "cannot build the record key: " + ", ".join(_legacy_bad) + ". Delete "
-                    "the CDC infrastructure on the CDC step, then deploy it again and "
-                    "Start CDC: a new stack gets a capture list without key columns."
-                ),
-            )
-    if bad_key_cols:
-        return _refuse(
-            tone="error",
-            header="Composite key column is excluded from capture",
-            body=(
-                "These composite primary-key columns are in the column exclude list, "
-                "so CDC cannot build the composite primary key of their changes: "
-                + ", ".join(bad_key_cols)
-                + ". Remove them from the LOB-exclusion selection before starting CDC "
-                "(a key column is small and safe to capture)."
-            ),
-        )
     # FIX 1 (PostgreSQL): a COMPOSITE_KEY re-key prepends a non-PK "leading" column to the
     # target primary key. Under REPLICA IDENTITY DEFAULT the UPDATE/DELETE before-image
     # carries only the source PK, so the DELETE does not carry the leading column: Debezium
@@ -11732,7 +11772,10 @@ def _start_cdc_deploy(
                 if callable(_note):
                     _note(True)
             raise
-        if start_updates_plugins(_pre_params, _s3p.PLUGIN_VERSION):
+        if start_updates_plugins(
+            _pre_params, _s3p.PLUGIN_VERSION,
+            stack_status=getattr(_pre, "stack_status", None),
+        ):
             _log_cdc_event(
                 "CDC plugins updated", status=ActivityStatus.SUCCESS,
                 detail=f"{(_pre_params or {}).get('PluginVersion')} to {_s3p.PLUGIN_VERSION}",

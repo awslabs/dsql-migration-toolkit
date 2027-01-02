@@ -845,7 +845,11 @@ How you get the current plugins depends on the version that deployed the CDC inf
   differs, and what the delete costs you.
 
 If the checks find a problem, **Update CDC plugins** stops nothing and shows the problem. If CDC
-still does not start again, the CDC step says why. Solve it, and choose **Start CDC**.
+still does not start again, the CDC step says why. Solve it, and choose **Start CDC**. Choose it
+also if the app restarts before CDC runs again.
+
+If a start with new plugins fails, the stack keeps its earlier plugins, and the next **Start
+CDC** uses them. To try the update again, choose **Update CDC plugins** when CDC runs.
 
 #### PostgreSQL network addresses
 

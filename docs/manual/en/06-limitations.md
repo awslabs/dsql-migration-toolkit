@@ -1184,7 +1184,7 @@ Find the version that deployed or first started your stack. A redeploy fixes eac
 | Before 0.1.618 (CDC plugins v65) | CDC cannot start on MySQL 8.4 with `gtid_mode=ON`. | None. |
 | Before 0.1.618 (CDC plugins v65) | A reboot or failover of the source can stop CDC until you stop and start it. | None. |
 | Before 0.1.618 (CDC plugins v65) | If a PostgreSQL source loses the replication slot of CDC while CDC runs, CDC makes a new one and skips the changes in between, without an error. | Validate with CHECKSUM before cut over. |
-| Before 0.1.619 (CDC plugins v66) | The Kafka topics keep a change for 7 days and at most 250 GiB per partition, instead of 30 days. | Do not leave CDC stopped for more than 7 days. |
+| Deployed before 0.1.619 | The Kafka topics keep a change for 7 days and at most 250 GiB per partition, instead of 30 days. | Do not leave CDC stopped for more than 7 days. An update of the plugins does not change this. |
 
 - **0.1.566 or earlier.** The stack has no record of the `gtid_mode` it last ran with. Start
   points recorded by 0.1.565 or earlier have none either.

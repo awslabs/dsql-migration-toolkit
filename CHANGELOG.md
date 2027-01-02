@@ -7,17 +7,17 @@ All notable changes to this project are recorded here. This project follows
 
 ## v0.1.622
 
-This release updates the CDC plugins without a new CDC deployment.
+From this release on, you can update the CDC plugins without a new CDC deployment.
 
 ### Changed
 
 - **CDC infrastructure gets the CDC plugins of a later version in 8–10 minutes.** While CDC runs, choose **Update CDC plugins** on the CDC step. The tool makes the checks of Start CDC, stops CDC and starts it again. CDC continues from where it stopped, so no change is lost.
-- **Start CDC updates the plugins of a stopped stack.** If that fails, the stack keeps its earlier plugins, and you can start CDC again.
+- **Start CDC updates the plugins of a stopped stack.** If that start fails, the stack keeps its earlier plugins, and the next Start CDC uses them.
 
 ### Upgrade notes
 
 - **CDC infrastructure deployed by a version before 0.1.618** still needs **Delete CDC infrastructure** and a new deploy.
-- **CDC: the plugins stay at v66,** so there is nothing to update in this release. The next version with new plugins uses this.
+- **CDC: the plugins stay at v66.** Only CDC infrastructure that 0.1.618 deployed has older ones (v65). They write every change the same way, so you do not have to update them. If you stop CDC, the next Start CDC updates them.
 
 ## v0.1.621
 

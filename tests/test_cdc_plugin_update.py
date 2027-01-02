@@ -5,25 +5,30 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import inspect
 from types import SimpleNamespace
 
 import pytest
 
-from dsql_migrator.core import cdc, s3_provision
+from dsql_migrator.core import cdc, cdc_deployer, s3_provision
 from dsql_migrator.core.cdc_deployer import CdcDeployError, run_cdc_start
-from dsql_migrator.core.models import SourceType
+from dsql_migrator.core.models import SourceInventory, SourceType
 from dsql_migrator.core.s3_provision import PluginUploadResult, S3ProvisionError
 from dsql_migrator.ui.data_migration import DataMigrationState, MigrationType
-from dsql_migrator.ui.data_migration import _cdc_ui
+from dsql_migrator.ui.data_migration import _cdc_auto_start, _cdc_status, _cdc_ui
 from dsql_migrator.ui.data_migration._cdc_auto_start import waits_for
-from tests.test_cdc_auto_start import _World
+from tests.test_cdc_auto_start import _Jobs, _World
 from tests.test_cdc_deploy_stages import (
     SINK, SRC, STACK, _FakeDeployer, _FakeHandle, _start_params,
 )
+from tests.test_data_migration_states import BOTH, _state as pipeline_state
+from tests.test_exclusion_review_fixes import _missing_col_state
 from tests.test_g25_pg import AT_START
 from tests.test_g25_pg_r4 import _start as _start_job
-from tests.test_ui_data_migration import _ConfirmDialogUi
+from tests.test_g27_cdc import _dialog as _start_dialog
+from tests.test_ui_data_migration import _ConfirmDialogUi, _RecordingUi
 
 _OLD, _NEXT = "v66", "v67"
 _STOPPED = {"EngineType": "mysql", "PluginVersion": _OLD, "MskBootstrapServers": "",
@@ -54,6 +59,9 @@ def _a_later_version(monkeypatch):
 def test_which_stack_gets_the_new_plugins(parameters, in_place, at_start) -> None:
     assert cdc.plugins_update_in_place(parameters, _NEXT) is in_place
     assert cdc.start_updates_plugins(parameters, _NEXT) is at_start
+    # After a failed start the plugins of the stack are the way to run CDC again.
+    assert not cdc.start_updates_plugins(
+        parameters, _NEXT, stack_status="UPDATE_ROLLBACK_COMPLETE")
 
 
 # ---------------------------------------------------------------------------
@@ -61,7 +69,14 @@ def test_which_stack_gets_the_new_plugins(parameters, in_place, at_start) -> Non
 # ---------------------------------------------------------------------------
 
 
-def _start(parameters, *, uploads, error=None, **changes):
+def _deployer(parameters, status="UPDATE_COMPLETE") -> _FakeDeployer:
+    return _FakeDeployer(
+        connector_states={SRC: ["CREATING", "RUNNING"], SINK: ["CREATING", "RUNNING"]},
+        discovery_params=parameters, discovery_status=status,
+    )
+
+
+def _start(parameters, *, uploads, error=None, deployer=None, **changes):
     def upload(*, on_progress, source_engine):
         uploads.append(source_engine)
         if error:
@@ -73,10 +88,7 @@ def _start(parameters, *, uploads, error=None, **changes):
             debezium_pg_key="new/pg.zip" if source_engine is SourceType.POSTGRES else "",
         )
 
-    deployer = _FakeDeployer(
-        connector_states={SRC: ["CREATING", "RUNNING"], SINK: ["CREATING", "RUNNING"]},
-        discovery_params=parameters,
-    )
+    deployer = deployer or _deployer(parameters)
     logs: list = []
     run_cdc_start(
         _FakeHandle(), stack_name=STACK, params=_start_params(), deployer=deployer,
@@ -117,10 +129,35 @@ def test_other_starts_keep_the_plugins(parameters) -> None:
 
 
 def test_a_failed_upload_changes_nothing() -> None:
-    deployer = None
+    deployer = _deployer(_STOPPED)
     with pytest.raises(CdcDeployError, match="could not be uploaded: no access"):
-        deployer, _logs = _start(_STOPPED, uploads=[], error=S3ProvisionError("no access"))
-    assert deployer is None
+        _start(_STOPPED, uploads=[], error=S3ProvisionError("no access"), deployer=deployer)
+    assert deployer.updates == []
+
+
+def test_the_start_after_a_rolled_back_one_keeps_the_plugins() -> None:
+    filled = {k: "" for k, _v in _start_params().filled}
+    deployer, uploads = _deployer({**filled, **_STOPPED}, "UPDATE_ROLLBACK_COMPLETE"), []
+    _start(_STOPPED, uploads=uploads, deployer=deployer)
+    assert uploads == [] and deployer.updates
+    assert not [k for update in deployer.updates for k, _v in update if "Plugin" in k]
+
+
+@pytest.mark.parametrize("plugins", [_NEXT, _OLD])
+def test_what_is_sent_is_judged_by_the_plugins_that_cdc_starts_with(monkeypatch, plugins) -> None:
+    judged: list = []
+    monkeypatch.setattr(
+        cdc_deployer, "choose_source_text",
+        lambda params, plugin: (judged.append(plugin), params)[1])
+    monkeypatch.setattr(
+        cdc_deployer, "choose_rekey_routing",
+        lambda params, plugin: (judged.append(plugin), params)[1])
+    _start({**_STOPPED, "PluginVersion": plugins}, uploads=[])
+    assert judged == [_NEXT, _NEXT]
+    judged.clear()
+    _start({**{k: "" for k, _v in _start_params().filled}, **_RUNNING,
+            "PluginVersion": plugins}, uploads=[])
+    assert judged == [plugins, plugins]
 
 
 @pytest.mark.parametrize("parameters", [_STOPPED, _RUNNING])
@@ -129,7 +166,10 @@ def test_the_start_job_gives_the_upload_and_says_what_it_updated(monkeypatch, pa
     state.set_cdc_stack_phase("infra", status="UPDATE_COMPLETE")
     monkeypatch.setattr(_cdc_ui, "_live_decided_types", lambda *_a: {})
     run = _start_job(monkeypatch, state=state, confirmed=AT_START, describe_params=parameters)
-    assert run["error"] is None and callable(run["kwargs"]["upload_plugins"])
+    upload = run["kwargs"]["upload_plugins"]
+    assert run["error"] is None and upload.func is s3_provision.ensure_and_upload_plugins
+    s3, sts, region = upload.args
+    assert s3 is s3_provision.build_s3_client() and sts.get_caller_identity() and region == "us-east-1"
     updated = [k["detail"] for action, k in run["events"] if action == "CDC plugins updated"]
     assert updated == ([f"{_OLD} to {_NEXT}"] if parameters is _STOPPED else [])
 
@@ -173,6 +213,22 @@ def test_a_running_stack_is_told_how_to_get_them(monkeypatch) -> None:
         cdc, "SINK_PLUGIN_BUMPS", (*cdc.SINK_PLUGIN_BUMPS[:-1], (_NEXT, "a reason has more")))
     tone, _header, body = _cdc_ui.cdc_plugin_advisory(state, _session())
     assert tone == "info" and "No action is needed" in body and "a reason has more" in body
+    # Nothing to say about the difference, but the button must not be missing.
+    monkeypatch.setattr(
+        cdc, "SINK_PLUGIN_BUMPS", (*cdc.SINK_PLUGIN_BUMPS[:-1], (_NEXT, "")))
+    tone, _header, body = _cdc_ui.cdc_plugin_advisory(state, _session())
+    assert tone == "info" and "write every change the same way. CDC gets" in body
+    monkeypatch.setattr(cdc, "BUNDLED_WRITES_MIN_PLUGIN_VERSION", "v63")
+    assert _cdc_ui.cdc_plugin_advisory(_state(_LAMBDA_STACK, "running"), _session()) is None
+
+
+def test_after_a_rolled_back_start_the_stack_is_judged_by_its_own_plugins() -> None:
+    state = _state(_STOPPED, "infra")
+    state.set_cdc_stack_phase("infra", status="UPDATE_ROLLBACK_COMPLETE")
+    tone, header, body = _cdc_ui.cdc_plugin_advisory(state, _session())
+    assert (tone, header) == ("info", "Start CDC keeps the older CDC plugins")
+    assert f"uses the plugins {_OLD} again" in body
+    assert _cdc_ui._judged_sink_plugin(state, deploy=False) == _OLD
 
 
 def test_a_stack_of_an_earlier_version_still_needs_a_new_deploy() -> None:
@@ -253,6 +309,52 @@ def test_what_would_hold_the_start_stops_nothing(monkeypatch) -> None:
     assert not state.cdc_auto_start.armed
 
 
+def test_a_column_the_target_lacks_is_found_before_cdc_is_stopped(monkeypatch) -> None:
+    """The start refuses it, and it is not looked for while CDC runs."""
+    state, inventory = _missing_col_state()
+    state.set_cdc_stack_phase("running", status="UPDATE_COMPLETE")
+    state.set_cdc_connector_names([SRC, SINK])
+    table = inventory.tables[0]
+
+    def refused(judged):
+        return _cdc_ui._captured_tables_refusal(
+            judged, _Jobs(), session=_session(), inventory=inventory, tables=[table],
+            capture=_cdc_ui.cdc_capture_exclusions(judged, inventory, [table]))
+
+    assert refused(state) is None
+    refusal = refused(_cdc_ui._AsStopped(state))
+    assert refusal["header"] == "A source column is missing from the Aurora DSQL table"
+    assert "shop.docs.note" in refusal["body"]
+
+
+def test_the_checks_cover_every_refusal_of_the_start() -> None:
+    """A refusal that only the start knows would leave CDC stopped after Update CDC plugins."""
+    start = ast.parse(inspect.getsource(_cdc_ui._start_cdc_deploy)).body[0]
+    nested = {id(n) for f in ast.walk(start) if isinstance(f, ast.FunctionDef) and f is not start
+              for n in ast.walk(f)}
+    conditions = [
+        ast.unparse(node.test)
+        for node in ast.walk(start)
+        if isinstance(node, ast.If) and id(node) not in nested
+        and isinstance(node.body[-1], ast.Return) and isinstance(node.body[-1].value, ast.Call)
+        and getattr(node.body[-1].value.func, "id", None) == "_refuse"
+    ]
+    assert sorted(conditions) == sorted([
+        # of this moment: another operation, a load, another stack under the name
+        "_operation is not None or cdc_infra_deploy_in_flight(migration_state, job_manager)",
+        "_another is not None", "full_load_running(job)",
+        # cdc_start_hold asks the same
+        "_restore_block", "_source_block is not None", "_tables_refused is not None",
+        "_tables_held is not None and _tables_held.blocks",
+        # _cdc_start_checks does
+        "_uncovered", "_newer is not None",
+        # of a start point: CDC continues from where it stopped
+        "_seed_refusal", "_split_refusal",
+        # of a stack that cannot be updated in place
+        "_older",
+    ])
+
+
 def test_an_operation_of_another_tab_is_not_followed(monkeypatch) -> None:
     state = _state(_RUNNING, "running")
     ui, calls = _render(monkeypatch, state)
@@ -269,6 +371,37 @@ def test_a_postgresql_source_is_told_about_its_first_snapshot(monkeypatch) -> No
     assert "first snapshot" in " ".join(ui.texts)
 
 
+def test_a_stop_that_was_not_possible_starts_nothing(monkeypatch) -> None:
+    state = _state(_RUNNING, "running")
+    ui, calls = _render(monkeypatch, state)
+    ui.press("Update CDC plugins")
+    monkeypatch.setattr(_cdc_ui, "_start_cdc_stop", lambda *_a, **_k: None)
+    ui.press("Update CDC plugins")
+    assert len(calls) == 1 and not state.cdc_auto_start.armed
+
+
+@pytest.mark.parametrize("phase", ["provisioning", "running", "partial", "infra"])
+def test_the_cdc_card_gives_the_notice_what_its_button_needs(monkeypatch, phase) -> None:
+    drawn: list = []
+    monkeypatch.setattr(
+        _cdc_ui, "_render_cdc_plugin_advisory",
+        lambda _ui, _state, session, **kwargs: drawn.append((session, kwargs)))
+    names = {"provisioning": BOTH, "running": BOTH, "partial": BOTH[:1]}.get(phase, [])
+    state = pipeline_state(
+        phase="infra" if phase == "infra" else "running", names=names,
+        running=[] if phase == "provisioning" else names)
+    assert _cdc_ui.cdc_card_state(state).phase == phase
+    session, jobs, inventory = _session(), _Jobs(), SourceInventory(tables=[])
+
+    def refresh() -> None: ...
+
+    _cdc_ui._render_cdc_start_action(
+        _RecordingUi(), state, jobs, refresh, inventory=inventory, session=session)
+    assert drawn == [(session, {
+        "job_manager": jobs, "refresh": refresh, "inventory": inventory,
+        "offers_update": phase == "running"})]
+
+
 @pytest.mark.parametrize(("parameters", "phase"), [
     (_RUNNING, "provisioning"), (_RUNNING, "partial"), (_LAMBDA_STACK, "running"),
 ])
@@ -276,6 +409,16 @@ def test_no_button_where_it_cannot_work(monkeypatch, parameters, phase) -> None:
     monkeypatch.setattr(_cdc_ui, "render_notice", lambda *_a, **_k: None)
     ui, _calls = _render(monkeypatch, _state(parameters, phase), phase=phase)
     assert ui.buttons == []
+
+
+@pytest.mark.parametrize(("status", "updates"), [
+    ("UPDATE_COMPLETE", True), ("UPDATE_ROLLBACK_COMPLETE", False)])
+def test_the_start_dialog_says_whether_the_plugins_change(monkeypatch, status, updates) -> None:
+    state = _state(_STOPPED, "infra")
+    state.set_cdc_stack_phase("infra", status=status)
+    text = " ".join(_start_dialog(monkeypatch, state, None, session=_session()).labels)
+    assert ("The CDC plugins are updated to those of this version" in text) is updates
+    assert ("The MSK cluster, plugins and IAM role are reused" in text) is not updates
 
 
 # ---------------------------------------------------------------------------
@@ -302,6 +445,33 @@ def test_cdc_starts_again_when_it_has_stopped(monkeypatch) -> None:
     world.run()
     assert world.starts == 1 and not world.auto.armed and not world.auto.restarts
     assert world.events == [("CDC started by itself", "to run the CDC plugins of this version")]
+
+
+def test_a_failed_read_after_the_stop_does_not_leave_it_stopped(monkeypatch) -> None:
+    """The page's reading of before the Stop must not count as "CDC runs already"."""
+    monkeypatch.setattr(_cdc_auto_start, "_READ_AGAIN_SECONDS", (0.0, 0.0))
+
+    def world_with(failures) -> _World:
+        world = _restart(monkeypatch, phase="running")
+        world.state.set_cdc_stack_phase("running", status="UPDATE_COMPLETE")
+        world.state.set_cdc_connector_names([SRC, SINK])
+
+        def read(state, _session):
+            world.reads += 1
+            if world.reads <= failures:
+                state.cdc_probe_error = "Rate exceeded"
+            else:
+                state.set_cdc_stack_phase("infra", status="UPDATE_COMPLETE")
+
+        monkeypatch.setattr(_cdc_status, "_ensure_cdc_controller", read)
+        world.run()
+        return world
+
+    world = world_with(2)
+    assert (world.reads, world.starts) == (3, 1) and world.auto.held is None
+    world = world_with(3)
+    assert (world.reads, world.starts) == (3, 0)
+    assert world.auto.held == ("The CDC infrastructure could not be read", "Rate exceeded")
 
 
 @pytest.mark.parametrize(("phase", "starts"), [("infra", 1), ("running", 0)])

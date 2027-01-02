@@ -220,8 +220,8 @@ def test_discovery_adopts_and_both_start_paths_refuse_a_mismatch():
     assert disc.index("_ensure_cdc_controller") < disc.index("adopt_deployed_exclusions_if_safe")
     assert "if _adopted or _vpc_derived" in disc
     start_job = inspect.getsource(_cdc_ui._start_cdc_deploy)
-    assert "capture_exclusion_mismatch(" in start_job
-    assert start_job.index("capture_exclusion_mismatch(") < start_job.rindex("run_cdc_start")
+    assert "capture_exclusion_mismatch(" in inspect.getsource(_cdc_ui._captured_tables_refusal)
+    assert start_job.index("_captured_tables_refusal(") < start_job.rindex("run_cdc_start")
     section = inspect.getsource(_cdc_ui._render_cdc_start_button)
     assert "capture_exclusion_mismatch(migration_state, inventory, _capture, _captured_now)" in section
 

@@ -73,6 +73,24 @@ def test_every_state_of_cdc_has_a_note_with_the_right_weight(shown) -> None:
     assert (alone is not None) is (shown is CdcShown.STREAMING)
 
 
+@pytest.mark.parametrize("prepare", [
+    lambda s: s.cdc_auto_start.arm(restarts=True),
+    lambda s: (s.cdc_auto_start.arm(restarts=True), s.cdc_auto_start.hold(("Why", "x"))),
+    lambda s: (s.cdc_auto_start.arm(), setattr(s, "cdc_has_committed_offset", True)),
+])
+def test_cdc_that_ran_before_has_copied_the_changes_until_it_stopped(
+    monkeypatch, prepare
+) -> None:
+    """Update CDC plugins stops CDC and starts it again."""
+    def stopped(state) -> None:
+        _stopped(state)
+        prepare(state)
+
+    body = _validation_page(monkeypatch, stopped)
+    assert "Changes made since CDC stopped are not copied." in body
+    assert LOAD_CHANGES not in body
+
+
 def _validation_page(monkeypatch, prepare, *, cdc=True) -> str:
     ui = _Tree()
     s = _g1_screen(monkeypatch, _Fixed(_report(_table("orders"), _table("customers"))),

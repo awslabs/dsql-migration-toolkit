@@ -400,6 +400,7 @@ def test_an_unfinished_check_of_the_page_holds_it(monkeypatch) -> None:
         return _CdcStartChecks()
 
     monkeypatch.setattr(_cdc_ui, "_cdc_start_checks", no_checks)
+    monkeypatch.setattr(_cdc_ui, "_captured_tables_refusal", lambda *_a, **_k: None)
     state = DataMigrationState()
     state.set_cdc_stack_phase("infra", status="CREATE_COMPLETE")
     state.job_id = "load"
@@ -435,6 +436,7 @@ def _hold(
         _cdc_ui, "cdc_capture_exclusions",
         lambda *_a: SimpleNamespace(structured={}, inexact=inexact))
     monkeypatch.setattr(_cdc_ui, "capture_ambiguity_warning", lambda _capture: None)
+    monkeypatch.setattr(_cdc_ui, "_captured_tables_refusal", lambda *_a, **_k: None)
     state.set_cdc_stack_phase("infra", status="CREATE_COMPLETE")
     state.set_prereq_gated_mode(MigrationMode.CDC)
     state.job_id = "load"
@@ -459,6 +461,9 @@ def _hold(
         ("own_cdc_source_block", SimpleNamespace(header="Another source", body="x"),
          "Another source"),
         ("cdc_start_point_ready", False, "CDC has no start point"),
+        ("cutover_restore_block_reason", "x", "Start CDC is waiting for cut over"),
+        ("_captured_tables_refusal", {"tone": "error", "header": "No such column", "body": "x"},
+         "No such column"),
         ("capture_ambiguity_warning", "a name matches two columns", "CDC capture needs attention"),
         ("pg_resnapshot_reason", "no_slot", "This CDC start will re-read every selected table"),
     ],

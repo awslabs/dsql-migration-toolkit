@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
 from dsql_migrator.core.cdc import cdc_expected_connector_names
-from dsql_migrator.ui.data_migration import _cdc_status
+from dsql_migrator.ui.data_migration import _cdc_auto_start, _cdc_status
 from dsql_migrator.ui.data_migration._cdc_monitoring import (
     lag_age_text,
     lag_span_text,
@@ -44,10 +44,19 @@ _READING_IS_OLD = timedelta(minutes=1)
 _ROW_TONES = {"ok": "ok", "warn": "warning", "bad": "bad"}
 
 
+def cdc_ran_before(migration_state) -> bool:
+    """Whether CDC ran here and was stopped since: its changes until then are on the target.
+    Pure."""
+    return _cdc_auto_start.auto_start_of(migration_state).restarts or bool(
+        getattr(migration_state, "cdc_has_committed_offset", False)
+    )
+
+
 def cdc_state_note(
-    migration_type: Optional[MigrationType], shown: CdcShown
+    migration_type: Optional[MigrationType], shown: CdcShown, *, ran_before: bool = False
 ) -> "Optional[tuple[str, str, str]]":
     """``(tone, header, body)``: what the state of CDC means for a comparison, or ``None``.
+    ``ran_before``: :func:`cdc_ran_before`.
 
     In a migration type without CDC only a stream that runs is told of: the other states are
     about changes that CDC should have copied."""
@@ -62,7 +71,9 @@ def cdc_state_note(
     if migration_type not in (MigrationType.CDC_ONLY, MigrationType.FULL_LOAD_AND_CDC):
         return None
     not_copied = (
-        "Changes made in the source database are not copied."
+        "Changes made since CDC stopped are not copied."
+        if ran_before
+        else "Changes made in the source database are not copied."
         if migration_type is MigrationType.CDC_ONLY
         else "Changes made after the Full Load started are not copied."
     )
@@ -226,7 +237,7 @@ def render_cdc_now(
                 if drawn is None and failures and shown not in (
                     CdcShown.STREAMING, CdcShown.UNREAD
                 ):
-                    _render_note(ui, session, shown)
+                    _render_note(ui, session, migration_state, shown)
         if expects_reading or shown.tone == "active":
             delay = _CDC_POLL_INTERVAL_SECONDS
             if not polled:
@@ -272,11 +283,13 @@ async def _read_stack(migration_state, session, job_manager) -> None:
         )
 
 
-def _render_note(ui, session, shown: CdcShown) -> None:
+def _render_note(ui, session, migration_state, shown: CdcShown) -> None:
     note = (
         None
         if shown in (CdcShown.STREAMING, CdcShown.UNREAD)
-        else cdc_state_note(session.migration_type, shown)
+        else cdc_state_note(
+            session.migration_type, shown, ran_before=cdc_ran_before(migration_state)
+        )
     )
     if note is None:
         render_state(ui, shown.label, tone=shown.tone)
@@ -286,7 +299,7 @@ def _render_note(ui, session, shown: CdcShown) -> None:
 
 
 def _render_shown(ui, session, migration_state, shown: CdcShown, now: datetime) -> None:
-    _render_note(ui, session, shown)
+    _render_note(ui, session, migration_state, shown)
     if not migration_state.cdc_connector_names:
         return
     _render_connectors(ui, migration_state)

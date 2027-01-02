@@ -1445,7 +1445,7 @@ def run_cdc_start(
         # this Start gives the stack those; an older or unknown plugin keeps
         # the composite-key routing every plugin applies, and the log says why.
         _new_plugins = upload_plugins is not None and start_updates_plugins(
-            discovery.current_parameters, PLUGIN_VERSION
+            discovery.current_parameters, PLUGIN_VERSION, stack_status=discovery.stack_status
         )
         _plugin = (
             PLUGIN_VERSION

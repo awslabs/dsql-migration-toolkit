@@ -16,6 +16,7 @@ restart the operator starts CDC themselves.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Callable
 from functools import partial
@@ -26,6 +27,8 @@ from dsql_migrator.ui.design import notice_container, render_notice
 
 _LOGGER = logging.getLogger(__name__)
 
+#: The waits before CDC that was stopped to be started again is read again after a failed read.
+_READ_AGAIN_SECONDS = (5.0, 15.0, 30.0)
 #: How often a page looks again while the automatic start is on.
 _POLL_SECONDS = 2.0
 
@@ -162,19 +165,24 @@ async def _start_or_hold(
     failed = infra_failed(migration_state, job_manager)
     if waits is not None and not failed:
         return None
-    migration_state._cdc_discovery_monotonic = None  # read the stack now, not from the cache
-    await run.io_bound(_cdc_status._ensure_cdc_controller, migration_state, session)
+    for pause in (0.0, *(_READ_AGAIN_SECONDS if auto.restarts else ())):
+        await asyncio.sleep(pause)
+        migration_state._cdc_discovery_monotonic = None  # read it now, not from the cache
+        await run.io_bound(_cdc_status._ensure_cdc_controller, migration_state, session)
+        error = getattr(migration_state, "cdc_probe_error", None)
+        if not error:
+            break
     another = stack_click_block(migration_state, session)
     if another is not None:
         return another[0], ""  # the CDC step has the rest, with the field for another name
     phase = getattr(migration_state, "cdc_stack_phase", None)
-    # MSK Connect may still list the connectors that the stack has just removed.
-    if getattr(migration_state, "cdc_connector_names", None) and not (
-        auto.restarts and phase == "infra"
+    # After a Stop, MSK Connect may still list the connectors that the stack has just removed,
+    # and a failed read leaves those of before it: only the stack says that CDC runs.
+    if getattr(migration_state, "cdc_connector_names", None) and (
+        not auto.restarts or (phase == "running" and not error)
     ):
         auto.disarm()  # CDC runs, or was started meanwhile
         return None
-    error = getattr(migration_state, "cdc_probe_error", None)
     if error:
         return "The CDC infrastructure could not be read", str(error)
     if phase == "absent":
