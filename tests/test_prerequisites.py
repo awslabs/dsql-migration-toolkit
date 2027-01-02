@@ -174,14 +174,19 @@ def test_columns_loadable_passes_when_extra_columns_can_take_an_absent_value() -
     assert result.status is PrerequisiteStatus.PASS
 
 
-def test_columns_loadable_passes_when_target_is_unreadable() -> None:
-    # None = target missing/unreadable. That is TARGET_SCHEMA_READY's failure to
-    # report; this check must not double-fail on the same cause.
+def test_columns_loadable_never_passes_what_it_did_not_read() -> None:
     table = _table_with_columns("t", ["id"])
 
-    result = check_target_columns_loadable(table, target_required_without_default=None)
-
-    assert result.status is PrerequisiteStatus.PASS
+    # Without the table: TARGET_SCHEMA_READY's failure to report, and it blocks.
+    missing = check_target_columns_loadable(table, target_required_without_default=None)
+    assert missing.status is PrerequisiteStatus.SKIP and missing.not_checked
+    assert missing.detail == 'Not checked. Fix "Target schema is ready for the table" first.'
+    # It exists, so nothing else says that its columns could not be read.
+    unread = check_target_columns_loadable(
+        table, target_required_without_default=None, table_exists=True
+    )
+    assert unread.status is PrerequisiteStatus.FAIL and unread.required
+    assert "Run the checks again" in unread.remediation
 
 
 def test_columns_loadable_runs_per_selected_table_in_the_full_report() -> None:
@@ -776,10 +781,10 @@ def test_the_target_columns_of_all_tables_are_read_at_once() -> None:
     ]
     assert failed == [names[2]]
     missing = _result(report, PrerequisiteCheckId.TARGET_COLUMNS_LOADABLE, target=names[0])
-    assert "not checked" in missing.detail
+    assert missing.status is PrerequisiteStatus.SKIP and missing.not_checked
 
 
-def test_target_columns_that_could_not_be_read_are_not_checked() -> None:
+def test_target_columns_that_could_not_be_read_hold_the_load() -> None:
     from dsql_migrator.core.models import TargetConnectionConfig
     from dsql_migrator.ui.prerequisite_probes import SessionTargetProbe
 
@@ -801,7 +806,8 @@ def test_target_columns_that_could_not_be_read_are_not_checked() -> None:
         tables=[_table("app.orders")],
     )
     columns = _result(report, PrerequisiteCheckId.TARGET_COLUMNS_LOADABLE, target="app.orders")
-    assert columns.detail == "Target columns not checked (target schema not readable yet)."
+    assert columns.status is PrerequisiteStatus.FAIL and report.can_proceed is False
+    assert "Could not read the columns of the target table" in columns.detail
     exists = _result(report, PrerequisiteCheckId.TARGET_SCHEMA_READY, target="app.orders")
     assert exists.status is PrerequisiteStatus.PASS
 

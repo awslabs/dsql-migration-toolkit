@@ -36,7 +36,11 @@ from dsql_migrator.core.prerequisites import (
     check_target_columns_loadable,
     check_target_schema_ready,
 )
-from dsql_migrator.core.target_introspector import TargetIntrospector, target_column_types
+from dsql_migrator.core.target_introspector import (
+    REQUIRED_COLUMNS_QUERY,
+    TargetIntrospector,
+    target_column_types,
+)
 
 # 64 ASCII characters each (MySQL's limit), and 22 Hangul syllables = 66 bytes.
 LT = "order_line_items_with_a_very_long_descriptive_name_for_testing_x"
@@ -106,9 +110,14 @@ class _CatalogCursor:
             self._rows = []
         elif statement.startswith("SELECT 1 FROM pg_catalog.pg_class"):
             self._rows = [(1,)] if (cut["schema"], cut["table"]) in tables else []
-        elif statement.startswith("SELECT a.attname FROM"):
-            columns = tables.get((cut["schema"], cut["table"]), {})
-            self._rows = [(c,) for c, spec in columns.items() if spec[1]]
+        elif statement == REQUIRED_COLUMNS_QUERY:
+            wanted = {k: {pg_stored_name(x) for x in v} for k, v in params.items()}
+            self._rows = [
+                (s, t, c)
+                for (s, t), columns in tables.items()
+                if s in wanted["schemas"] and t in wanted["tables"]
+                for c in [c for c, spec in columns.items() if spec[1]] or [None]
+            ]
         else:
             raise AssertionError(f"unexpected statement: {statement}")
 

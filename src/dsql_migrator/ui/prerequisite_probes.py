@@ -110,6 +110,10 @@ class SessionSourceProbe:
         except Exception:  # noqa: BLE001 - treated as "no grants visible"
             return []
 
+    def value_size_engine(self) -> object:
+        """An engine for :meth:`oversized_values` over several tables. The caller disposes it."""
+        return self._engine_factory(self._config)
+
     def oversized_values(
         self,
         table_name: str,
@@ -513,9 +517,8 @@ class SessionTargetProbe:
         """Return each table's NOT NULL / no-default / non-identity columns on the target.
 
         Read live from the DSQL catalog (not the browsed inventory, which does not
-        carry column defaults), in one catalog query. ``{}`` on any error and no entry for a
-        missing table, so the columns check defers to TARGET_SCHEMA_READY instead of
-        false-failing.
+        carry column defaults), in one catalog query. No entry for a table that was not read:
+        ``{}`` on any error, which the columns check reports.
         """
         try:
             return target_required_columns_without_default(

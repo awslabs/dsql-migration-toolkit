@@ -38,8 +38,18 @@ never include credential or token values.
 from __future__ import annotations
 
 import inspect
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Collection, Iterable, Mapping, Optional, Protocol, Sequence
+from typing import (
+    TYPE_CHECKING,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Optional,
+    Protocol,
+    Sequence,
+)
 
 if TYPE_CHECKING:
     from dsql_migrator.core.catalog_postgres import RowSecurityFacts
@@ -160,8 +170,7 @@ class TargetProbe(Protocol):
 
         Value-required = ``NOT NULL``, no ``DEFAULT``, not an identity column. Used
         by :func:`check_target_columns_loadable`. A table without an entry could not
-        be read (missing table / catalog error), which the check treats as "not my
-        failure to own" (TARGET_SCHEMA_READY reports it).
+        be read (missing table / catalog error), and the check says so.
         """
 
     def column_types(
@@ -198,6 +207,9 @@ SOURCE_NOT_CHECKED_DETAIL = (
     "Not checked: the source database could not be reached. "
     f'Fix "{_SOURCE_REACHABLE_TITLE}" first.'
 )
+# The same for a row about a target table that is not there, or not known to be.
+_TARGET_SCHEMA_READY_TITLE = "Target schema is ready for the table"
+TARGET_NOT_CHECKED_DETAIL = f'Not checked. Fix "{_TARGET_SCHEMA_READY_TITLE}" first.'
 
 
 def check_source_reachable(result: ConnectionResult) -> PrerequisiteResult:
@@ -461,6 +473,12 @@ def check_target_iam_auth(result: ConnectionResult) -> PrerequisiteResult:
     )
 
 
+_TARGET_UNREAD_REMEDIATION = (
+    "Run the checks again. If this stays, check the network path to the DSQL endpoint "
+    "(port 5432) and the dsql:DbConnect/DbConnectAdmin permission."
+)
+
+
 def check_target_schema_ready(
     table: TableDef, exists: Optional[bool]
 ) -> PrerequisiteResult:
@@ -472,7 +490,7 @@ def check_target_schema_ready(
     if exists is None:
         return PrerequisiteResult(
             check_id=PrerequisiteCheckId.TARGET_SCHEMA_READY,
-            title="Target schema is ready for the table",
+            title=_TARGET_SCHEMA_READY_TITLE,
             status=PrerequisiteStatus.FAIL,
             required=True,
             target=table.name,
@@ -480,14 +498,11 @@ def check_target_schema_ready(
                 "Could not read the list of tables on the target, so it is unknown whether "
                 "this table exists."
             ),
-            remediation=(
-                "Run the checks again. If this stays, check the network path to the DSQL "
-                "endpoint (port 5432) and the dsql:DbConnect/DbConnectAdmin permission."
-            ),
+            remediation=_TARGET_UNREAD_REMEDIATION,
         )
     return PrerequisiteResult(
         check_id=PrerequisiteCheckId.TARGET_SCHEMA_READY,
-        title="Target schema is ready for the table",
+        title=_TARGET_SCHEMA_READY_TITLE,
         status=PrerequisiteStatus.PASS if exists else PrerequisiteStatus.FAIL,
         required=True,
         target=table.name,
@@ -503,6 +518,7 @@ def check_target_columns_loadable(
     target_required_without_default: Optional[Sequence[str]],
     *,
     overlay_nullable: "Iterable[str]" = (),
+    table_exists: bool = False,
 ) -> PrerequisiteResult:
     """FAIL when a target column is value-required but the source can't fill it.
 
@@ -518,9 +534,10 @@ def check_target_columns_loadable(
     :func:`~dsql_migrator.core.target_introspector.target_required_columns_without_default`.
     The blocking set is those MINUS the source columns: a value-required column that
     also exists on the source is filled by the INSERT and is fine; only ones absent
-    from the source are unfillable. ``None`` means the target could not be read
-    (missing table or catalog error) -- that is TARGET_SCHEMA_READY's job to report,
-    so this check PASSes rather than double-failing on the same cause.
+    from the source are unfillable. ``None`` means they were not read, which is never a PASS:
+    without the table (``table_exists`` False) the row is a not-checked SKIP -- the missing
+    table is TARGET_SCHEMA_READY's to report, and it blocks -- and for a table that exists the
+    read itself failed, which blocks here: nothing else says so.
 
     Nullable or defaulted extra columns are deliberately NOT flagged: verified on a
     live DSQL cluster, the load succeeds and they take NULL or their default.
@@ -530,16 +547,24 @@ def check_target_columns_loadable(
     exclusion is not among them and is judged exactly as before.
     """
     if target_required_without_default is None:
-        # Unknown target (missing/unreadable) -> not this check's failure to own.
-        return PrerequisiteResult(
+        unread = PrerequisiteResult(
             check_id=PrerequisiteCheckId.TARGET_COLUMNS_LOADABLE,
             title="Target columns can be loaded from the source",
-            status=PrerequisiteStatus.PASS,
+            status=PrerequisiteStatus.FAIL,
             required=True,
             target=table.name,
-            detail="Target columns not checked (target schema not readable yet).",
-            remediation="",
+            detail=(
+                "Could not read the columns of the target table, so it is unknown whether the "
+                "source fills every column that needs a value."
+            ),
+            # The list of tables is matched without regard to case; the load and this read are
+            # exact.
+            remediation=(
+                f"{_TARGET_UNREAD_REMEDIATION} Check also that the table on the target has "
+                f"exactly the name `{table.name}`, in the same upper and lower case."
+            ),
         )
+        return unread if table_exists else _not_checked(unread, TARGET_NOT_CHECKED_DETAIL)
     # The catalog names a column as it stores it (cut to 63 bytes), so the source's are too.
     source_columns = {pg_stored_name(column.name) for column in table.columns}
     nullable_by_overlay = {pg_stored_name(name) for name in overlay_nullable}
@@ -1542,8 +1567,11 @@ def _skipped(check_id: PrerequisiteCheckId, title: str) -> PrerequisiteResult:
     )
 
 
-def _not_checked(result: PrerequisiteResult) -> PrerequisiteResult:
-    """Re-cast a source check's row as "not checked" because the source was unreachable.
+def _not_checked(
+    result: PrerequisiteResult, detail: str = SOURCE_NOT_CHECKED_DETAIL
+) -> PrerequisiteResult:
+    """Re-cast a check's row as "not checked": what it reads could not be reached -- the
+    source, unless ``detail`` names another reason.
 
     ``result`` is that check's OWN row built from a neutral input (e.g.
     ``check_binlog_row_format({})``), so the check id, title and target come from the
@@ -1558,7 +1586,7 @@ def _not_checked(result: PrerequisiteResult) -> PrerequisiteResult:
     return result.model_copy(
         update={
             "status": PrerequisiteStatus.SKIP,
-            "detail": SOURCE_NOT_CHECKED_DETAIL,
+            "detail": detail,
             "remediation": "",
             "measured": None,
             "measured_limits": None,
@@ -1598,6 +1626,7 @@ class PrerequisiteChecker:
         columns: "Sequence[str]",
         column_types: "Optional[Mapping[str, str]]" = None,
         limit_types: "Optional[Mapping[str, str]]" = None,
+        engine: "Optional[object]" = None,
     ) -> "Optional[dict[str, bool]]":
         """Ask the source whether any value exceeds the limit, or ``None`` if it cannot.
 
@@ -1605,7 +1634,8 @@ class PrerequisiteChecker:
         ``getattr`` so every probe written before it (and every existing test fake) keeps
         working and simply yields "not determined". Any failure is swallowed to ``None``
         for the same reason: this check is advisory and must never break the gate, and
-        ``None`` is reported honestly as not-determined rather than as a pass.
+        ``None`` is reported honestly as not-determined rather than as a pass. ``engine`` is
+        the pass's own (:meth:`_value_size_engine`), or ``None``.
         """
         probe = getattr(self._source, "oversized_values", None)
         if not callable(probe):
@@ -1633,12 +1663,34 @@ class PrerequisiteChecker:
                 }
             if "column_types" in accepted:
                 kwargs["column_types"] = types
+            if engine is not None and "engine" in accepted:
+                kwargs["engine"] = engine
             answer = probe(table_name, list(columns), **kwargs)
         except Exception:  # noqa: BLE001 - advisory read; never break the gate
             return None
         if not isinstance(answer, Mapping):
             return None
         return {str(k): bool(v) for k, v in answer.items()}
+
+    @contextmanager
+    def _value_size_engine(self, asked: bool) -> "Iterator[Optional[object]]":
+        """One source engine for every table's size question, disposed at the end: each table
+        opened a connection of its own before, and there can be hundreds of them. ``None``
+        when no size is ``asked``. ``value_size_engine`` is OPTIONAL on :class:`SourceProbe`;
+        without it, or when it fails, the probe opens its own per table, as before."""
+        factory = getattr(self._source, "value_size_engine", None) if asked else None
+        try:
+            engine = factory() if callable(factory) else None
+        except Exception:  # noqa: BLE001 - advisory read; never break the gate
+            engine = None
+        try:
+            yield engine
+        finally:
+            try:
+                if engine is not None:
+                    engine.dispose()  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001 - best effort; the answers stand
+                pass
 
     def _inheritance_rows(self, tables: Sequence[TableDef]) -> list[PrerequisiteResult]:
         """Full load only, PostgreSQL: the inheritance WARN of each selected inheritance
@@ -1802,52 +1854,54 @@ class PrerequisiteChecker:
             name: tuple(cols) for name, cols in (lob_columns or {}).items()
         }
 
-        for table in tables:
-            results.append(check_table_primary_key(effective[table.name]))
-            # Ask only about columns that SURVIVE the exclusion: a column the operator
-            # already excluded is not going to be written, so warning about its size
-            # would be noise -- and it is the remedy this very check recommends.
-            already_excluded = set(exclusions.get(table.name) or ())
-            lob_columns = tuple(
-                name
-                for name in lob_by_table.get(table.name, ())
-                if name not in already_excluded
-            )
-            if lob_columns:
-                _limit_types = (lob_limit_types or {}).get(table.name) or {}
-                if source_ok:
-                    from dsql_migrator.core.converter_postgres import pg_storage_type
+        with self._value_size_engine(source_ok and bool(lob_by_table)) as size_engine:
+            for table in tables:
+                results.append(check_table_primary_key(effective[table.name]))
+                # Ask only about columns that SURVIVE the exclusion: a column the operator
+                # already excluded is not going to be written, so warning about its size
+                # would be noise -- and it is the remedy this very check recommends.
+                already_excluded = set(exclusions.get(table.name) or ())
+                lob_columns = tuple(
+                    name
+                    for name in lob_by_table.get(table.name, ())
+                    if name not in already_excluded
+                )
+                if lob_columns:
+                    _limit_types = (lob_limit_types or {}).get(table.name) or {}
+                    if source_ok:
+                        from dsql_migrator.core.converter_postgres import pg_storage_type
 
-                    by_name = {c.name: c for c in table.columns}
-                    results.append(
-                        check_source_value_size(
-                            table,
-                            lob_columns,
-                            self._probe_oversized_values(
-                                table.name,
-                                lob_columns,
-                                # A domain column is measured as its base type: there is
-                                # no octet_length() for json/jsonb or a domain over them.
-                                {c.name: pg_storage_type(c) or "" for c in table.columns},
-                                limit_types={
-                                    name: value_limit_type(
-                                        by_name.get(name), _limit_types.get(name, "")
-                                    )
-                                    for name in lob_columns
-                                },
-                            ),
-                            limit_types=_limit_types,
-                        )
-                    )
-                else:
-                    # A row-data read; with no source there is nothing to measure.
-                    results.append(
-                        _not_checked(
+                        by_name = {c.name: c for c in table.columns}
+                        results.append(
                             check_source_value_size(
-                                table, lob_columns, None, limit_types=_limit_types
+                                table,
+                                lob_columns,
+                                self._probe_oversized_values(
+                                    table.name,
+                                    lob_columns,
+                                    # A domain column is measured as its base type: there is
+                                    # no octet_length() for json/jsonb or a domain over them.
+                                    {c.name: pg_storage_type(c) or "" for c in table.columns},
+                                    limit_types={
+                                        name: value_limit_type(
+                                            by_name.get(name), _limit_types.get(name, "")
+                                        )
+                                        for name in lob_columns
+                                    },
+                                    engine=size_engine,
+                                ),
+                                limit_types=_limit_types,
                             )
                         )
-                    )
+                    else:
+                        # A row-data read; with no source there is nothing to measure.
+                        results.append(
+                            _not_checked(
+                                check_source_value_size(
+                                    table, lob_columns, None, limit_types=_limit_types
+                                )
+                            )
+                        )
 
         # A PostgreSQL table whose row-level security policies apply to the source user is
         # refused by the load (the session runs with row_security = off): say so up front.
@@ -1859,8 +1913,8 @@ class PrerequisiteChecker:
         results.append(check_target_iam_auth(self._target.iam_auth()))
         exists = {table.name: self._target.relation_exists(table.name) for table in tables}
         # Only meaningful for a table that exists; for any other, None below makes the
-        # columns check defer to TARGET_SCHEMA_READY rather than repeating the same "apply
-        # DDL first" failure. One read for all of them.
+        # columns check a not-checked row rather than repeating the same "apply DDL first"
+        # failure. One read for all of them.
         existing = [name for name, found in exists.items() if found]
         required_without_default = (
             self._target.required_columns_without_default(existing) if existing else {}
@@ -1873,6 +1927,7 @@ class PrerequisiteChecker:
                     eff_table,
                     required_without_default.get(table.name),
                     overlay_nullable=(overlay_columns or {}).get(table.name, ()),
+                    table_exists=bool(exists[table.name]),
                 )
             )
         if foreign_keys:
