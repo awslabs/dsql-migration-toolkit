@@ -1370,8 +1370,8 @@ def test_every_topic_name_check_of_the_ui_says_who_it_judges_for() -> None:
         "remedy in _deploy_topic_name_refused": {"True"},
         "_render_cdc_start_button": {"False"},
         "remedy in _render_cdc_start_button": {"False"},
-        "_start_cdc_deploy": {"False"},
-        "remedy in _start_cdc_deploy": {"False"},
+        "_captured_tables_refusal": {"False"},
+        "remedy in _captured_tables_refusal": {"False"},
         "_topic_name_hold_remedy": {"deploy"},
         "_pre_load_cdc_warning": {"not (planned and prep == 'ready')"},
     }

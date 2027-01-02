@@ -662,7 +662,8 @@ def test_every_start_surface_judges_network_types_for_the_deployed_plugin() -> N
     # when the live target cannot be read.
     assert contexts == {
         "_render_cdc_start_button": {"False"},
-        "_start_cdc_deploy": {"False"},
+        "_captured_tables_refusal": {"False"},
+        "_start_cdc_deploy": {"False"},  # its job's
         "_live_network_type_context": {"False"},
         "_work": {"False"},
         "_pre_load_cdc_warning": {"not (planned and prep == 'ready')"},
@@ -671,19 +672,21 @@ def test_every_start_surface_judges_network_types_for_the_deployed_plugin() -> N
     # warning adds them to the context only when its plugin cannot stream such a column).
     assert uncaptured == {
         "_render_cdc_start_button": {"cdc_uncaptured_columns(_capture)"},
+        "_captured_tables_refusal": {"cdc_uncaptured_columns(capture)"},
         "_start_cdc_deploy": {"cdc_uncaptured_columns(_capture)"},
         "_live_network_type_context": {"uncaptured"},
         "_work": {"cdc_uncaptured_columns(_capture)"},
         "_pre_load_cdc_warning": set(),
     }
-    assert topic_starts == {"_render_cdc_start_button", "_start_cdc_deploy"}
-    assert refusals == topic_starts | {"_cdc_start_checks", "_work"}
+    assert topic_starts == {"_render_cdc_start_button", "_captured_tables_refusal"}
+    assert refusals == topic_starts | {"_cdc_start_checks", "_start_cdc_deploy", "_work"}
     # The two checks before the live read leave a table judged by its DDL alone to it on
     # PostgreSQL; the live read's own judgement (dialog, job) has nothing to leave out.
     # DELIBERATE v0.1.592 follow-up update: when the job cannot read the live target, it
     # leaves such a table out of the refusal too, and stops with cdc_network_type_unread.
     assert catalog_only == {
         "_render_cdc_start_button": {"_network_catalog_only"},
+        "_captured_tables_refusal": {"_network_catalog_only"},
         "_start_cdc_deploy": {"_network_catalog_only"},
         "_cdc_start_checks": set(),
         "_work": {"_network_catalog_only"},
