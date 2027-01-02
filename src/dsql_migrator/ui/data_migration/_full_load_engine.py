@@ -538,26 +538,33 @@ def identity_sync_extras(
     tables whose applied conversion makes the key an identity (one that is not an identity
     on the target is then reported, never a quiet no-op) and the generated column both are
     about. Empty entries are left out."""
-    from dsql_migrator.ui.schema_conversion_apply import identity_from_ddl
-
     names = set(table_names)
     in_scope = [t for t in tables if t.name in names]
     extras: dict[str, object] = {}
     floors = source_next_key_values(source_config, source_password, in_scope)
     if floors:
         extras["source_next_values"] = floors
-    expected = {
-        t.name
-        for t in in_scope
-        if t.name in table_conversions
-        and identity_from_ddl(t, getattr(table_conversions[t.name], "target_ddl", "") or "")
-    }
+    expected = _expected_identities(in_scope, table_conversions)
     if expected:
         extras["expected_identity"] = expected
     generated = {t.name: t.auto_increment_column for t in in_scope if t.auto_increment_column}
     if generated:
         extras["generated_columns"] = generated
     return extras
+
+
+def _expected_identities(
+    tables: "Sequence[TableDef]", table_conversions: "Mapping[str, object]"
+) -> "set[str]":
+    """The tables whose applied conversion makes the generated key an identity. CPU only."""
+    from dsql_migrator.ui.schema_conversion_apply import identity_from_ddl
+
+    return {
+        t.name
+        for t in tables
+        if t.name in table_conversions
+        and identity_from_ddl(t, getattr(table_conversions[t.name], "target_ddl", "") or "")
+    }
 
 
 def _sync_identity_sequences_after_load(
@@ -619,7 +626,7 @@ def _sync_identity_sequences_after_load(
         return sync(list(table_names), connection_factory=_factory, **extras) or {}
     except Exception as exc:  # noqa: BLE001 - never fail a completed load on this
         # It never ran, so no table is synced: each is a failure, never "nothing to do".
-        return dict.fromkeys(table_names, safe_error_message(exc))
+        return dict.fromkeys(table_names, _identity_unread(exc))
 
 
 # ---------------------------------------------------------------------------
@@ -6040,7 +6047,8 @@ def _log_identity_sequence_sync_outcome(synced: "Mapping[str, object]") -> None:
             detail=(
                 f"{len(real_failed)} identity sequence(s) could NOT be advanced past the "
                 f"loaded rows; the application's first insert after cut-over may "
-                f"collide — run Validation, which updates them again: {fdetail}"
+                f"collide — run Validation, or Sync identity sequences on the Cut over step: "
+                f"{fdetail}"
             ),
         )
     if not_identity:
@@ -6084,25 +6092,59 @@ def _set_identity_failures(
     job.identity_sync_failed = {**kept, **failed}
 
 
+def _identity_unread(exc: BaseException) -> str:
+    """The reason of every table of an identity sync that did not run."""
+    from dsql_migrator.core.target_introspector import IdentityUnread
+
+    return IdentityUnread(safe_error_message(exc))
+
+
 def _record_identity_failures(
-    handle: JobHandle, tables: "Sequence[str]", synced: "Mapping[str, object]"
+    handle: JobHandle,
+    tables: "Sequence[str]",
+    synced: "Mapping[str, object]",
+    inputs: "Optional[DataMigrationInputs]",
 ) -> None:
     """Keep on the run's own record what its identity sync could not move, for the step's
     notice: the log alone was where nobody looked."""
-    failed = unmoved_identity_sequences(synced)
+    conversions = getattr(inputs, "table_conversions", None)
+    inventory = getattr(getattr(inputs, "inventory", None), "tables", None)
+    failed = unmoved_identity_sequences(
+        synced,
+        _expected_identities(inventory, conversions) if inventory and conversions else None,
+    )
     if failed:
         handle.update(lambda job: _set_identity_failures(job, tables, failed))
 
 
-def unmoved_identity_sequences(synced: "Mapping[str, object]") -> "dict[str, str]":
+def unmoved_identity_sequences(
+    synced: "Mapping[str, object]", expected: "Optional[Collection[str]]" = None
+) -> "dict[str, str]":
     """The failures of a :func:`sync_identity_sequences` result that another try can settle:
-    ``{table: reason}``. A key that is no identity has no sequence (Validation reports it)."""
+    ``{table: reason}``. A key that is no identity has no sequence (Validation reports it), and
+    neither has a table that was never read and is not ``expected`` to have one (``None``: not
+    known, so it is kept)."""
     from dsql_migrator.core.target_introspector import (
+        IdentityUnread,
         partition_identity_sync,
         split_not_identity,
     )
 
-    return split_not_identity(partition_identity_sync(synced)[1])[0]
+    failed, _plain = split_not_identity(partition_identity_sync(synced)[1])
+    return {
+        name: str(why)
+        for name, why in failed.items()
+        if expected is None or name in expected or not isinstance(why, IdentityUnread)
+    }
+
+
+def follow_up_identity_failures(
+    synced: "Mapping[str, object]", extras: "Optional[Mapping[str, object]]"
+) -> "dict[str, str]":
+    """:func:`unmoved_identity_sequences` of a sync that took ``extras``
+    (:func:`identity_sync_extras`; empty when they could not be told)."""
+    expected = extras.get("expected_identity", ()) if extras else None
+    return unmoved_identity_sequences(synced, expected)  # type: ignore[arg-type]
 
 
 def sync_identity_sequences_for_tables(
@@ -6145,7 +6187,7 @@ def sync_identity_sequences_for_tables(
             kwargs["heartbeat"] = heartbeat
         synced = sync(list(table_names), connection_factory=_factory, **kwargs) or {}
     except Exception as exc:  # noqa: BLE001 - never fail the accept on this follow-up
-        synced = dict.fromkeys(table_names, safe_error_message(exc))  # no table is synced
+        synced = dict.fromkeys(table_names, _identity_unread(exc))  # no table is synced
     _log_identity_sequence_sync_outcome(synced)
     return synced
 
@@ -6228,7 +6270,7 @@ def _finalize_run(
                 inputs, _sync_names, sync=sync_sequences,
                 heartbeat=_identity_sync_heartbeat(handle, len(_sync_names)),
             )
-            _record_identity_failures(handle, _sync_names, _synced)
+            _record_identity_failures(handle, _sync_names, _synced, inputs)
         else:
             # A run the OPERATOR stopped returned here silently, so the audit log held a
             # "run started" line and nothing else -- the same dangling-start shape as an
@@ -6308,7 +6350,7 @@ def _finalize_run(
             inputs, _sync_names, sync=sync_sequences,
             heartbeat=_identity_sync_heartbeat(handle, len(_sync_names)),
         )
-        _record_identity_failures(handle, _sync_names, _synced)
+        _record_identity_failures(handle, _sync_names, _synced, inputs)
         return
     # Name the affected tables and their reasons. "1 of 8 table(s) did not fully load"
     # is a count, not a diagnosis: reading it later tells you a run failed but not which

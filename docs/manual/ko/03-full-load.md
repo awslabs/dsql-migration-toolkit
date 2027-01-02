@@ -83,7 +83,7 @@ Full Load는 소스 데이터베이스(MySQL 또는 PostgreSQL)에 이미 있는
 | 모든 테이블이 *Done*, **Full load only** | 단계에 **Apply foreign keys**가 표시되면 선택합니다([2장](02-evaluation-and-schema-conversion.md#외래-키)). 그런 다음 Validation을 실행합니다([5장](05-validation.md)). |
 | 모든 테이블이 *Done*, **Full load + CDC** | **Continue to CDC**를 선택합니다([4장](04-cdc-and-dsql-constraints.md)). 외래 키는 cut over에서 적용합니다. |
 | 실패한 테이블이나 격리된 행이 있음 | [대처 방법](#대처-방법)을 따릅니다. |
-| identity 시퀀스가 아직 갱신되지 않았다는 알림이 있음 | 계속 진행해도 됩니다. Validation이 비교를 마친 뒤 다시 갱신합니다. Cut over 전에 Validation을 실행하세요. |
+| identity 시퀀스가 아직 갱신되지 않았다는 알림이 있음 | 계속 진행해도 됩니다. Cut over 전에 Validation을 실행하거나, **Cut over**에서 **Sync identity sequences**를 선택하세요. |
 
 ### 테이블 다시 적재하기
 

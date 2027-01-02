@@ -2633,6 +2633,10 @@ NOT_AN_IDENTITY_REASON = (
 IDENTITY_SYNC_STOPPED_REASON = "not synced: the job was stopped"
 
 
+class IdentityUnread(str):
+    """The reason of a table whose identity columns were never read: it may have none."""
+
+
 def split_not_identity(failed: "Mapping[str, str]") -> "tuple[dict[str, str], list[str]]":
     """``(real failures, tables whose target key is no identity)``: the second is no failed
     RESTART -- there is no sequence to retry or advance -- and needs other advice."""
@@ -2836,7 +2840,8 @@ def sync_identity_sequences(
                 running.result()
     if left:
         stopped = IDENTITY_SYNC_STOPPED_REASON in ended
-        out.update(dict.fromkeys(left, IDENTITY_SYNC_STOPPED_REASON if stopped else ended[-1]))
+        reason = IdentityUnread(IDENTITY_SYNC_STOPPED_REASON if stopped else ended[-1])
+        out.update(dict.fromkeys(left, reason))
     return {name: out[name] for name in names}
 
 
@@ -2860,7 +2865,7 @@ def _sync_table_identity(
         # A catalog read that ERRORED is not "no identity column" (a silent skip): surface it
         # as a FAILED entry (value-free reason, Property 7) so the caller never treats an
         # unreadable table as safely synced (audit finding D2).
-        return _first_error_line(exc), False
+        return IdentityUnread(_first_error_line(exc)), False
     result: "Union[int, str, None]" = None
     if expected and not key_columns.intersection(columns):
         result = NOT_AN_IDENTITY_REASON

@@ -71,7 +71,7 @@ Full Load は、ソースデータベース (MySQL または PostgreSQL) にあ�
 | **Full load only** で、すべてのテーブルが *Done* | **Apply foreign keys** が表示されていれば選択します ([第 2 章](02-evaluation-and-schema-conversion.md#外部キー))。その後、Validation を実行します ([第 5 章](05-validation.md))。 |
 | **Full load + CDC** で、すべてのテーブルが *Done* | **Continue to CDC** を選択します ([第 4 章](04-cdc-and-dsql-constraints.md))。外部キーは切り替え時に適用します。 |
 | 失敗したテーブルや隔離された行がある | [対処方法](#対処方法) に従います。 |
-| identity シーケンスがまだ更新されていないという通知がある | そのまま進めてかまいません。Validation が比較の後にもう一度更新します。切り替えの前に Validation を実行してください。 |
+| identity シーケンスがまだ更新されていないという通知がある | そのまま進めてかまいません。切り替えの前に、Validation を実行するか、**Cut over** で **Sync identity sequences** を選択してください。 |
 
 ### テーブルをもう一度ロードする
 

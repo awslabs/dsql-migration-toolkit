@@ -26,7 +26,7 @@ from typing import Callable, Collection, Mapping, NamedTuple, Optional, Sequence
 
 from dsql_migrator.core.batched_import import is_unconfirmed_index_failure
 from dsql_migrator.core.error_log import ErrorLogStore
-from dsql_migrator.core.job_manager import JobNotFoundError
+from dsql_migrator.core.job_manager import JobNotFoundError, job_is_live
 from dsql_migrator.core.models import (
     MigrationJob,
     SourceInventory,
@@ -67,7 +67,7 @@ from dsql_migrator.ui.data_migration._full_load_engine import (
     new_start_point_block,
     settle_identity_failures,
     sync_identity_sequences_for_tables,
-    unmoved_identity_sequences,
+    follow_up_identity_failures,
 )
 from dsql_migrator.ui.data_migration._models import (
     MigrationType,
@@ -2272,6 +2272,11 @@ def _render_full_load_step(
             # region now and then, so a watch that ran out of time is started again and the
             # result shows when it lands.
             ui.timer(_FK_VALIDATION_POLL_SECONDS, _live_detail.refresh, once=True)
+        elif job_is_live(
+            job_manager, getattr(migration_state, "identity_follow_up_job_id", None)
+        ):
+            # An update of the identity sequences after the load: a failure shows here.
+            ui.timer(_POLL_INTERVAL_SECONDS, _live_detail.refresh, once=True)
 
     def _poll_scoped(current) -> bool:
         """The terminal poll for a set changed after the load (Full load only, G12; Full
@@ -2297,7 +2302,8 @@ def _render_full_load_step(
             if current.status != "DONE":
                 # This run's finalize skipped the identity sync (it was incomplete).
                 submit_scope_identity_sync(
-                    job_manager, session, view, extras=identity_extras
+                    job_manager, session, view, extras=identity_extras,
+                    migration_state=migration_state,
                 )
         elif current.status != "DONE":
             migration_state.set_error(
@@ -3082,15 +3088,17 @@ def _render_identity_sync_failures(ui, job: MigrationJob, tables: "Collection[st
         ),
         body=(
             "The rows are loaded, but a new row could still get an id that a loaded row "
-            "already has. Validation updates the identity sequences again after its "
-            "comparison: run it before you cut over. Not updated: "
+            "already has. Before you cut over, run Validation or choose Sync identity "
+            "sequences on the Cut over step. Not updated: "
             + "; ".join(f"{name} ({why})" for name, why in shown)
             + (f" (and {more:,} more, in the activity log)." if more else ".")
         ),
     )
 
 
-def submit_scope_identity_sync(job_manager, session, view, *, extras=None) -> bool:
+def submit_scope_identity_sync(
+    job_manager, session, view, *, extras=None, migration_state=None
+) -> bool:
     """Submit the identity-sequence sync a failed or cancelled run skipped, once its step
     turns DONE because its unfinished work lies only in tables no longer selected (Full load
     only, G12; Full load + CDC before CDC starts, G16). Returns True when a job was
@@ -3101,7 +3109,8 @@ def submit_scope_identity_sync(job_manager, session, view, *, extras=None) -> bo
     and the app's first insert after cut-over collide (23505). The same background sync
     (a target write, never on the render thread) over the LOADED tables of the current
     set: a table no longer selected is left as is. ``extras(names)`` -- the source floor
-    every post-load sync takes (:func:`identity_sync_extras`) -- is read in the job.
+    every post-load sync takes (:func:`identity_sync_extras`) -- is read in the job, which
+    ``migration_state`` remembers so that the open page shows a failure.
     """
     target_config = getattr(session, "target_config", None)
     names = [c.chunk_id for c in getattr(view, "chunks", None) or () if c.status == "DONE"]
@@ -3110,17 +3119,19 @@ def submit_scope_identity_sync(job_manager, session, view, *, extras=None) -> bo
     profile = getattr(session, "aws_profile", None)
 
     def _sync_after_scope(_handle) -> None:
+        known = extras(names) if extras is not None else None
         synced = sync_identity_sequences_for_tables(
-            target_config, names, aws_profile=profile,
-            extras=extras(names) if extras is not None else None,
+            target_config, names, aws_profile=profile, extras=known,
             heartbeat=getattr(_handle, "heartbeat", None),
         )
         settle_identity_failures(
             job_manager, getattr(view, "job_id", None), names,
-            unmoved_identity_sequences(synced or {}),
+            follow_up_identity_failures(synced or {}, known),
         )
 
-    job_manager.submit(_sync_after_scope)
+    follow_up = job_manager.submit(_sync_after_scope)
+    if migration_state is not None:
+        migration_state.identity_follow_up_job_id = follow_up
     return True
 
 
@@ -3604,7 +3615,7 @@ def _render_full_load_progress(
     if rows_pct is None:
         # No share of the rows to tell: the start of a run (its estimates come with the
         # watermark), or a table without an estimate.
-        pct = job.progress_pct or 0.0
+        pct = done * 100.0 / total if total else 0.0
         overall = f"{done} of {total} tables done"
     else:
         pct = rows_pct
@@ -3614,7 +3625,7 @@ def _render_full_load_progress(
         ui.linear_progress(value=pct / 100.0, show_value=False).props(
             "instant-feedback"
         ).classes("w-full")
-    ui.label(f"Overall: {overall}").classes("text-sm text-gray-600")
+        ui.label(f"Overall: {overall}").classes("text-sm text-gray-600")
 
     # At-a-glance status distribution (scales to any table count).
     _render_table_state_summary(ui, rows)

@@ -177,7 +177,7 @@ from dsql_migrator.ui.data_migration._full_load_engine import (
     identity_sync_extras,
     settle_identity_failures,
     sync_identity_sequences_for_tables,
-    unmoved_identity_sequences,
+    follow_up_identity_failures,
     run_full_load_retry,
     # The explicit "Apply foreign keys" action runs the SAME engine pass the load used to
     # run automatically (aliased, since `_apply_foreign_keys` is the engine's private name).
@@ -732,7 +732,8 @@ def build_data_migration_screen(
                 # was incomplete), as an accepted quarantine gap does: submit it now, over
                 # the current set's loaded tables (once per flip: this writes on a change).
                 submit_scope_identity_sync(
-                    job_manager, session, view, extras=_post_load_sync_extras
+                    job_manager, session, view, extras=_post_load_sync_extras,
+                    migration_state=migration_state,
                 )
         elif record.status != "DONE":
             migration_state.set_error(
@@ -2844,17 +2845,19 @@ def build_data_migration_screen(
                     def _sync_after_accept(_handle: JobHandle) -> None:
                         # The source floor too, as every post-load sync (read here, in the
                         # job: it reads the source), and one beat per table.
+                        _known = _post_load_sync_extras(_sync_names)
                         _synced = sync_identity_sequences_for_tables(
                             target_config, _sync_names, aws_profile=_sync_profile,
-                            extras=_post_load_sync_extras(_sync_names),
-                            heartbeat=getattr(_handle, "heartbeat", None),
+                            extras=_known, heartbeat=getattr(_handle, "heartbeat", None),
                         )
                         settle_identity_failures(
                             job_manager, _sync_job_id, _sync_names,
-                            unmoved_identity_sequences(_synced or {}),
+                            follow_up_identity_failures(_synced or {}, _known),
                         )
 
-                    job_manager.submit(_sync_after_accept)
+                    migration_state.identity_follow_up_job_id = job_manager.submit(
+                        _sync_after_accept
+                    )
                 refresh()
 
             has_full_load = "full_load" in steps

@@ -248,6 +248,9 @@ class DataMigrationState:
         # The same for Reload specific tables, asked for by Validation: the tables to tick and
         # whether Drop & reload is chosen.
         self.pending_reload_confirm: "Optional[tuple[tuple[str, ...], bool]]" = None
+        # The last update of the identity sequences that ran after the load had ended: the page
+        # follows it, so that a failure is shown.
+        self.identity_follow_up_job_id: Optional[str] = None
         # What the Full Load section last offered as Retry unfinished tables: the header shows
         # the same button, so it also shows the same reason when that is disabled.
         self.retry_offer: "Optional[RetryOffer]" = None

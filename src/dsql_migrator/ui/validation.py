@@ -675,9 +675,11 @@ def settle_moved_identities(
 
     if "<connection>" in failed:
         return  # it did not run
+    # A key that is no identity has no sequence to wait for; Validation reports it.
+    real_failed, _not_identity = _split_not_identity(failed)
     settle_identity_failures(
         job_manager, getattr(migration_state, "job_id", None),
-        [name for name in tables if name not in failed],
+        [name for name in tables if name not in real_failed],
     )
 
 

@@ -271,7 +271,7 @@ def test_a_failed_update_after_the_load_shows_on_its_step_until_validation_settl
     assert job.identity_sync_failed == {"app.b": "ConnectionError: unreachable"}
     shown = " ".join(_notices(job, names))
     assert "The identity sequence of 1 table is not updated yet" in shown
-    assert "Validation updates the identity sequences again" in shown and "app.b (ConnectionError: unreachable)" in shown
+    assert "run Validation or choose Sync identity sequences" in shown and "app.b (ConnectionError: unreachable)" in shown
     assert _notices(job, ["app.a"]) == []  # of a table the step does not show
     # Kept with the job, and left out of the stored record without one.
     assert MigrationJob.model_validate(job.model_dump()).identity_sync_failed
@@ -285,6 +285,54 @@ def test_a_failed_update_after_the_load_shows_on_its_step_until_validation_settl
     assert _notices(manager.get_status(job_id), names) == []
     settle_moved_identities(manager, SimpleNamespace(job_id="gone"), names, {})
     settle_moved_identities(manager, None, names, {})
+
+
+def test_a_key_that_is_no_identity_is_not_waited_for() -> None:
+    from dsql_migrator.ui.validation import settle_moved_identities
+
+    manager = JobManager()
+    job_id = _loaded(manager, ["app.a", "app.b", "app.c", "app.d"])
+    settle_moved_identities(
+        manager, SimpleNamespace(job_id=job_id), ["app.b"],
+        {"app.b": module.NOT_AN_IDENTITY_REASON},
+    )
+    assert manager.get_status(job_id).identity_sync_failed == {}
+
+
+def test_without_a_connection_only_tables_with_an_identity_are_named() -> None:
+    """A UUID key has no sequence, and every table was said to have one that is not updated."""
+    def connect():
+        raise ConnectionError("unreachable")
+
+    names = ["app.identity", "app.uuid"]
+    synced = module.sync_identity_sequences(names, connection_factory=connect)
+    reason = "ConnectionError: unreachable"
+    assert engine.unmoved_identity_sequences(synced) == dict.fromkeys(names, reason)
+    assert engine.unmoved_identity_sequences(synced, {"app.identity"}) == {"app.identity": reason}
+    assert engine.follow_up_identity_failures(synced, {}) == dict.fromkeys(names, reason)
+    assert engine.follow_up_identity_failures(
+        synced, {"expected_identity": {"app.identity"}}
+    ) == {"app.identity": reason}
+    # A restart that failed proves that there is a sequence.
+    assert engine.unmoved_identity_sequences({"app.uuid": "column n: Error: x"}, set()) == {
+        "app.uuid": "column n: Error: x"
+    }
+
+
+def test_the_follow_up_update_of_a_narrowed_set_leaves_its_failure_on_the_load(
+    monkeypatch,
+) -> None:
+    manager = JobManager()
+    job_id = _loaded(manager, ["app.a", "app.b", "app.c", "app.d"])
+    monkeypatch.setattr(fl, "sync_identity_sequences_for_tables",
+                        lambda *_a, **_k: {"app.a": "Error: x", "app.b": 5})
+    state = SimpleNamespace(identity_follow_up_job_id=None)
+    assert fl.submit_scope_identity_sync(
+        manager, SimpleNamespace(target_config=object(), aws_profile=None),
+        manager.get_status(job_id), migration_state=state,
+    )
+    assert manager.wait(state.identity_follow_up_job_id, 10)  # the open page follows this job
+    assert manager.get_status(job_id).identity_sync_failed == {"app.a": "Error: x"}
 
 
 def test_many_failed_tables_are_counted_and_not_all_named() -> None:

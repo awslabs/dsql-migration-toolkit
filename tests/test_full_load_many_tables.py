@@ -130,6 +130,21 @@ def test_the_first_line_of_a_run_is_not_a_share_of_nothing() -> None:
     ui = _ProgressUi()
     fl._render_full_load_progress(ui, job, build_full_load_table_rows(job))
     assert ui.bar == 0.0 and "Overall: 0 of 2 tables done" in ui.texts
+    # ...and before the tables are known there is nothing to count.
+    ui = _ProgressUi()
+    fl._render_full_load_progress(ui, _job(), [])
+    assert not [text for text in ui.texts if text.startswith("Overall")]
+
+
+def test_without_an_estimate_a_failed_table_does_not_fill_the_bar() -> None:
+    job = _job(
+        ChunkState(chunk_id="app.a", status="DONE", rows_loaded=100),
+        ChunkState(chunk_id="app.b", status="FAILED"), counts={},
+    )
+    job.progress_pct = 100.0  # it counts the tables that ended
+    ui = _ProgressUi()
+    fl._render_full_load_progress(ui, job, build_full_load_table_rows(job))
+    assert ui.bar == 0.5 and "Overall: 1 of 2 tables done" in ui.texts
 
 
 def test_a_finished_load_is_not_about_a_share() -> None:

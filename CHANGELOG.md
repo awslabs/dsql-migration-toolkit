@@ -35,7 +35,7 @@ This release (2027-01-02) makes the `deploy` command easier, and the app easier 
 
 - **Python 3.10: a retry works on a table whose primary key is a timestamp.** Before, it could fail over rows that were already loaded. The container image was not affected.
 - **The choice cards work with the keyboard.**
-- **A failed update of the identity sequences after a load shows on the page.** It was in the activity log only. Validation updates them again.
+- **A failed update of the identity sequences after a load shows on the page.** Before, only the activity log had it.
 - **The check of the target's columns no longer passes when it could not read them.**
 
 ### Upgrade notes
