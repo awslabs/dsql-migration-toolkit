@@ -23,18 +23,20 @@ This release (2027-01-02) makes the `deploy` command easier, and the app easier 
 
 - **Less to click.** Evaluation starts by itself, and Schema Conversion starts with all objects selected.
 - **Long table lists are folded.** The progress table shows problems first, and the overall progress counts rows.
-- **The checks before a Full Load are much faster with many tables.** For 300 tables from a computer outside the Region, minutes became seconds.
-- **Validation shows its report as soon as the comparison ends.** It also shows how many tables are compared. Cut over opens when the identity sequences are updated too.
+- **The checks before a Full Load are much faster with many tables.** For 300 tables from outside the Region, minutes became seconds. Large values are measured over one source connection.
+- **The identity sequences are updated eight tables at a time.** For 64 tables from outside the Region, 65 seconds became 10.
+- **Validation shows its report as soon as the comparison ends.** Cut over opens when the identity sequences are updated too.
 - **A deploy that cannot work fails sooner.** `deploy` prints why the first task stopped, and ECS gives up after two. It offers to delete a failed first deploy and try again.
-- **A new single EC2 host installs the release of its template,** not the newest code of `main`. `deploy` waits until the app is ready. Any public subnet works. For a fork, set `SourceRepoRef` too.
-- **`status`, `destroy` and a later `deploy` find your stack by themselves.** They read `deploy.toml`. An exported `AWS_REGION` that names another region wins.
+- **A new single EC2 host installs the release of its template,** not the newest code of `main`. `deploy` waits until the app is ready. For a fork, set `SourceRepoRef` too.
+- **`status`, `destroy` and a later `deploy` find your stack by themselves.** They read `deploy.toml`.
 - **The guides clone about 100 MB instead of 1 GB.**
 
 ### Fixed
 
 - **Python 3.10: a retry works on a table whose primary key is a timestamp.** Before, it could fail over rows that were already loaded. The container image was not affected.
 - **The choice cards work with the keyboard.**
-- **`deploy` says when an Aurora cluster without a VPC cannot be the source.**
+- **A failed update of the identity sequences after a load shows on the page.** It was in the activity log only. Validation updates them again.
+- **The check of the target's columns no longer passes when it could not read them.**
 
 ### Upgrade notes
 

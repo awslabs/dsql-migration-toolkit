@@ -75,7 +75,7 @@ recreated in either case. The dialog lists it.
    kept, and you can retry the rest.
 
 At the end, the page says *Updating identity sequences*. With hundreds of tables, this can take
-minutes.
+about a minute.
 
 ### After the load
 
@@ -84,6 +84,7 @@ minutes.
 | Every table is *Done*, **Full load only** | Choose **Apply foreign keys** if the step shows it ([Chapter 2](02-evaluation-and-schema-conversion.md#foreign-keys)). Then run Validation ([Chapter 5](05-validation.md)). |
 | Every table is *Done*, **Full load + CDC** | Choose **Continue to CDC** ([Chapter 4](04-cdc-and-dsql-constraints.md)). Foreign keys are applied at cut over. |
 | A table failed or rows were quarantined | Follow [What to do](#what-to-do). |
+| A notice says that identity sequences are not updated yet | Go on. Validation updates them again after its comparison. Run it before you cut over. |
 
 ### Load tables again
 
