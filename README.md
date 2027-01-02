@@ -70,7 +70,7 @@ for 16 MySQL tables of 20M rows in parallel ([conditions and results](docs/manua
 
 | | **Local** | **ECS Fargate** | **EC2 (from source)** |
 |---|---|---|---|
-| Best for | Evaluation, small migrations | Real / large-scale migrations | No VPN and no domain, or no containers/ECR allowed |
+| Best for | Evaluation, small migrations | Real / large-scale migrations | No containers/ECR allowed |
 | Setup | `uv sync` + run | One command, no image build | One command, no image |
 | Data path | Through your machine | Stays in AWS | Stays in AWS |
 | Guide | below | [Deploy on ECS Fargate](deploy/DEPLOYMENT.md#deploy-on-ecs-fargate) | [Run on a single EC2 host](deploy/DEPLOYMENT.md#run-on-a-single-ec2-host-from-source) |
@@ -87,20 +87,23 @@ uv run dsql-migration-toolkit ui
 Open `http://127.0.0.1:8080` and start from **Connect**
 ([§1.2](docs/manual/en/01-setup.md#12-run-the-tool-locally) has the options).
 
-To deploy it in your AWS account instead (v0.1.603 or later), pick where it runs. Either command
+To deploy it in your AWS account instead (v0.1.623 or later), pick where it runs. Either command
 finds the VPC, subnets and ports, shows what it will create, and asks first. Leave out `--dsql` or
 `--source` to choose from a list of what the region has.
 
-**ECS Fargate** (the default, recommended for real migrations). The app opens only from inside
-the VPC or over a VPN, unless you
-[make it public](deploy/DEPLOYMENT.md#public-access-with-a-cognito-sign-in) with a domain you own:
+**ECS Fargate** (the default, recommended for real migrations):
 
 ```bash
 uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" --source "<RDS identifier>"
+uv run dsql-migration-toolkit open
 ```
 
-**A single EC2 host** (if you have no VPN and no domain, or cannot use containers/ECR).
-The app opens on `localhost` over an SSM port-forward:
+`open` shows the app on `http://localhost:8080` through AWS Systems Manager Session Manager, so you
+need no VPN, domain, certificate or inbound rule. It needs the
+[Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html).
+A team can use a [load balancer](deploy/DEPLOYMENT.md#first-how-will-you-open-the-app) instead.
+
+**A single EC2 host** (if you cannot use containers/ECR) opens the same way:
 
 ```bash
 uv run dsql-migration-toolkit deploy --target ec2 --dsql "<cluster ARN>" --source "<RDS identifier>"

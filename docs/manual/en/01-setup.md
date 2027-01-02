@@ -17,8 +17,8 @@ three places.
 | Where it runs | Best for | How you open it | Where its state is kept |
 |---|---|---|---|
 | **[Locally](#12-run-the-tool-locally)** | Evaluation and smaller migrations | `http://127.0.0.1:8080` | Files on your machine |
-| **[ECS Fargate](#13-run-the-tool-on-aws-ecs-fargate)** | Real migrations. This is the usual choice. | The address of a load balancer, over a VPN or Direct Connect, or from the internet behind a sign-in | Amazon S3. It survives a task replacement. |
-| **[Single EC2 host](#14-run-on-a-single-ec2-host-from-source)** | No VPN and no domain, or an account that cannot use containers or Amazon ECR | `http://localhost:8080`, over an SSM port-forward | An EBS volume that is kept when the host is replaced |
+| **[ECS Fargate](#13-run-the-tool-on-aws-ecs-fargate)** | Real migrations. This is the usual choice. | `http://localhost:8080`, through Session Manager. A load balancer is an option | Amazon S3. It survives a task replacement. |
+| **[Single EC2 host](#14-run-on-a-single-ec2-host-from-source)** | An account that cannot use containers or Amazon ECR | `http://localhost:8080`, through Session Manager | An EBS volume that is kept when the host is replaced |
 
 **Topics**
 
@@ -145,15 +145,16 @@ Git ignores this file. Use it for local work only, because the password in it is
 
 ## 1.3 Run the tool on AWS (ECS Fargate)
 
-One command deploys the tool into the source's VPC, as one ECS Fargate task behind an
-Application Load Balancer. The [Deployment guide](../../../deploy/DEPLOYMENT.md) covers every
+One command deploys the tool into the source's VPC, as one ECS Fargate task. A second command
+opens it on your machine. The [Deployment guide](../../../deploy/DEPLOYMENT.md) covers every
 option, updates and removal.
 
 ### Before you deploy
 
-- **Decide how you will open the app.** By default its address is private and does not open
-  from a laptop outside the VPC. You cannot switch a deployed stack between private and
-  public. See
+- **Install the
+  [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)**
+  on your machine. By default you open the app through AWS Systems Manager Session Manager, so you
+  need no VPN, domain or certificate. For a load balancer instead, see
   [how will you open the app](../../../deploy/DEPLOYMENT.md#first-how-will-you-open-the-app).
 - **Use a VPC and subnets that belong to your account.** Subnets shared from another account
   through AWS RAM are not supported. With them, CDC fails with `AccessDenied` when it
@@ -163,7 +164,7 @@ option, updates and removal.
 
 **To deploy the tool**
 
-1. From a clone of the repository, v0.1.603 or later, run:
+1. From a clone of the repository, v0.1.623 or later, run:
 
    ```bash
    uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" --source "<RDS identifier>"
@@ -172,33 +173,37 @@ option, updates and removal.
    The command finds the Region, VPC, subnets, security group and port. It shows every value
    and change. Leave out `--dsql` or `--source` to choose from a list of what the Region has.
 
-2. Choose the HTTPS certificate when the command asks. Without an ACM certificate, it offers
-   a self-signed test certificate, which browsers warn about. To name your own, add
-   `--certificate`.
+2. Confirm the changes. Nothing is deployed before you do. The deploy takes a few minutes.
 
-3. Confirm the changes. Nothing is deployed before you do. After a few minutes, the command
-   prints the app's address.
-
-4. [Let the source accept the app](../../../deploy/DEPLOYMENT.md#let-the-source-accept-the-app).
+3. [Let the source accept the app](../../../deploy/DEPLOYMENT.md#let-the-source-accept-the-app).
    The command says whether it already does, and prints the commands that add the missing rules. It
    does not change the source's security group.
 
-5. Open the address, and go to [§1.5](#15-connect-to-your-source-and-target).
+4. Open the app, and go to [§1.5](#15-connect-to-your-source-and-target):
 
-To update the app, update your clone and run `deploy` again. `status` shows the app's address and
-whether it runs, and `destroy` deletes it.
+   ```bash
+   uv run dsql-migration-toolkit open
+   ```
+
+   Keep this command running while you use the app. Full Load and CDC run in AWS and go on without
+   it. Run it again to come back.
+
+To update the app, update your clone and run `deploy` again. `status` shows whether the app runs,
+and `destroy` deletes it.
 
 ### Control who can open the app
 
 > [!IMPORTANT]
-> The app has no sign-in of its own. With the default options, anyone in the allowed address
-> range can open it. The default range is the VPC's own.
+> The app has no sign-in of its own. By default, anyone whose IAM permissions allow
+> `ssm:StartSession` on the app's task can open it. Give people who only use the app
+> [this policy](../../../deploy/DEPLOYMENT.md#who-can-open-the-app): a wider one also opens a root
+> shell in the app's container.
 
 | To do this | Add these options |
 |---|---|
-| Allow another range, such as your VPN's | `--allow-cidr <range>`. It replaces the VPC's range. |
+| Open the app by URL over a VPN or Direct Connect | `--access load-balancer --allow-cidr <range>`. Without `--allow-cidr`, the range is the VPC's own. Anyone in the range can open the app. |
 | Open the app from the internet, behind an Amazon Cognito sign-in | `--public --certificate <ARN> --admin-email <address>`, and `--domain <name>` for your own domain. Add `--allow-cidr` to limit it to your network. |
-| Keep the address private and still require a sign-in | `--set EnableCognitoAuth=true --admin-email <address>`. The load balancer's subnets then need a route to a NAT gateway, because it calls Cognito. |
+| Require a sign-in on a private load balancer | `--access load-balancer --set EnableCognitoAuth=true --admin-email <address>`. The load balancer's subnets then need a route to a NAT gateway, because it calls Cognito. |
 
 ### Settings for a real migration
 
@@ -216,30 +221,28 @@ If the task is replaced, your work is kept, but a running Full Load is interrupt
 
 ## 1.4 Run on a single EC2 host (from source)
 
-The tool runs on one EC2 host in the source's VPC, installed from source. You open it through
-AWS Systems Manager (SSM), so you need no load balancer, certificate, VPN or domain.
+The tool runs on one EC2 host in the source's VPC, installed from source, for an account that cannot
+use containers. You open it through Session Manager, as on ECS Fargate.
 
-Your machine needs the AWS CLI with the
+Your machine needs the
 [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html).
 The host's subnet needs outbound internet access.
 
 **To deploy the tool on an EC2 host**
 
-1. From a clone of the repository, v0.1.603 or later, run:
+1. From a clone of the repository, v0.1.623 or later, run:
 
    ```bash
    uv run dsql-migration-toolkit deploy --target ec2 --dsql "<cluster ARN>" --source "<RDS identifier>"
    ```
 
-2. Confirm the changes. The command waits a few minutes while the host installs the app, and then
-   prints a port-forward command.
+2. Confirm the changes. The command waits a few minutes while the host installs the app.
 
 3. [Let the source accept the host's subnet](../../../deploy/DEPLOYMENT.md#let-the-source-accept-the-app),
    if the command says that it does not yet.
 
-4. Run the port-forward command, and keep it running while you use the app.
-
-5. Open `http://localhost:8080`, and go to [§1.5](#15-connect-to-your-source-and-target).
+4. Run `uv run dsql-migration-toolkit open`, keep it running while you use the app, and go to
+   [§1.5](#15-connect-to-your-source-and-target).
 
 To update or remove the host, see the
 [Deployment guide](../../../deploy/DEPLOYMENT.md#run-on-a-single-ec2-host-from-source).

@@ -14,14 +14,15 @@ _言語: [English](DEPLOYMENT.md) | [한국어](DEPLOYMENT.ko.md) | **日本語*
   なるため、ソース（MySQL または PostgreSQL）と DSQL の**両方**に到達できる必要があります。評価・小規模な移行に最適。
   **👉 まずこちらを試してください。**
 - **[ECS Fargate にデプロイ](#ecs-fargate-にデプロイ)** — **実運用・大規模な移行に推奨。** ご自身の
-  VPC 内の単一タスク **ECS Fargate** サービスが **HTTPS ALB** の背後で動作し、イメージは **ECR**
-  から取得するため、データ経路は AWS 内にとどまります（ノート PC を経由しません）。ALB は既定で
-  **`internal`** で、**Cognito**（OIDC）ログインは公開時のみ使う opt-in の追加機能です。
+  VPC 内で、単一タスクの **ECS Fargate** サービスとして動作します。イメージは **ECR** から取得するため、
+  データ経路は AWS 内にとどまります（ノート PC を経由しません）。アプリは **AWS Systems Manager
+  Session Manager** 経由で `localhost` に開きます。ロードバランサー、証明書、VPN、インバウンドルールは
+  不要です。オプションで **HTTPS ロードバランサー**も使えます（プライベート、または **Cognito** サインインを
+  付けて公開）。
 - **[単一 EC2 ホストで実行](#単一-ec2-ホストで実行-ソースから)** — アプリを
   **ソースから**（`git` + `uv` + **systemd** サービス）実行し、**SSM ポートフォワード**で接続します
   （ALB もインバウンドルールもなし）。状態は保持型 EBS ボリュームに保存します。
-  アカウントが**コンテナ/ECR** を使えない場合、または
-  VPC への VPN もドメインもない場合に選びます（[アプリの開き方](#最初に決めること-アプリの開き方)を参照）。
+  アカウントが**コンテナ/ECR** を使えない場合に選びます。
 
 パラメータ、手動でのデプロイ、環境変数、セキュリティに関する注記は[デプロイリファレンス](REFERENCE.ja.md)にあります。
 
@@ -40,8 +41,8 @@ _言語: [English](DEPLOYMENT.md) | [한국어](DEPLOYMENT.ko.md) | **日本語*
 | リソース | 概算コスト | 備考 |
 |---|---|---|
 | ECS Fargate タスク | ~$0.02–0.15/hr | 評価用 0.5 vCPU/1 GB → 大規模 Full Load 時 4 vCPU/8 GB; 選んだ CPU/メモリに比例 |
-| Application Load Balancer | ~$0.0225/hr + LCU | Fargate モードのみ（EC2/SSM モードにはなし） |
-| EC2 インスタンス + EBS ボリューム | インスタンスタイプの時間料金 + ボリューム料金 | EC2 モードのみ、上の 2 行の代わり。ボリュームは削除するまで課金 |
+| Application Load Balancer | ~$0.0225/hr + LCU | ロードバランサーを選んだ場合のみ |
+| EC2 インスタンス + EBS ボリューム | インスタンスタイプの時間料金 + ボリューム料金 | EC2 モードのみ、Fargate タスクとロードバランサーの代わり。ボリュームは削除するまで課金 |
 | S3（ジョブ/セッション状態・プラグインバケット）+ CloudWatch Logs | セント単位 | ごく僅か |
 | Cognito（任意） | 管理者数名は無料枠内 | OIDC ログイン有効時のみ |
 
@@ -127,25 +128,28 @@ DSQL リージョンへのアウトバウンド HTTPS + AWS 認証情報が必�
 
 ### 最初に決めること: アプリの開き方
 
-デプロイの前に決めてください。アプリのアドレスはデフォルトでプライベートなので、**VPC の外にあるノート PC からは
-開けません**。デプロイ済みのスタックは、internal と公開を切り替えられません。
-
-| 手元にあるもの | デプロイ方法 | 開き方 |
+| 開き方 | デプロイ方法 | 向いている場合 |
 | --- | --- | --- |
-| VPC への VPN または Direct Connect | 下のコマンド。接続元のアドレスが VPC 自身の範囲外なら、`--allow-cidr <VPN の範囲>` を付けます。この値は VPC の範囲を **置き換える** ため、全員を含む範囲を 1 つ指定してください | 表示された URL。**サインインはなく、許可した範囲にいる人なら誰でもアプリを開けます** |
-| 所有するドメイン | [`--public`](#cognito-サインインを付けて公開する) | どこからでも。手前に Cognito のサインインが入ります |
-| どちらもない | [`--target ec2`](#単一-ec2-ホストで実行-ソースから)（単一 EC2 ホスト） | SSM ポートフォワード経由で `http://localhost:8080`。VPN もドメインも証明書も不要です |
+| **Session Manager**（デフォルト） | 下のコマンド | 1 人または数人が移行のためにツールを使う場合。自分のマシンの `http://localhost:8080` で開きます。VPN もドメインも証明書も不要で、アプリを開ける人は IAM で決まります |
+| **プライベートロードバランサー** | `--access load-balancer` | チームが、VPC への VPN や Direct Connect 経由で URL から開く場合。[追加](#プライベートロードバランサー)しない限り**サインインはなく**、許可したアドレス範囲にいる人なら誰でもアプリを開けます |
+| **パブリックロードバランサー** | [`--public`](#cognito-サインインを付けて公開する) | インターネットから開く必要があり、ドメインを所有している場合。手前に必ず Cognito のサインインが入ります |
 
-コマンド 1 つでスタックを作成します。このリポジトリの v0.1.603 以降のチェックアウトで実行してください。
+Session Manager とロードバランサーは、後から `deploy --access` で切り替えられます。切り替えは、移行を始める前か、
+終わった後に行ってください。アプリのアドレスが変わり、ブラウザは新しいセッションを開始するためです。ロード
+バランサーのプライベートとパブリックは切り替えられません。以前のバージョンでデプロイしたスタックには
+ロードバランサーがあり、更新してもそのまま使い続けます。
+
+コマンド 1 つでスタックを作成します。このリポジトリの v0.1.623 以降のチェックアウトで実行してください。
 
 ```bash
 git clone --filter=blob:none https://github.com/awslabs/dsql-migration-toolkit.git
 cd dsql-migration-toolkit
 uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<RDS 識別子>"
+uv run dsql-migration-toolkit open
 ```
 
 `--dsql` や `--source` を省くと、リージョンにあるものの一覧から選べます。残りの値は、この 2 つからすべて見つけます。それぞれの値とその出どころ、作成するリソースを先に表示し、何かを
-作成する前に確認を求めます。デプロイは数分で終わり、最後にアプリの URL を表示します。イメージは
+作成する前に確認を求めます。デプロイは数分で終わり、続けて実行する `open` がアプリをブラウザで開きます。イメージは
 **ECR Public** に公開されたものを取得するため、ビルドは不要です。`--dry-run` を付けると、先に内容だけを確認できます。
 このとき作成されるのは、ツールの S3 バケットだけです。
 
@@ -153,15 +157,19 @@ uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<R
 
 - **このリポジトリと [`uv`](https://docs.astral.sh/uv/)** — コマンドを実行するマシンに必要です。このガイドの `aws`
   コマンドには、最新の **AWS CLI v2** も必要です。
+- **[Session Manager プラグイン](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)** —
+  アプリを開くマシンごとに必要です。macOS では `brew install --cask session-manager-plugin` を実行します。
 - **AWS 認証情報** — 管理者ロールがあれば十分です。権限を絞ったロールの場合は、
-  CloudFormation でスタックのリソース（IAM ロール、ECS、ALB、セキュリティグループ、
-  Secrets Manager シークレット、CloudWatch Logs、公開アクセスでは Cognito）を作成し、ツールの S3 バケットを
-  作成し、RDS、VPC、Aurora DSQL、ACM のリソースを読み取れる権限が必要です。自己署名のテスト証明書を使う場合は、
-  ACM へインポートする権限と `openssl` も必要です。
+  CloudFormation でスタックのリソース（IAM ロール、ECS、セキュリティグループ、
+  Secrets Manager シークレット、CloudWatch Logs）を作成し、ツールの S3 バケットを
+  作成し、RDS、VPC、Aurora DSQL のリソースを読み取れる権限が必要です。アプリを開くには、
+  [こちらの権限](#アプリを開ける人)が必要です。ロードバランサーを使う場合は、Elastic Load Balancing と ACM の権限も
+  必要です。自己署名のテスト証明書を使う場合は、`openssl` と、ACM へインポートする権限も必要です。公開アクセスには、
+  Cognito の権限も必要です。
 - **ソースと同じリージョンの Aurora DSQL クラスター**
   （[作成方法](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/getting-started.html)）
-- **このアカウントが所有する VPC** — ソースに到達でき、2 つのアベイラビリティーゾーンのサブネットから
-  インターネットへ出られる必要があります（[単一 EC2 ホスト](#単一-ec2-ホストで実行-ソースから) ならサブネットは 1 つで足ります）。
+- **このアカウントが所有する VPC** — ソースに到達でき、インターネットへ出られるサブネットが必要です。
+  ロードバランサーを使う場合は、2 つのアベイラビリティーゾーンのサブネットが必要です。
   指定しなければ、ソースの VPC を使います。インターネットへ出られない場合は、
   [イメージを自分の ECR リポジトリにコピー](#公開イメージを自分の-ecr-リポジトリにコピーする)してください。
 - **VPC 内にあるソース** — express configuration で作成した Aurora PostgreSQL クラスターは、どの VPC にも属しません。先に VPC へ
@@ -188,14 +196,16 @@ uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" \
 | リージョン | クラスターの ARN またはエンドポイント | クラスターの識別子だけを渡すときは `--region`（なければ `AWS_REGION`、それもなければプロファイルのリージョン） |
 | VPC、ソースのセキュリティグループとポート | ソースデータベース | `--source` の代わりに `--vpc-id`、`--source-cidr`、`--source-port` |
 | Connect に入力しておくソースのエンジンと writer のホスト | ソースデータベース。Aurora の reader やインスタンスを指定すると、そのクラスターの writer を使います | `--set SourceDbEngine`、`--set SourceDbHost` |
-| 2 つのアベイラビリティーゾーンのサブネット | VPC のルートテーブル。外部へ出られるプライベートサブネットを使い、なければパブリックサブネットを使ってタスクにパブリック IP を付けます。プライベートサブネットがあっても、アドレス不足などで使えないときは先に確認します | `--subnets`、`--alb-subnets` |
-| アプリを開ける範囲 | `internal` の ALB。VPC 自身のアドレス範囲にだけ開き、サインインはありません | `--allow-cidr`、`--public` |
+| サブネット | VPC のルートテーブル。外部へ出られるプライベートサブネットを使い、なければパブリックサブネットを使ってタスクにパブリック IP を付けます。プライベートサブネットがあっても、アドレス不足などで使えないときは先に確認します | `--subnets`、`--alb-subnets` |
+| アプリの開き方 | Session Manager。インバウンドルールはありません | `--access load-balancer`、`--public` |
+| Aurora DSQL のホスト名 | クラスターのパブリックな名前。VPC にそのクラスターの VPC エンドポイントがあれば、プライベートな名前 | `--set DsqlEndpoint` |
 
 **確認を求めること**
 
 - **Aurora DSQL クラスターとソースデータベース。** 省いたときだけ尋ねます。1 つしかなければ、それを使うと表示して進みます。
-- **HTTPS 証明書。** `--certificate` で ACM 証明書を指定するか `--self-signed` を付ければ、尋ねません。どちらも
-  なければ、ブラウザが警告する自己署名の**テスト**証明書を提案し、以前に作成したものがあれば再利用します。
+- **HTTPS 証明書。** ロードバランサーを使うときだけ尋ねます。`--certificate` で ACM 証明書を指定するか `--self-signed` を
+  付ければ、尋ねません。どちらもなければ、ブラウザが警告する自己署名の**テスト**証明書を提案し、以前に作成したものが
+  あれば再利用します。
 - **どれを使うか。** 同等ではない候補が複数あるときは、一覧を表示して選んでもらいます。黙って選ぶことは
   ありません。
 - **実行してよいか。** 変更内容を表示したあと、最後に確認します。
@@ -205,7 +215,8 @@ uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" \
 | オプション | 動作 |
 | --- | --- |
 | `--dry-run` | 値と変更内容を表示するだけで、何も適用しません。ツールの S3 バケットと、その中のテンプレートは残ることがあります。 |
-| `--allow-cidr 10.0.0.0/8` | アプリを開けるアドレス範囲を 1 つ指定します。VPN や Direct Connect で接続する場合は、その範囲を指定してください。 |
+| `--access load-balancer` | Session Manager の代わりに、アプリの手前に[プライベートロードバランサー](#プライベートロードバランサー)を置きます。 |
+| `--allow-cidr 10.0.0.0/8` | ロードバランサーを使う場合に、アプリを開けるアドレス範囲を 1 つ指定します。VPN や Direct Connect で接続する場合は、その範囲を指定してください。 |
 | `--ai` | [AI アシスト](REFERENCE.ja.md#ai-アシスト変換の有効化-オプション) を有効にします。 |
 | `--set ContainerCpu=4096 --set ContainerMemory=8192` | その他の [テンプレートパラメータ](REFERENCE.ja.md#パラメータリファレンス) を設定します。この例は、実運用の Full Load 向けの [タスクサイズ](REFERENCE.ja.md#タスクのサイジング--containercpu--containermemory) です。 |
 | `--stack-name` | デフォルトは `dsql-migration-toolkit`。小文字で、最大 28 文字。 |
@@ -237,9 +248,97 @@ aws ec2 authorize-security-group-ingress --region "<リージョン>" --group-id
 
 #### アプリを開く
 
-表示された URL を、VPC 内から、または VPC への VPN や Direct Connect 経由で開きます。接続元のアドレスは、許可した範囲
-（VPC 自身の範囲、または `--allow-cidr` に指定した範囲）に入っている必要があります。自己署名証明書の場合は、最初に
-ブラウザが警告を表示するので、そのまま進んでください。
+```bash
+uv run dsql-migration-toolkit open
+```
+
+`http://localhost:8080` をアプリに転送し、ブラウザを開きます。アプリを使っている間は実行したままにし、終わったら
+Ctrl-C で止めます。別のローカルポートを使うには `--port` を指定します。
+
+- **移行はこのコマンドに依存しません。** Full Load と CDC は AWS で動作します。コマンドを止めても、ノート PC がスリープ
+  しても続きます。様子を見るには、`open` をもう一度実行してください。
+- **自動で再接続します。** セッションが終了したとき、ネットワークが変わったとき、アプリのタスクが置き換わったときです。
+- **セッションをアイドル状態にしません。** アプリが応答するかどうかを、15 秒ごとに確認するためです。1 つのセッションが
+  続く時間を制限するには、Session Manager の
+  [最大セッション時間](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-preferences-max-timeout.html)を
+  設定します。
+
+ロードバランサーを使う場合、`open` は代わりに表示された URL を開きます。
+
+##### アプリを開ける人
+
+Session Manager の場合は、アプリのタスクに対する `ssm:StartSession` を IAM で許可されている人なら、誰でも開けます。
+アプリ自体にサインインはありません。アプリを開くことだけを許可するには、次のポリシーを付与します。リージョン、
+アカウント、スタックの名前である `dsql-migration-toolkit` は、ご自身のものに置き換えてください。
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "FindTheStack",
+      "Effect": "Allow",
+      "Action": ["cloudformation:DescribeStacks", "cloudformation:DescribeStackResources"],
+      "Resource": "arn:aws:cloudformation:us-east-1:123456789012:stack/dsql-migration-toolkit/*"
+    },
+    {
+      "Sid": "FindTheTask",
+      "Effect": "Allow",
+      "Action": ["ecs:ListTasks", "ecs:DescribeTasks"],
+      "Resource": "*",
+      "Condition": {
+        "ArnEquals": {
+          "ecs:cluster": "arn:aws:ecs:us-east-1:123456789012:cluster/dsql-migration-toolkit-cluster"
+        }
+      }
+    },
+    {
+      "Sid": "ForwardAPort",
+      "Effect": "Allow",
+      "Action": "ssm:StartSession",
+      "Resource": [
+        "arn:aws:ecs:us-east-1:123456789012:task/dsql-migration-toolkit-cluster/*",
+        "arn:aws:ssm:us-east-1::document/AWS-StartPortForwardingSession"
+      ],
+      "Condition": { "BoolIfExists": { "ssm:SessionDocumentAccessCheck": "true" } }
+    },
+    {
+      "Sid": "OwnSessions",
+      "Effect": "Allow",
+      "Action": ["ssm:TerminateSession", "ssm:ResumeSession", "ssmmessages:OpenDataChannel"],
+      "Resource": "arn:aws:ssm:*:*:session/*",
+      "Condition": {
+        "StringEquals": { "ssm:resourceTag/aws:ssmmessages:session-id": "${aws:userid}" }
+      }
+    }
+  ]
+}
+```
+
+- **`ForwardAPort` は変えないでください。** 条件を外すか、ほかのドキュメントを加えると、`ssm:StartSession` で、アプリの
+  IAM ロールを持つコンテナの root シェルも開けます。`ecs:ExecuteCommand` でも同じことができるため、アプリを使う
+  だけの人には付与しないでください。
+- **MFA を必須にしてください。** このポリシーを付けるロールまたは許可セットで設定します。
+- **AWS CloudTrail に記録が残ります。** 誰がいつセッションを開始したかがわかります。転送したポートを通る内容は、
+  Session Manager のログには残りません。
+
+##### プライベートロードバランサー
+
+```bash
+uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<RDS 識別子>" \
+  --access load-balancer --allow-cidr "<VPN の範囲>"
+```
+
+表示された URL を、VPC 内から、または VPC への VPN や Direct Connect 経由で開きます。接続元のアドレスは、許可した範囲に
+入っている必要があります。この範囲は、VPC 自身の範囲か、`--allow-cidr` に指定した範囲です。指定した範囲は VPC の範囲を
+**置き換える**ため、全員を含む範囲を 1 つ指定してください。自己署名証明書の場合は、最初にブラウザが警告を表示するので、
+そのまま進んでください。
+
+**範囲内にいる人なら、誰でもアプリを開けます。** サインインを必須にするには、
+`--set EnableCognitoAuth=true --admin-email <メールアドレス>` を付けます。ロードバランサーが Cognito を呼び出すため、
+そのサブネットには NAT ゲートウェイへのルートが必要です。
+
+##### 最初に表示される画面
 
 ツールは **Connect** 画面から始まり、次の項目は入力済みです。
 
@@ -268,7 +367,7 @@ uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<R
   [その名前を ALB に向けて](REFERENCE.ja.md#dns-を-alb-に向ける--オプション-カスタムドメインのみ) ください。指定しないと
   アドレスは ALB 自身の名前になり、ブラウザが証明書を警告します。
 - サインインページにはどこからでも到達できます。範囲を絞るには `--allow-cidr` を使います。
-- デプロイ済みのスタックは、internal と公開を切り替えられません。新しい `--stack-name` でもう 1 つデプロイして
+- ロードバランサーは、プライベートと公開を切り替えられません。新しい `--stack-name` で別のスタックをデプロイして
   ください。
 
 #### 公開イメージを自分の ECR リポジトリにコピーする
@@ -298,7 +397,8 @@ docker push "$IMAGE"
 
 デプロイする前に、VPC に次のエンドポイントがあることを確認してください。
 
-- **すべてのデプロイ:** ecr.api、ecr.dkr、S3（ゲートウェイ）、logs、secretsmanager、sts と、Aurora DSQL クラスターの
+- **すべてのデプロイ:** ecr.api、ecr.dkr、S3（ゲートウェイ）、logs、secretsmanager、sts、ssmmessages（Session Manager で
+  アプリを開くため）と、Aurora DSQL クラスターの
   [接続エンドポイント](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/privatelink-managing-clusters.html#privatelink-connecting-clusters)。
   ソースのパスワードが Secrets Manager にある場合は、rds も必要です。
 - **AI アシストを使う場合:** Bedrock runtime。
@@ -334,8 +434,7 @@ uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<R
 ```toml
 dsql = "arn:aws:dsql:us-east-1:123456789012:cluster/f0a1b2c3d4e5f6a7b8c9d0e1f2"
 source = "my-aurora-cluster"
-self-signed = true
-allow-cidr = "10.0.0.0/8"
+access = "session-manager"
 
 [set]
 ContainerCpu = 4096
@@ -354,8 +453,8 @@ uv run dsql-migration-toolkit deploy --config deploy.toml
 #### スクリプトや AI エージェントから実行する
 
 `--yes` が代わりに答えるのは、最後の実行確認だけです。ほかに尋ねる必要が生じたときは停止し、候補と指定すべき
-オプションを示します。そのため、`--certificate` か `--self-signed` を一緒に指定してください。終了コードは、成功
-（dry run を含む）が 0、失敗が 1、コマンドラインの誤りが 2 です。
+オプションを示します。ロードバランサーを使う場合は、`--certificate` か `--self-signed` を一緒に指定してください。
+終了コードは、成功（dry run を含む）が 0、失敗が 1、コマンドラインの誤りが 2 です。
 
 AI コーディングエージェントに長いプロンプトは不要です。まず `deploy --dry-run` を実行して結果を見せ、同意を得て
 からデプロイするように指示してください。
@@ -363,6 +462,7 @@ AI コーディングエージェントに長いプロンプトは不要です�
 #### デプロイした後
 
 ```bash
+uv run dsql-migration-toolkit open
 uv run dsql-migration-toolkit status
 uv run dsql-migration-toolkit deploy
 uv run dsql-migration-toolkit destroy
@@ -484,7 +584,9 @@ AI アシストは、ご自身の AWS 認証情報を使って Amazon Bedrock �
 
 | 症状 | 考えられる原因 / 対処 |
 | --- | --- |
-| ノート PC から URL を開くとタイムアウトする | アプリは `internal` です。接続元が VPC に到達でき、許可した範囲に入っている必要があります。VPN 経由なら `deploy --allow-cidr <VPN の範囲>` をもう一度実行してください。VPN がない場合は [アプリの開き方](#最初に決めること-アプリの開き方) を参照。 |
+| ノート PC からロードバランサーの URL を開くとタイムアウトする | ロードバランサーはプライベートです。接続元が VPC に到達でき、許可した範囲に入っている必要があります。VPN 経由なら `deploy --allow-cidr <VPN の範囲>` をもう一度実行してください。VPN がない場合は、`deploy --access session-manager` で Session Manager に切り替え、`open` を実行してください。 |
+| `open` がアクセス拒否のエラーになる | ご自身の IAM アイデンティティに、[アプリを開くための権限](#アプリを開ける人)が必要です。 |
+| インターネットへ出られない VPC で、Connect が Aurora DSQL に到達できない | クラスターの VPC エンドポイントが必要です。プライベート DNS を有効にし、エンドポイントのセキュリティグループでポート 5432 の接続を許可してください。この場合、クラスターは別のホスト名 `<cluster id>.dsql-<suffix>.<region>.on.aws` を使います。`deploy` がエンドポイントを見つけると、この名前を自動で設定します。エンドポイントを後から作成した場合は、`deploy --config deploy.toml` を実行してください。 |
 | Connect がソース DB に到達できない | ソースのセキュリティグループが、アプリのサブネットからの接続を許可していません。[ルールを追加](#ソースでアプリからの接続を許可する) してください。次に、`SourceDbPort` と `SourceDbSecurityGroupId`（または `SourceDbCidr`）が正しいデータベースを指しているか確認してください。 |
 | サービスが `runningCount=1` に達しない | 多くの場合、タスクがイメージを取得できていません。タスクが停止すると `deploy` がすぐに理由を表示し、後からは `status` で確認できます。起動に 2 回失敗すると ECS は試行をやめます。初回のデプロイは失敗し、更新は前のバージョンに戻ります。すぐに止めるには、[デプロイが失敗したとき、または中断したとき](#デプロイが失敗したときまたは中断したとき)を参照してください。古いスタックを手動で更新し、イメージだけを変えると、ECS は何時間も試行を続けます。[テンプレートも更新](REFERENCE.ja.md#手動での更新残るものロールバック)してください。 |
 | タスクがイメージの取得で停止 / egress なし（プライベートサブネット、NAT なし） | デフォルトのイメージは ECR Public にあり、VPC エンドポイント経由では取得できません。NAT ゲートウェイを追加するか、`--subnets` でパブリックサブネットを指定してください。VPC エンドポイントしか使えない場合は、[イメージを自分の ECR リポジトリにコピー](#公開イメージを自分の-ecr-リポジトリにコピーする)し、そのセクションにあるエンドポイントがそろっているか確認してください。 |
@@ -502,8 +604,7 @@ AI アシストは、ご自身の AWS 認証情報を使って Amazon Bedrock �
 
 ## 単一 EC2 ホストで実行 (ソースから)
 
-**コンテナ/ECR を使えないアカウント**向けです。**VPN もドメインもない** 環境でアプリを開きたい
-場合にも使えます。同じコントロールプレーンアプリが、
+**コンテナ/ECR を使えないアカウント**向けです。同じコントロールプレーンアプリが、
 VPC 内の **EC2 ホスト 1 台でソースのまま**、**systemd サービス**として動作します — イメージビルドも
 ECR も ALB もありません。UI には **SSM ポートフォワード**で接続します（ホストには
 インバウンドルールがありません）。状態（Full Load ジョブ / セッション）は**保持型 EBS ボリューム**
@@ -525,11 +626,10 @@ ECR も ALB もありません。UI には **SSM ポートフォワード**で�
 ### いつ使うか
 
 - ✅ アカウント/ポリシーが**コンテナ実行や ECR からの pull を禁止**している場合。
-- ✅ **VPC への VPN もドメインもない** 場合 — UI は SSM 経由で `localhost` に開きます。
 - ✅ それでも Fargate と同じ **VPC 内のプライベートなデータ経路**（ソース → ホスト → DSQL）が欲しく、
   データをノート PC 経由にしたくない場合。
-- ❌ それ以外は **[ECS Fargate](#ecs-fargate-にデプロイ)** が適しています — マネージド・ロード
-  バランス経路で、パッチすべきホストがありません。
+- ❌ それ以外は **[ECS Fargate](#ecs-fargate-にデプロイ)** が適しています — 開き方は同じで、
+  パッチすべきホストがありません。
 
 > [!WARNING]
 > **単一ホスト = 単一障害点（SPOF）。** ALB も Auto Scaling も 2 つ目のタスクもありません。状態は
@@ -540,14 +640,15 @@ ECR も ALB もありません。UI には **SSM ポートフォワード**で�
 
 ### 1. 前提条件
 
-- **このリポジトリ、[`uv`](https://docs.astral.sh/uv/)、AWS CLI と Session Manager プラグイン** — ご自身の
+- **このリポジトリ、[`uv`](https://docs.astral.sh/uv/)、Session Manager プラグイン** — ご自身の
   マシンに必要です。UI はこのプラグインで開きます
   （[インストール手順](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)）。
 - **AWS 認証情報** — 管理者ロールがあれば十分です。権限を絞ったロールの場合は、CloudFormation でスタックの
   リソース（IAM ロール、EC2 インスタンス、EBS ボリューム、セキュリティグループ、Secrets Manager シークレット）を
   作成し、ツールの S3 バケットを作成し、RDS、VPC、Aurora DSQL のリソースを読み取れる権限が必要です。UI を開くには、
-  `ssm:StartSession`（対象はインスタンスと `AWS-StartPortForwardingSession` ドキュメント）と
-  `ssmmessages:OpenDataChannel`（対象は自分のセッション）も必要です。
+  `ssm:StartSession`（対象はインスタンスと `AWS-StartPortForwardingSession` ドキュメント）、
+  `ssmmessages:OpenDataChannel`（対象は自分のセッション）、`ec2:DescribeInstances`、
+  `cloudformation:DescribeStacks`、`cloudformation:DescribeStackResources` も必要です。
 - **ソースと同じリージョンの Aurora DSQL クラスター** — 作成方法へのリンクは、
   [ECS Fargate の前提条件](#1-前提条件) にあります。
 - **インターネットへ出られるサブネット** — ソースと同じ VPC に必要です。
@@ -565,7 +666,7 @@ ECR も ALB もありません。UI には **SSM ポートフォワード**で�
 
 ### 2. デプロイ
 
-このリポジトリの v0.1.603 以降のチェックアウトで実行してください。
+このリポジトリの v0.1.623 以降のチェックアウトで実行してください。
 
 ```bash
 git clone --filter=blob:none https://github.com/awslabs/dsql-migration-toolkit.git
@@ -589,7 +690,7 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<クラスター ARN>"
   使います。
 
 ホストがアプリをインストールするまで（通常は数分）待ってから、
-[UI を開く](#3-ui-に接続する-ssm-ポートフォワード) ためのポートフォワードコマンドを表示して終わります。Ctrl-C で止まるのは
+[UI を開く](#3-ui-に接続する-ssm-ポートフォワード) ためのコマンドを表示して終わります。Ctrl-C で止まるのは
 待機だけです。ホストは 443 経由で Python 3.12 と wheel をインストールしてから、
 サービスを開始します。ログはホストの `/var/log/dsql-migrator-userdata.log` にあります
 （root だけが読めるので `sudo` で見てください）。
@@ -603,9 +704,13 @@ ECS Fargate と同じです。
 
 ### 3. UI に接続する (SSM ポートフォワード)
 
-`deploy` は終了時に、すぐ実行できるポートフォワードコマンドを表示し、
-`status --stack-name dsql-migration-toolkit-ec2` がそれをもう一度表示します。手動の場合は、スタック出力の `HostInstanceId` と、同じ
-コマンドである `SsmPortForwardCommand` を使います:
+```bash
+uv run dsql-migration-toolkit open --stack-name dsql-migration-toolkit-ec2
+```
+
+動作は [ECS Fargate の場合](#アプリを開く)と同じです。このデプロイの `deploy.toml` があるフォルダでは、`--stack-name` を
+省けます。このリポジトリがないマシンなどで、代わりに AWS CLI でポートを転送するには、スタック出力の `HostInstanceId` を
+使います。出力の `SsmPortForwardCommand` は、次のコマンドをそのまま実行できる形にしたものです:
 
 ```bash
 INSTANCE_ID=$(aws cloudformation describe-stacks --stack-name dsql-migration-toolkit-ec2 \
@@ -623,9 +728,10 @@ aws ssm start-session --target "$INSTANCE_ID" \
 Command で `systemctl is-active dsql-migrator.service` と `journalctl -u dsql-migrator` を使って
 サービスの状態を確認してください。
 
-アプリを使っている間は、ポートフォワードコマンドを実行したままにします。アカウントの自動パッチ適用でホストが再起動したなどの理由で
-接続が切れた場合は、もう一度実行してください。アプリはホストと一緒に起動します。ツールは **Connect** 画面から始まります。
-[必要な情報を用意](#アプリを開く) してから、マニュアルの
+アプリを使っている間は、コマンドを実行したままにします。アカウントの自動パッチ適用でホストが再起動しても、アプリは
+ホストと一緒に起動します。`open` は自動で再接続します。AWS CLI のコマンドは、ご自身でもう一度実行してください。ツールは
+**Connect** 画面から始まります。
+[必要な情報を用意](#最初に表示される画面) してから、マニュアルの
 [ソースとターゲットへの接続](../docs/manual/ja/01-setup.md#15-ソースとターゲットへの接続) に進んでください。
 
 <hr style="border: none; height: 1px; background-color: #d0d7de; margin: 1.5em 0;">

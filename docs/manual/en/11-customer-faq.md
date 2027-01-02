@@ -67,13 +67,8 @@ same in all three.
 | Option | Choose it for | How you open it |
 |---|---|---|
 | **Run locally** | An evaluation or a small migration | `http://127.0.0.1:8080` |
-| **ECS Fargate** | A production migration, or a team that shares the tool | An Application Load Balancer, with an optional Amazon Cognito sign-in |
-| **Single EC2 host** | A network or an account that ECS Fargate does not fit | A Session Manager port-forward |
-
-The single EC2 host helps in two situations:
-
-- You have no VPN into the VPC and no domain name.
-- Your account cannot use containers.
+| **ECS Fargate** | A production migration, or a team that shares the tool | `http://localhost:8080` through Session Manager, or a load balancer with an optional Amazon Cognito sign-in |
+| **Single EC2 host** | An account that cannot use containers | `http://localhost:8080` through Session Manager |
 
 To set up each option, see [Chapter 1](01-setup.md) and the
 [deployment guide](../../../deploy/DEPLOYMENT.md).

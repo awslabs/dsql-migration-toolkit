@@ -158,10 +158,10 @@ PostgreSQL 18, one with a generated column.
 
 ## The tool itself
 
-- [ ] **On AWS, you have chosen where it runs.** The usual choice is one ECS Fargate task behind a
-      load balancer, with its state in Amazon S3. Turn on the optional Amazon Cognito sign-in if the
-      load balancer is open to the internet. The other choice is a single EC2 host, which you open
-      through an SSM port-forward.
+- [ ] **On AWS, you have chosen where it runs.** The usual choice is one ECS Fargate task,
+      with its state in Amazon S3. The other choice is a single EC2 host, for an account that cannot
+      use containers. You open both on your own machine through Session Manager. On ECS Fargate you
+      can use a load balancer instead, with an Amazon Cognito sign-in if it is open to the internet.
       → [§1.3](01-setup.md#13-run-the-tool-on-aws-ecs-fargate),
       [§1.4](01-setup.md#14-run-on-a-single-ec2-host-from-source)
 

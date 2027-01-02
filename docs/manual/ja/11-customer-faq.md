@@ -53,13 +53,8 @@ Amazon RDS と Aurora のデータベースを、Amazon Aurora DSQL に移行し
 | 選択肢 | 向いている用途 | 開き方 |
 |---|---|---|
 | **ローカルで実行** | 評価や小規模な移行 | `http://127.0.0.1:8080` |
-| **ECS Fargate** | 本番の移行、またはチームでの共有 | Application Load Balancer 経由。Amazon Cognito のサインインも追加できます |
-| **単一の EC2 ホスト** | ECS Fargate が合わないネットワークやアカウント | Session Manager のポートフォワード |
-
-単一の EC2 ホストは、次のような場合に役立ちます。
-
-- VPC に接続する VPN も、ドメイン名もない。
-- アカウントの制約で、コンテナを使えない。
+| **ECS Fargate** | 本番の移行、またはチームでの共有 | Session Manager 経由で `http://localhost:8080`。またはロードバランサー経由。ロードバランサーには Amazon Cognito のサインインも追加できます |
+| **単一の EC2 ホスト** | コンテナを使えないアカウント | Session Manager 経由で `http://localhost:8080` |
 
 それぞれの手順は、[第 1 章](01-setup.md) と [デプロイガイド](../../../deploy/DEPLOYMENT.ja.md) を参照してください。
 

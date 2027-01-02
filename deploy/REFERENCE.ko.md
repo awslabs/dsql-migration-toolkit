@@ -31,11 +31,13 @@ _언어: [English](REFERENCE.md) | **한국어** | [日本語](REFERENCE.ja.md)_
 | 무엇 | 파라미터 | 설명 |
 | --- | --- | --- |
 | VPC | `VpcId` | 소스 DB의 VPC가 이상적, **DSQL과 같은 리전**. 아래 서브넷은 여기서 고릅니다. |
-| ALB 서브넷 2개 + 태스크 서브넷 2개 | `AlbSubnetIds` / `ServiceSubnetIds` | 서로 다른 AZ; 태스크 서브넷은 **443 egress** 필요. |
-| ACM 인증서 | `CertificateArn` | 같은 리전. 도메인이 없나요? `AWS_REGION=<region> deploy/create_test_cert.sh`로 self-signed 테스트 인증서를 만드세요. |
+| 앱을 여는 방법 | `AppAccess` | 새 스택이라면 **`session-manager`**. 로드 밸런서, 인증서, VPN이 필요 없습니다. 폼의 기본값이 `load-balancer`인 것은 기존 스택을 업데이트해도 로드 밸런서가 유지되게 하기 위해서입니다. |
+| 태스크의 서브넷 | `ServiceSubnetIds` | **443 egress** 필요. |
+| 로드 밸런서의 서브넷 | `AlbSubnetIds` | 서로 다른 AZ에 2개. `session-manager`여도 폼이 입력을 요구하니, 태스크의 서브넷을 넣으세요. |
+| ACM 인증서 | `CertificateArn` | 로드 밸런서를 쓸 때만. 같은 리전. 도메인이 없나요? `AWS_REGION=<region> deploy/create_test_cert.sh`로 self-signed 테스트 인증서를 만드세요. |
 | DSQL 클러스터 ARN | `DsqlClusterArn` | 마이그레이션 타깃. |
 | 소스 DB 도달성 | `SourceDbSecurityGroupId`(권장) 또는 `SourceDbCidr` | 둘 중 하나. |
-| 앱을 열 수 있는 범위 | `AllowedIngressCidr` | 기본값은 `10.0.0.0/8`. VPC나 VPN의 범위가 `172.31.0.0/16`처럼 그 밖이면 그 범위로 설정하세요. |
+| 앱을 열 수 있는 범위 | `AllowedIngressCidr` | 로드 밸런서를 쓸 때만. 기본값은 `10.0.0.0/8`. VPC나 VPN의 범위가 `172.31.0.0/16`처럼 그 밖이면 그 범위로 설정하세요. |
 
 소스 DB 자격증명은 배포 **후** UI에서 입력합니다(재사용할 게 아니면 AWS 시크릿 불필요); 그 외
 파라미터는 모두 합리적 기본값을 유지합니다.
@@ -43,9 +45,8 @@ _언어: [English](REFERENCE.md) | **한국어** | [日本語](REFERENCE.ja.md)_
 ### 폼을 채우기 전에 알아둘 것
 
 > [!IMPORTANT]
-> **VPC부터 정하세요.** 소스 RDS/Aurora(MySQL 또는 PostgreSQL)가 이미 있는 VPC를 사용하세요 — DSQL과 같은 리전 —
-> 그리고 여기서 고르는 서브넷/인증서는 AWS 자체 요구사항입니다(ALB와 Fargate 태스크는 서브넷에
-> 배치돼야 하고, HTTPS 리스너는 인증서가 있어야 함). **이 VPC는 이 계정 소유여야 합니다** —
+> **VPC부터 정하세요.** 소스 RDS/Aurora(MySQL 또는 PostgreSQL)가 이미 있는, DSQL과 같은 리전의
+> VPC를 사용하고, 서브넷도 그 VPC에서 고르세요. **이 VPC는 이 계정 소유여야 합니다** —
 > RAM 공유(계정 간) VPC는 지원되지 않습니다. CDC 배포 역할의 EC2 권한이 배포하는 계정으로
 > 범위 제한돼 있어, 커넥터의 ENI 생성이 `AccessDenied`로 실패하기 때문입니다.
 
@@ -56,7 +57,8 @@ _언어: [English](REFERENCE.md) | **한국어** | [日本語](REFERENCE.ja.md)_
 | **소스 시크릿 ARN** | `SourceSecretArn` | 기존 Secrets Manager 시크릿을 **재사용**할 때만. 비워두면 UI에서 id/password 입력(일반적인 경우). |
 | **소스 DB 도달 경로** | `SourceDbSecurityGroupId`(권장) / `SourceDbCidr` | **둘 중 최소 하나 필수** — 태스크가 소스 DB(`SourceDbPort`)로 egress하도록. `SourceDbSecurityGroupId`는 소스 DB SG로 egress를 범위 제한, SG id가 없으면 `SourceDbCidr` 사용. 둘 다 비우면 배포가 거부됩니다(소스로 가는 경로 없음). |
 | **커스텀 도메인** | `AppDomainName` | 자체 Route 53 도메인으로 ALB를 front할 때만. |
-| **공개 접근 / Cognito** | `AlbScheme`, `AllowedIngressCidr`, `EnableCognitoAuth`, `CognitoDomainPrefix` | UI를 공개할 때만; 기본은 `internal`(로그인 없음). |
+| **PrivateLink로 접속하는 Aurora DSQL** | `DsqlEndpoint` | 앱이 VPC 엔드포인트를 통해 클러스터에 접속할 때만: 그때 쓰는 클러스터의 호스트 이름. `aws dsql get-vpc-endpoint-service-name --identifier <클러스터 ID>`의 결과에서 `clusterVpcEndpoint` 값입니다. |
+| **공개 접근 / Cognito** | `AlbScheme`, `AllowedIngressCidr`, `EnableCognitoAuth`, `CognitoDomainPrefix` | UI를 로드 밸런서로 공개할 때만; 기본은 `internal`(로그인 없음). |
 | **AI 어시스트** | `EnableAiAssist`, `BedrockModelId`, `BedrockRegion` | Amazon Bedrock 보조 변환을 켤 때만(모델 선택; `BedrockModelArns`로 좁히지 않으면 IAM은 모든 Anthropic 모델 허용). |
 | **커스텀 이미지 / 사이징** | `ContainerImageUri`, `ContainerCpu`, `ContainerMemory` | 프라이빗 ECR 이미지나 기본 외 태스크 크기일 때만. |
 
@@ -87,9 +89,10 @@ template**에서 **Upload a template file** → **Choose file** → 이 저장�
 | 필드 | 입력값 |
 | --- | --- |
 | `VpcId` | 드롭다운 — 소스 DB가 있는 VPC. |
-| `AlbSubnetIds` | 서브넷 멀티선택 — **서로 다른 AZ 2개**(아래 **어떤 서브넷을 고를까** 참고. 목록에는 다른 VPC의 서브넷도 나오며, 그것을 고르면 배포가 실패합니다). |
-| `ServiceSubnetIds` | 서브넷 멀티선택 — **서로 다른 AZ의 프라이빗 2개**(프라이빗/NAT 서브넷이 없으면 ALB 서브넷을 그대로 쓰고 `AssignPublicIp=ENABLED` 설정). |
-| `CertificateArn` | HTTPS용 ACM 인증서 ARN — **도메인이 없으면 바로 아래 명령 참고.** |
+| `AppAccess` | **`session-manager`** — `uv run dsql-migration-toolkit open`으로 내 컴퓨터에서 앱을 엽니다. 팀이 VPN으로 VPC에 접속해 쓰거나 앱을 공개할 때만 `load-balancer`를 고르세요. |
+| `AlbSubnetIds` | 서브넷 멀티선택 — `session-manager`면 `ServiceSubnetIds`와 같은 서브넷. 로드 밸런서를 쓰면 **서로 다른 AZ 2개**(아래 **어떤 서브넷을 고를까** 참고. 목록에는 다른 VPC의 서브넷도 나오며, 그것을 고르면 배포가 실패합니다). |
+| `ServiceSubnetIds` | 서브넷 멀티선택 — NAT 게이트웨이가 있는 **프라이빗 서브넷**(프라이빗/NAT 서브넷이 없으면 ALB 서브넷을 그대로 쓰고 `AssignPublicIp=ENABLED` 설정). |
+| `CertificateArn` | `session-manager`면 비워 둡니다. 로드 밸런서를 쓰면 HTTPS용 ACM 인증서 ARN — **도메인이 없으면 바로 아래 명령 참고.** |
 | `DsqlClusterArn` | 타깃 Aurora DSQL 클러스터 ARN. |
 | `SourceDbSecurityGroupId`(또는 `SourceDbCidr`) | 둘 중 하나 — 태스크의 소스 DB egress 범위를 지정. 보안 그룹 id를 우선하고, 없을 때만 CIDR 사용. |
 
@@ -106,8 +109,8 @@ AWS_REGION=<region> deploy/create_test_cert.sh
 #  → 출력:  CertificateArn=arn:aws:acm:<region>:<account>:certificate/xxxx
 ```
 
-**내 데스크톱 브라우저에서 UI에 접속하나요?** 기본값은 `internal` ALB(VPC/VPN 내부에서만 접근)입니다.
-내 PC에서 열려면 아래 A 또는 B 중 하나를 선택하세요:
+**로드 밸런서를 인터넷에서 여나요?** 기본값은 `internal`(VPC/VPN 내부에서만 접근)입니다.
+`AppAccess=load-balancer`로 배포하면서 밖에서도 열려면 아래 A 또는 B 중 하나를 선택하세요:
 
 **A. 권장 — Cognito 로그인으로 접속**(어디서든, 여러 명이 접속 가능):
 
@@ -155,12 +158,13 @@ VPC 엔드포인트(PrivateLink)로 둘 때만 좁히고, 그렇지 않은데 �
 **5. Review and create.** 맨 아래로 스크롤해 **"I acknowledge that AWS CloudFormation might
    create IAM resources with custom names"**(`CAPABILITY_NAMED_IAM`) 체크 → **Submit**.
 
-**6. 대기 + URL 확인.** 스택이 `CREATE_IN_PROGRESS` → `CREATE_COMPLETE`로 진행됩니다(몇 분,
-   **Events** 탭에서 관찰). 그다음 **Outputs** 탭에서 **`AppUrl`을** 복사 — 이것이 도구 URL입니다
-   (VPC 안에서 접속; [앱 열기](DEPLOYMENT.ko.md#앱-열기) 참고).
+**6. 대기.** 스택이 `CREATE_IN_PROGRESS` → `CREATE_COMPLETE`로 진행됩니다(몇 분,
+   **Events** 탭에서 관찰).
 
-**7. 열기 — 도구가 보여야 함.** 브라우저에서 `AppUrl`로 접속(VPC 내부에서)하면
-   **Aurora DSQL Migration Toolkit** UI가 뜹니다 — **Connect**로 시작하는 안내형
+**7. 열기 — 도구가 보여야 함.** 이 저장소의 체크아웃에서
+   `uv run dsql-migration-toolkit open --region <region>`을 실행하세요
+   ([앱 열기](DEPLOYMENT.ko.md#앱-열기) 참고). 로드 밸런서를 쓰면 대신 **Outputs** 탭의 **`AppUrl`을**
+   VPC 안에서 여세요. **Aurora DSQL Migration Toolkit** UI가 뜹니다 — **Connect**로 시작하는 안내형
    워크플로(Connect → Evaluation → Schema Conversion → Data Migration →
    Validation → Cut over). UI가 보이면 배포 완료이며, **Connect**에서 소스 DB 자격증명을
    입력해 시작합니다.
@@ -177,22 +181,11 @@ VPC 엔드포인트(PrivateLink)로 둘 때만 좁히고, 그렇지 않은데 �
 export AWS_REGION=us-east-1
 # VpcId: 권장 -- 소스 DB의 VPC
 export VPC_ID=vpc-0a1b2c3d4e5f6a7b8
-# AlbSubnetIds: 서브넷 2개, 다른 AZ
-export ALB_SUBNET_IDS=subnet-0f1e2d3c4b5a69788,subnet-0a9b8c7d6e5f43210
-# ServiceSubnetIds: 프라이빗 서브넷 2개
+# ServiceSubnetIds: NAT 게이트웨이가 있는 프라이빗 서브넷
 export SERVICE_SUBNET_IDS=subnet-0123456789abcdef0,subnet-0fedcba987654321f
-# CertificateArn: 실제 ACM 인증서 ARN, 또는 self-signed 테스트 인증서는 블록 아래 참고
-export CERTIFICATE_ARN=arn:aws:acm:us-east-1:123456789012:certificate/a1b2c3d4-e5f6-47a8-9b0c-1d2e3f4a5b6c
 export DSQL_CLUSTER_ARN=arn:aws:dsql:us-east-1:123456789012:cluster/f0a1b2c3d4e5f6a7b8c9d0e1f2
 export SOURCE_DB_SG=sg-0a1b2c3d4e5f6a7b8
 # -----------------------------------------------------------------------------
-```
-
-ACM 인증서가 없나요? 블록 다음에 이것을 실행하면 `CERTIFICATE_ARN`이 self-signed 테스트 인증서로
-채워집니다(도메인 불필요, 브라우저가 경고함):
-
-```bash
-export CERTIFICATE_ARN=$(deploy/create_test_cert.sh | sed -n 's/^CertificateArn=//p')
 ```
 
 > [!WARNING]
@@ -237,10 +230,10 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
   --s3-prefix cfn-templates \
   --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM \
   --parameter-overrides \
+    AppAccess=session-manager \
     VpcId="$VPC_ID" \
-    AlbSubnetIds="$ALB_SUBNET_IDS" \
+    AlbSubnetIds="$SERVICE_SUBNET_IDS" \
     ServiceSubnetIds="$SERVICE_SUBNET_IDS" \
-    CertificateArn="$CERTIFICATE_ARN" \
     DsqlClusterArn="$DSQL_CLUSTER_ARN" \
     SourceDbSecurityGroupId="$SOURCE_DB_SG" \
     EnableAiAssist=true \
@@ -253,7 +246,18 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 AI 관련 세 줄은 [AI 어시스트](#ai-어시스트-변환-활성화-optional)를 켭니다. 모델도 AWS 계정에서 한 번 활성화해야
 합니다. 쓰지 않으려면 세 줄을 빼세요.
 
-외부 접속 + Cognito 로그인을 쓰려면 `--parameter-overrides`에 다음을 추가하세요:
+Session Manager 대신 로드 밸런서를 쓰려면 다음을 바꾸세요. `AlbSubnetIds`에는 서로 다른 AZ의 서브넷 2개를
+넣습니다. ACM 인증서가 없으면 `deploy/create_test_cert.sh`가 self-signed 테스트 인증서를 만들고(도메인 불필요,
+브라우저가 경고함) 그 ARN을 출력합니다:
+
+```bash
+    AppAccess=load-balancer \
+    AlbSubnetIds=<서브넷 ID>,<서브넷 ID> \
+    CertificateArn=<인증서 ARN> \
+    AllowedIngressCidr=<VPN 또는 VPC 범위>
+```
+
+외부 접속 + Cognito 로그인을 쓰려면 로드 밸런서를 쓰면서 다음도 추가하세요:
 
 ```bash
     AlbScheme=internet-facing \
@@ -268,7 +272,7 @@ Cognito 필드 3개는 항상 함께 필요합니다 — 템플릿이 강제합�
 > [!TIP]
 > **`--parameter-overrides`에 추가할 수 있는 다른 오버라이드**
 >
-> - **공개 UI(내 데스크톱에서 접속):** `AlbScheme=internet-facing` **및**
+> - **내 데스크톱에서만 여는 공개 로드 밸런서:** `AlbScheme=internet-facing` **및**
 >   `AllowedIngressCidr=<내 공인 IP>/32`(확인: `curl https://checkip.amazonaws.com`). 기본값
 >   `10.0.0.0/8`은 내부 전용이라 외부 브라우저를 차단; `0.0.0.0/0`(완전 개방)은 금물(추가로
 >   `EnableCognitoAuth=true` 필요).
@@ -292,8 +296,8 @@ aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
   --region "$AWS_REGION" --query 'Stacks[0].Outputs' --output table
 ```
 
-주요 출력: `LoadBalancerDns`, `AppUrl`, `ClusterName`, `ServiceName`,
-`TaskRoleArn`, `CognitoHostedUiDomain`.
+주요 출력: `AppAccess`, `ClusterName`, `ServiceName`, `TaskRoleArn`. 로드 밸런서를 쓰면 `AppUrl`과
+`LoadBalancerDns`도 있고, Cognito 로그인까지 쓰면 `CognitoHostedUiDomain`도 있습니다.
 
 </details>
 
@@ -302,10 +306,11 @@ aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
 | 파라미터 | 필수 | 기본값 | 설명 |
 | --- | --- | --- | --- |
 | `VpcId` | yes | — | 소스 DB에 프라이빗하게 도달할 수 있는 VPC. |
-| `AlbSubnetIds` | yes | — | ALB용 서브넷 ≥2개(서로 다른 AZ). |
+| `AppAccess` | no | `load-balancer` | `session-manager`: 로드 밸런서와 인바운드 규칙이 없고, 앱은 태스크 자신의 루프백 주소에서만 수신. `dsql-migration-toolkit open`으로 엽니다. **새 스택에 권장**하며, `deploy`도 이 값을 고릅니다. 템플릿의 기본값이 `load-balancer`인 것은 기존 스택의 로드 밸런서가 유지되게 하기 위해서일 뿐입니다. |
+| `AlbSubnetIds` | yes | — | ALB용 서브넷 ≥2개(서로 다른 AZ). `AppAccess=session-manager`면 쓰지 않으니 태스크의 서브넷을 넣으세요. |
 | `ServiceSubnetIds` | yes | — | Fargate 태스크용 프라이빗 서브넷. |
 | `AlbScheme` | no | `internal` | `internal` 또는 `internet-facing`. **권장: `internal`**(VPN/Direct Connect/피어링으로 도달); `internet-facing`은 Cognito 켤 때만. |
-| `CertificateArn` | yes | — | HTTPS(443) 리스너용 ACM 인증서 ARN. |
+| `CertificateArn` | 로드 밸런서 사용 시 | `""` | HTTPS(443) 리스너용 ACM 인증서 ARN. |
 | `ContainerImageUri` | no | 게시된 ECR Public 이미지 | ECR Public에 게시된 이미지가 기본 — 빌드 불필요. 제한된 네트워크([ECR에 둔 내 복사본](DEPLOYMENT.ko.md#게시된-이미지를-내-ecr-저장소로-복사하기))나 커스텀 빌드에만 오버라이드; immutable 태그 또는 digest 권장. |
 | `ContainerCpu` | no | `512` | Fargate 태스크 CPU 단위. **MySQL Full Load는 CPU-bound**(행을 읽고 변환하느라 동시에 로드되는 테이블마다 코어 약 하나가 바쁨)이므로 대규모 마이그레이션에서는 올리고 Full Load의 *Tables in parallel*을 vCPU 수(최대 16)로 설정 — 실측에서 `16384`(16 vCPU)에 *Tables in parallel* 16으로 MySQL 테이블 16개를 **~193K rows/s**로 로드했고 모든 코어가 바빴음. `32768`(32 vCPU)도 허용되지만 동시에 로드하는 테이블이나 부분은 늘지 않음(미측정). PostgreSQL Full Load는 코어가 훨씬 적게 필요(Aurora DSQL에 묶임). 평가용은 기본 `512`로 충분, 실제 대용량 Full Load에는 **4096 이상** 권장. [매뉴얼 §7.2](../docs/manual/ko/07-performance-and-tuning.md#72-병렬수-튜닝) 참고. |
 | `ContainerMemory` | no | `1024` | Fargate 태스크 메모리(MiB) — **hard limit**: 초과하면 커널이 태스크를 OOM-kill(graceful shutdown 없음, CloudWatch 급등 + ELB 타임아웃만 남음). 메모리는 테이블 크기가 아니라 버퍼링된 파이프라인 — 대략 `table_parallelism × (prefetch + batch_parallelism) × 배치당 바이트`를 **워커 프로세스에 걸쳐 합산** — 으로 제한되며, **넓은/대형 LOB 행이 배치당 바이트를 키우므로** 동시 소스 쓰기가 있는 실제 로드에선 `1024` 기본이 빠듯할 수 있음. **사이징:** 평가/소형은 `1024`로 충분, 실제 Full Load엔 **≥ 2048**, 큰 `TEXT`/`BLOB`이나 병렬도 상향 시 **≥ 8192**(`8192` 자체는 `ContainerCpu` `1024`, `2048`, `4096`과 조합 가능). CPU에 유효해야 함(아래 사이징 표 참고). 앱이 메모리 high-water와 ~80% 압박 경고를 로그(+활동 로그)에 남겨 OOM 접근을 kill 전에 볼 수 있음. |
@@ -313,6 +318,7 @@ aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
 | `AssignPublicIp` | no | `DISABLED` | NAT 없이 퍼블릭 서브넷에서 태스크 실행하려면 `ENABLED`(테스트); **권장: 프로덕션은 `DISABLED` 유지**(NAT 게이트웨이 또는 VPC 엔드포인트). |
 | `AllowedIngressCidr` | no | `10.0.0.0/8` | ALB 443에 도달 허용 CIDR. **권장: 내 네트워크로 범위 제한**, `0.0.0.0/0` 아님. |
 | `DsqlClusterArn` | yes | — | 타깃 DSQL 클러스터 ARN(`dsql:DbConnect` 범위 지정). |
+| `DsqlEndpoint` | no | `""` | 앱이 VPC 엔드포인트(PrivateLink)를 통해 클러스터에 접속할 때 쓰는 클러스터의 호스트 이름: `<클러스터 ID>.dsql-<suffix>.<region>.on.aws`. Connect에 이 값이 미리 채워집니다. 비우면 클러스터의 공개 이름을 씁니다. `deploy`는 VPC에서 엔드포인트를 찾으면 이 값을 스스로 채웁니다. |
 | `SourceSecretArn` | no | `""` | **옵션.** 기존 Secrets Manager 시크릿을 **재사용**할 때만 설정(`GetSecretValue` 범위 지정). 비워두면 UI에서 id/password 입력(일반적인 경우). |
 | `SourceDbSecurityGroupId` | no* | `""` | 소스 DB SG; raw CIDR보다 **선호(권장) egress 타깃**. *이것/`SourceDbCidr` 중 하나 필수. |
 | `SourceDbCidr` | no* | `""` | 소스 DB CIDR(SG id 없을 때 사용). *이것/`SourceDbSecurityGroupId` 중 하나 필수. |
@@ -970,7 +976,7 @@ aws s3api head-bucket --bucket "mysql-dsql-migrator-plugins-<account>-<region>" 
 <summary><b>아키텍처 다이어그램</b> — 전체 토폴로지(app-stack + 선택적 CDC on MSK Connect)</summary>
 
 <div align="center">
-  <a href="../docs/images/architecture-aws.png"><img src="../docs/images/architecture-aws.png" alt="전체 AWS 아키텍처 — 운영자가 HTTPS ALB(선택적 Cognito)를 통해 ECS Fargate 컨트롤 플레인 앱에 접속하고, 앱이 Aurora DSQL로 Full Load를 수행하며, 선택적 CDC 파이프라인에서는 cdc-stack을 배포해 Debezium 소스 + 커스텀 DSQL 싱크 커넥터가 MSK Connect에서(S3의 플러그인 로드) 실행되어 Amazon MSK를 거쳐 Aurora DSQL로 스트리밍함" width="900"></a>
+  <a href="../docs/images/architecture-aws.png"><img src="../docs/images/architecture-aws.png" alt="전체 AWS 아키텍처 — 운영자가 Session Manager를 통해, 또는 선택 사항인 HTTPS ALB와 Cognito 로그인을 거쳐 ECS Fargate 컨트롤 플레인 앱을 열고, 앱이 Aurora DSQL로 Full Load를 수행하며, 선택적 CDC 파이프라인에서는 cdc-stack을 배포해 Debezium 소스 + 커스텀 DSQL 싱크 커넥터가 MSK Connect에서(S3의 플러그인 로드) 실행되어 Amazon MSK를 거쳐 Aurora DSQL로 스트리밍함" width="900"></a>
 </div>
 
 </details>
@@ -987,10 +993,11 @@ Debezium은 MSK Connect *위에서* 실행되는 오픈소스 소프트웨어입
 | --- | --- |
 | Amazon ECS (Fargate) | 단일 태스크 컨트롤 플레인 앱(NiceGUI + 엔진)을 실행. |
 | Amazon ECR | 앱 컨테이너 이미지를 저장(기본은 ECR Public 이미지). |
-| Elastic Load Balancing (ALB) | 앱으로 전달하는 HTTPS 진입점(기본 `internal`). |
-| Amazon Route 53 | 커스텀 도메인일 때만 — ALB로 향하는 alias 레코드를 직접 생성(스택이 만들지 않음). |
+| AWS Systems Manager (Session Manager) | 내 컴퓨터의 포트를 앱으로 포워드(새 스택의 기본값). |
+| Elastic Load Balancing (ALB) | 선택: 앱으로 전달하는 HTTPS 진입점(기본 `internal`). |
+| Amazon Route 53 | 로드 밸런서에 커스텀 도메인을 쓸 때만 — ALB로 향하는 alias 레코드를 직접 생성(스택이 만들지 않음). |
 | Amazon Cognito | ALB의 OIDC 인증 게이트(공용 인터넷 노출 시 필수). |
-| AWS Certificate Manager | ALB HTTPS 리스너용 TLS 인증서. |
+| AWS Certificate Manager | 로드 밸런서를 쓸 때만: ALB HTTPS 리스너용 TLS 인증서. |
 | Amazon VPC | 프라이빗 서브넷, 보안 그룹, NAT / VPC 엔드포인트. |
 | AWS IAM | 최소 권한 역할 및 DSQL IAM 토큰 인증. |
 | AWS Secrets Manager | UI 세션 쿠키 서명 시크릿(자동 생성). 기존 소스 자격증명 시크릿 재사용은 선택. |
@@ -1151,7 +1158,9 @@ access** 사전 점검도 제공합니다. 각 모델은 AWS 계정에서 한 �
 - **감사 추적**: 구조화된 활동 로그(성공 + 실패 타임라인, UI에서 다운로드)는 비밀이 아닌 필드만 기록 —
   행 값, 비밀번호, IAM 토큰은 절대 없음. 태스크 임시 디스크에서 크기 제한·회전됨; 내구성 사본은
   CloudWatch 미러(**검증** 섹션)를 켜기.
-- **네트워크**: ALB는 `AllowedIngressCidr`로부터만 443 수락; 태스크는 ALB로부터만 트래픽 수락;
+- **네트워크**: `AppAccess=session-manager`면 앱은 태스크의 루프백 주소에서만 수신하고, 보안 그룹에
+  인바운드 규칙이 없음. 누가 열 수 있는지는 IAM이 정함([정책](DEPLOYMENT.ko.md#앱을-열-수-있는-사람)).
+  로드 밸런서를 쓰면 ALB는 `AllowedIngressCidr`로부터만 443 수락, 태스크는 ALB로부터만 트래픽 수락.
   태스크 egress는 소스 DB(`SourceDbPort`), 아웃바운드 443(AWS 엔드포인트), 5432(Aurora DSQL
   엔드포인트)로 범위 제한. `internal` ALB 선호.
 - **자격증명은 절대 저장 안 됨** — 템플릿이나 이미지에. 앱이 런타임에 소스 시크릿을 읽고 단기 IAM

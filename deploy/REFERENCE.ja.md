@@ -31,11 +31,13 @@ _言語: [English](REFERENCE.md) | [한국어](REFERENCE.ko.md) | **日本語**_
 | 何 | パラメータ | 補足 |
 | --- | --- | --- |
 | VPC | `VpcId` | ソース DB の VPC が理想的、**DSQL と同一リージョン**。以下のサブネットはここから選びます。 |
-| ALB サブネット 2 つ + タスクサブネット 2 つ | `AlbSubnetIds` / `ServiceSubnetIds` | 異なる AZ。タスクサブネットは**443 の egress**が必要。 |
-| ACM 証明書 | `CertificateArn` | 同一リージョン。ドメインがない場合は `AWS_REGION=<region> deploy/create_test_cert.sh` で自己署名のテスト証明書を作成してください。 |
+| アプリの開き方 | `AppAccess` | 新しいスタックでは **`session-manager`**。ロードバランサー、証明書、VPN は不要です。フォームのデフォルトは `load-balancer` です。既存のスタックを更新しても、ロードバランサーが残るようにするためです。 |
+| タスク用のサブネット | `ServiceSubnetIds` | **443 の egress** が必要。 |
+| ロードバランサー用のサブネット | `AlbSubnetIds` | 異なる AZ の 2 つ。`session-manager` でもフォームは値を求めるので、タスクのサブネットを指定してください。 |
+| ACM 証明書 | `CertificateArn` | ロードバランサーを使う場合のみ。同一リージョン。ドメインがない場合は `AWS_REGION=<region> deploy/create_test_cert.sh` で自己署名のテスト証明書を作成してください。 |
 | DSQL クラスター ARN | `DsqlClusterArn` | 移行のターゲット。 |
 | ソース DB への到達性 | `SourceDbSecurityGroupId`（推奨）または `SourceDbCidr` | いずれか一方。 |
-| アプリを開ける範囲 | `AllowedIngressCidr` | デフォルトは `10.0.0.0/8`。VPC や VPN の範囲が `172.31.0.0/16` のようにその外にある場合は、その範囲を設定してください。 |
+| アプリを開ける範囲 | `AllowedIngressCidr` | ロードバランサーを使う場合のみ。デフォルトは `10.0.0.0/8`。VPC や VPN の範囲が `172.31.0.0/16` のようにその外にある場合は、その範囲を設定してください。 |
 
 ソース DB の認証情報はデプロイ**後**に UI で入力します（再利用する場合を除き AWS シークレットは
 不要）。それ以外のパラメータはすべて妥当なデフォルトのままです。
@@ -44,8 +46,7 @@ _言語: [English](REFERENCE.md) | [한국어](REFERENCE.ko.md) | **日本語**_
 
 > [!IMPORTANT]
 > **VPC から始めてください。** ソースの RDS/Aurora（MySQL または PostgreSQL）がすでに存在する VPC を使用してください
-> — DSQL と同一リージョン — ここで選ぶサブネット/証明書は AWS 自体が要求するものです（ALB と
-> Fargate タスクは必ずサブネットに配置する必要があり、HTTPS リスナーには証明書が必要です）。
+> — DSQL と同一リージョン。サブネットもこの VPC から選びます。
 > **この VPC はこのアカウントが所有している必要があります** — RAM 共有（クロスアカウント）の
 > VPC はサポートされません。CDC デプロイロールの EC2 権限はデプロイ先アカウントにスコープ
 > 限定されているため、コネクタの ENI 作成が `AccessDenied` で失敗します。
@@ -57,7 +58,8 @@ _言語: [English](REFERENCE.md) | [한국어](REFERENCE.ko.md) | **日本語**_
 | **ソースシークレット ARN** | `SourceSecretArn` | 既存の Secrets Manager シークレットをソース認証情報として**再利用する場合のみ**。空のままにすると UI でユーザー名/パスワードを使用します（一般的なケース）。 |
 | **ソース DB への到達性** | `SourceDbSecurityGroupId`（推奨） / `SourceDbCidr` | タスクが `SourceDbPort` でソース DB への egress を得られるよう、**少なくとも一方を指定**してください。`SourceDbSecurityGroupId` は egress をソース DB の SG に絞り込みます。SG id がない場合は `SourceDbCidr` を使用します。両方とも空だとデプロイは拒否されます（タスクにソースへの経路がなくなるため）。 |
 | **カスタムドメイン** | `AppDomainName` | ご自身の Route 53 ドメインで ALB をフロントする場合のみ。 |
-| **公開アクセス / Cognito** | `AlbScheme`, `AllowedIngressCidr`, `EnableCognitoAuth`, `CognitoDomainPrefix` | UI を公開する場合のみ。デフォルトは `internal`（ログインなし）のままです。 |
+| **PrivateLink 経由の Aurora DSQL** | `DsqlEndpoint` | アプリが VPC エンドポイント経由でクラスターに到達する場合のみ。そこで使うクラスターのホスト名です。`aws dsql get-vpc-endpoint-service-name --identifier <クラスター ID>` が `clusterVpcEndpoint` として返します。 |
+| **公開アクセス / Cognito** | `AlbScheme`, `AllowedIngressCidr`, `EnableCognitoAuth`, `CognitoDomainPrefix` | ロードバランサーで UI を公開する場合のみ。デフォルトは `internal`（ログインなし）のままです。 |
 | **AI アシスト** | `EnableAiAssist`, `BedrockModelId`, `BedrockRegion` | Amazon Bedrock 支援の変換を有効化する場合のみ（モデルを選択。`BedrockModelArns` で絞らない限り IAM はすべての Anthropic モデルを許可）。 |
 | **カスタムイメージ / サイジング** | `ContainerImageUri`, `ContainerCpu`, `ContainerMemory` | プライベート ECR イメージ、またはデフォルト以外のタスクサイズの場合のみ。 |
 
@@ -89,9 +91,10 @@ id を入力する代わりに**ご自身のアカウントから選択**しま�
 | フィールド | 入力する値 |
 | --- | --- |
 | `VpcId` | ドロップダウン — ソース DB が存在する VPC。 |
-| `AlbSubnetIds` | サブネットのマルチセレクト — **異なる AZ の 2 つのサブネット**（下の **どのサブネットを選ぶか** を参照。一覧には別の VPC のサブネットも表示され、それを選ぶとデプロイが失敗します）。 |
-| `ServiceSubnetIds` | サブネットのマルチセレクト — **異なる AZ の 2 つのプライベートサブネット**（プライベート/NAT サブネットがない場合は ALB サブネットを流用し `AssignPublicIp=ENABLED` を設定）。 |
-| `CertificateArn` | HTTPS 用の ACM 証明書 ARN — **ドメインがない場合は、すぐ下のコマンドを参照。** |
+| `AppAccess` | **`session-manager`** — ご自身のマシンで `uv run dsql-migration-toolkit open` を実行してアプリを開きます。`load-balancer` は、チームが VPN 経由で VPC に接続する場合か、公開アクセスの場合にだけ選んでください。 |
+| `AlbSubnetIds` | サブネットのマルチセレクト — `session-manager` では `ServiceSubnetIds` と同じサブネット。ロードバランサーを使う場合は**異なる AZ の 2 つのサブネット**（下の **どのサブネットを選ぶか** を参照。一覧には別の VPC のサブネットも表示され、それを選ぶとデプロイが失敗します）。 |
+| `ServiceSubnetIds` | サブネットのマルチセレクト — NAT ゲートウェイのある**プライベートサブネット**（プライベート/NAT サブネットがない場合は ALB サブネットを流用し `AssignPublicIp=ENABLED` を設定）。 |
+| `CertificateArn` | `session-manager` では空のままにします。ロードバランサーを使う場合は HTTPS 用の ACM 証明書 ARN — **ドメインがない場合は、すぐ下のコマンドを参照。** |
 | `DsqlClusterArn` | ターゲットの Aurora DSQL クラスター ARN。 |
 | `SourceDbSecurityGroupId`（または `SourceDbCidr`） | いずれか一方 — タスクのソース DB への egress の範囲を指定します。セキュリティグループ id を優先し、ない場合のみ CIDR を使用してください。 |
 
@@ -109,8 +112,8 @@ AWS_REGION=<region> deploy/create_test_cert.sh
 #  → 出力:  CertificateArn=arn:aws:acm:<region>:<account>:certificate/xxxx
 ```
 
-**デスクトップのブラウザから UI に到達しますか。** デフォルトは `internal` ALB
-（VPC/VPN 内部からのみ到達可能）です。ご自身のマシンから開く方法は 2 つ —
+**ロードバランサーをインターネットから開きますか。** デフォルトは `internal`
+（VPC/VPN 内部からのみ到達可能）です。`AppAccess=load-balancer` で外部から開く方法は 2 つ —
 A か B のいずれかを選んでください:
 
 **A. 推奨 — Cognito でサインインする**（どこからでも、複数人でアクセス可能）:
@@ -167,13 +170,13 @@ A か B のいずれかを選んでください:
    「I acknowledge that AWS CloudFormation might create IAM resources with custom
    names」（`CAPABILITY_NAMED_IAM`）を**チェック**します。→ **Submit**。
 
-**6. 待機して URL を取得する。** スタックは `CREATE_IN_PROGRESS` →
-   `CREATE_COMPLETE` へと進みます（数分。**Events** タブで観察してください）。その後、
-   **Outputs** タブを開いて **`AppUrl`** をコピーします — これがツールの URL です
-   （VPC 内から到達してください。[アプリを開く](DEPLOYMENT.ja.md#アプリを開く) を参照）。
+**6. 待機する。** スタックは `CREATE_IN_PROGRESS` →
+   `CREATE_COMPLETE` へと進みます（数分。**Events** タブで観察してください）。
 
-**7. 開く — ツールが表示されるはずです。** ブラウザで `AppUrl` にアクセスします
-   （VPC 内から）。**Aurora DSQL Migration Toolkit** の UI が読み込まれます —
+**7. 開く — ツールが表示されるはずです。** このリポジトリのチェックアウトで
+   `uv run dsql-migration-toolkit open --region <region>` を実行します
+   （[アプリを開く](DEPLOYMENT.ja.md#アプリを開く) を参照）。ロードバランサーを使う場合は、代わりに **Outputs** タブの
+   **`AppUrl`** を VPC 内から開きます。**Aurora DSQL Migration Toolkit** の UI が読み込まれます —
    **Connect** から始まるガイド付きワークフロー（Connect → Evaluation → Schema
    Conversion → Data Migration → Validation → Cut over）です。読み込まれれば
    デプロイは完了です。**Connect** でソース DB の認証情報を入力して開始します。
@@ -191,22 +194,11 @@ A か B のいずれかを選んでください:
 export AWS_REGION=us-east-1
 # VpcId: 推奨 -- ソース DB の VPC
 export VPC_ID=vpc-0a1b2c3d4e5f6a7b8
-# AlbSubnetIds: サブネット 2 つ、異なる AZ
-export ALB_SUBNET_IDS=subnet-0f1e2d3c4b5a69788,subnet-0a9b8c7d6e5f43210
-# ServiceSubnetIds: プライベートサブネット 2 つ
+# ServiceSubnetIds: NAT ゲートウェイのあるプライベートサブネット
 export SERVICE_SUBNET_IDS=subnet-0123456789abcdef0,subnet-0fedcba987654321f
-# CertificateArn: 実際の ACM 証明書 ARN、または自己署名のテスト証明書はブロックの下を参照
-export CERTIFICATE_ARN=arn:aws:acm:us-east-1:123456789012:certificate/a1b2c3d4-e5f6-47a8-9b0c-1d2e3f4a5b6c
 export DSQL_CLUSTER_ARN=arn:aws:dsql:us-east-1:123456789012:cluster/f0a1b2c3d4e5f6a7b8c9d0e1f2
 export SOURCE_DB_SG=sg-0a1b2c3d4e5f6a7b8
 # -----------------------------------------------------------------------------
-```
-
-ACM 証明書がない場合は、ブロックの後にこれを実行すると、`CERTIFICATE_ARN` が自己署名のテスト証明書で
-埋まります（ドメイン不要、ブラウザは警告を表示）:
-
-```bash
-export CERTIFICATE_ARN=$(deploy/create_test_cert.sh | sed -n 's/^CertificateArn=//p')
 ```
 
 > [!WARNING]
@@ -253,10 +245,10 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
   --s3-prefix cfn-templates \
   --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM \
   --parameter-overrides \
+    AppAccess=session-manager \
     VpcId="$VPC_ID" \
-    AlbSubnetIds="$ALB_SUBNET_IDS" \
+    AlbSubnetIds="$SERVICE_SUBNET_IDS" \
     ServiceSubnetIds="$SERVICE_SUBNET_IDS" \
-    CertificateArn="$CERTIFICATE_ARN" \
     DsqlClusterArn="$DSQL_CLUSTER_ARN" \
     SourceDbSecurityGroupId="$SOURCE_DB_SG" \
     EnableAiAssist=true \
@@ -269,8 +261,18 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 AI 関連の 3 行は [AI アシスト](#ai-アシスト変換の有効化-オプション) を有効にします。モデルも AWS アカウントで 1 回
 有効化する必要があります。使わない場合は 3 行を外してください。
 
-外部アクセス + Cognito ログインを使う場合は、`--parameter-overrides` に
-次を追加してください:
+Session Manager の代わりにロードバランサーを使う場合は、次の値を変えます。`AlbSubnetIds` には、異なる AZ の
+サブネットを 2 つ指定します。ACM 証明書がない場合は、`deploy/create_test_cert.sh` が自己署名のテスト証明書を作成し
+（ドメイン不要、ブラウザは警告を表示）、その ARN を出力します:
+
+```bash
+    AppAccess=load-balancer \
+    AlbSubnetIds=<サブネット ID>,<サブネット ID> \
+    CertificateArn=<証明書 ARN> \
+    AllowedIngressCidr=<VPN または VPC の範囲>
+```
+
+外部アクセス + Cognito ログインを使う場合は、ロードバランサーに加えて次も指定してください:
 
 ```bash
     AlbScheme=internet-facing \
@@ -285,7 +287,7 @@ Cognito の 3 つのフィールドは常にセットで必要です — テン�
 > [!TIP]
 > **`--parameter-overrides` に追加できるその他のオーバーライド**
 >
-> - **公開 UI（デスクトップから）:** `AlbScheme=internet-facing` **かつ**
+> - **自分のデスクトップだけに公開するロードバランサー:** `AlbScheme=internet-facing` **かつ**
 >   `AllowedIngressCidr=<あなたのパブリック IP>/32`（取得方法: `curl https://checkip.amazonaws.com`）。
 >   デフォルトの `10.0.0.0/8` は内部専用で公開ブラウザをブロックします。`0.0.0.0/0` は
 >   決して使用しないでください（完全開放は追加で `EnableCognitoAuth=true` を必要とします）。
@@ -311,8 +313,8 @@ aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
   --region "$AWS_REGION" --query 'Stacks[0].Outputs' --output table
 ```
 
-主な出力: `LoadBalancerDns`、`AppUrl`、`ClusterName`、`ServiceName`、
-`TaskRoleArn`、`CognitoHostedUiDomain`。
+主な出力: `AppAccess`、`ClusterName`、`ServiceName`、`TaskRoleArn`。ロードバランサーを使う場合は、
+`AppUrl` と `LoadBalancerDns`、Cognito サインインも使う場合は `CognitoHostedUiDomain` も出力されます。
 
 </details>
 
@@ -321,10 +323,11 @@ aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
 | パラメータ | 必須 | デフォルト | 説明 |
 | --- | --- | --- | --- |
 | `VpcId` | yes | — | ソース DB にプライベートに到達できる VPC。 |
-| `AlbSubnetIds` | yes | — | ALB 用のサブネット ≥2 つ（異なる AZ）。 |
+| `AppAccess` | no | `load-balancer` | `session-manager`: ロードバランサーもインバウンドルールもなく、アプリはタスク自身のループバックアドレスでのみリッスンします。`dsql-migration-toolkit open` で開きます。**新しいスタックに推奨**で、`deploy` もこの値を選びます。テンプレートのデフォルトが `load-balancer` なのは、既存のスタックのロードバランサーを残すためだけです。 |
+| `AlbSubnetIds` | yes | — | ALB 用のサブネット ≥2 つ（異なる AZ）。`AppAccess=session-manager` では使いません。タスクのサブネットを指定してください。 |
 | `ServiceSubnetIds` | yes | — | Fargate タスク用のプライベートサブネット。 |
 | `AlbScheme` | no | `internal` | `internal` または `internet-facing`。**推奨: `internal`**（VPN/Direct Connect/ピアリング経由で到達）。`internet-facing` は Cognito オンの場合のみ使用。 |
-| `CertificateArn` | yes | — | HTTPS (443) リスナー用の ACM 証明書 ARN。 |
+| `CertificateArn` | ロードバランサー使用時 | `""` | HTTPS (443) リスナー用の ACM 証明書 ARN。 |
 | `ContainerImageUri` | no | 公開された ECR Public イメージ | デフォルトは ECR Public に公開されたイメージ — ビルド不要。制限されたネットワーク（[ECR に置いた自分のコピー](DEPLOYMENT.ja.md#公開イメージを自分の-ecr-リポジトリにコピーする)）またはカスタムビルドの場合のみオーバーライド。イミュータブルなタグまたはダイジェストを推奨。 |
 | `ContainerCpu` | no | `512` | Fargate タスクの CPU ユニット。**MySQL の Full Load は CPU バウンド**（行の読み取りと変換が、同時にロードするテーブルごとにほぼ 1 コアを使う）なので、大規模移行では引き上げ、Full Load の *Tables in parallel* を vCPU 数（最大 16）に設定すること — 実測では、`16384`（16 vCPU）で *Tables in parallel* を 16 にすると、MySQL の 16 テーブルを全コアが稼働した状態で **約 193K rows/s** でロードした。`32768`（32 vCPU）も指定できるが、同時にロードするテーブルや部分は増えない（未測定）。PostgreSQL の Full Load が必要とするコアははるかに少ない（Aurora DSQL に律速される）。評価用途はデフォルト `512` で十分、実際の大規模 Full Load には **4096 以上** を推奨。[マニュアル §7.2](../docs/manual/ja/07-performance-and-tuning.md#72-並列度のチューニング) 参照。 |
 | `ContainerMemory` | no | `1024` | Fargate タスクのメモリ（MiB）— **ハード制限**: 超えるとカーネルがタスクを OOM-kill します（graceful shutdown なし、CloudWatch のスパイクと ELB タイムアウトのみ）。メモリはテーブルサイズではなくバッファされたパイプライン — おおよそ `table_parallelism × (prefetch + batch_parallelism) × バッチあたりバイト` を**ワーカープロセスにわたって合算** — で制限され、**広い / 大きな LOB 行がバッチあたりバイトを増やす**ため、同時にソース書き込みがある実運用ロードでは `1024` デフォルトが厳しいことがあります。**サイジング:** 評価/小規模は `1024` で十分、実運用の Full Load には **≥ 2048**、大きな `TEXT`/`BLOB` や並列度を上げる場合は **≥ 8192**（`8192` 自体は `ContainerCpu` `1024`、`2048`、`4096` と組み合わせ可能）。CPU に対して有効な値であること（下のサイジング表を参照）。アプリはメモリの high-water と約 80% の圧迫警告をログ（+アクティビティログ）に残すので、kill の前に OOM の接近が見えます。 |
@@ -332,6 +335,7 @@ aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
 | `AssignPublicIp` | no | `DISABLED` | NAT なしでタスクをパブリックサブネットで実行するには `ENABLED`（テスト）。**推奨: 本番では `DISABLED` のまま**（NAT ゲートウェイまたは VPC エンドポイント）。 |
 | `AllowedIngressCidr` | no | `10.0.0.0/8` | ALB の 443 に到達を許可する CIDR。**推奨: `0.0.0.0/0` ではなく、ご自身のネットワークに絞り込む**。 |
 | `DsqlClusterArn` | yes | — | ターゲットの DSQL クラスター ARN（`dsql:DbConnect` のスコープを指定）。 |
+| `DsqlEndpoint` | no | `""` | アプリが VPC エンドポイント（PrivateLink）経由でクラスターに到達する場合の、クラスターのホスト名: `<cluster id>.dsql-<suffix>.<region>.on.aws`。Connect に、この値が入力済みで表示されます。空の場合は、クラスターのパブリックな名前を使います。`deploy` は、VPC にエンドポイントを見つけると自動で設定します。 |
 | `SourceSecretArn` | no | `""` | **オプション。** 既存の Secrets Manager シークレットをソース認証情報として**再利用する**場合のみ設定します（`GetSecretValue` のスコープを指定）。空のままにすると UI でユーザー名/パスワードを入力します（一般的なケース）。 |
 | `SourceDbSecurityGroupId` | no* | `""` | ソース DB の SG。生の CIDR よりも**推奨される（望ましい）egress ターゲット**。*これ / `SourceDbCidr` のいずれか一方が必須。 |
 | `SourceDbCidr` | no* | `""` | ソース DB の CIDR（SG id がない場合に使用）。*これ / `SourceDbSecurityGroupId` のいずれか一方が必須。 |
@@ -1039,7 +1043,7 @@ aws s3api head-bucket --bucket "mysql-dsql-migrator-plugins-<account>-<region>" 
 <summary><b>アーキテクチャ図</b> — 全体トポロジ（app-stack + オプションの CDC on MSK Connect）</summary>
 
 <div align="center">
-  <a href="../docs/images/architecture-aws.png"><img src="../docs/images/architecture-aws.png" alt="AWS アーキテクチャ全体 — オペレーターが HTTPS ALB（オプションで Cognito）経由で ECS Fargate コントロールプレーンアプリに接続し、アプリが Aurora DSQL への Full Load を行い、オプションの CDC パイプラインでは cdc-stack をデプロイして Debezium ソース + カスタム DSQL シンクコネクタが MSK Connect で（S3 からプラグインをロード）実行され、Amazon MSK を経由して Aurora DSQL へストリーミングする" width="900"></a>
+  <a href="../docs/images/architecture-aws.png"><img src="../docs/images/architecture-aws.png" alt="AWS アーキテクチャ全体 — オペレーターが Session Manager 経由、またはオプションの HTTPS ALB（Cognito サインイン付き）経由で ECS Fargate コントロールプレーンアプリを開き、アプリが Aurora DSQL への Full Load を行い、オプションの CDC パイプラインでは cdc-stack をデプロイして Debezium ソース + カスタム DSQL シンクコネクタが MSK Connect で（S3 からプラグインをロード）実行され、Amazon MSK を経由して Aurora DSQL へストリーミングする" width="900"></a>
 </div>
 
 </details>
@@ -1056,10 +1060,11 @@ MSK Connect *上で*動作するオープンソースソフトウェアです。
 | --- | --- |
 | Amazon ECS (Fargate) | 単一タスクのコントロールプレーンアプリ（NiceGUI + エンジン）を実行。 |
 | Amazon ECR | アプリのコンテナイメージを保管（既定では ECR Public イメージ）。 |
-| Elastic Load Balancing (ALB) | アプリへ転送する HTTPS のエントリポイント（既定は `internal`）。 |
-| Amazon Route 53 | カスタムドメイン時のみ — ALB への alias レコードを自分で作成（スタックは作成しない）。 |
+| AWS Systems Manager (Session Manager) | ご自身のマシンのポートをアプリに転送（新しいスタックの既定）。 |
+| Elastic Load Balancing (ALB) | オプション: アプリへ転送する HTTPS のエントリポイント（既定は `internal`）。 |
+| Amazon Route 53 | ロードバランサーでカスタムドメインを使う場合のみ — ALB への alias レコードを自分で作成（スタックは作成しない）。 |
 | Amazon Cognito | ALB での OIDC 認証ゲート（パブリックインターネット公開時に必須）。 |
-| AWS Certificate Manager | ALB HTTPS リスナー用の TLS 証明書。 |
+| AWS Certificate Manager | ロードバランサーを使う場合のみ: ALB HTTPS リスナー用の TLS 証明書。 |
 | Amazon VPC | プライベートサブネット、セキュリティグループ、NAT / VPC エンドポイント。 |
 | AWS IAM | 最小権限のロールと DSQL の IAM トークン認証。 |
 | AWS Secrets Manager | UI セッションクッキー署名シークレット（自動作成）。既存のソース認証情報シークレットの再利用は任意。 |
@@ -1246,8 +1251,10 @@ AI アシストは既定でオフです。UI からオンにできます。UI �
   パスワード、IAM トークンは決して記録しません。タスクの一時ディスク上でサイズ上限が
   設けられローテーションされます。耐久性のあるコピーには CloudWatch ミラー（セクション
   6 を参照）を有効化してください。
-- **ネットワーク**: ALB は `AllowedIngressCidr` からのみ 443 を受け付けます。タスクは
-  ALB からのトラフィックのみを受け付けます。タスクの egress は、ソース DB
+- **ネットワーク**: `AppAccess=session-manager` では、アプリはタスクのループバックアドレスでのみリッスンし、
+  セキュリティグループにインバウンドルールはありません。アプリを開ける人は IAM で決まります
+  （[ポリシー](DEPLOYMENT.ja.md#アプリを開ける人)）。ロードバランサーを使う場合、ALB は `AllowedIngressCidr` からのみ
+  443 を受け付け、タスクは ALB からのトラフィックのみを受け付けます。タスクの egress は、ソース DB
   （`SourceDbPort`）、アウトバウンド 443（AWS エンドポイント）、および 5432（Aurora DSQL
   エンドポイント）にスコープ限定されます。
   `internal` ALB を推奨します。

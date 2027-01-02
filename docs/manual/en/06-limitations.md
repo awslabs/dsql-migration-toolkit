@@ -1289,7 +1289,8 @@ Load stores every such date as it is.
   stored in a managed S3 bucket. CDC runs outside the task and continues. An interrupted
   Full Load is marked failed, and its finished tables are kept. Choose **Retry unfinished
   tables** to reload the others from their start.
-- **The app has no login of its own.** The load balancer controls who can reach it, with an
+- **The app has no login of its own.** With Session Manager, the default, IAM controls who can open
+  it. With a load balancer, the allowed address range does, with an
   optional Amazon Cognito login. The deploy template requires Cognito only when the allowed
   range is `0.0.0.0/0`. For any other internet-facing deployment, enable Cognito or limit
   the range to your own addresses.

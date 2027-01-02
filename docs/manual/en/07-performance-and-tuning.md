@@ -313,7 +313,7 @@ Set *Tables in parallel* to the task's vCPU count, up to 16. Then give the task 
 
 > [!WARNING]
 > Memory is a hard limit. If the task exceeds it, the task is killed without a message in the app. You see
-> only a memory spike in CloudWatch and a load balancer timeout. The default size (`512` CPU, `1024` MiB)
+> only a memory spike in CloudWatch, and the page stops answering for a while. The default size (`512` CPU, `1024` MiB)
 > has failed this way during a real load. If only a load worker is killed, the load fails with the message
 > "a load worker process ended unexpectedly".
 

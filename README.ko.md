@@ -69,7 +69,7 @@ Amazon RDS / Aurora **MySQL** 또는 **PostgreSQL**을 분산형 PostgreSQL 호�
 
 | | **로컬** | **ECS Fargate** | **EC2 (소스 실행)** |
 |---|---|---|---|
-| 적합한 용도 | 평가, 소규모 마이그레이션 | 실제·대규모 마이그레이션 | VPN도 도메인도 없음, 또는 컨테이너/ECR 사용 불가 |
+| 적합한 용도 | 평가, 소규모 마이그레이션 | 실제·대규모 마이그레이션 | 컨테이너/ECR 사용 불가 |
 | 셋업 | `uv sync` + 실행 | 명령 하나, 이미지 빌드 없음 | 명령 하나, 이미지 없음 |
 | 데이터 경로 | 내 머신을 경유 | AWS 내부에 머무름 | AWS 내부에 머무름 |
 | 안내 | 아래 | [ECS Fargate 배포](deploy/DEPLOYMENT.ko.md#ecs-fargate에-배포) | [단일 EC2 호스트에서 실행](deploy/DEPLOYMENT.ko.md#단일-ec2-호스트에서-실행-소스에서) |
@@ -86,19 +86,24 @@ uv run dsql-migration-toolkit ui
 `http://127.0.0.1:8080`을 열고 **Connect**부터 시작하세요(옵션은
 [§1.2](docs/manual/ko/01-setup.md#12-로컬에서-실행)).
 
-내 AWS 계정에 배포하려면(v0.1.603 이상) 실행할 곳을 고르세요. 두 명령 모두 VPC, 서브넷, 포트를 찾아
+내 AWS 계정에 배포하려면(v0.1.623 이상) 실행할 곳을 고르세요. 두 명령 모두 VPC, 서브넷, 포트를 찾아
 만들 것을 보여 준 다음 확인을 받습니다. `--dsql`이나 `--source`를 빼면 리전에 있는 것의 목록에서 고를 수
 있습니다.
 
-**ECS Fargate** (기본값, 실제 마이그레이션에 권장). 앱은 VPC 안에서 또는 VPN으로만 열립니다. 보유한
-도메인이 있으면 [공개](deploy/DEPLOYMENT.ko.md#cognito-로그인으로-공개하기)할 수도 있습니다.
+**ECS Fargate** (기본값, 실제 마이그레이션에 권장):
 
 ```bash
 uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" --source "<RDS 식별자>"
+uv run dsql-migration-toolkit open
 ```
 
-**단일 EC2 호스트** (VPN도 도메인도 없거나, 컨테이너/ECR을 쓸 수 없을 때). 앱은 SSM
-포트포워드를 통해 `localhost`에서 열립니다.
+`open`은 AWS Systems Manager Session Manager를 통해 앱을 `http://localhost:8080`에 엽니다. VPN, 도메인, 인증서,
+인바운드 규칙이 필요 없습니다.
+대신 [Session Manager 플러그인](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)이
+필요합니다. 팀이 함께 쓴다면 [로드 밸런서](deploy/DEPLOYMENT.ko.md#먼저-앱을-어떻게-열지-정하기)로 열 수도
+있습니다.
+
+**단일 EC2 호스트** (컨테이너/ECR을 쓸 수 없을 때). 여는 방법은 같습니다.
 
 ```bash
 uv run dsql-migration-toolkit deploy --target ec2 --dsql "<클러스터 ARN>" --source "<RDS 식별자>"

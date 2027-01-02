@@ -32,11 +32,13 @@ get the same stack: gather the values, then use the Console or the AWS CLI.
 | What | Parameter | Notes |
 | --- | --- | --- |
 | A VPC | `VpcId` | Ideally your source DB's VPC, **same region as DSQL**. The subnets below are picked from it. |
-| Two ALB + two task subnets | `AlbSubnetIds` / `ServiceSubnetIds` | Distinct AZs; task subnets need **egress on 443**. |
-| An ACM certificate | `CertificateArn` | Same region. No domain? Run `AWS_REGION=<region> deploy/create_test_cert.sh` for a self-signed test cert. |
+| How you will open the app | `AppAccess` | **`session-manager`** for a new stack: no load balancer, certificate or VPN. The form's default is `load-balancer`, so that updating an existing stack keeps its load balancer. |
+| Subnets for the task | `ServiceSubnetIds` | They need **egress on 443**. |
+| Subnets for the load balancer | `AlbSubnetIds` | Two, in distinct AZs. With `session-manager` the form still asks: give the task's subnets. |
+| An ACM certificate | `CertificateArn` | Only for a load balancer. Same region. No domain? Run `AWS_REGION=<region> deploy/create_test_cert.sh` for a self-signed test cert. |
 | The DSQL cluster ARN | `DsqlClusterArn` | The migration target. |
 | Source-DB reachability | `SourceDbSecurityGroupId` (preferred) or `SourceDbCidr` | One of the two. |
-| Who can open the app | `AllowedIngressCidr` | Default `10.0.0.0/8`. Set your VPC's or VPN's range if it is outside that, such as `172.31.0.0/16`. |
+| Who can open the app | `AllowedIngressCidr` | Only for a load balancer. Default `10.0.0.0/8`. Set your VPC's or VPN's range if it is outside that, such as `172.31.0.0/16`. |
 
 Source-DB credentials go in the UI **after** deploy (no AWS secret unless you reuse one);
 every other parameter keeps a sensible default.
@@ -45,9 +47,7 @@ every other parameter keeps a sensible default.
 
 > [!IMPORTANT]
 > **Start with the VPC.** Use the one your source RDS/Aurora (MySQL or PostgreSQL) already lives
-> in — same region as DSQL — and the subnets/certificate you pick from it are
-> required by AWS itself (an ALB and a Fargate task must sit in subnets; an HTTPS
-> listener must have a certificate). **The VPC must be owned by this account** —
+> in — same region as DSQL — and pick the subnets from it. **The VPC must be owned by this account** —
 > a RAM-shared (cross-account) VPC is not supported, because the CDC deploy role's
 > EC2 permissions are scoped to the deploying account, so the connector's ENI
 > create would fail with `AccessDenied`.
@@ -59,7 +59,8 @@ every other parameter keeps a sensible default.
 | **Source secret ARN** | `SourceSecretArn` | Only to **reuse an existing** Secrets Manager secret for the source creds. Leave empty to use username/password in the UI (the common case). |
 | **Source DB reachability** | `SourceDbSecurityGroupId` (preferred) / `SourceDbCidr` | **Provide at least one** so the task gets egress to the source DB on `SourceDbPort`. `SourceDbSecurityGroupId` scopes egress to the source DB's SG; use `SourceDbCidr` if you have no SG id. With both empty the deploy is rejected (the task would have no route to the source). |
 | **Custom domain** | `AppDomainName` | Only if you front the ALB with your own Route 53 domain. |
-| **Public access / Cognito** | `AlbScheme`, `AllowedIngressCidr`, `EnableCognitoAuth`, `CognitoDomainPrefix` | Only to expose the UI publicly; defaults keep it `internal` (no login). |
+| **Aurora DSQL over PrivateLink** | `DsqlEndpoint` | Only if the app reaches the cluster through a VPC endpoint: the cluster's host name there. `aws dsql get-vpc-endpoint-service-name --identifier <cluster ID>` returns it as `clusterVpcEndpoint`. |
+| **Public access / Cognito** | `AlbScheme`, `AllowedIngressCidr`, `EnableCognitoAuth`, `CognitoDomainPrefix` | Only to expose the UI publicly behind a load balancer; defaults keep it `internal` (no login). |
 | **AI assist** | `EnableAiAssist`, `BedrockModelId`, `BedrockRegion` | Only to enable Amazon Bedrock-assisted conversion (pick a model; IAM allows any Anthropic model unless `BedrockModelArns` narrows it). |
 | **Custom image / sizing** | `ContainerImageUri`, `ContainerCpu`, `ContainerMemory` | Only for a private-ECR image or non-default task size. |
 
@@ -91,9 +92,10 @@ your account** instead of typing ids.
 | Field | What to enter |
 | --- | --- |
 | `VpcId` | Dropdown — the VPC your source DB lives in. |
-| `AlbSubnetIds` | Subnet multi-select — **2 subnets in distinct AZs** (see **Which subnets to pick** below; the list also shows other VPCs, and one of theirs fails the deploy). |
-| `ServiceSubnetIds` | Subnet multi-select — **2 private subnets in distinct AZs** (or reuse the ALB subnets + set `AssignPublicIp=ENABLED` if you have no private/NAT subnets). |
-| `CertificateArn` | ACM cert ARN for HTTPS — **no domain? see the command just below.** |
+| `AppAccess` | **`session-manager`** — you open the app on your own machine with `uv run dsql-migration-toolkit open`. Choose `load-balancer` only for a team that reaches the VPC over a VPN, or for public access. |
+| `AlbSubnetIds` | Subnet multi-select — with `session-manager`, the same subnets as `ServiceSubnetIds`. With a load balancer, **2 subnets in distinct AZs** (see **Which subnets to pick** below; the list also shows other VPCs, and one of theirs fails the deploy). |
+| `ServiceSubnetIds` | Subnet multi-select — **private subnets** with a NAT gateway (or reuse the ALB subnets + set `AssignPublicIp=ENABLED` if you have no private/NAT subnets). |
+| `CertificateArn` | Empty with `session-manager`. With a load balancer, the ACM cert ARN for HTTPS — **no domain? see the command just below.** |
 | `DsqlClusterArn` | The target Aurora DSQL cluster ARN. |
 | `SourceDbSecurityGroupId` (or `SourceDbCidr`) | One of the two — scopes the task's egress to the source DB. Prefer the security-group id; use the CIDR only if you have none. |
 
@@ -111,9 +113,9 @@ AWS_REGION=<region> deploy/create_test_cert.sh
 #  → prints:  CertificateArn=arn:aws:acm:<region>:<account>:certificate/xxxx
 ```
 
-**Reaching the UI from your desktop browser?** The default is an `internal` ALB
-(reachable only from inside the VPC/VPN). Two ways to open it from your own
-machine — pick A or B:
+**Opening a load balancer from the internet?** It is `internal` by default
+(reachable only from inside the VPC/VPN). With `AppAccess=load-balancer`, there are two ways to
+open it from outside — pick A or B:
 
 **A. Recommended — sign in via Cognito** (works from anywhere, any number of users):
 
@@ -168,13 +170,13 @@ reach DSQL and fails to start. → **Next**.
    "I acknowledge that AWS CloudFormation might create IAM resources with custom
    names" (`CAPABILITY_NAMED_IAM`). → **Submit**.
 
-**6. Wait and get the URL.** The stack moves through `CREATE_IN_PROGRESS` →
-   `CREATE_COMPLETE` (a few minutes; watch the **Events** tab). Then open the
-   **Outputs** tab and copy **`AppUrl`** — that's your tool URL (reach it from
-   inside the VPC; see [Open the app](DEPLOYMENT.md#open-the-app)).
+**6. Wait.** The stack moves through `CREATE_IN_PROGRESS` →
+   `CREATE_COMPLETE` (a few minutes; watch the **Events** tab).
 
-**7. Open it — you should see the tool.** Browse `AppUrl` in a browser (from
-   inside the VPC). The **Aurora DSQL Migration Toolkit** UI loads — the
+**7. Open it — you should see the tool.** From a checkout of this repository, run
+   `uv run dsql-migration-toolkit open --region <region>` (see
+   [Open the app](DEPLOYMENT.md#open-the-app)). With a load balancer, open **`AppUrl`** from the
+   **Outputs** tab instead, from inside the VPC. The **Aurora DSQL Migration Toolkit** UI loads — the
    guided workflow starting at **Connect** (Connect → Evaluation → Schema
    Conversion → Data Migration → Validation → Cut over). If it loads, the
    deployment is done; enter your source DB credentials at **Connect** to begin.
@@ -192,22 +194,11 @@ every customer. The minimal (Dev/Test) deploy:
 export AWS_REGION=us-east-1
 # VpcId: recommended -- the VPC of the source DB
 export VPC_ID=vpc-0a1b2c3d4e5f6a7b8
-# AlbSubnetIds: 2 subnets, distinct AZs
-export ALB_SUBNET_IDS=subnet-0f1e2d3c4b5a69788,subnet-0a9b8c7d6e5f43210
-# ServiceSubnetIds: 2 private subnets
+# ServiceSubnetIds: private subnets with a NAT gateway
 export SERVICE_SUBNET_IDS=subnet-0123456789abcdef0,subnet-0fedcba987654321f
-# CertificateArn: a real ACM cert ARN, or a self-signed TEST cert, see below the block
-export CERTIFICATE_ARN=arn:aws:acm:us-east-1:123456789012:certificate/a1b2c3d4-e5f6-47a8-9b0c-1d2e3f4a5b6c
 export DSQL_CLUSTER_ARN=arn:aws:dsql:us-east-1:123456789012:cluster/f0a1b2c3d4e5f6a7b8c9d0e1f2
 export SOURCE_DB_SG=sg-0a1b2c3d4e5f6a7b8
 # -----------------------------------------------------------------------------
-```
-
-No ACM certificate? After the block, this fills `CERTIFICATE_ARN` with a self-signed TEST
-certificate instead (no domain needed; browsers warn):
-
-```bash
-export CERTIFICATE_ARN=$(deploy/create_test_cert.sh | sed -n 's/^CertificateArn=//p')
 ```
 
 > [!WARNING]
@@ -254,10 +245,10 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
   --s3-prefix cfn-templates \
   --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM \
   --parameter-overrides \
+    AppAccess=session-manager \
     VpcId="$VPC_ID" \
-    AlbSubnetIds="$ALB_SUBNET_IDS" \
+    AlbSubnetIds="$SERVICE_SUBNET_IDS" \
     ServiceSubnetIds="$SERVICE_SUBNET_IDS" \
-    CertificateArn="$CERTIFICATE_ARN" \
     DsqlClusterArn="$DSQL_CLUSTER_ARN" \
     SourceDbSecurityGroupId="$SOURCE_DB_SG" \
     EnableAiAssist=true \
@@ -270,8 +261,18 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 The three AI lines turn on [AI assist](#enable-ai-assisted-conversion-optional), which also needs
 the model enabled once for your AWS account. Leave them out to deploy without it.
 
-For external access with Cognito sign-in, add these to
-`--parameter-overrides`:
+For a load balancer instead of Session Manager, change these. `AlbSubnetIds` takes two subnets in
+distinct AZs. Without an ACM certificate, `deploy/create_test_cert.sh` makes a self-signed test one
+(no domain needed; browsers warn) and prints its ARN:
+
+```bash
+    AppAccess=load-balancer \
+    AlbSubnetIds=<subnet ID>,<subnet ID> \
+    CertificateArn=<certificate ARN> \
+    AllowedIngressCidr=<VPN or VPC range>
+```
+
+For external access with Cognito sign-in, use a load balancer with these too:
 
 ```bash
     AlbScheme=internet-facing \
@@ -286,7 +287,7 @@ All three Cognito fields are required together — the template enforces it.
 > [!TIP]
 > **Other overrides for `--parameter-overrides`**
 >
-> - **Public UI (from your desktop):** `AlbScheme=internet-facing` **and**
+> - **Public load balancer, only for your desktop:** `AlbScheme=internet-facing` **and**
 >   `AllowedIngressCidr=<your-public-ip>/32` (get it: `curl https://checkip.amazonaws.com`).
 >   The default `10.0.0.0/8` is internal-only and blocks public browsers; never use
 >   `0.0.0.0/0` (fully-open additionally requires `EnableCognitoAuth=true`).
@@ -312,8 +313,8 @@ aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
   --region "$AWS_REGION" --query 'Stacks[0].Outputs' --output table
 ```
 
-Key outputs: `LoadBalancerDns`, `AppUrl`, `ClusterName`, `ServiceName`,
-`TaskRoleArn`, `CognitoHostedUiDomain`.
+Key outputs: `AppAccess`, `ClusterName`, `ServiceName` and `TaskRoleArn`. With a load balancer, also
+`AppUrl` and `LoadBalancerDns`, and with a Cognito sign-in `CognitoHostedUiDomain`.
 
 </details>
 
@@ -322,10 +323,11 @@ Key outputs: `LoadBalancerDns`, `AppUrl`, `ClusterName`, `ServiceName`,
 | Parameter | Required | Default | Description |
 | --- | --- | --- | --- |
 | `VpcId` | yes | — | VPC that can reach the source DB privately. |
-| `AlbSubnetIds` | yes | — | ≥2 subnets (distinct AZs) for the ALB. |
+| `AppAccess` | no | `load-balancer` | `session-manager`: no load balancer and no inbound rule, and the app listens only on the task's own loopback address. You open it with `dsql-migration-toolkit open`. **Recommended for a new stack**, and what `deploy` chooses. `load-balancer` is the template's default only so that an existing stack keeps its load balancer. |
+| `AlbSubnetIds` | yes | — | ≥2 subnets (distinct AZs) for the ALB. Not used with `AppAccess=session-manager`: give the task's subnets. |
 | `ServiceSubnetIds` | yes | — | Private subnets for the Fargate task. |
 | `AlbScheme` | no | `internal` | `internal` or `internet-facing`. **Recommended: `internal`** (reach via VPN/Direct Connect/peering); use `internet-facing` only with Cognito on. |
-| `CertificateArn` | yes | — | ACM cert ARN for the HTTPS (443) listener. |
+| `CertificateArn` | with a load balancer | `""` | ACM cert ARN for the HTTPS (443) listener. |
 | `ContainerImageUri` | no | published ECR Public image | Defaults to the image published on ECR Public — no build needed. Override only for a restricted network ([your own copy in ECR](DEPLOYMENT.md#copy-the-published-image-to-your-own-ecr-repository)) or a custom build; prefer an immutable tag or digest. |
 | `ContainerCpu` | no | `512` | Fargate task CPU units. **A MySQL Full Load is CPU-bound** (reading and converting rows keeps about one core busy per table loading at once), so raise this for a large migration and set the Full Load's *Tables in parallel* to the vCPU count, up to 16 — measured, `16384` (16 vCPU) with *Tables in parallel* 16 loaded 16 MySQL tables at **~193K rows/s** with every core busy; `32768` (32 vCPU) is accepted too, but loads no more tables or parts at once (not measured). A PostgreSQL Full Load needs far fewer cores (it is bound by Aurora DSQL). Default `512` is fine for evaluation; use **4096 or higher** for a real large-scale Full Load. See [manual §7.2](../docs/manual/en/07-performance-and-tuning.md#72-tuning-parallelism). |
 | `ContainerMemory` | no | `1024` | Fargate task memory (MiB) — a **hard limit**: exceed it and the kernel OOM-kills the task (no graceful shutdown, only a CloudWatch spike + ELB timeout). Memory is bounded by the buffered pipeline — roughly `table_parallelism × (prefetch + batch_parallelism) × per-batch-bytes` **summed across the worker processes**, not by table size — and **wide / oversized-LOB rows push per-batch bytes up**, so the `1024` default can be tight for a real load with concurrent source writes. **Sizing:** `1024` is fine for evaluation / small tables; use **≥ 2048** for a real Full Load, and **≥ 8192** (`8192` itself is valid with `ContainerCpu` `1024`, `2048` or `4096`) when tables have large `TEXT`/`BLOB` values or you raise the parallelism settings. Must be valid for the CPU (Fargate pairs `256` CPU with 512 MiB, 1 GB or 2 GB, `512` with 1–4 GB, `1024` with 2–8 GB, `2048` with 4–16 GB, `4096` with 8–30 GB, `8192` with 16–60 GB in 4 GB steps, `16384` with 32–120 GB in 8 GB steps, `32768` with 60 GB, 120 GB or 244 GB — see the sizing table below). The app logs a memory high-water and an ~80% pressure warning (in the activity log too) so an approaching OOM is visible before the kill. |
@@ -333,6 +335,7 @@ Key outputs: `LoadBalancerDns`, `AppUrl`, `ClusterName`, `ServiceName`,
 | `AssignPublicIp` | no | `DISABLED` | `ENABLED` to run the task in public subnets without a NAT (test); **recommended: keep `DISABLED`** for production (NAT gateway or VPC endpoints). |
 | `AllowedIngressCidr` | no | `10.0.0.0/8` | CIDR allowed to reach the ALB on 443. **Recommended: scope to your network**, not `0.0.0.0/0`. |
 | `DsqlClusterArn` | yes | — | Target DSQL cluster ARN (scopes `dsql:DbConnect`). |
+| `DsqlEndpoint` | no | `""` | The cluster's host name when the app reaches it through a VPC endpoint (PrivateLink): `<cluster id>.dsql-<suffix>.<region>.on.aws`. Connect starts with it. Empty means the cluster's public name. `deploy` sets it when it finds the endpoint in the VPC. |
 | `SourceSecretArn` | no | `""` | **Optional.** Set only to **reuse an existing** Secrets Manager secret for the source creds (scopes `GetSecretValue`). Leave empty to enter username/password in the UI (the common case). |
 | `SourceDbSecurityGroupId` | no* | `""` | Source DB SG; **preferred (recommended) egress target** over a raw CIDR. *One of this / `SourceDbCidr` is required. |
 | `SourceDbCidr` | no* | `""` | Source DB CIDR (use if no SG id). *One of this / `SourceDbSecurityGroupId` is required. |
@@ -1048,7 +1051,7 @@ aws s3api head-bucket --bucket "mysql-dsql-migrator-plugins-<account>-<region>" 
 <summary><b>Architecture diagram</b> — full topology (app-stack + optional CDC on MSK Connect)</summary>
 
 <div align="center">
-  <a href="../docs/images/architecture-aws.png"><img src="../docs/images/architecture-aws.png" alt="Full AWS architecture — the operator reaches the ECS Fargate control-plane app through an HTTPS ALB (optional Cognito); the app drives Full Load to Aurora DSQL and, for the optional CDC pipeline, deploys the cdc-stack whose Debezium source + custom DSQL sink connectors run on MSK Connect (plugins from S3), streaming through Amazon MSK to Aurora DSQL" width="900"></a>
+  <a href="../docs/images/architecture-aws.png"><img src="../docs/images/architecture-aws.png" alt="Full AWS architecture — the operator opens the ECS Fargate control-plane app through Session Manager, or through an optional HTTPS ALB with a Cognito sign-in; the app drives Full Load to Aurora DSQL and, for the optional CDC pipeline, deploys the cdc-stack whose Debezium source + custom DSQL sink connectors run on MSK Connect (plugins from S3), streaming through Amazon MSK to Aurora DSQL" width="900"></a>
 </div>
 
 </details>
@@ -1065,10 +1068,11 @@ to both stacks. Debezium is open-source software running *on* MSK Connect.
 | --- | --- |
 | Amazon ECS (Fargate) | Runs the single-task control-plane app (NiceGUI + engine). |
 | Amazon ECR | Stores the app container image (published ECR Public image by default). |
-| Elastic Load Balancing (ALB) | HTTPS entry point forwarding to the app (`internal` by default). |
-| Amazon Route 53 | Custom domain only — you create an alias record to the ALB (not provisioned by the stack). |
+| AWS Systems Manager (Session Manager) | Forwards a port of your own machine to the app (the default for a new stack). |
+| Elastic Load Balancing (ALB) | Optional: HTTPS entry point forwarding to the app (`internal` by default). |
+| Amazon Route 53 | Load balancer with a custom domain only — you create an alias record to the ALB (not provisioned by the stack). |
 | Amazon Cognito | OIDC auth gate at the ALB (required when exposed to the public internet). |
-| AWS Certificate Manager | TLS certificate for the ALB HTTPS listener. |
+| AWS Certificate Manager | With a load balancer only: TLS certificate for the ALB HTTPS listener. |
 | Amazon VPC | Private subnets, security groups, NAT / VPC endpoints. |
 | AWS IAM | Least-privilege roles and DSQL IAM-token auth. |
 | AWS Secrets Manager | UI session-cookie signing secret (auto-created); optional reuse of an existing source-creds secret. |
@@ -1265,8 +1269,11 @@ Full background on the tuning knobs: manual
   passwords, or IAM tokens. It is size-capped and rotated on the task's
   ephemeral disk; enable the CloudWatch mirror (see **Verify**) for a durable
   copy.
-- **Network**: the ALB accepts 443 only from `AllowedIngressCidr`; the task
-  accepts traffic only from the ALB; task egress is scoped to the source DB
+- **Network**: with `AppAccess=session-manager`, the app listens only on the task's loopback
+  address and its security group has no inbound rule. IAM decides who can open it
+  ([the policy](DEPLOYMENT.md#who-can-open-the-app)). With a load balancer, the ALB accepts 443 only
+  from `AllowedIngressCidr`, and the task
+  accepts traffic only from the ALB. Task egress is scoped to the source DB
   (`SourceDbPort`), outbound 443 (AWS endpoints), and 5432 (the Aurora DSQL
   endpoint). Prefer an `internal` ALB.
 - **Credentials are never stored** in the template or image; the app reads the

@@ -71,7 +71,7 @@ Amazon RDS / Aurora の **MySQL** または **PostgreSQL** を、分散型の Po
 
 | | **ローカル** | **ECS Fargate** | **EC2（ソースから）** |
 |---|---|---|---|
-| 適した用途 | 評価、小規模な移行 | 本番・大規模な移行 | VPN もドメインもない、またはコンテナ/ECR 不可 |
+| 適した用途 | 評価、小規模な移行 | 本番・大規模な移行 | コンテナ/ECR 不可 |
 | セットアップ | `uv sync` + 実行 | コマンド 1 つ、イメージのビルド不要 | コマンド 1 つ、イメージなし |
 | データ経路 | ご自身のマシンを経由 | AWS 内にとどまる | AWS 内にとどまる |
 | ガイド | 下記 | [ECS Fargate へのデプロイ](deploy/DEPLOYMENT.ja.md#ecs-fargate-にデプロイ) | [単一 EC2 ホストで実行](deploy/DEPLOYMENT.ja.md#単一-ec2-ホストで実行-ソースから) |
@@ -88,20 +88,23 @@ uv run dsql-migration-toolkit ui
 `http://127.0.0.1:8080` を開き、**Connect** から始めてください（オプションは
 [§1.2](docs/manual/ja/01-setup.md#12-ツールをローカルで実行する)）。
 
-ご自身の AWS アカウントにデプロイするには（v0.1.603 以降）、実行する場所を選びます。どちらのコマンドも VPC、
+ご自身の AWS アカウントにデプロイするには（v0.1.623 以降）、実行する場所を選びます。どちらのコマンドも VPC、
 サブネット、ポートを見つけ、作成するものを表示してから確認を求めます。`--dsql` や `--source` を
 省くと、リージョンにあるものの一覧から選べます。
 
-**ECS Fargate**（デフォルト、実際の移行に推奨）。アプリを開けるのは VPC 内か VPN 経由だけです。どこからでも
-開けるようにするには、所有するドメインを使って
-[公開](deploy/DEPLOYMENT.ja.md#cognito-サインインを付けて公開する)します。
+**ECS Fargate**（デフォルト、実際の移行に推奨）:
 
 ```bash
 uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<RDS 識別子>"
+uv run dsql-migration-toolkit open
 ```
 
-**単一の EC2 ホスト**（VPN もドメインもない場合、またはコンテナ/ECR を使えない場合）。アプリは SSM
-ポートフォワード経由で `localhost` に開きます。
+`open` は、AWS Systems Manager Session Manager 経由でアプリを `http://localhost:8080` に開きます。VPN、ドメイン、
+証明書、インバウンドルールは不要です。
+[Session Manager プラグイン](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html)が
+必要です。チームで使う場合は、代わりに[ロードバランサー](deploy/DEPLOYMENT.ja.md#最初に決めること-アプリの開き方)も選べます。
+
+**単一の EC2 ホスト**（コンテナ/ECR を使えない場合）も、同じ方法で開きます:
 
 ```bash
 uv run dsql-migration-toolkit deploy --target ec2 --dsql "<クラスター ARN>" --source "<RDS 識別子>"

@@ -63,13 +63,8 @@ Amazon RDS와 Aurora 데이터베이스를 Amazon Aurora DSQL로 마이그레이
 | 방식 | 알맞은 경우 | 여는 방법 |
 |---|---|---|
 | **로컬 실행** | 평가 또는 소규모 마이그레이션 | `http://127.0.0.1:8080` |
-| **ECS Fargate** | 실제 마이그레이션, 또는 팀이 도구를 함께 쓸 때 | Application Load Balancer. Amazon Cognito 로그인을 추가할 수 있습니다. |
-| **단일 EC2 호스트** | ECS Fargate가 맞지 않는 네트워크나 계정 | Session Manager 포트포워드 |
-
-단일 EC2 호스트는 다음 두 경우에 유용합니다.
-
-- VPC로 연결되는 VPN도, 도메인 이름도 없는 경우
-- 계정에서 컨테이너를 쓸 수 없는 경우
+| **ECS Fargate** | 실제 마이그레이션, 또는 팀이 도구를 함께 쓸 때 | Session Manager를 통해 `http://localhost:8080`. 로드 밸런서로도 열 수 있으며, 여기에는 Amazon Cognito 로그인을 추가할 수 있습니다. |
+| **단일 EC2 호스트** | 컨테이너를 쓸 수 없는 계정 | Session Manager를 통해 `http://localhost:8080` |
 
 각 방식의 설정 방법은 [1장](01-setup.md)과 [배포 가이드](../../../deploy/DEPLOYMENT.ko.md)에 있습니다.
 
