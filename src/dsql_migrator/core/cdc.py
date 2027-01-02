@@ -536,10 +536,11 @@ def stack_has_seeder_lambda(parameters: "Optional[Mapping[str, object]]") -> boo
 
 # What the two long operations usually take, as every screen says it. Measured on live
 # stacks (2027-01): the stack create 112-203 s, most of it the MSK Serverless cluster; the
-# stack update of a Start 320-355 s, most of it the two connectors.
+# stack update of a Start 320-355 s, most of it the two connectors; Update CDC plugins, which
+# stops CDC first, 393 s.
 CDC_DEPLOY_TIME = "2–5 minutes"
 CDC_START_TIME = "5–6 minutes"
-CDC_PLUGIN_UPDATE_TIME = "8–10 minutes"
+CDC_PLUGIN_UPDATE_TIME = "6–8 minutes"
 
 
 def cdc_teardown_estimate(*, has_seeder_lambda: bool) -> str:

@@ -11,7 +11,7 @@ From this release on, you can update the CDC plugins without a new CDC deploymen
 
 ### Changed
 
-- **CDC infrastructure gets the CDC plugins of a later version in 8–10 minutes.** While CDC runs, choose **Update CDC plugins** on the CDC step. The tool makes the checks of Start CDC, stops CDC and starts it again. CDC continues from where it stopped, so no change is lost.
+- **CDC infrastructure gets the CDC plugins of a later version in 6–8 minutes.** While CDC runs, choose **Update CDC plugins** on the CDC step. The tool makes the checks of Start CDC, stops CDC and starts it again. CDC continues from where it stopped, so no change is lost.
 - **Start CDC updates the plugins of a stopped stack.** If that start fails, the stack keeps its earlier plugins, and the next Start CDC uses them.
 
 ### Upgrade notes

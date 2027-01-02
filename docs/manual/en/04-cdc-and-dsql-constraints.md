@@ -838,7 +838,7 @@ How you get the current plugins depends on the version that deployed the CDC inf
 - **0.1.618 or later, CDC runs:** choose **Update CDC plugins** in that notice. The tool makes
   the checks of Start CDC first. Then it stops CDC and starts it again with the current plugins.
   CDC continues from where it stopped, so no change is lost. New changes reach Aurora DSQL again
-  after 8–10 minutes. You can close the browser.
+  after 6–8 minutes. You can close the browser.
 - **0.1.618 or later, CDC is stopped:** choose **Start CDC**. It updates the plugins.
 - **Earlier than 0.1.618:** choose **Delete CDC infrastructure** and deploy it again.
   [§6.2](06-limitations.md#cdc-infrastructure-deployed-by-an-earlier-version) lists what
