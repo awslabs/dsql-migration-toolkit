@@ -7,7 +7,7 @@ All notable changes to this project are recorded here. This project follows
 
 ## v0.1.622
 
-From this release on, you can update the CDC plugins without a new CDC deployment.
+From this release (2027-01-02) on, you can update the CDC plugins without a new CDC deployment.
 
 ### Changed
 
