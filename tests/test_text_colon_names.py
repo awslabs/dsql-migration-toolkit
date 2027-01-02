@@ -271,6 +271,13 @@ def _sqlite_source(table: TableDef, rows: "list[dict]") -> Any:
             engine, "connect",
             lambda dbapi, _record: dbapi.setconfig(sqlite3.SQLITE_DBCONFIG_DQS_DML, False),
         )
+    if sqlite3.sqlite_version_info < (3, 43):  # octet_length() is newer
+        event.listen(
+            engine, "connect",
+            lambda dbapi, _record: dbapi.create_function(
+                "octet_length", 1, lambda text: None if text is None else len(text.encode())
+            ),
+        )
     schema, _, bare = table.name.partition(".")
     target = f"{_quoted(schema)}.{_quoted(bare)}"
     columns = ", ".join(

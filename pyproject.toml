@@ -42,6 +42,7 @@ mysql-dsql-migrator = "dsql_migrator.cli.main:main"
 [dependency-groups]
 dev = [
     "pytest==9.0.3",
+    "pytest-xdist==3.9.0",
     # Playwright core for browser E2E of the NiceGUI UI. We use the sync/async
     # API directly (not the pytest-playwright plugin, which pins pytest<9 and
     # would conflict with pytest 9.0.3 above). Browser binaries are shared with
