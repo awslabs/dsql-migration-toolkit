@@ -1199,6 +1199,9 @@ _DSQL_SINK_PLUGIN_RELPATH = "connectors/plugins/dsql-sink-plugin.zip"
 # Every bump also adds its row to core.cdc SINK_PLUGIN_BUMPS: whether a stack deployed with the
 # version before writes every change the same, and what it misses then, which decides the CDC
 # step's older-plugin notice. A test fails until it does.
+# A stack of v65 or later gets a bump from Stop CDC + Start CDC (core.cdc
+# plugins_update_in_place): the new sink then reads what the earlier source connector left in the
+# topics, and the new source connector its stored position. A bump that cannot must refuse that.
 PLUGIN_VERSION = "v66"
 
 

@@ -539,6 +539,7 @@ def stack_has_seeder_lambda(parameters: "Optional[Mapping[str, object]]") -> boo
 # stack update of a Start 320-355 s, most of it the two connectors.
 CDC_DEPLOY_TIME = "2–5 minutes"
 CDC_START_TIME = "5–6 minutes"
+CDC_PLUGIN_UPDATE_TIME = "8–10 minutes"
 
 
 def cdc_teardown_estimate(*, has_seeder_lambda: bool) -> str:
@@ -2456,6 +2457,33 @@ def plugin_version_is_older(deployed: object, bundled: object) -> bool:
     return bool(found and ours) and int(found.group(1)) < int(ours.group(1))
 
 
+def plugins_update_in_place(
+    parameters: "Optional[Mapping[str, object]]", bundled: object
+) -> bool:
+    """Can the stack with these deployed ``parameters`` get the ``bundled`` plugins without a
+    new deploy? Its connectors are deleted and created again with them (Stop CDC, then Start
+    CDC), and continue from the position that Kafka holds under their names. Pure.
+
+    Not a stack of version 0.1.617 or earlier (:func:`cdc_stack_is_older`): it keeps its own
+    template. ``None`` or ``{}`` (no stack, or an unread one) is ``False``.
+    """
+    params = parameters or {}
+    return not cdc_stack_is_older(params) and plugin_version_is_older(
+        params.get("PluginVersion"), bundled
+    )
+
+
+def start_updates_plugins(
+    parameters: "Optional[Mapping[str, object]]", bundled: object
+) -> bool:
+    """Does the next Start CDC give the stack with these deployed ``parameters`` the ``bundled``
+    plugins? Only while it has no connectors (``MskBootstrapServers`` is blank): they keep
+    their names, and CloudFormation cannot replace a resource under its own name. Pure."""
+    return plugins_update_in_place(parameters, bundled) and not (parameters or {}).get(
+        "MskBootstrapServers"
+    )
+
+
 def _replace_filled(
     filled: "Sequence[tuple[str, str]]", values: "Mapping[str, str]", after: str
 ) -> list[tuple[str, str]]:
@@ -4061,6 +4089,8 @@ __all__ = [
     "OLDER_STACK_START_HEADER",
     "cdc_stack_is_older",
     "older_stack_start_refusal",
+    "plugins_update_in_place",
+    "start_updates_plugins",
     "older_stack_parameter_refusal",
     "stack_has_seeder_lambda",
     "start_position_params",

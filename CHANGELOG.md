@@ -5,6 +5,20 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.622
+
+This release updates the CDC plugins without a new CDC deployment.
+
+### Changed
+
+- **CDC infrastructure gets the CDC plugins of a later version in 8–10 minutes.** While CDC runs, choose **Update CDC plugins** on the CDC step. The tool makes the checks of Start CDC, stops CDC and starts it again. CDC continues from where it stopped, so no change is lost.
+- **Start CDC updates the plugins of a stopped stack.** If that fails, the stack keeps its earlier plugins, and you can start CDC again.
+
+### Upgrade notes
+
+- **CDC infrastructure deployed by a version before 0.1.618** still needs **Delete CDC infrastructure** and a new deploy.
+- **CDC: the plugins stay at v66,** so there is nothing to update in this release. The next version with new plugins uses this.
+
 ## v0.1.621
 
 This release (2027-01-02) makes the `deploy` command easier, and the app easier to use with hundreds of tables and fewer clicks.

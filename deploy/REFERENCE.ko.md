@@ -485,11 +485,11 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 
 > [!WARNING]
 > 컨트롤 플레인은 **단일 태스크**로 실행되므로 교체 중 짧은 중단이 있습니다. 마이그레이션된 데이터,
-> DSQL 클러스터, 배포된 cdc-stack은 영향받지 않고 재연결 시 자동 복구됩니다. 배포된 cdc-stack은
-> 배포될 때의 커넥터 플러그인을 그대로 씁니다. Start CDC는 새 플러그인을 등록하지 않으므로, 새
-> 이미지에 더 새로운 CDC 플러그인이 들어 있으면 CDC 단계가 그렇게 알려 주고(*This CDC
-> infrastructure runs older CDC plugins*), **Delete CDC infrastructure** 후 다시 배포해야만
-> 그 플러그인이 등록됩니다. 세션 상태와 Full Load 기록은 도구가 관리하는 S3 버킷(`sessions/`와
+> DSQL 클러스터, 배포된 cdc-stack은 영향받지 않고 재연결 시 자동 복구됩니다. 실행 중인 cdc-stack은
+> 커넥터 플러그인을 그대로 씁니다. 새 이미지에 더 새로운 CDC 플러그인이 들어 있으면 CDC 단계가 그렇게
+> 알려 주고(*This CDC infrastructure runs older CDC plugins*), 그곳의 **Update CDC plugins**가 CDC를
+> 정지한 뒤 새 플러그인으로 다시 시작합니다. 정지된 스택은 Start CDC가 알아서 업데이트합니다. 0.1.618
+> 이전 버전이 배포한 cdc-stack은 **Delete CDC infrastructure** 후 다시 배포해야 합니다. 세션 상태와 Full Load 기록은 도구가 관리하는 S3 버킷(`sessions/`와
 > `jobs/` 접두사, 템플릿이 `DSQL_MIGRATOR_SESSION_STATE_BUCKET`과 `DSQL_MIGRATOR_JOB_STATE_BUCKET`을
 > 설정)에 보관되므로, 같은 브라우저로 재연결하면 Evaluation을 다시 실행하지 않고도 같은 단계로 돌아가
 > Evaluation 결과, 스키마 선택, 테이블 선택, 제외 규칙, CDC 시작 지점을 그대로 씁니다. **살아남지

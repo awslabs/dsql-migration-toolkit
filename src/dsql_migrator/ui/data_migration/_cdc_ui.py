@@ -77,6 +77,8 @@ from dsql_migrator.core.cdc import (
     mysql_value_converter,
     older_stack_parameter_refusal,
     older_stack_start_refusal,
+    plugins_update_in_place,
+    start_updates_plugins,
     one_partition_refusal,
     plugin_writes_source_text,
     source_text_size_refusal,
@@ -106,6 +108,7 @@ from dsql_migrator.core.job_manager import (
 )
 from dsql_migrator.core.cdc import (
     CDC_DEPLOY_TIME,
+    CDC_PLUGIN_UPDATE_TIME,
     CDC_START_TIME,
     cdc_teardown_estimate,
     cdc_teardown_reason,
@@ -3419,7 +3422,10 @@ def _render_cdc_start_action(
         # A stable stack only: an unstable one (rolling back, being deleted) has its own
         # guidance above.
         if phase in ("provisioning", "running", "partial", "infra"):
-            _render_cdc_plugin_advisory(ui, migration_state, session)
+            _render_cdc_plugin_advisory(
+                ui, migration_state, session, job_manager=job_manager, refresh=refresh,
+                inventory=inventory, offers_update=phase == "running",
+            )
 
         # Full teardown (guarded) once a stack might exist. When a connector is up
         # (running OR partial) the inline primary action is Stop CDC (connectors
@@ -3570,20 +3576,148 @@ def _older_plugin_matters(deployed: str, *, postgres: bool) -> str:
     return text
 
 
-def _render_cdc_plugin_advisory(ui, migration_state, session=None) -> None:
-    """The notice of :func:`cdc_plugin_advisory`, where there is one."""
+UPDATE_PLUGINS_LABEL = "Update CDC plugins"
+
+
+def _render_cdc_plugin_advisory(
+    ui, migration_state, session=None, *, job_manager=None, refresh=None, inventory=None,
+    offers_update: bool = False,
+) -> None:
+    """The notice of :func:`cdc_plugin_advisory`, where there is one. ``offers_update``: CDC
+    streams, so the notice has the button that updates the plugins, where that is possible."""
     advisory = cdc_plugin_advisory(migration_state, session)
-    if advisory is not None:
-        tone, header, body = advisory
+    if advisory is None:
+        return
+    tone, header, body = advisory
+    if not (offers_update and _plugins_update_in_place(migration_state)):
         render_notice(ui, tone=tone, header=header, body=body)
+        return
+
+    async def _confirm() -> None:
+        button.props("loading")
+        try:
+            await _open_plugin_update_dialog(
+                ui, migration_state, job_manager, refresh, session=session, inventory=inventory
+            )
+        finally:
+            if not getattr(button, "is_deleted", False):
+                button.props(remove="loading")
+
+    with notice_container(ui, tone=tone, header=header, body=body):
+        button = ui.button(UPDATE_PLUGINS_LABEL, on_click=_confirm, icon="upgrade")
+        button.props("outline color=primary no-caps")
+
+
+def _plugins_update_in_place(migration_state) -> bool:
+    """:func:`~dsql_migrator.core.cdc.plugins_update_in_place` for this session's stack, as it
+    was last read."""
+    from dsql_migrator.core.s3_provision import PLUGIN_VERSION
+
+    return plugins_update_in_place(
+        getattr(migration_state, "cdc_deployed_parameters", None), PLUGIN_VERSION
+    )
+
+
+def _start_updates_plugins(migration_state) -> bool:
+    """:func:`~dsql_migrator.core.cdc.start_updates_plugins`, likewise."""
+    from dsql_migrator.core.s3_provision import PLUGIN_VERSION
+
+    return start_updates_plugins(
+        getattr(migration_state, "cdc_deployed_parameters", None), PLUGIN_VERSION
+    )
+
+
+class _AsStopped:
+    """A migration state as Stop CDC will leave it, for the checks of the Start that follows:
+    that Start continues from the committed position. Everything else is read from ``state``."""
+
+    cdc_stack_phase = "infra"
+    cdc_connector_names: tuple = ()
+    cdc_has_committed_offset = True
+    cdc_deployed_snapshot_mode = None
+
+    def __init__(self, state) -> None:
+        self._state = state
+        self.cdc_deployed_parameters = {
+            **(getattr(state, "cdc_deployed_parameters", None) or {}), "MskBootstrapServers": "",
+        }
+
+    def __getattr__(self, name):
+        return getattr(self._state, name)
+
+
+async def _open_plugin_update_dialog(
+    ui, migration_state, job_manager, refresh, *, session, inventory
+) -> None:
+    """Confirm Update CDC plugins: Stop CDC, and then the automatic start, which updates them.
+
+    What would hold that start is looked for first: found after the Stop, it would leave CDC
+    stopped until the operator comes back."""
+    from dsql_migrator.core.s3_provision import PLUGIN_VERSION
+
+    hold = await cdc_start_hold(
+        _AsStopped(migration_state), job_manager, session=session, inventory=inventory
+    )
+    with ui.dialog() as dialog, ui.card().classes("gap-2").style("min-width: 460px"):
+        ui.label(UPDATE_PLUGINS_LABEL).classes("text-lg font-semibold")
+        if hold is not None:
+            render_notice(ui, tone="warning", header=hold[0], body=hold[1])
+            ui.label(
+                "CDC would not start again by itself, so nothing was stopped. Solve this first. "
+                "If you can accept it, choose Stop CDC and then Start CDC: that updates the "
+                "plugins too."
+            ).classes("text-sm text-gray-700")
+            with ui.row().classes("justify-end gap-2 w-full"):
+                ui.button("Close", on_click=dialog.close).props("flat")
+            dialog.open()
+            return
+        ui.label(
+            f"CDC stops and starts again with the plugins {PLUGIN_VERSION}. It continues from "
+            "where it stopped, so no change is lost. Until it runs again, which usually takes "
+            f"{CDC_PLUGIN_UPDATE_TIME}, new changes do not reach Aurora DSQL. You can close the "
+            "browser."
+            + (
+                " If the source connector still takes its first snapshot, it begins that again."
+                if _cdc_source_type(session) is SourceType.POSTGRES
+                else ""
+            )
+        ).classes("text-sm text-gray-700")
+
+        def _go() -> None:
+            dialog.close()
+            _start_cdc_plugin_update(
+                ui, migration_state, job_manager, refresh, session=session, inventory=inventory
+            )
+
+        with ui.row().classes("justify-end gap-2 w-full"):
+            ui.button("Cancel", on_click=dialog.close).props("flat")
+            ui.button(UPDATE_PLUGINS_LABEL, on_click=_go).props("color=primary")
+    dialog.open()
+
+
+def _start_cdc_plugin_update(
+    ui, migration_state, job_manager, refresh, *, session, inventory
+) -> None:
+    """Stop CDC; the end of that job starts it again (:mod:`._cdc_auto_start`)."""
+    if cdc_operation_in_flight(migration_state, job_manager) is not None:
+        refresh()  # another tab was first
+        return
+    job_id = _start_cdc_stop(ui, migration_state, job_manager, refresh, session=session)
+    if job_id is None:
+        return
+    auto_start_of(migration_state).arm(restarts=True)
+    follow_job(migration_state, job_manager, job_id, session=session, inventory=inventory)
+    refresh()
 
 
 def cdc_plugin_advisory(migration_state, session=None) -> Optional[tuple[str, str, str]]:
     """(tone, header, body) while the deployed cdc-stack runs older plugins than this version
     bundles: a warning, or an info where the difference does not matter.
 
-    Start CDC never re-registers the plugins, so such a stack keeps them -- and every
-    defect fixed since -- until Delete + Deploy CDC infrastructure. The version is the one
+    ``None`` for a stopped stack that Start CDC updates
+    (:func:`~dsql_migrator.core.cdc.start_updates_plugins`). One whose connectors run keeps its
+    plugins until they are stopped and started again, and one of version 0.1.617 or earlier
+    until Delete + Deploy CDC infrastructure. The version is the one
     the stack-phase probe read (no AWS call here); unknown says nothing. A stack whose
     plugin already writes every change as the bundled one does (only dead-letter reasons
     gained detail since, core.cdc ``plugin_writes_as_bundled``) gets an ``info`` notice that
@@ -3601,13 +3735,31 @@ def cdc_plugin_advisory(migration_state, session=None) -> Optional[tuple[str, st
     from dsql_migrator.core.s3_provision import PLUGIN_VERSION
 
     deployed = getattr(migration_state, "cdc_deployed_plugin_version", None)
-    if not plugin_version_is_older(deployed, PLUGIN_VERSION):
+    if not plugin_version_is_older(deployed, PLUGIN_VERSION) or _start_updates_plugins(
+        migration_state
+    ):
         return None
     changes = dead_letter_changes_since(deployed, PLUGIN_VERSION)
     postgres = _cdc_source_type(session) is SourceType.POSTGRES
-    if plugin_writes_as_bundled(deployed, postgres=postgres) and changes is not None:
-        if not changes:
-            return None
+    writes_the_same = plugin_writes_as_bundled(deployed, postgres=postgres) and changes is not None
+    if writes_the_same and not changes:
+        return None
+    if _plugins_update_in_place(migration_state):
+        return (
+            "info" if writes_the_same else "warning",
+            "This CDC infrastructure runs older CDC plugins",
+            f"CDC runs with the plugins {deployed}, and this version of the tool bundles "
+            f"{PLUGIN_VERSION}. "
+            + (
+                "No action is needed: the new ones write every change the same way, and only "
+                f"add detail to dead-letter reasons ({'; '.join(changes)})."
+                if writes_the_same
+                else "The fixes made since then do not reach this pipeline yet."
+            )
+            + f" CDC gets {PLUGIN_VERSION} when it is stopped and started again, and it "
+            "continues from where it stopped.",
+        )
+    if writes_the_same:
         return (
             "info",
             "This CDC infrastructure runs older CDC plugins",
@@ -5668,9 +5820,10 @@ def _topic_name_context(migration_state, *, deploy: bool) -> "dict[str, object]"
     - ``sink_plugin``: with ``deploy`` (Deploy CDC infrastructure; before the load, while no
       stack is deployed or this session's deploy is creating one), the plugin this version
       bundles (core.s3_provision PLUGIN_VERSION): the deploy uploads it and records it as the
-      new stack's PluginVersion. Otherwise (Start CDC, Retry CDC) the deployed stack's PluginVersion, read
-      by the stack-phase probe (``cdc_deployed_plugin_version``): Start CDC never re-registers
-      the plugins. Not read (``None``) is judged as the oldest, as the core backstop judges a
+      new stack's PluginVersion. So is a stopped stack that Start CDC updates. Otherwise
+      (Start CDC, Retry CDC) the deployed stack's PluginVersion, read
+      by the stack-phase probe (``cdc_deployed_plugin_version``).
+      Not read (``None``) is judged as the oldest, as the core backstop judges a
       stack with no PluginVersion. Attach sends no parameter; the Start that follows judges
       the attached stack's plugin.
     - ``dotted_schema_tables``: the tables Evaluation reported DOTTED_SCHEMA_NAME on
@@ -5685,10 +5838,10 @@ def _topic_name_context(migration_state, *, deploy: bool) -> "dict[str, object]"
 
 def _judged_sink_plugin(migration_state, *, deploy: bool) -> object:
     """The sink plugin a CDC check judges the capture for (:func:`_topic_name_context`,
-    :func:`_network_type_context`): with ``deploy`` the one this version bundles
-    (core.s3_provision PLUGIN_VERSION), else the deployed stack's PluginVersion as the
+    :func:`_network_type_context`): with ``deploy``, or when Start CDC updates the plugins,
+    the one this version bundles (core.s3_provision PLUGIN_VERSION), else the deployed stack's PluginVersion as the
     stack-phase probe read it (``None`` when not read, judged as the oldest)."""
-    if deploy:
+    if deploy or _start_updates_plugins(migration_state):
         from dsql_migrator.core.s3_provision import PLUGIN_VERSION
 
         return PLUGIN_VERSION
@@ -9147,7 +9300,14 @@ async def _open_cdc_start_dialog(
         ui.label(  # type: ignore[attr-defined]
             f"This updates the cdc-stack '{stack_name}' to create the source and "
             "sink connectors. They create the CDC topics for your selected tables and "
-            "begin streaming. The MSK cluster, plugins and IAM role are reused (not changed). Each connector "
+            "begin streaming. "
+            + (
+                "The CDC plugins are updated to those of this version of the tool. The MSK "
+                "cluster and the IAM role are"
+                if _start_updates_plugins(migration_state)
+                else "The MSK cluster, plugins and IAM role are"
+            )
+            + " reused (not changed). Each connector "
             "uses MSK Serverless partition quota, so avoid unnecessary retries."
         ).classes("text-sm text-gray-700")
         if conn_blocker:
@@ -11553,6 +11713,10 @@ def _start_cdc_deploy(
                 log_tail=build_msk_connect_controller(
                     region, aws_profile=aws_profile
                 ).connector_log_tail,
+                upload_plugins=partial(
+                    _s3p.ensure_and_upload_plugins, _s3p.build_s3_client(aws_profile, region),
+                    _s3p.build_sts_client(aws_profile, region), region,
+                ),
                 **_mysql_kwargs,
             )
         except CdcDeployError as exc:
@@ -11568,6 +11732,11 @@ def _start_cdc_deploy(
                 if callable(_note):
                     _note(True)
             raise
+        if start_updates_plugins(_pre_params, _s3p.PLUGIN_VERSION):
+            _log_cdc_event(
+                "CDC plugins updated", status=ActivityStatus.SUCCESS,
+                detail=f"{(_pre_params or {}).get('PluginVersion')} to {_s3p.PLUGIN_VERSION}",
+            )
         # This Start just sent this value: it IS the stack's value now, so a Retry before
         # the next probe is judged against it (not the pre-Start one it replaced).
         _sent = dict(apply_column_exclude_chooser(params, _pre_params).filled).get("ColumnExcludeList")
@@ -12491,13 +12660,14 @@ def submit_cdc_teardown(
 
 def _start_cdc_stop(
     ui, migration_state, job_manager, refresh, *, session=None
-) -> None:
-    """Submit Stop CDC (blank MskBootstrapServers → delete connectors) as a job."""
+) -> Optional[str]:
+    """Submit Stop CDC (blank MskBootstrapServers → delete connectors) as a job. Returns its
+    id, or ``None`` when it was not submitted."""
     if _name_in_use(ui, migration_state, session, refresh):
-        return
+        return None
     target, region = _cdc_target_region(ui, session)
     if region is None:
-        return
+        return None
     migration_state.clear_cdc_deploy_log()
     stack_name = migration_state.cdc_stack_name
     job_id, _claimed = submit_cdc_teardown(
@@ -12541,6 +12711,7 @@ def _start_cdc_stop(
     _log_cdc_event("stop CDC connectors", detail=f"stack {stack_name}")
     ui.notify("Stop CDC submitted — removing connectors.", type="positive", position="top")  # type: ignore[attr-defined]
     refresh()
+    return job_id
 
 def _start_cdc_delete(
     ui, migration_state, job_manager, refresh, *, session=None

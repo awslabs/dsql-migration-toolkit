@@ -1642,8 +1642,8 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
     _set_source = getattr(migration_state, "set_cdc_deployed_source", None)
     if callable(_set_source):
         _set_source(cdc_stack_source(own_params))
-    # ...and its PluginVersion: Start CDC never re-registers the plugins, so the CDC step
-    # says when this version bundles a newer sink plugin than the stack runs.
+    # ...and its PluginVersion: the CDC step says when this version bundles newer plugins than
+    # the stack runs.
     _set_plugin = getattr(migration_state, "set_cdc_deployed_plugin_version", None)
     if callable(_set_plugin):
         _set_plugin((_deployed_params or {}).get("PluginVersion"))

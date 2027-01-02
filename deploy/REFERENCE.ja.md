@@ -520,11 +520,12 @@ aws s3api head-bucket --bucket "$TEMPLATE_BUCKET" --expected-bucket-owner "$ACCO
 > [!WARNING]
 > コントロールプレーンは**単一タスク**として実行されるため、置き換え中は短い中断が
 > 予想されます。移行済みのデータ、DSQL クラスター、デプロイ済みの cdc-stack は影響を
-> 受けず、再接続時に復旧します。デプロイ済みの cdc-stack は、デプロイ時のコネクタ
-> プラグインをそのまま使い続けます。Start CDC は新しいプラグインを登録しないため、新しい
-> イメージにより新しい CDC プラグインが同梱されている場合は CDC ステップがその旨を
-> 表示し（*This CDC infrastructure runs older CDC plugins*）、**Delete CDC
-> infrastructure** の後に再デプロイした場合にのみ、そのプラグインが登録されます。
+> 受けず、再接続時に復旧します。稼働中の cdc-stack は、コネクタプラグインをそのまま
+> 使い続けます。新しいイメージにより新しい CDC プラグインが同梱されている場合は CDC ステップが
+> その旨を表示し（*This CDC infrastructure runs older CDC plugins*）、そこにある **Update CDC
+> plugins** が CDC を停止して、新しいプラグインでもう一度開始します。停止中のスタックは、Start CDC が
+> 自動で更新します。0.1.618 より前のバージョンがデプロイした cdc-stack では、**Delete CDC
+> infrastructure** の後に再デプロイする必要があります。
 > セッション状態と Full Load の記録はツールが管理する S3 バケット（`sessions/` と
 > `jobs/` プレフィックス。テンプレートが `DSQL_MIGRATOR_SESSION_STATE_BUCKET` と
 > `DSQL_MIGRATOR_JOB_STATE_BUCKET` を設定します）に保持されるため、同じブラウザで再接続

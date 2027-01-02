@@ -52,7 +52,7 @@ import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Callable, Collection, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, Collection, Mapping, Optional, Sequence
 
 from dsql_migrator.config import SecretValue
 from dsql_migrator.core import cdc_pg_slot
@@ -76,6 +76,7 @@ from dsql_migrator.core.cdc import (
     declared_parameters,
     older_stack_parameter_refusal,
     older_stack_start_refusal,
+    start_updates_plugins,
     start_position_params,
     legacy_column_exclude_key_conflicts,
     cdc_expected_connector_names,
@@ -95,6 +96,9 @@ from dsql_migrator.core.models import (
     SourceConnectionConfig,
     Watermark,
 )
+
+if TYPE_CHECKING:
+    from dsql_migrator.core.s3_provision import PluginUploadResult
 
 # The CdcStackDeployer boto3/CloudFormation wrapper (its data types, the
 # build_cdc_stack_deployer factory, and the _parse_unsupported_azs / _stack_absent_error
@@ -809,6 +813,45 @@ def _wait_stack_settles(
 # -- The four lifecycle operations (JobManager work functions) ---------------
 
 
+def _plugin_parameters(upload) -> dict[str, str]:
+    """The cdc-stack parameters of an upload that both engines have."""
+    return {
+        "PluginBucketArn": upload.bucket_arn,
+        "DsqlSinkPluginS3Key": upload.dsql_sink_key,
+        "PluginVersion": upload.plugin_version,
+    }
+
+
+def _upload_new_plugins(
+    upload_plugins: "Callable[..., PluginUploadResult]",
+    stack_parameters: "Mapping[str, object]",
+    driver: "_StageDriver",
+) -> list[tuple[str, str]]:
+    """Upload the plugins that this version bundles for the stack's source engine, and return
+    the parameters that name them. Each object has its own key, so this changes no stack."""
+    from dsql_migrator.core.models import SourceType
+    from dsql_migrator.core.s3_provision import PLUGIN_VERSION, S3ProvisionError
+
+    postgres = stack_parameters.get("EngineType") == "postgres"
+    driver.log(
+        f"Updating the CDC plugins from {stack_parameters.get('PluginVersion')} to "
+        f"{PLUGIN_VERSION}."
+    )
+    try:
+        upload = upload_plugins(
+            on_progress=driver.log,
+            source_engine=SourceType.POSTGRES if postgres else SourceType.MYSQL,
+        )
+    except S3ProvisionError as exc:
+        raise CdcDeployError(f"The new CDC plugins could not be uploaded: {exc}") from exc
+    source_key = (
+        ("DebeziumPostgresPluginS3Key", upload.debezium_pg_key)
+        if postgres
+        else ("DebeziumPluginS3Key", upload.debezium_key)
+    )
+    return [*_plugin_parameters(upload).items(), source_key]
+
+
 def _patch_plugin_params(params: CdcInfraParams, upload) -> CdcInfraParams:
     """Return a new CdcInfraParams with plugin S3 params filled from the upload.
 
@@ -817,11 +860,7 @@ def _patch_plugin_params(params: CdcInfraParams, upload) -> CdcInfraParams:
     bucket + upload stages run, this fills those four with the upload result so
     ``create_stack`` gets concrete values. Pure (no AWS).
     """
-    updates = {
-        "PluginBucketArn": upload.bucket_arn,
-        "DsqlSinkPluginS3Key": upload.dsql_sink_key,
-        "PluginVersion": upload.plugin_version,
-    }
+    updates = _plugin_parameters(upload)
     # The source plugin key is engine-specific: a MySQL param set carries
     # DebeziumPluginS3Key, a PostgreSQL one carries DebeziumPostgresPluginS3Key.
     # Fill whichever the set already carries; never cross-add the other engine's key
@@ -1295,6 +1334,9 @@ def run_cdc_start(
     # MySQL only: the source gtid_mode this Start's GTID check read (G20), recorded on the
     # stack as StartGtidMode. None sends nothing and the stack keeps its record.
     start_gtid_mode: Optional[str] = None,
+    # s3_provision.ensure_and_upload_plugins for this account and region. None: the stack
+    # keeps the plugins it has.
+    upload_plugins: "Optional[Callable[..., PluginUploadResult]]" = None,
 ) -> None:
     """Start CDC with a SINGLE-pass update that creates both connectors at once.
 
@@ -1334,6 +1376,10 @@ def run_cdc_start(
     the parameters that one has, and is refused before anything changes when that is not
     enough.
 
+    ``upload_plugins``: a stack without connectors whose plugins are older than the bundled
+    ones gets those in the same update (:func:`~dsql_migrator.core.cdc.start_updates_plugins`).
+    If that update fails, CloudFormation gives the stack its earlier plugins back.
+
     ``log_tail`` (optional) is the app's own reader of a connector's worker log. A failed
     connector create is diagnosed from it first, so the cause is named even when the
     deployer's identity (CdcDeployRole) cannot read the log group. ``None`` keeps every
@@ -1360,6 +1406,8 @@ def run_cdc_start(
     it stays out of the connector overrides and the config-changed comparison and is sent only
     with a template that declares it.
     """
+    from dsql_migrator.core.s3_provision import PLUGIN_VERSION
+
     driver = _StageDriver(
         handle, stages=CDC_START_STAGES, on_log=on_log, sleep=sleep
     )
@@ -1393,10 +1441,17 @@ def run_cdc_start(
         params = apply_column_exclude_chooser(params, discovery.current_parameters)
         # Re-keyed tables (G15): keyed on the SOURCE primary key in the change stream -- so
         # every change to a row stays in order -- only when the DEPLOYED sink plugin reads
-        # SinkKeyColumns. PluginVersion changes only on Deploy infra (a Start carries it
-        # forward), so it is judged against THIS describe; an older or unknown plugin keeps
+        # SinkKeyColumns. It is judged against THIS describe, or for the bundled plugins when
+        # this Start gives the stack those; an older or unknown plugin keeps
         # the composite-key routing every plugin applies, and the log says why.
-        _plugin = (discovery.current_parameters or {}).get("PluginVersion")
+        _new_plugins = upload_plugins is not None and start_updates_plugins(
+            discovery.current_parameters, PLUGIN_VERSION
+        )
+        _plugin = (
+            PLUGIN_VERSION
+            if _new_plugins
+            else (discovery.current_parameters or {}).get("PluginVersion")
+        )
         _routed = choose_rekey_routing(params, _plugin)
         for _line in rekey_routing_log_lines(params, _routed, _plugin):
             driver.log(_line)
@@ -1434,8 +1489,7 @@ def run_cdc_start(
         # A captured table whose name CDC cannot stream would fail the topic creation, never
         # be captured (trimmed into a legal name) or fail in the sink (a '.' inside a table
         # name on a sink plugin older than DOTTED_TABLE_MIN_PLUGIN_VERSION): refused here too.
-        # Judged for the DEPLOYED sink plugin, read from THIS describe (_plugin above; a
-        # Start carries PluginVersion forward, only Deploy infra changes it), so neither a
+        # Judged for the sink plugin that will run (_plugin above), so neither a
         # Retry CDC nor a UI that judged an earlier read can start such a table on a sink
         # that would misread it. A stack with no PluginVersion is judged as the oldest.
         _topic_refusal = topic_name_refusal(params.filled, sink_plugin=_plugin)
@@ -1461,6 +1515,11 @@ def run_cdc_start(
         _preflight = getattr(deployer, "preflight_template", None)
         if callable(_preflight):
             _preflight(template_body)
+        _plugin_params = (
+            _upload_new_plugins(upload_plugins, discovery.current_parameters, driver)
+            if _new_plugins
+            else []
+        )
         driver.stage("validate_params", "DONE")
 
         if driver.cancelled:
@@ -1591,6 +1650,7 @@ def run_cdc_start(
                 [
                     ("MskBootstrapServers", bootstrap),
                     ("DeploySink", "true"),
+                    *_plugin_params,
                     *start_position,
                     *connector_overrides,
                 ],

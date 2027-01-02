@@ -1143,8 +1143,10 @@ bundled Debezium connector's own tested versions end at 16.
 ### CDC infrastructure deployed by an earlier version
 
 A CDC stack keeps the CDC plugins and settings it was deployed with when you upgrade the
-tool. The CDC step tells you when a stack runs older CDC plugins. To get the current
-behavior, **Delete CDC infrastructure** and deploy it again, ideally before the Full Load.
+tool. The CDC step tells you when a stack runs older CDC plugins. You can
+[update the plugins](04-cdc-and-dsql-constraints.md#cdc-infrastructure-with-older-cdc-plugins)
+of a stack that version 0.1.618 or later deployed. For an earlier stack, **Delete CDC
+infrastructure** and deploy it again, ideally before the Full Load.
 
 #### What a redeploy after the load costs
 

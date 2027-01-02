@@ -599,9 +599,9 @@ class DataMigrationState:
         # preview show what Start CDC will send: a stack deployed with the 0.1.561 form
         # keeps it (core.cdc.choose_column_exclude_value). Transient/session-only.
         self.cdc_deployed_column_exclude_list: Optional[str] = None
-        # The DEPLOYED stack's PluginVersion, from the same phase probe. Start CDC never
-        # re-registers the plugins, so the CDC step warns while it is older than the one this
-        # version bundles (core.s3_provision.PLUGIN_VERSION). None: no stack, or not read.
+        # The DEPLOYED stack's PluginVersion, from the same phase probe. The CDC step warns while
+        # it is older than the one this version bundles (core.s3_provision.PLUGIN_VERSION),
+        # unless the next Start CDC updates it. None: no stack, or not read.
         # Transient/session-only.
         self.cdc_deployed_plugin_version: Optional[str] = None
         # Every parameter of the DEPLOYED stack, from the same phase probe: a stack an earlier

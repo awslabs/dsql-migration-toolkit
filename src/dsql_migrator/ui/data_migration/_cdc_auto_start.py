@@ -5,6 +5,7 @@
 
 The operator asks for it when they start the load, or when they deploy the infrastructure.
 Both are background jobs: whichever ends last starts CDC, with or without an open browser.
+Update CDC plugins uses it too: it stops CDC, and the end of that job starts CDC again.
 The start is the one that Start CDC and Retry CDC make (``_start_cdc_deploy``), after the
 checks that the Start CDC dialog makes. Where the dialog would stop the operator or warn
 them, CDC does not start, and the page and the activity log say why.
@@ -48,13 +49,15 @@ class CdcAutoStart:
 
     def __init__(self) -> None:
         self.armed = False
+        #: CDC ran and is being stopped to be started again: it waits for no Full Load.
+        self.restarts = False
         self.held: Optional[Hold] = None
         #: The checks run now; a call that comes meanwhile makes them run again.
         self.checking = False
         self.again = False
 
-    def arm(self, on: bool = True) -> None:
-        self.armed, self.held = on, None
+    def arm(self, on: bool = True, *, restarts: bool = False) -> None:
+        self.armed, self.restarts, self.held = on, restarts, None
 
     def disarm(self) -> None:
         self.arm(False)
@@ -89,7 +92,8 @@ def held_of(migration_state) -> Optional[Hold]:
 def follow_job(
     migration_state, job_manager, job_id: Optional[str], *, session, inventory
 ) -> None:
-    """Try the automatic start when ``job_id`` (a Full Load or an infrastructure deploy) ends.
+    """Try the automatic start when ``job_id`` (a Full Load, a deploy of the infrastructure or
+    a Stop CDC) ends.
 
     It redraws no page: another step may be open then, with a form half filled in. An open
     page sees the change itself (:func:`render_auto_start`)."""
@@ -163,13 +167,16 @@ async def _start_or_hold(
     another = stack_click_block(migration_state, session)
     if another is not None:
         return another[0], ""  # the CDC step has the rest, with the field for another name
-    if getattr(migration_state, "cdc_connector_names", None):
+    phase = getattr(migration_state, "cdc_stack_phase", None)
+    # MSK Connect may still list the connectors that the stack has just removed.
+    if getattr(migration_state, "cdc_connector_names", None) and not (
+        auto.restarts and phase == "infra"
+    ):
         auto.disarm()  # CDC runs, or was started meanwhile
         return None
     error = getattr(migration_state, "cdc_probe_error", None)
     if error:
         return "The CDC infrastructure could not be read", str(error)
-    phase = getattr(migration_state, "cdc_stack_phase", None)
     if phase == "absent":
         return _NOT_DEPLOYED if failed else None
     if phase != "infra":
@@ -188,6 +195,7 @@ async def _start_or_hold(
     if not auto.armed or auto_start_of(migration_state) is not auto:
         return None  # turned off, or started over, while the checks ran
     refusals: list[Hold] = []
+    restarts = auto.restarts  # a start turns this off
     started = _cdc_ui._start_cdc_deploy(
         None, migration_state, job_manager, lambda: None, inventory=inventory, session=session,
         on_refused=lambda header, body: refusals.append((header, body)),
@@ -195,7 +203,9 @@ async def _start_or_hold(
     if started:
         _log(
             "CDC started by itself", ActivityStatus.INFO,
-            "the Full Load and the CDC infrastructure are ready"
+            "to run the CDC plugins of this version"
+            if restarts
+            else "the Full Load and the CDC infrastructure are ready"
             if _loads(migration_state)
             else "the CDC infrastructure is ready",
         )
@@ -228,12 +238,17 @@ def waits_for(migration_state, job_manager, session, *, probed: bool = True) -> 
     ``probed``: also count infrastructure that the last read of the account did not find.
     """
     from dsql_migrator.ui.data_migration._cdc_state import cdc_infra_deploy_in_flight
+    from dsql_migrator.ui.data_migration._table_set_lock import cdc_stop_in_flight
     from dsql_migrator.ui.data_migration._cdc_ui import cdc_infra_prep_state
     from dsql_migrator.ui.data_migration._models import MigrationType
 
+    if cdc_stop_in_flight(migration_state, job_manager):
+        return "its connectors are removed"
     migration_type = getattr(migration_state, "migration_type", None)
     waits = []
-    if migration_type is MigrationType.FULL_LOAD_AND_CDC:
+    if auto_start_of(migration_state).restarts:
+        pass  # CDC ran before: the load is done, whatever this session still knows of it
+    elif migration_type is MigrationType.FULL_LOAD_AND_CDC:
         if not _load_is_done(migration_state, job_manager, session):
             waits.append("every table is loaded")
     elif migration_type is not MigrationType.CDC_ONLY:

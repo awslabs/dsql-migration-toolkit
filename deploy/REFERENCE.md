@@ -523,11 +523,12 @@ this account?* in the security notes below.
 > [!WARNING]
 > The control plane runs as a **single task**, so expect a brief interruption
 > during replacement. Your migrated data, the DSQL cluster, and a deployed
-> cdc-stack are unaffected and recovered on reconnect. A deployed cdc-stack keeps
-> the connector plugins it was deployed with: Start CDC never registers new ones, so
-> when the new image bundles newer CDC plugins, the CDC step says so (*This CDC
-> infrastructure runs older CDC plugins*), and only **Delete CDC infrastructure**
-> and a new deploy register them. The session state and the Full Load record are kept
+> cdc-stack are unaffected and recovered on reconnect. A running cdc-stack keeps
+> its connector plugins: when the new image bundles newer ones, the CDC step says so
+> (*This CDC infrastructure runs older CDC plugins*), and **Update CDC plugins** there
+> stops and starts CDC with them. Start CDC updates a stopped stack by itself. A
+> cdc-stack deployed by a version before 0.1.618 needs **Delete CDC infrastructure**
+> and a new deploy instead. The session state and the Full Load record are kept
 > in the tool's managed S3 bucket (`sessions/` and `jobs/` prefixes; the template sets
 > `DSQL_MIGRATOR_SESSION_STATE_BUCKET` and `DSQL_MIGRATOR_JOB_STATE_BUCKET`), so the
 > same browser reconnects to the same step with its Evaluation result, schema choices,
