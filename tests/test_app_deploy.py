@@ -103,6 +103,7 @@ def _defaults(template: bytes) -> list[tuple[str, str]]:
 @pytest.fixture(autouse=True)
 def _no_region_from_this_shell(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
 
 
 def _error(code: str, operation: str = "Op", message: str = "no") -> ClientError:

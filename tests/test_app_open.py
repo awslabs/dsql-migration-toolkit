@@ -145,6 +145,7 @@ CTRL_C = KeyboardInterrupt()
 @pytest.fixture(autouse=True)
 def _no_region_from_this_shell(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
 
 
 @pytest.fixture
