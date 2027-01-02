@@ -5,6 +5,30 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.623
+
+From this release (2027-01-02) on, a new app on ECS Fargate opens through AWS Systems Manager Session Manager. It needs no load balancer, certificate or VPN.
+
+### Added
+
+- **`open` opens the app in your browser.** `uv run dsql-migration-toolkit open` forwards a port of your machine to the app, on ECS Fargate and on a single EC2 host. It connects again when the session ends or the app's task is replaced. Your machine needs the Session Manager plugin.
+- **`deploy --access` chooses how the app opens:** `session-manager` or `load-balancer`. It also changes an existing stack.
+- **`deploy` works in a VPC that reaches Aurora DSQL only through a VPC endpoint (AWS PrivateLink).** It finds the cluster's endpoint, and Connect starts with the cluster's private host name. Before, Connect started with the public one, which does not connect there.
+
+### Changed
+
+- **`deploy` makes a new Fargate stack without a load balancer.** The app has no inbound rule, and IAM decides who can open it. The deployment guide has a policy that allows only that. For a team that opens the app by URL, give `--access load-balancer`. `--public`, `--certificate`, `--self-signed` and `--allow-cidr` still make a load balancer.
+
+### Fixed
+
+- **Apps that you open on `localhost` no longer end each other's session.** Before, opening a second deployed app, or the tool on your own machine, gave the first one an empty session.
+
+### Upgrade notes
+
+- **An existing stack keeps its load balancer.** To remove it, run `deploy --access session-manager`, before a migration starts or after it ends. The app gets a new address, and the browser starts a new session there.
+- **The template's own default is still a load balancer.** If you deploy it without `deploy`, set `AppAccess=session-manager`.
+- **CDC: the plugins stay at v66.** Running CDC infrastructure goes on as before.
+
 ## v0.1.622
 
 From this release (2027-01-02) on, you can update the CDC plugins without a new CDC deployment.

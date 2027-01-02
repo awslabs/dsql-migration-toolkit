@@ -5,6 +5,30 @@ _언어: [English](CHANGELOG.md) | **한국어** | [日本語](CHANGELOG.ja.md)_
 이 프로젝트의 주요 변경 사항을 기록합니다. [유의적 버전(semver)](https://semver.org/)을
 따르며, 버그 수정은 패치 릴리스로 올립니다.
 
+## v0.1.623
+
+이 릴리스(2027-01-02)부터 ECS Fargate에 새로 배포한 앱은 AWS Systems Manager Session Manager로 엽니다. 로드 밸런서, 인증서, VPN이 필요 없습니다.
+
+### 추가
+
+- **`open`이 앱을 브라우저에서 엽니다.** `uv run dsql-migration-toolkit open`은 내 컴퓨터의 포트를 앱으로 포워드합니다. ECS Fargate와 단일 EC2 호스트에서 쓸 수 있습니다. 세션이 끝나거나 앱의 태스크가 교체되면 다시 연결합니다. 내 컴퓨터에 Session Manager 플러그인이 필요합니다.
+- **`deploy --access`로 앱을 여는 방법을 고릅니다.** `session-manager`와 `load-balancer`가 있습니다. 이미 있는 스택도 이 옵션으로 바꿉니다.
+- **VPC 엔드포인트(AWS PrivateLink)로만 Aurora DSQL에 연결되는 VPC에서도 `deploy`가 동작합니다.** 클러스터의 엔드포인트를 찾고, Connect 화면에 클러스터의 프라이빗 호스트 이름을 채웁니다. 이전에는 그런 VPC에서 연결되지 않는 공개 이름이 채워졌습니다.
+
+### 변경
+
+- **`deploy`가 새 Fargate 스택을 로드 밸런서 없이 만듭니다.** 앱에는 인바운드 규칙이 없고, 누가 열 수 있는지는 IAM이 정합니다. 앱을 여는 권한만 주는 정책은 배포 가이드에 있습니다. 팀이 URL로 열어야 하면 `--access load-balancer`를 지정하세요. `--public`, `--certificate`, `--self-signed`, `--allow-cidr`를 쓰면 지금처럼 로드 밸런서를 만듭니다.
+
+### 수정
+
+- **`localhost`로 여는 앱들이 서로의 세션을 끊지 않습니다.** 이전에는 배포된 다른 앱이나 내 컴퓨터의 도구를 열면, 먼저 연 앱이 빈 세션으로 바뀌었습니다.
+
+### 업그레이드 참고
+
+- **이미 있는 스택은 로드 밸런서를 그대로 유지합니다.** 없애려면 마이그레이션을 시작하기 전이나 끝난 뒤에 `deploy --access session-manager`를 실행하세요. 앱의 주소가 바뀌고, 브라우저는 그 주소에서 새 세션을 시작합니다.
+- **템플릿 자체의 기본값은 여전히 로드 밸런서입니다.** `deploy` 없이 템플릿을 직접 배포한다면 `AppAccess=session-manager`를 지정하세요.
+- **CDC: 플러그인은 v66 그대로입니다.** 실행 중인 CDC 인프라는 그대로 동작합니다.
+
 ## v0.1.622
 
 이 릴리스(2027-01-02)부터 CDC 인프라를 다시 배포하지 않고 CDC 플러그인을 업데이트할 수 있습니다.
