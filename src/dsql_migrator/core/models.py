@@ -1464,6 +1464,12 @@ class MigrationJob(BaseModel):
     # Live UI state, never stored: the run's last work updates the identity sequence of each
     # table it loaded -- (the table it is at, how many there are). None before that.
     identity_sync: Optional[tuple[int, int]] = Field(default=None, exclude=True)
+    # The loaded tables whose identity sequence the last update could not move past the loaded
+    # rows, with the reason (value-free). A later update, of Validation or Cut over too, takes a
+    # table out. Left OUT of the payload while empty, as recreated_tables is.
+    identity_sync_failed: dict[str, str] = Field(
+        default_factory=dict, exclude_if=lambda v: not v
+    )
     # Retry lineage for the job-keyed error log: table name -> the job id whose error
     # records are AUTHORITATIVE for that table. A retry runs under a NEW job_id (the job
     # manager enforces id uniqueness), and ``_seed_retry_chunks`` carries non-retried

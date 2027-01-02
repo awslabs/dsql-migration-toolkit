@@ -226,7 +226,7 @@ def test_a_stop_keeps_the_report_and_says_that_the_sequences_are_not_done(starte
     run.page()
     ((_text, stop),) = [c for c in run.ui.clicks if c[0] == "Stop updating"]
     stop()
-    assert "Stopping after the current table" in run.ui.texts
+    assert "Stopping after the current tables" in run.ui.texts
     run.finish()
     assert run.s.manager.get_status(run.s.vstate.job_id).status == "CANCELLED"
     run.poll()

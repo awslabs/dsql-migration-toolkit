@@ -665,6 +665,22 @@ def resync_identity_sequences(
     return partition_identity_sync(result)
 
 
+def settle_moved_identities(
+    job_manager: object, migration_state: object, tables: "Sequence[str]",
+    failed: "Mapping[str, str]",
+) -> None:
+    """Take the tables this update covered and did not fail out of the Full Load's own list of
+    sequences it could not move, so that step stops asking for a Validation."""
+    from dsql_migrator.ui.data_migration._full_load_engine import settle_identity_failures
+
+    if "<connection>" in failed:
+        return  # it did not run
+    settle_identity_failures(
+        job_manager, getattr(migration_state, "job_id", None),
+        [name for name in tables if name not in failed],
+    )
+
+
 def _connection_prerequisite_notices(
     session: object, *, inventory_ready: bool
 ) -> "list[tuple[str, str, str]]":
@@ -4418,6 +4434,7 @@ def build_validation_screen(
                     heartbeat=_sync_beat,
                     should_stop=_sync_stopped,
                 )
+                settle_moved_identities(job_manager, migration_state, _names, failed)
                 if validation_state.run_is_current(_run_started):
                     validation_state.set_identity_sync(
                         advanced, failed,
@@ -5634,7 +5651,7 @@ def _render_identity_sync_progress(
         stopping = job_id is not None and job_manager.is_cancel_requested(job_id)
         progress = validation_state.identity_sync_progress
         status_label.set_text(
-            "Stopping after the current table" if stopping else _identity_sync_label(progress)
+            "Stopping after the current tables" if stopping else _identity_sync_label(progress)
         )
         stop_button.set_enabled(not stopping)
         progress_bar.set_visibility(progress is not None and not stopping)

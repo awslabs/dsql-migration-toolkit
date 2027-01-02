@@ -618,23 +618,8 @@ def _sync_identity_sequences_after_load(
             extras["heartbeat"] = heartbeat
         return sync(list(table_names), connection_factory=_factory, **extras) or {}
     except Exception as exc:  # noqa: BLE001 - never fail a completed load on this
-        log_activity(
-            ActivityCategory.FULL_LOAD,
-            "identity sequence sync failed",
-            # FAILURE, not INFO: an unrepaired identity sequence is a post-cut-over
-            # duplicate-key outage, so it must stand out in the audit trail even though
-            # the load itself succeeded.
-            status=ActivityStatus.FAILURE,
-            detail=(
-                f"Could not advance target identity sequences: "
-                f"{safe_error_message(exc)}. If any target table uses an identity "
-                "primary key, run ALTER TABLE <t> ALTER COLUMN <pk> RESTART WITH "
-                "<max(pk)+1> before cut-over, or the application's first insert will "
-                "hit a duplicate key."
-            ),
-            exc=exc,
-        )
-        return {}
+        # It never ran, so no table is synced: each is a failure, never "nothing to do".
+        return dict.fromkeys(table_names, safe_error_message(exc))
 
 
 # ---------------------------------------------------------------------------
@@ -6055,7 +6040,7 @@ def _log_identity_sequence_sync_outcome(synced: "Mapping[str, object]") -> None:
             detail=(
                 f"{len(real_failed)} identity sequence(s) could NOT be advanced past the "
                 f"loaded rows; the application's first insert after cut-over may "
-                f"collide — advance them manually before cut-over: {fdetail}"
+                f"collide — run Validation, which updates them again: {fdetail}"
             ),
         )
     if not_identity:
@@ -6066,6 +6051,58 @@ def _log_identity_sequence_sync_outcome(synced: "Mapping[str, object]") -> None:
             status=ActivityStatus.FAILURE,
             detail=not_identity_detail(not_identity),
         )
+
+
+def settle_identity_failures(
+    job_manager: object,
+    job_id: "Optional[str]",
+    tables: "Sequence[str]",
+    failed: "Optional[Mapping[str, str]]" = None,
+) -> None:
+    """Bring ``MigrationJob.identity_sync_failed`` of a finished load up to date after an
+    update of ``tables``: ``failed`` are those it could not move, every other one is settled.
+    Without ``job_id``, or once the record is gone, there is nothing to keep."""
+    from dsql_migrator.core.job_manager import JobNotFoundError
+
+    if job_id is None or job_manager is None:
+        return
+    try:
+        if not failed and not job_manager.get_status(job_id).identity_sync_failed:  # type: ignore[attr-defined]
+            return  # the usual case: nothing was left, and the record is not stored again
+        job_manager.apply_update(  # type: ignore[attr-defined]
+            job_id, lambda job: _set_identity_failures(job, tables, failed or {})
+        )
+    except JobNotFoundError:
+        pass
+
+
+def _set_identity_failures(
+    job: MigrationJob, tables: "Sequence[str]", failed: "Mapping[str, str]"
+) -> None:
+    settled = set(tables)
+    kept = {n: why for n, why in job.identity_sync_failed.items() if n not in settled}
+    job.identity_sync_failed = {**kept, **failed}
+
+
+def _record_identity_failures(
+    handle: JobHandle, tables: "Sequence[str]", synced: "Mapping[str, object]"
+) -> None:
+    """Keep on the run's own record what its identity sync could not move, for the step's
+    notice: the log alone was where nobody looked."""
+    failed = unmoved_identity_sequences(synced)
+    if failed:
+        handle.update(lambda job: _set_identity_failures(job, tables, failed))
+
+
+def unmoved_identity_sequences(synced: "Mapping[str, object]") -> "dict[str, str]":
+    """The failures of a :func:`sync_identity_sequences` result that another try can settle:
+    ``{table: reason}``. A key that is no identity has no sequence (Validation reports it)."""
+    from dsql_migrator.core.target_introspector import (
+        partition_identity_sync,
+        split_not_identity,
+    )
+
+    return split_not_identity(partition_identity_sync(synced)[1])[0]
 
 
 def sync_identity_sequences_for_tables(
@@ -6108,19 +6145,7 @@ def sync_identity_sequences_for_tables(
             kwargs["heartbeat"] = heartbeat
         synced = sync(list(table_names), connection_factory=_factory, **kwargs) or {}
     except Exception as exc:  # noqa: BLE001 - never fail the accept on this follow-up
-        log_activity(
-            ActivityCategory.FULL_LOAD,
-            "identity sequence sync failed",
-            status=ActivityStatus.FAILURE,
-            detail=(
-                f"Could not advance target identity sequences after accepting the gap: "
-                f"{safe_error_message(exc)}. If any target table uses an identity "
-                "primary key, run ALTER TABLE <t> ALTER COLUMN <pk> RESTART WITH "
-                "<max(pk)+1> before cut-over, or re-run Validation to sync them."
-            ),
-            exc=exc,
-        )
-        return {}
+        synced = dict.fromkeys(table_names, safe_error_message(exc))  # no table is synced
     _log_identity_sequence_sync_outcome(synced)
     return synced
 
@@ -6199,10 +6224,11 @@ def _finalize_run(
             # cancelled run is skipped for the same reason. (The accepted-quarantine
             # branch below is ALSO a completed load and syncs too -- quarantined rows are
             # permanently dropped, so MAX(pk) is final there as well.)
-            _log_identity_sequence_sync(
+            _synced = _log_identity_sequence_sync(
                 inputs, _sync_names, sync=sync_sequences,
                 heartbeat=_identity_sync_heartbeat(handle, len(_sync_names)),
             )
+            _record_identity_failures(handle, _sync_names, _synced)
         else:
             # A run the OPERATOR stopped returned here silently, so the audit log held a
             # "run started" line and nothing else -- the same dangling-start shape as an
@@ -6278,10 +6304,11 @@ def _finalize_run(
         # (nextval=1) after an accepted-gap load, so the app's first insert after
         # cut-over collided with a migrated id (duplicate key 23505) -- and only if the
         # operator happened to run Validation (v0.1.266 re-sync) was it repaired.
-        _log_identity_sequence_sync(
+        _synced = _log_identity_sequence_sync(
             inputs, _sync_names, sync=sync_sequences,
             heartbeat=_identity_sync_heartbeat(handle, len(_sync_names)),
         )
+        _record_identity_failures(handle, _sync_names, _synced)
         return
     # Name the affected tables and their reasons. "1 of 8 table(s) did not fully load"
     # is a count, not a diagnosis: reading it later tells you a run failed but not which

@@ -175,7 +175,9 @@ from dsql_migrator.ui.data_migration._full_load_engine import (
     new_start_point_refusal,
     run_full_load,
     identity_sync_extras,
+    settle_identity_failures,
     sync_identity_sequences_for_tables,
+    unmoved_identity_sequences,
     run_full_load_retry,
     # The explicit "Apply foreign keys" action runs the SAME engine pass the load used to
     # run automatically (aliased, since `_apply_foreign_keys` is the engine's private name).
@@ -2837,14 +2839,19 @@ def build_data_migration_screen(
                 if target_config is not None and selected_names:
                     _sync_names = list(selected_names)
                     _sync_profile = session.aws_profile
+                    _sync_job_id = migration_state.job_id
 
                     def _sync_after_accept(_handle: JobHandle) -> None:
                         # The source floor too, as every post-load sync (read here, in the
                         # job: it reads the source), and one beat per table.
-                        sync_identity_sequences_for_tables(
+                        _synced = sync_identity_sequences_for_tables(
                             target_config, _sync_names, aws_profile=_sync_profile,
                             extras=_post_load_sync_extras(_sync_names),
                             heartbeat=getattr(_handle, "heartbeat", None),
+                        )
+                        settle_identity_failures(
+                            job_manager, _sync_job_id, _sync_names,
+                            unmoved_identity_sequences(_synced or {}),
                         )
 
                     job_manager.submit(_sync_after_accept)

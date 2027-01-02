@@ -1291,7 +1291,8 @@ class _DyingConnection(_SeqConnection):
 
 @pytest.mark.parametrize("tables", [5, 500])
 def test_the_identity_sync_does_not_wait_for_a_connection_per_table(monkeypatch, tables) -> None:
-    """A target that did not answer cost 10 s for each table: more than an hour for 500."""
+    """A target that did not answer cost 10 s for each table: more than an hour for 500. One
+    worker here, for the order; tests/test_identity_sync_many_tables.py has several."""
     from dsql_migrator.core import target_introspector as module
 
     slept: list = []
@@ -1305,7 +1306,7 @@ def test_the_identity_sync_does_not_wait_for_a_connection_per_table(monkeypatch,
         raise _connection_timeout()
 
     names = [f"app.t{n}" for n in range(tables)]
-    out = module.sync_identity_sequences(names, connection_factory=connect)
+    out = module.sync_identity_sequences(names, connection_factory=connect, workers=1)
     assert len(attempts) == 1 + 3 and slept == [1.0, 2.0]
     # The tables that were synced keep their result; every other one is named as not synced.
     assert out == {

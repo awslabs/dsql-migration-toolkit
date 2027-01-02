@@ -271,6 +271,7 @@ def _run_cutover_identity_sync(
     refresh: "Optional[Callable[[], None]]" = None,
     extras: "Optional[Callable[[Sequence[str]], Mapping[str, object]]]" = None,
     identity_tables: "Optional[Callable[[], Sequence[str]]]" = None,
+    migration_state: object = None,
 ) -> None:
     """Advance identity sequences past the current target ``MAX(pk)`` (operator action).
 
@@ -350,6 +351,7 @@ def _run_cutover_identity_sync(
                     status=ActivityStatus.FAILURE,
                     detail=not_identity_detail(not_identity),
                 )
+        settle_moved_identities(job_manager, migration_state, table_names, failed)
         validation_state.set_cutover_identity_sync(advanced, failed, covered=table_names)
         if refresh is not None:
             refresh()
@@ -2080,6 +2082,7 @@ def build_cutover_screen(
                     session, eval_store, conversion_store, session_id,
                     migration_state=migration_state,
                 ),
+                migration_state=migration_state,
             )
 
         # For a CDC migration, foreign keys were deferred during the stream; the runbook's
@@ -4684,6 +4687,7 @@ from dsql_migrator.ui.validation import (  # noqa: E402
     full_load_covered_tables,
     orphan_sign_off,
     resync_identity_sequences,
+    settle_moved_identities,
     row_counts_only_header,
     session_exclusion_split,
     stale_tables_hold,

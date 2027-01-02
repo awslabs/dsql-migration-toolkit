@@ -110,7 +110,7 @@ def test_the_bar_and_its_text_say_the_share_of_the_rows() -> None:
     assert job.progress_pct == 50.0  # stored and read elsewhere: tables
 
 
-def test_without_an_estimate_the_bar_counts_tables_as_before() -> None:
+def test_without_an_estimate_the_bar_counts_tables() -> None:
     job = _job(
         ChunkState(chunk_id="app.a", status="DONE", rows_loaded=100),
         ChunkState(chunk_id="app.b", status="IN_PROGRESS", rows_loaded=30),
@@ -120,7 +120,16 @@ def test_without_an_estimate_the_bar_counts_tables_as_before() -> None:
     ui = _ProgressUi()
     fl._render_full_load_progress(ui, job, build_full_load_table_rows(job))
     assert ui.bar == 0.5
-    assert "Overall: 50.0% complete, 1/2 tables settled" in ui.texts
+    assert "Overall: 1 of 2 tables done" in ui.texts
+
+
+def test_the_first_line_of_a_run_is_not_a_share_of_nothing() -> None:
+    # Before the watermark there is no estimate: it read "0.0% complete, 0/2 tables settled".
+    job = _job(ChunkState(chunk_id="app.a"), ChunkState(chunk_id="app.b"))
+    job.watermark = None
+    ui = _ProgressUi()
+    fl._render_full_load_progress(ui, job, build_full_load_table_rows(job))
+    assert ui.bar == 0.0 and "Overall: 0 of 2 tables done" in ui.texts
 
 
 def test_a_finished_load_is_not_about_a_share() -> None:

@@ -12476,11 +12476,13 @@ def test_sync_identity_sequences_for_tables_never_raises_and_no_tables_is_noop()
     assert sync_identity_sequences_for_tables(target, [], sync=no_tables_spy) == {}
     assert no_tables_spy.calls == []
 
-    # A sync that raises is swallowed (best-effort follow-up), returns empty.
+    # A sync that raises is swallowed (best-effort follow-up), and no table reads as synced.
     def _raise(names, *, connection_factory):
         raise RuntimeError("connection refused")
 
-    assert sync_identity_sequences_for_tables(target, ["t"], sync=_raise) == {}
+    assert sync_identity_sequences_for_tables(target, ["t"], sync=_raise) == {
+        "t": "RuntimeError: connection refused"
+    }
 
 
 def test_accept_quarantine_syncs_identity_over_migration_scope(monkeypatch) -> None:  # noqa: ANN001
@@ -17860,13 +17862,10 @@ def test_identity_sequence_sync_never_fails_a_completed_load() -> None:
     def _boom(_names, **_kw):
         raise RuntimeError("DSQL unreachable")
 
-    # Swallowed, and reported as {} so the caller logs nothing misleading.
-    assert (
-        _engine._sync_identity_sequences_after_load(
-            _Inputs(), ["ecommerce.orders"], sync=_boom
-        )
-        == {}
-    )
+    # Swallowed, and every table is a failure: {} read as "nothing to do".
+    assert _engine._sync_identity_sequences_after_load(
+        _Inputs(), ["ecommerce.orders"], sync=_boom
+    ) == {"ecommerce.orders": "RuntimeError: DSQL unreachable"}
     # No tables -> no connection attempt at all.
     assert _engine._sync_identity_sequences_after_load(_Inputs(), [], sync=_boom) == {}
 

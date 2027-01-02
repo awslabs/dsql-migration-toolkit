@@ -22,7 +22,7 @@ import logging
 import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from typing import Callable, Mapping, NamedTuple, Optional, Sequence
+from typing import Callable, Collection, Mapping, NamedTuple, Optional, Sequence
 
 from dsql_migrator.core.batched_import import is_unconfirmed_index_failure
 from dsql_migrator.core.error_log import ErrorLogStore
@@ -65,7 +65,9 @@ from dsql_migrator.ui.data_migration._full_load_engine import (
     full_load_progress_caption,
     job_status_to_step_status,
     new_start_point_block,
+    settle_identity_failures,
     sync_identity_sequences_for_tables,
+    unmoved_identity_sequences,
 )
 from dsql_migrator.ui.data_migration._models import (
     MigrationType,
@@ -2190,6 +2192,8 @@ def _render_full_load_step(
             quarantine_accepted=_gap_accepted,
             indexes_pending=len(index_pending_tables(current)),
         )
+        if not running:
+            _render_identity_sync_failures(ui, current, {row.table for row in rows})
         # The action the banner just described, directly beneath its verdict.
         _render_accept_quarantine_action(
             ui,
@@ -3059,6 +3063,33 @@ def view_gap_accepted(migration_state, job, view) -> bool:
     )
 
 
+def _render_identity_sync_failures(ui, job: MigrationJob, tables: "Collection[str]") -> None:
+    """The sequences the load could not move past its rows, of the tables the step shows."""
+    failed = {
+        name: why for name, why in sorted(job.identity_sync_failed.items()) if name in tables
+    }
+    if not failed:
+        return
+    shown = list(failed.items())[:5]
+    more = len(failed) - len(shown)
+    one = len(failed) == 1
+    render_notice(
+        ui,
+        tone="warning",
+        header=(
+            f"The identity {'sequence' if one else 'sequences'} of {len(failed):,} "
+            f"{'table is' if one else 'tables are'} not updated yet"
+        ),
+        body=(
+            "The rows are loaded, but a new row could still get an id that a loaded row "
+            "already has. Validation updates the identity sequences again after its "
+            "comparison: run it before you cut over. Not updated: "
+            + "; ".join(f"{name} ({why})" for name, why in shown)
+            + (f" (and {more:,} more, in the activity log)." if more else ".")
+        ),
+    )
+
+
 def submit_scope_identity_sync(job_manager, session, view, *, extras=None) -> bool:
     """Submit the identity-sequence sync a failed or cancelled run skipped, once its step
     turns DONE because its unfinished work lies only in tables no longer selected (Full load
@@ -3079,10 +3110,14 @@ def submit_scope_identity_sync(job_manager, session, view, *, extras=None) -> bo
     profile = getattr(session, "aws_profile", None)
 
     def _sync_after_scope(_handle) -> None:
-        sync_identity_sequences_for_tables(
+        synced = sync_identity_sequences_for_tables(
             target_config, names, aws_profile=profile,
             extras=extras(names) if extras is not None else None,
             heartbeat=getattr(_handle, "heartbeat", None),
+        )
+        settle_identity_failures(
+            job_manager, getattr(view, "job_id", None), names,
+            unmoved_identity_sequences(synced or {}),
         )
 
     job_manager.submit(_sync_after_scope)
@@ -3564,13 +3599,14 @@ def _render_full_load_progress(
     """Render the overall progress, a status distribution, and a live per-table
     table with colored status badges and per-row progress bars."""
     total = len(rows)
+    done = sum(1 for row in rows if row.state == "DONE")
     rows_pct = overall_rows_pct(rows)
     if rows_pct is None:
-        settled = sum(1 for row in rows if row.state in ("DONE", "FAILED"))
+        # No share of the rows to tell: the start of a run (its estimates come with the
+        # watermark), or a table without an estimate.
         pct = job.progress_pct or 0.0
-        overall = f"{pct:.1f}% complete, {settled}/{total} tables settled"
+        overall = f"{done} of {total} tables done"
     else:
-        done = sum(1 for row in rows if row.state == "DONE")
         pct = rows_pct
         share = "100%" if pct == 100 else f"about {pct}% of rows"
         overall = f"{share} - {done} of {total} tables done"
