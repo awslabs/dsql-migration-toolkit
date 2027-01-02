@@ -34705,6 +34705,7 @@ def test_g19_a_postgres_start_reads_no_gtid(monkeypatch) -> None:
     assert sorted(run["kwargs"]) == sorted([
         "stack_name", "params", "deployer", "on_log", "watermark", "seed_origin",
         "template_body", "pg_source_config", "pg_source_password", "log_tail",
+        "upload_plugins",
     ])
 
 

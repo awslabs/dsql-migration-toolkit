@@ -126,6 +126,7 @@ def test_the_patch_note_lists_every_src_reader_by_where_it_imports() -> None:
     assert f"{_PACKAGE}._cdc_ui" in at_load and "dsql_migrator.ui.validation" in at_call
     assert at_call == {
         f"{_PACKAGE}._models",
+        f"{_PACKAGE}._cdc_auto_start",
         f"{_PACKAGE}._full_load_ui",
         "dsql_migrator.ui.validation",
     }, f"update _table_set_lock's patch note (a patch there reaches these): {sorted(at_call)}"
