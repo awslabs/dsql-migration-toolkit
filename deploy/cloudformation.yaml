@@ -6,8 +6,9 @@ AWSTemplateFormatVersion: "2010-09-09"
 Description: >
   Single-tenant deployment of the MySQL/PostgreSQL -> Aurora DSQL migration tool into a
   customer account/VPC (app-stack). Runs the control-plane app as a single-task
-  Amazon ECS Fargate service in private subnets, fronted by an Application Load
-  Balancer (HTTPS) with optional Amazon Cognito (OIDC) auth. The container image
+  Amazon ECS Fargate service, opened through Session Manager port forwarding or
+  through an Application Load Balancer (HTTPS) with optional Amazon Cognito (OIDC)
+  auth. The container image
   is pulled from Amazon ECR -- the ContainerImageUri default is the published ECR
   Public image, so a normal deploy needs NO build (build your own only if
   you cannot use it; see deploy/Dockerfile + README). IAM is least privilege
@@ -28,6 +29,7 @@ Metadata:
       - Label:
           default: "1. Network — where the tool runs (pick VPC & subnets from your account)"
         Parameters:
+          - AppAccess
           - VpcId
           - AlbSubnetIds
           - ServiceSubnetIds
@@ -37,6 +39,7 @@ Metadata:
           default: "2. Migration endpoints — DSQL target (required) + source (MySQL/PostgreSQL, optional)"
         Parameters:
           - DsqlClusterArn
+          - DsqlEndpoint
           - SourceSecretArn
           - SourceDbSecurityGroupId
           - SourceDbCidr
@@ -44,7 +47,7 @@ Metadata:
           - SourceDbHost
           - SourceDbEngine
       - Label:
-          default: "3. TLS & access — HTTPS certificate (required) + who can reach the UI"
+          default: "3. TLS & access — only for a load balancer: HTTPS certificate + who can reach the UI"
         Parameters:
           - CertificateArn
           - AllowedIngressCidr
@@ -72,10 +75,12 @@ Metadata:
           - BedrockRegion
           - BedrockModelId
     ParameterLabels:
+      AppAccess:
+        default: "How you open the app  [Optional] — session-manager: from your machine with your AWS credentials, no load balancer or certificate · load-balancer: an HTTPS address"
       VpcId:
         default: "VPC  [Required] — use the VPC your source RDS/Aurora (MySQL or PostgreSQL) lives in"
       AlbSubnetIds:
-        default: "ALB subnets  [Required] — pick 2+ in different AZs"
+        default: "ALB subnets  [Required] — load-balancer: pick 2+ in different AZs · session-manager: not used, pick the task subnets again"
       ServiceSubnetIds:
         default: "Fargate task subnets  [Required] — 2+ private subnets in different AZs; no private/NAT subnets? reuse the ALB subnets above + set 'Assign task public IP' = ENABLED"
       AlbScheme:
@@ -84,6 +89,8 @@ Metadata:
         default: "Assign task public IP  [Optional, default DISABLED] — set ENABLED only for a no-NAT test (public subnets, egress via internet gateway)"
       DsqlClusterArn:
         default: "DSQL cluster ARN  [Required] — the target Aurora DSQL cluster"
+      DsqlEndpoint:
+        default: "DSQL cluster host name  [Optional] — only when the app reaches the cluster through a VPC endpoint (PrivateLink)"
       SourceSecretArn:
         default: "Source DB secret ARN  [Optional] — set only to reuse an existing Secrets Manager secret; otherwise enter host/user/password in the UI"
       SourceDbSecurityGroupId:
@@ -97,7 +104,7 @@ Metadata:
       SourceDbEngine:
         default: "Source DB engine  [Optional] — of the source DB host"
       CertificateArn:
-        default: "HTTPS certificate ARN  [Required] — an ACM cert in this region; no domain? run  AWS_REGION=<region> deploy/create_test_cert.sh  to make a test one"
+        default: "HTTPS certificate ARN  [Optional — load-balancer needs it] — an ACM cert in this region; no domain? run  AWS_REGION=<region> deploy/create_test_cert.sh  to make a test one"
       AllowedIngressCidr:
         default: "Allowed ingress CIDR  [Optional] — who can reach the ALB · internal: your VPC/VPN CIDR · internet-facing: your public IP as x.x.x.x/32 (curl https://checkip.amazonaws.com)"
       HttpsEgressCidr:
@@ -130,6 +137,20 @@ Metadata:
         default: "Bedrock model id  [Optional] — Anthropic model for AI assist (the IAM scope is any Anthropic model unless BedrockModelArns narrows it)"
 
 Parameters:
+  # The default keeps a stack that an earlier template created as it is: an update that
+  # does not name this parameter must not delete the stack's load balancer.
+  AppAccess:
+    Type: String
+    Default: load-balancer
+    AllowedValues: ["session-manager", "load-balancer"]
+    Description: >
+      How operators open the app. 'session-manager' creates no load balancer and no
+      inbound rule: the app listens only on the container's loopback address, and
+      AWS Systems Manager Session Manager forwards a port of your machine to it
+      ('dsql-migration-toolkit open'). Who can open the app is then decided by IAM
+      (ssm:StartSession on the task). 'load-balancer' creates an Application Load
+      Balancer with an HTTPS address and needs CertificateArn and AlbSubnetIds.
+
   VpcId:
     Type: AWS::EC2::VPC::Id
     Description: VPC the tool runs in (must reach the source database privately).
@@ -138,7 +159,8 @@ Parameters:
     Type: List<AWS::EC2::Subnet::Id>
     Description: >
       Two or more subnets (distinct AZs) for the ALB. Use public subnets for an
-      internet-facing ALB, or private subnets for an internal ALB.
+      internet-facing ALB, or private subnets for an internal ALB. Not used with
+      AppAccess=session-manager: choose the task subnets again.
 
   ServiceSubnetIds:
     Type: List<AWS::EC2::Subnet::Id>
@@ -166,8 +188,11 @@ Parameters:
 
   CertificateArn:
     Type: String
-    Description: ACM certificate ARN for the ALB HTTPS (443) listener.
-    AllowedPattern: ^arn:aws[a-zA-Z-]*:acm:[a-z0-9-]+:[0-9]{12}:certificate/.+$
+    Default: ""
+    Description: >
+      ACM certificate ARN for the ALB HTTPS (443) listener. Required with
+      AppAccess=load-balancer.
+    AllowedPattern: ^$|^arn:aws[a-zA-Z-]*:acm:[a-z0-9-]+:[0-9]{12}:certificate/.+$
 
   # NOTE (maintainers): the default image is published to this project's ECR Public
   # registry (alias z0q0i9j0) for each release. Set the tag to the released version.
@@ -236,6 +261,18 @@ Parameters:
     Type: String
     Description: ARN of the target Aurora DSQL cluster (scopes dsql:DbConnect / dsql:DbConnectAdmin).
     AllowedPattern: ^arn:aws[a-zA-Z-]*:dsql:[a-z0-9-]+:[0-9]{12}:cluster/.+$
+
+  DsqlEndpoint:
+    Type: String
+    Default: ""
+    Description: >
+      OPTIONAL. The host name of that cluster when the app reaches it through a VPC
+      endpoint for Aurora DSQL (PrivateLink, with private DNS names on):
+      <cluster id>.dsql-<suffix>.<region>.on.aws. The command
+      "aws dsql get-vpc-endpoint-service-name --identifier <cluster id>" returns it as
+      clusterVpcEndpoint. The Connect page starts with it. Empty = the cluster's public
+      name, <cluster id>.dsql.<region>.on.aws.
+    AllowedPattern: ^$|^[a-z0-9]{26}\.dsql(-[a-z0-9]+)?\.[a-z0-9-]+\.on\.aws$
 
   SourceSecretArn:
     Type: String
@@ -424,6 +461,29 @@ Parameters:
 # control plane (start Full Load, apply DDL to DSQL, deploy/tear down CDC, read the
 # configured endpoints/secret ARNs) to anyone who can reach it.
 Rules:
+  LoadBalancerNeedsCertificate:
+    RuleCondition:
+      Fn::Equals: [Ref: AppAccess, load-balancer]
+    Assertions:
+      - Assert:
+          Fn::Not:
+            - Fn::Equals: [Ref: CertificateArn, ""]
+        AssertDescription: >-
+          AppAccess=load-balancer requires CertificateArn (an ACM certificate in this
+          region, for the HTTPS listener). AppAccess=session-manager needs none.
+
+  # Cognito signs users in at the load balancer, so without one it would do nothing.
+  CognitoNeedsLoadBalancer:
+    RuleCondition:
+      Fn::Equals: [Ref: EnableCognitoAuth, "true"]
+    Assertions:
+      - Assert:
+          Fn::Equals: [Ref: AppAccess, load-balancer]
+        AssertDescription: >-
+          EnableCognitoAuth=true requires AppAccess=load-balancer: the sign-in is done
+          by the load balancer. With AppAccess=session-manager, IAM decides who can
+          open the app.
+
   # The app performs no authentication itself; the network gate (ALB scheme +
   # AllowedIngressCidr) is what decides who can reach the control plane. Cognito
   # is therefore required only when ingress is open to the whole internet
@@ -432,9 +492,12 @@ Rules:
   # operator who already holds the IAM/DB permissions, so Cognito stays OPTIONAL.
   # This keeps the common deploy simple: internet-facing ALB + your-IP CIDR + no
   # Cognito = browse the ALB URL directly, no login/domain/user setup.
+  # Without a load balancer the range is not used at all.
   CognitoRequiredWhenIngressOpen:
     RuleCondition:
-      Fn::Equals: [Ref: AllowedIngressCidr, "0.0.0.0/0"]
+      Fn::And:
+        - Fn::Equals: [Ref: AllowedIngressCidr, "0.0.0.0/0"]
+        - Fn::Equals: [Ref: AppAccess, load-balancer]
     Assertions:
       - Assert:
           Fn::Equals: [Ref: EnableCognitoAuth, "true"]
@@ -487,8 +550,16 @@ Rules:
           empty the task has no route to the source DB and connections time out.
 
 Conditions:
+  UseLoadBalancer:
+    Fn::Equals: [Ref: AppAccess, load-balancer]
+
+  UseSessionManager:
+    Fn::Equals: [Ref: AppAccess, session-manager]
+
   CognitoEnabled:
-    Fn::Equals: [Ref: EnableCognitoAuth, "true"]
+    Fn::And:
+      - Condition: UseLoadBalancer
+      - Fn::Equals: [Ref: EnableCognitoAuth, "true"]
 
   # When AppDomainName is left empty, the Cognito callback URL falls back to the
   # ALB's own DNS name -- so a customer can use the raw ALB URL with Cognito auth
@@ -657,6 +728,23 @@ Resources:
                   - dsql:ListTagsForResource
                 Resource:
                   Ref: DsqlClusterArn
+        # The agent in the container opens its channels to Session Manager with this role.
+        # These four actions support no resource-level permissions.
+        - Fn::If:
+            - UseSessionManager
+            - PolicyName: session-manager-channels
+              PolicyDocument:
+                Version: "2012-10-17"
+                Statement:
+                  - Sid: SessionManagerChannels
+                    Effect: Allow
+                    Action:
+                      - ssmmessages:CreateControlChannel
+                      - ssmmessages:CreateDataChannel
+                      - ssmmessages:OpenControlChannel
+                      - ssmmessages:OpenDataChannel
+                    Resource: "*"
+            - Ref: AWS::NoValue
         # Only when an existing SourceSecretArn is provided (reuse path). With
         # username/password auth the parameter is empty and this policy is omitted.
         - Fn::If:
@@ -1370,6 +1458,7 @@ Resources:
 
   AlbSecurityGroup:
     Type: AWS::EC2::SecurityGroup
+    Condition: UseLoadBalancer
     Properties:
       GroupDescription: ALB ingress on 443 from the allowed network; egress to the app.
       VpcId:
@@ -1388,15 +1477,20 @@ Resources:
       GroupDescription: "Fargate task SG: inbound only from the ALB; egress to source DB and AWS endpoints over HTTPS."
       VpcId:
         Ref: VpcId
+      # No inbound rule at all with Session Manager: its agent, inside the container,
+      # calls out to the service.
       SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort:
-            Ref: AppPort
-          ToPort:
-            Ref: AppPort
-          SourceSecurityGroupId:
-            Fn::GetAtt: [AlbSecurityGroup, GroupId]
-          Description: App traffic from the ALB only.
+        Fn::If:
+          - UseLoadBalancer
+          - - IpProtocol: tcp
+              FromPort:
+                Ref: AppPort
+              ToPort:
+                Ref: AppPort
+              SourceSecurityGroupId:
+                Fn::GetAtt: [AlbSecurityGroup, GroupId]
+              Description: App traffic from the ALB only.
+          - Ref: AWS::NoValue
       SecurityGroupEgress:
         - IpProtocol: tcp
           FromPort: 443
@@ -1414,6 +1508,7 @@ Resources:
   # Allow the ALB to reach the task on the app port.
   AlbToServiceEgress:
     Type: AWS::EC2::SecurityGroupEgress
+    Condition: UseLoadBalancer
     Properties:
       GroupId:
         Fn::GetAtt: [AlbSecurityGroup, GroupId]
@@ -1558,6 +1653,7 @@ Resources:
   # --- Load balancer ----------------------------------------------------------
   LoadBalancer:
     Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Condition: UseLoadBalancer
     Properties:
       # Name the ALB explicitly, in lower case. Left unnamed, CloudFormation
       # auto-generates a MIXED-CASE name (e.g. "mysql--LoadB-u9DQdeKlckt9") and the
@@ -1616,6 +1712,7 @@ Resources:
 
   TargetGroup:
     Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: UseLoadBalancer
     Properties:
       # Named for the same reason the ALB is named, plus one more: it is what makes an
       # ALB replacement UPGRADEABLE. The ALB's Name is create-only, so setting it
@@ -1680,6 +1777,7 @@ Resources:
 
   HttpsListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: UseLoadBalancer
     Properties:
       LoadBalancerArn:
         Ref: LoadBalancer
@@ -1739,9 +1837,35 @@ Resources:
             - ContainerPort:
                 Ref: AppPort
               Protocol: tcp
+          # Without a load balancer, this check tells ECS that the app answers: the
+          # deployment is complete only then, and a task that stops answering is replaced.
+          # As tolerant as the target group's check (10 misses), for the same reason.
+          HealthCheck:
+            Fn::If:
+              - UseLoadBalancer
+              - Ref: AWS::NoValue
+              - Command:
+                  - CMD
+                  - python
+                  - -c
+                  - Fn::Sub: "import urllib.request as r; r.urlopen('http://127.0.0.1:${AppPort}/', timeout=10)"
+                Interval: 15
+                Timeout: 12
+                Retries: 10
+                StartPeriod: 300
+          # An init process reaps what Session Manager's agent leaves behind.
+          LinuxParameters:
+            Fn::If:
+              - UseSessionManager
+              - InitProcessEnabled: true
+              - Ref: AWS::NoValue
           Environment:
+            # The load balancer reaches the app over the task's network interface. The
+            # Session Manager agent runs in the container, so loopback is enough for it
+            # and nothing else in the VPC can reach the app, whatever the security group.
             - Name: DSQL_MIGRATOR_APP_HOST
-              Value: 0.0.0.0
+              Value:
+                Fn::If: [UseLoadBalancer, 0.0.0.0, 127.0.0.1]
             - Name: DSQL_MIGRATOR_APP_PORT
               Value:
                 Fn::Sub: "${AppPort}"
@@ -1824,6 +1948,10 @@ Resources:
             - Name: DSQL_MIGRATOR_DSQL_CLUSTER_ARN
               Value:
                 Ref: DsqlClusterArn
+            # Its host name when that is not the public one; empty otherwise.
+            - Name: DSQL_MIGRATOR_DSQL_ENDPOINT
+              Value:
+                Ref: DsqlEndpoint
             # The source this deployment is for, which the Connect page starts with. No
             # credentials; empty when the stack was not given one.
             - Name: DSQL_MIGRATOR_SOURCE_DB_ENGINE
@@ -1856,13 +1984,14 @@ Resources:
 
   Service:
     Type: AWS::ECS::Service
-    DependsOn:
-      - HttpsListener
-      - AlbToServiceEgress
     Properties:
       Cluster:
         Ref: Cluster
       LaunchType: FARGATE
+      # Session Manager reaches the container through the agent that ECS Exec starts in it.
+      # false, not left out: ECS keeps the value it has when an update gives none.
+      EnableExecuteCommand:
+        Fn::If: [UseSessionManager, true, false]
       # Single-tenant control plane: exactly one task by design -- the app is not
       # built for concurrent writers (CDC-deploy coordination and the in-memory
       # orchestration assume a single instance), so DO NOT raise DesiredCount above 1.
@@ -1907,18 +2036,37 @@ Resources:
           SecurityGroups:
             - Fn::GetAtt: [ServiceSecurityGroup, GroupId]
       LoadBalancers:
-        - ContainerName: app
-          ContainerPort:
-            Ref: AppPort
-          TargetGroupArn:
-            Ref: TargetGroup
+        Fn::If:
+          - UseLoadBalancer
+          - - ContainerName: app
+              ContainerPort:
+                Ref: AppPort
+              # The first entry is the value. The other two make the service wait for the
+              # listener and the load balancer's egress rule: DependsOn cannot name a
+              # resource that a condition leaves out.
+              TargetGroupArn:
+                Fn::Select:
+                  - 0
+                  - - Ref: TargetGroup
+                    - Ref: HttpsListener
+                    - Ref: AlbToServiceEgress
+          # Empty, not left out: that is how ECS removes the load balancer of a service
+          # whose stack changes to AppAccess=session-manager.
+          - []
       # Cover image pull + Python import + startup reconcile (job/session store
       # prune) on a cold task before health checks can cycle it. With the target
       # group's 15s x 2 checks, first-healthy is ~30s -- well inside this window.
-      HealthCheckGracePeriodSeconds: 300
+      HealthCheckGracePeriodSeconds:
+        Fn::If: [UseLoadBalancer, 300, Ref: AWS::NoValue]
 
 Outputs:
+  AppAccess:
+    Description: How the app is opened (session-manager or load-balancer).
+    Value:
+      Ref: AppAccess
+
   AppUrl:
+    Condition: UseLoadBalancer
     Description: >
       URL to reach the app. With no AppDomainName this ALB URL is also the
       Cognito callback host, so you can use it directly (browse here, sign in).
@@ -1927,6 +2075,7 @@ Outputs:
       Fn::Sub: https://${LoadBalancer.DNSName}
 
   LoadBalancerDns:
+    Condition: UseLoadBalancer
     Description: ALB DNS name (create a Route 53 record for AppDomainName to this).
     Value:
       Fn::GetAtt: [LoadBalancer, DNSName]

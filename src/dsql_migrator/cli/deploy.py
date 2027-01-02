@@ -1,9 +1,10 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The ``deploy``, ``status`` and ``destroy`` commands: options, config file and terminal.
+"""The ``deploy``, ``open``, ``status`` and ``destroy`` commands: options, config file and terminal.
 
-What they do is :mod:`dsql_migrator.core.app_deploy`. Neither module imports the web UI.
+What they do is :mod:`dsql_migrator.core.app_deploy` and, for ``open``,
+:mod:`dsql_migrator.core.app_open`. None of these modules imports the web UI.
 """
 
 from __future__ import annotations
@@ -11,13 +12,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
+import signal
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Optional
 
-from dsql_migrator.core import app_deploy
+from dsql_migrator.core import app_deploy, app_open
 from dsql_migrator.core.app_deploy import DeployError, DeployRequest, UsageError
 
 CONFIG_FILE = "deploy.toml"
@@ -27,7 +30,8 @@ CONFIG_FILE = "deploy.toml"
 _OPTIONS: dict[str, type] = {
     "target": str, "stack-name": str, "region": str, "profile": str, "dsql": str,
     "source": str, "vpc-id": str, "source-cidr": str, "source-port": int, "certificate": str,
-    "self-signed": bool, "public": bool, "admin-email": str, "domain": str, "allow-cidr": str,
+    "access": str, "self-signed": bool, "public": bool, "admin-email": str, "domain": str,
+    "allow-cidr": str,
     "ai": bool, "subnets": list, "alb-subnets": list,
 }
 
@@ -85,7 +89,7 @@ class Terminal:
 
 
 def add_parsers(subparsers: Any) -> None:
-    """Add the three commands to the program's parser."""
+    """Add the four commands to the program's parser."""
     parser = subparsers.add_parser(
         "deploy",
         help="Deploy the app to AWS, or update it.",
@@ -125,7 +129,17 @@ def add_parsers(subparsers: Any) -> None:
     where.add_argument(
         "--alb-subnets", type=_ids, metavar="ID,ID", help="subnets of the load balancer"
     )
-    access = parser.add_argument_group("who can open it (ECS Fargate)")
+    access = parser.add_argument_group(
+        "who can open it (ECS Fargate)",
+        "Without any of these, a new app has no load balancer and no address: the open command "
+        "opens it for whoever IAM lets start a Session Manager session to it. The options after "
+        "--access are for a load balancer, and each of them asks for one.",
+    )
+    access.add_argument(
+        "--access", choices=(app_deploy.SESSION_MANAGER, app_deploy.LOAD_BALANCER),
+        help="through Session Manager, or at the HTTPS address of a load balancer; on a deployed "
+        "app, change it to the other one",
+    )
     access.add_argument(
         "--allow-cidr", help="range that can open the app (default: the VPC's own range)"
     )
@@ -152,6 +166,24 @@ def add_parsers(subparsers: Any) -> None:
     more.add_argument("--config", metavar="FILE", help="read these options from a TOML file")
     more.add_argument("--yes", action="store_true", help="do not ask; stop where it is unclear")
     more.add_argument("--dry-run", action="store_true", help="show the changes, apply none")
+
+    parser = subparsers.add_parser(
+        "open", help="Open a deployed app in the browser.", allow_abbrev=False,
+        description=(
+            "Open a deployed app in the browser. Without a load balancer, this forwards a port of "
+            f"this machine to the app for as long as it runs; that needs {app_deploy.PLUGIN}, and "
+            f"not the AWS CLI. {_FROM_FILE.format('')}"
+        ),
+    )
+    parser.set_defaults(func=_cmd_open)
+    _add_stack_options(parser)
+    parser.add_argument(
+        "--port", type=int,
+        help=f"port of this machine (default: {app_open.DEFAULT_PORT}, or the next free one)",
+    )
+    parser.add_argument(
+        "--no-browser", action="store_true", help="print the address only"
+    )
 
     parser = subparsers.add_parser(
         "status", help="Show a deployed app's state and address.", allow_abbrev=False,
@@ -287,6 +319,16 @@ def merge_options(
         if any(first.get(o) for o in one):
             for option in other:
                 second.pop(option, None)
+    # How the app is opened, too: the command line's word on it rules out the file's.
+    if first.get("access") == app_deploy.SESSION_MANAGER:
+        for option in app_deploy.LOAD_BALANCER_OPTIONS:
+            second.pop(option, None)
+        for parameter in app_deploy.LOAD_BALANCER_PARAMETERS:
+            second_set.pop(parameter, None)
+    elif app_deploy.load_balancer_options(first, first_set) and (
+        second.get("access") == app_deploy.SESSION_MANAGER
+    ):
+        del second["access"]
     if first.get("source") or first.get("source-cidr"):  # the file's are another source's
         for parameter in ("SourceDbSecurityGroupId", "SourceDbHost", "SourceDbEngine"):
             second_set.pop(parameter, None)
@@ -315,7 +357,7 @@ def write_config(path: Path, inputs: Mapping[str, Any]) -> bool:
     """Write a first deploy's inputs as a config file, unless there is a file already."""
     lines = [
         "# Written by dsql-migration-toolkit deploy: the inputs of this deployment.",
-        "# status, destroy and deploy read which stack is meant from it, when they are not told.",
+        "# open, status, destroy and deploy read from it which stack is meant, unless told.",
         f"# To update with all of it: {app_deploy.LAUNCH} deploy --config {path.name}",
     ]
     inputs = dict(inputs)
@@ -444,6 +486,56 @@ def _cmd_deploy(args: argparse.Namespace) -> int:
                     )
             except OSError as exc:  # the deploy itself succeeded
                 terminal.say(f"Could not write ./{path}: {exc.strerror or exc}")
+        if result.can_open and terminal.interactive and shutil.which(app_deploy.PLUGIN):
+            _offer_to_open(terminal, result.inputs)
+
+    return _run(action)
+
+
+def _offer_to_open(terminal: Terminal, inputs: Mapping[str, Any]) -> None:
+    """Open the app that was just deployed, if that is wanted. The deploy itself succeeded, so
+    nothing that goes wrong here is its failure."""
+    try:
+        if terminal.confirm("Open the app now?"):
+            _open(
+                terminal, stack_name=inputs["stack-name"], region=inputs["region"],
+                profile=inputs.get("profile"),
+            )
+    except DeployError as exc:
+        terminal.say(f"The app is deployed, but it was not opened: {exc}")
+    except KeyboardInterrupt:
+        terminal.say("")
+
+
+def _open(terminal: Terminal, *, profile: Optional[str], **options: Any) -> None:
+    """``open_app``, which also ends cleanly, with the plugin it started, when this program is
+    told to end or its terminal is closed."""
+
+    def end(*_: Any) -> None:
+        raise KeyboardInterrupt
+
+    # Windows has no SIGHUP, and nohup ignores it.
+    signals = [getattr(signal, name, None) for name in ("SIGTERM", "SIGHUP")]
+    signals = [s for s in signals if s and signal.getsignal(s) is signal.SIG_DFL]
+    for number in signals:
+        signal.signal(number, end)
+    try:
+        app_open.open_app(session=_session(profile), ask=terminal, profile=profile, **options)
+    finally:
+        for number in signals:
+            signal.signal(number, signal.SIG_DFL)
+
+
+def _cmd_open(args: argparse.Namespace) -> int:
+    def action() -> None:
+        terminal = Terminal()
+        last = last_deploy(args, terminal.say)
+        _open(
+            terminal, profile=args.profile or last.get("profile"),
+            stack_name=args.stack_name or last.get("stack-name"),
+            region=args.region or last.get("region"),
+            port=args.port, browser=not args.no_browser,
+        )
 
     return _run(action)
 

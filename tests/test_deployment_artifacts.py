@@ -517,6 +517,13 @@ def test_task_role_grants_least_privilege_dsql_and_secrets(template: dict) -> No
         # the verb check below.
         "DiscoverSourceNetwork",
     }
+    # The agent's channels to Session Manager: these actions have no resource either, and
+    # nothing else is let through with them.
+    assert statements.pop("SessionManagerChannels") == {
+        "Sid": "SessionManagerChannels", "Effect": "Allow", "Resource": "*",
+        "Action": ["ssmmessages:CreateControlChannel", "ssmmessages:CreateDataChannel",
+                   "ssmmessages:OpenControlChannel", "ssmmessages:OpenDataChannel"],
+    }
     for sid, stmt in statements.items():
         if sid in _UNSCOPABLE_READONLY_SIDS:
             assert stmt["Resource"] == "*"
@@ -1532,7 +1539,8 @@ def test_alb_can_reach_cognito_for_the_oidc_token_exchange(template: dict) -> No
 
 def test_service_only_accepts_traffic_from_alb(template: dict) -> None:
     sg = template["Resources"]["ServiceSecurityGroup"]["Properties"]
-    ingress = sg["SecurityGroupIngress"]
+    condition, ingress, without = sg["SecurityGroupIngress"]["Fn::If"]
+    assert (condition, without) == ("UseLoadBalancer", {"Ref": "AWS::NoValue"})
     assert len(ingress) == 1
     # Inbound only from the ALB security group (not a CIDR).
     assert ingress[0]["SourceSecurityGroupId"] == {
@@ -1562,9 +1570,111 @@ def test_cognito_auth_is_conditional(template: dict) -> None:
     resources = template["Resources"]
     assert resources["UserPool"]["Condition"] == "CognitoEnabled"
     assert resources["UserPoolClient"]["Condition"] == "CognitoEnabled"
+    # Cognito is a step of the load balancer's listener.
     assert template["Conditions"]["CognitoEnabled"] == {
-        "Fn::Equals": [{"Ref": "EnableCognitoAuth"}, "true"]
+        "Fn::And": [
+            {"Condition": "UseLoadBalancer"},
+            {"Fn::Equals": [{"Ref": "EnableCognitoAuth"}, "true"]},
+        ]
     }
+
+
+_BALANCER_ONLY = {
+    "AlbSecurityGroup", "AlbToServiceEgress", "LoadBalancer", "TargetGroup", "HttpsListener"}
+
+
+def _opened(template: dict, balanced: bool) -> dict:
+    """The resources and outputs of a stack with or without the load balancer."""
+    conditions = dict.fromkeys(template["Conditions"], False) | {
+        "UseLoadBalancer": balanced, "UseSessionManager": not balanced}
+    return {
+        section: {
+            name: _with_conditions(row, conditions) for name, row in template[section].items()
+            if conditions[row.get("Condition", "UseLoadBalancer" if balanced
+                                  else "UseSessionManager")]
+        }
+        for section in ("Resources", "Outputs")
+    }
+
+
+def test_with_session_manager_nothing_can_connect_to_the_app(template: dict) -> None:
+    resources = _opened(template, balanced=False)["Resources"]
+    assert not _BALANCER_ONLY & set(resources)
+    assert not [n for n in resources if "Cognito" in n or "UserPool" in n]
+    assert "SecurityGroupIngress" not in resources["ServiceSecurityGroup"]["Properties"]
+    assert not [n for n, r in resources.items() if r["Type"] == "AWS::EC2::SecurityGroupIngress"]
+    task = resources["TaskDefinition"]["Properties"]["ContainerDefinitions"][0]
+    env = {e["Name"]: e["Value"] for e in task["Environment"]}
+    assert env["DSQL_MIGRATOR_APP_HOST"] == "127.0.0.1"
+    # Without a target group, this is how ECS knows that the app answers, and as patiently:
+    # a busy app is not replaced for a few missed checks.
+    check = task["HealthCheck"]
+    assert "http://127.0.0.1:${AppPort}/" in str(check["Command"])
+    assert check["Interval"] * check["Retries"] >= 120 and check["Timeout"] < check["Interval"]
+    assert task["LinuxParameters"] == {"InitProcessEnabled": True}
+    service = resources["Service"]["Properties"]
+    assert service["EnableExecuteCommand"] is True
+    # Empty or false, not left out: ECS keeps what a deployed service has when an update says
+    # nothing of it, so a stack that changes its way would keep its target group or its agent.
+    assert service["LoadBalancers"] == [] and "HealthCheckGracePeriodSeconds" not in service
+
+
+def test_with_a_load_balancer_the_task_has_no_way_in_for_session_manager(template: dict) -> None:
+    resources = _opened(template, balanced=True)["Resources"]
+    assert _BALANCER_ONLY <= set(resources)
+    task = resources["TaskDefinition"]["Properties"]["ContainerDefinitions"][0]
+    env = {e["Name"]: e["Value"] for e in task["Environment"]}
+    assert env["DSQL_MIGRATOR_APP_HOST"] == "0.0.0.0"  # noqa: S104 - behind its security group
+    assert "HealthCheck" not in task and "LinuxParameters" not in task
+    service = resources["Service"]["Properties"]
+    assert service["EnableExecuteCommand"] is False
+    (balancer,) = service["LoadBalancers"]
+    # It also waits for the listener, which DependsOn cannot name when it may not be there.
+    index, choices = balancer["TargetGroupArn"]["Fn::Select"]
+    assert choices[index] == {"Ref": "TargetGroup"} and {"Ref": "HttpsListener"} in choices
+    assert "DependsOn" not in template["Resources"]["Service"]
+    assert "ssmmessages" not in str(resources["TaskRole"])
+
+
+def test_how_the_app_is_opened_is_a_parameter_that_keeps_older_stacks(template: dict) -> None:
+    from dsql_migrator.core import app_deploy
+
+    parameter = template["Parameters"]["AppAccess"]
+    assert parameter["AllowedValues"] == [app_deploy.SESSION_MANAGER, app_deploy.LOAD_BALANCER]
+    # An update that does not give it must not delete a stack's load balancer.
+    assert parameter["Default"] == app_deploy.LOAD_BALANCER
+    assert template["Parameters"]["CertificateArn"]["Default"] == ""
+    needs = template["Rules"]["LoadBalancerNeedsCertificate"]
+    assert needs["RuleCondition"] == {"Fn::Equals": [{"Ref": "AppAccess"}, "load-balancer"]}
+    assert needs["Assertions"][0]["Assert"] == {
+        "Fn::Not": [{"Fn::Equals": [{"Ref": "CertificateArn"}, ""]}]}
+    for balanced in (True, False):
+        outputs = _opened(template, balanced)["Outputs"]
+        assert "AppAccess" in outputs and "ServiceName" in outputs
+        assert ({"AppUrl", "LoadBalancerDns"} <= set(outputs)) is balanced
+    # The command looks for the task's container by this name.
+    (container,) = template["Resources"]["TaskDefinition"]["Properties"]["ContainerDefinitions"]
+    assert container["Name"] == app_deploy._APP_CONTAINER
+    assert set(app_deploy.LOAD_BALANCER_PARAMETERS) <= set(template["Parameters"])
+
+
+def test_the_clusters_private_host_name_is_for_the_connect_page(template: dict) -> None:
+    from dsql_migrator.core.target_connection import GRANTED_ENDPOINT_ENV
+
+    parameter = template["Parameters"]["DsqlEndpoint"]
+    assert parameter["Default"] == ""
+    pattern, cluster = re.compile(parameter["AllowedPattern"]), "a1" * 13
+    for good in ("", f"{cluster}.dsql-fnh4.us-east-1.on.aws", f"{cluster}.dsql.eu-west-1.on.aws"):
+        assert pattern.fullmatch(good), good
+    for bad in ("vpce-1.example.com", f"{cluster}.dsql-.us-east-1.on.aws", f"x{cluster}.dsql.a.on.aws",
+                f"{cluster}.dsql-fnh4.us-east-1.on.aws.evil.example", cluster):
+        assert not pattern.fullmatch(bad), bad
+    container = template["Resources"]["TaskDefinition"]["Properties"]["ContainerDefinitions"][0]
+    env = {e["Name"]: e["Value"] for e in container["Environment"]}
+    assert env[GRANTED_ENDPOINT_ENV] == {"Ref": "DsqlEndpoint"}
+    # No permission and no network rule comes from it.
+    assert [n for n, r in template["Resources"].items() if "DsqlEndpoint" in str(r)] == [
+        "TaskDefinition"]
 
 
 def test_one_deploy_convenience_defaults(template: dict) -> None:
@@ -1587,7 +1697,10 @@ def test_one_deploy_convenience_defaults(template: dict) -> None:
     assert default_tag[0].isdigit(), default_tag
     # Safety net: Cognito is still REQUIRED when ingress is open to the internet.
     rule = template["Rules"]["CognitoRequiredWhenIngressOpen"]
-    assert rule["RuleCondition"] == {"Fn::Equals": [{"Ref": "AllowedIngressCidr"}, "0.0.0.0/0"]}
+    assert rule["RuleCondition"] == {"Fn::And": [
+        {"Fn::Equals": [{"Ref": "AllowedIngressCidr"}, "0.0.0.0/0"]},
+        {"Fn::Equals": [{"Ref": "AppAccess"}, "load-balancer"]},  # else the range is not used
+    ]}
 
 
 def test_source_reachability_rule_requires_sg_or_cidr(template: dict) -> None:

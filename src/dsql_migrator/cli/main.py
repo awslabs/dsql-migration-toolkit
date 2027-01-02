@@ -3,8 +3,8 @@
 
 """Command-line entrypoint for the Aurora DSQL Migration Toolkit.
 
-Launches the web UI, shows the loaded (non-secret) configuration, and deploys, reads
-and deletes the tool's own app stack in AWS (:mod:`dsql_migrator.cli.deploy`).
+Launches the web UI, shows the loaded (non-secret) configuration, and deploys, opens,
+reads and deletes the tool's own app stack in AWS (:mod:`dsql_migrator.cli.deploy`).
 """
 
 from __future__ import annotations

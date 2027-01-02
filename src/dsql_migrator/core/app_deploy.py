@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Deploy, read and delete the tool's own app stack (``deploy`` / ``status`` / ``destroy``).
+Opening a deployed app (``open``) is :mod:`~dsql_migrator.core.app_open`.
 
 The CloudFormation templates in ``deploy/`` stay the source of truth: this module only finds
 the values their parameters need, checks what can be checked before anything is created, and
@@ -25,6 +26,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -62,6 +64,10 @@ PROGRAM = "dsql-migration-toolkit"
 LAUNCH = f"uv run {PROGRAM}"
 FARGATE = "fargate"
 EC2 = "ec2"
+# How the app of a Fargate stack is opened: the template's parameter AppAccess. The single EC2
+# host has no such parameter; it is always opened through Session Manager.
+SESSION_MANAGER = "session-manager"
+LOAD_BALANCER = "load-balancer"
 _CDC_PREFIXES = (CDC_STACK_NAME_PREFIX, CDC_STACK_NAME_LEGACY_PREFIX)
 
 
@@ -136,6 +142,7 @@ class DeployRequest:
     ai: Optional[bool] = None
     subnets: tuple[str, ...] = ()
     alb_subnets: tuple[str, ...] = ()
+    access: Optional[str] = None
     set: Mapping[str, str] = field(default_factory=dict)
     yes: bool = False
     dry_run: bool = False
@@ -154,7 +161,29 @@ _SET_ALIASES = {
     "CognitoAdminEmail": "admin-email",
     "AppDomainName": "domain",
     "AllowedIngressCidr": "allow-cidr",
+    "AppAccess": "access",
 }
+
+#: The options that only a load balancer has, and the template's parameters that do. The
+#: parameters with an option of their own are here for what does not come through the CLI.
+LOAD_BALANCER_OPTIONS = (
+    "certificate", "self-signed", "public", "admin-email", "domain", "allow-cidr", "alb-subnets",
+)
+LOAD_BALANCER_PARAMETERS = (
+    "AlbScheme", "AlbSubnetIds", "AllowedIngressCidr", "AppDomainName", "CertificateArn",
+    "CognitoAdminEmail", "CognitoDomainPrefix", "EnableCognitoAuth",
+)
+
+
+def load_balancer_options(given: Mapping[str, Any], parameters: Mapping[str, str]) -> list[str]:
+    """What only a load balancer has among ``given`` options (by option name) and ``parameters``
+    (``--set``, as ``set.<name>``). A flag that says no asks for none; an empty text is a value
+    that was given."""
+    return [
+        *(o for o in LOAD_BALANCER_OPTIONS if given.get(o) or given.get(o) == ""),
+        *(f"set.{p}" for p in LOAD_BALANCER_PARAMETERS if p in parameters
+          and not (p == "EnableCognitoAuth" and parameters[p] != "true")),
+    ]
 
 
 def set_aliases(target: str) -> dict[str, str]:
@@ -172,6 +201,8 @@ class DeployResult:
     created: bool = False
     #: The resolved, non-secret inputs of a first deploy, by option name.
     inputs: Mapping[str, Any] = field(default_factory=dict)
+    #: The new app runs, and the ``open`` command forwards a port to it.
+    can_open: bool = False
 
 
 # --- The two app stacks ----------------------------------------------------------------------
@@ -213,7 +244,7 @@ _PROTECTED_TYPES = {
 
 # The load balancer and target group have fixed names, so CloudFormation cannot create a
 # replacement next to the old one: an update that changes one of these fails and rolls back.
-_FIXED_ON_FARGATE = ("AlbScheme", "VpcId", "AppPort")
+_FIXED_WITH_A_BALANCER = ("AlbScheme", "VpcId", "AppPort")
 
 # ECS documentation, "Fargate task CPU and memory": the MiB each CPU size takes (Linux).
 _GB = 1024
@@ -261,7 +292,7 @@ _TASK_POLLS = 3  # every 15 seconds while the service starts: has a task of it s
 
 # --- AWS access ------------------------------------------------------------------------------
 
-_DENIED = frozenset(
+DENIED = frozenset(
     {"AccessDenied", "AccessDeniedException", "UnauthorizedOperation", "UnauthorizedException"}
 )
 _CREDENTIAL_CODES = frozenset(
@@ -319,7 +350,7 @@ class Aws:
                     f"{_first_line(exc)}). Sign in again, then run the command again.",
                     code=code,
                 ) from exc
-            if code in _DENIED:
+            if code in DENIED:
                 action = _iam_action(client, service, operation)
                 raise DeployError(
                     f"This AWS identity may not {doing} ({action} was denied: "
@@ -354,6 +385,19 @@ def command(verb: str, stack: str, region: str, profile: Optional[str] = None) -
     """A command line of this tool, to paste as it is."""
     tail = f" --profile {profile}" if profile else ""
     return f"{LAUNCH} {verb} --stack-name {stack} --region {region}{tail}"
+
+
+#: What forwards a port through Session Manager. AWS gives it out on its own, apart from the CLI.
+PLUGIN = "session-manager-plugin"
+
+
+def how_to_install_plugin(platform: str = sys.platform) -> str:
+    if platform == "darwin":
+        return f"Install it with: brew install --cask {PLUGIN}"
+    return (
+        "How to install it: https://docs.aws.amazon.com/systems-manager/latest/userguide/"
+        "session-manager-working-with-install-plugin.html"
+    )
 
 
 # --- The template ----------------------------------------------------------------------------
@@ -945,9 +989,10 @@ def _place_text(place: Place) -> str:
 
 def pick_places(
     places: Sequence[Place], count: int, ask: Operator, notes: list[str], *,
-    purpose: str, option: str,
+    purpose: str, option: str, one_will_do: bool = False,
 ) -> list[Place]:
     """One place in each of ``count`` zones, or ``[]`` when the candidates have not that many.
+    With ``one_will_do``, a single place where no equivalent ones are in ``count`` zones.
 
     Subnets that leave through the same kind of gateway and share a network ACL do the same
     job, so any of them is right. Candidates that differ in either are the operator's choice,
@@ -963,6 +1008,8 @@ def pick_places(
         for _, zones in sorted(groups.items())
         if len(zones) >= count
     ]
+    if not options and one_will_do and count > 1:
+        return pick_places(places, 1, ask, notes, purpose=purpose, option=option)
     if not options:
         by_zone: dict[str, list[Place]] = {}
         for _, zones in sorted(groups.items()):
@@ -1034,14 +1081,14 @@ def _named_subnets(
     return [known[i] for i in ids]
 
 
-def _or_one_host(subnets: Sequence[Subnet]) -> str:
-    """For a Fargate deploy without two zones: that the single EC2 host needs one subnet, when
-    one of ``subnets`` would do."""
+def _or_no_load_balancer(subnets: Sequence[Subnet]) -> str:
+    """For a load balancer without two zones: that the app needs one subnet without it, when one
+    of ``subnets`` would do."""
     if not any(s.kind != NO_EGRESS and s.free_ips >= _MIN_FREE_IPS for s in subnets):
         return ""
     return (
-        " Or add --target ec2: a single EC2 host needs only one subnet and no certificate, and is "
-        "opened through an SSM port forward."
+        f" Or deploy without a load balancer (--access {SESSION_MANAGER}, and none of its "
+        "options): that needs only one subnet and no certificate."
     )
 
 
@@ -1100,7 +1147,7 @@ def choose_fargate_network(
                 f"the AWS APIs) in two Availability Zones, and {vpc_id} has none that fit"
                 f"{' next to a public subnet in the same zones' if internet_facing else ''}:\n"
                 f"{listed}\nAdd a NAT gateway route, or name subnets with --subnets."
-                f"{'' if internet_facing else _or_one_host(subnets)}"
+                f"{'' if internet_facing else _or_no_load_balancer(subnets)}"
             )
         service = [place[0] for place in chosen]
         if both:
@@ -1142,10 +1189,11 @@ def choose_fargate_network(
                 )
     for option, group in (("--subnets", service), ("--alb-subnets", alb)):
         if len(_zones(group)) < 2:
+            task_only = option == "--subnets" and not internet_facing
             raise UsageError(
                 f"{option}: {', '.join(s.subnet_id for s in group)} are all in {group[0].az}. "
                 "Name subnets in two different Availability Zones."
-                f"{_or_one_host(group) if option == '--subnets' and not internet_facing else ''}"
+                f"{_or_no_load_balancer(group) if task_only else ''}"
             )
     if len(_zones(alb)) != len(alb):
         raise UsageError("--alb-subnets: a load balancer takes one subnet per Availability Zone.")
@@ -1163,22 +1211,74 @@ def choose_fargate_network(
                 f"--alb-subnets: {', '.join(str(s) for s in closed)} has no route to an "
                 "internet gateway, so an internet-facing load balancer there cannot be reached."
             )
-    cut_off = [s for s in service if s.kind == NO_EGRESS]
-    if cut_off:
-        listed = ", ".join(str(s) for s in cut_off)
-        if not custom_image:
-            raise UsageError(
-                f"--subnets: {listed} cannot reach the public image registry or the AWS APIs. "
-                "Use subnets with a NAT gateway route, or, with VPC endpoints for every AWS "
-                "API the app uses, name your own copy of the image with "
-                "--set ContainerImageUri=<private ECR URI>."
-            )
-        notes.append(
-            f"{listed}: the task starts only if VPC endpoints cover ECR, S3, CloudWatch Logs, "
-            "Secrets Manager, STS and Aurora DSQL. A source password in Secrets Manager needs "
-            "one for RDS too. This is not checked."
-        )
+    notes += _without_egress(service, custom_image)
     return Network(service, alb, any(s.kind == PUBLIC for s in service), tuple(notes))
+
+
+def _without_egress(
+    service: Sequence[Subnet], custom_image: bool, also: str = ""
+) -> list[str]:
+    """Refuse task subnets without a way out, or, where VPC endpoints may replace it, the note on
+    which ones the task needs (``also``: one more)."""
+    cut_off = [s for s in service if s.kind == NO_EGRESS]
+    if not cut_off:
+        return []
+    listed = ", ".join(str(s) for s in cut_off)
+    if not custom_image:
+        raise UsageError(
+            f"--subnets: {listed} cannot reach the public image registry or the AWS APIs. "
+            "Use subnets with a NAT gateway route, or, with VPC endpoints for every AWS "
+            "API the app uses, name your own copy of the image with "
+            "--set ContainerImageUri=<private ECR URI>."
+        )
+    return [
+        f"{listed}: the task starts only if VPC endpoints cover ECR, S3, CloudWatch Logs, "
+        f"Secrets Manager, STS{also} and Aurora DSQL. A source password in Secrets Manager needs "
+        "one for RDS too. This is not checked."
+    ]
+
+
+def choose_task_network(
+    subnets: Sequence[Subnet], ask: Operator, *, vpc_id: str, ids: Sequence[str] = (),
+    custom_image: bool = False,
+) -> Network:
+    """The task's subnets without a load balancer, given or found. One is enough; a second one
+    just like it in another zone is used too, so that ECS can start the task there."""
+    notes: list[str] = []
+    service = _named_subnets(subnets, ids, "--subnets", vpc_id)
+    _refuse_unfit(service)
+    if not service:
+        private = [s for s in subnets if s.kind == PRIVATE]
+        for group in (private, [s for s in subnets if s.kind == PUBLIC]):
+            chosen = pick_places(
+                [(s,) for s in group if not s.unfit], 2, ask, notes,
+                purpose="the Fargate task", option="--subnets", one_will_do=True,
+            )
+            if chosen:
+                break
+        else:
+            listed = "\n".join(f"  - {s}" for s in subnets) or "  (none)"
+            raise DeployError(
+                "The app needs a subnet with an outbound route to the internet (its image and the "
+                f"AWS APIs), and {vpc_id} has none that fits:\n{listed}\nAdd a NAT gateway route, "
+                "or name subnets with --subnets."
+            )
+        service = [place[0] for place in chosen]
+        if service[0].kind == PUBLIC:
+            why = "No private subnet with an outbound route, so the task"
+            if private:
+                _accept_public(
+                    ask, private, "the task",
+                    f"none with {_MIN_FREE_IPS} free addresses where the task can run",
+                )
+                why = "The task"
+            notes.append(
+                f"{why} runs in a public subnet with a public IP address (AssignPublicIp). Its "
+                "security group takes no inbound traffic."
+            )
+    notes += _without_egress(service, custom_image, ", Session Manager (ssmmessages)")
+    # The template asks for load balancer subnets in any case, and then uses none.
+    return Network(service, service, any(s.kind == PUBLIC for s in service), tuple(notes))
 
 
 _OWN_IP = (
@@ -1262,7 +1362,7 @@ def _mark_unfit(job: _Deploy, subnets: Sequence[Subnet], instance_type: str) -> 
             )
         }
     except DeployError as exc:
-        if exc.code not in _DENIED:
+        if exc.code not in DENIED:
             raise
         job.notes.append(f"Whether the host's zone offers {instance_type} is not checked: {exc}")
         return list(subnets)
@@ -1443,6 +1543,12 @@ def identify(stack: Mapping[str, Any]) -> Optional[AppStack]:
     return next((s for s in APP_STACKS.values() if s.marks <= names), None)
 
 
+def access_of(app: AppStack, parameters: Mapping[str, str]) -> str:
+    """How the app of a deployed stack is opened. A Fargate stack from before the parameter
+    existed has a load balancer."""
+    return SESSION_MANAGER if app.target == EC2 else parameters.get("AppAccess", LOAD_BALANCER)
+
+
 def _not_ours(name: str) -> DeployError:
     return DeployError(
         f"The stack {name} is not an app stack of this tool, so it was left alone. Check "
@@ -1477,6 +1583,25 @@ def _named(
         label = app.label if app else ""
         lines.append(f"  - {stack['StackName']} ({label}, {stack.get('StackStatus')}): {line}")
     return "\n".join(lines)
+
+
+def find_app(
+    aws: Aws, stack_name: Optional[str], verb: str, ask: Operator, profile: Optional[str]
+) -> tuple[str, dict]:
+    """The stack a command that only reads means, with its name: the one that was named, else the
+    one of the default name, else the region's only app stack."""
+    name = stack_name or APP_STACKS[FARGATE].default_name
+    stack = describe_stack(aws, name)
+    if stack is None:
+        found = _app_stacks(aws)
+        if stack_name or len(found) != 1:
+            raise _no_stack(name, aws.region, found, verb, profile)
+        stack = found[0]
+        ask.say(f"No stack {name} in {aws.region}. This is the tool's only app stack there:")
+        name = str(stack["StackName"])
+    if identify(stack) is None and stack.get("StackStatus") != "REVIEW_IN_PROGRESS":
+        raise _not_ours(name)
+    return name, stack
 
 
 def _no_stack(
@@ -1614,7 +1739,7 @@ def follow(
                 try:
                     stops = _why_tasks_stopped(aws, service_arn, since)
                 except DeployError as exc:  # a help only: the deploy goes on without it
-                    stops, blind = [], exc.code in _DENIED
+                    stops, blind = [], exc.code in DENIED
                 for stop in stops:
                     if stop.why in told:
                         continue
@@ -1773,6 +1898,15 @@ class Value(NamedTuple):
     origin: str
 
 
+class _Access(NamedTuple):
+    """How the app will be opened."""
+
+    way: str  # SESSION_MANAGER or LOAD_BALANCER
+    origin: str
+    #: The deployed stack is opened the other way: this update converts it.
+    converts: bool = False
+
+
 @dataclass
 class _Undo:
     """What this run made before anything was applied, so that it can be taken back."""
@@ -1799,6 +1933,7 @@ class _Deploy:
     undo: _Undo = field(default_factory=_Undo)
     host_replaced: bool = False  # the update replaces the EC2 host, or may
     others_named: bool = False  # the region's other app stacks were shown
+    access: _Access = _Access(SESSION_MANAGER, "")
     #: Every security group of the source; empty when it was not looked up in RDS.
     source_groups: tuple[str, ...] = ()
 
@@ -1806,11 +1941,55 @@ class _Deploy:
     def fargate(self) -> bool:
         return self.stack.target == FARGATE
 
+    @property
+    def balanced(self) -> bool:
+        """The stack has a load balancer after this run."""
+        return self.access.way == LOAD_BALANCER
+
+    @property
+    def makes_balancer(self) -> bool:
+        """This run creates the load balancer: with a new stack, or in one that had none."""
+        return self.balanced and (self.previous is None or self.access.converts)
+
     def effective(self, values: Mapping[str, Value], name: str) -> str:
         """What parameter ``name`` will be: given now, else kept, else the default."""
         if name in values:
             return values[name].value
         return (self.previous or {}).get(name, self.template.default(name))
+
+
+def _balancer_only(request: DeployRequest) -> list[str]:
+    """What only a load balancer has, of what was given, each as it was given."""
+    given = {o: getattr(request, o.replace("-", "_")) for o in LOAD_BALANCER_OPTIONS}
+    return [
+        f"{request.origins.get(name, '--set')} {name.removeprefix('set.')}"
+        if name.startswith("set.") else request.origin(name)
+        for name in load_balancer_options(given, request.set)
+    ]
+
+
+def _choose_access(job: _Deploy) -> _Access:
+    """How the app will be opened, and why. Every decision about it is here: a new stack's, an
+    update that keeps it, and an update that converts the stack to the other way."""
+    request = job.request
+    if not job.fargate:
+        return job.access
+    asked, given = request.access, _balancer_only(request)
+    if job.previous is None:
+        if asked:
+            return _Access(asked, request.origin("access"))
+        if given:
+            was = "were" if len(given) > 1 else "was"
+            return _Access(LOAD_BALANCER, f"because {', '.join(given)} {was} given")
+        return _Access(SESSION_MANAGER, f"a new stack's default; the other is {LOAD_BALANCER}")
+    has = access_of(job.stack, job.previous)
+    if has == SESSION_MANAGER and given and not asked:
+        raise UsageError(
+            f"{', '.join(given)}: the stack {job.name} has no load balancer; it is opened through "
+            f"Session Manager. To give it one, add --access {LOAD_BALANCER}."
+        )
+    way = asked or has
+    return _Access(way, request.origin("access"), converts=way != has)
 
 
 def check_request(request: DeployRequest) -> None:
@@ -1822,22 +2001,25 @@ def check_request(request: DeployRequest) -> None:
             "--source finds the VPC, address and port itself. Give either --source, or "
             "--vpc-id with --source-cidr and --source-port for a source that is not in RDS."
         )
+    if request.access not in (None, SESSION_MANAGER, LOAD_BALANCER):
+        raise UsageError(
+            f"{request.origin('access')} {request.access!r} is not {SESSION_MANAGER} or "
+            f"{LOAD_BALANCER}."
+        )
+    balancer_only = _balancer_only(request)
     if request.target == EC2:
-        given = [
-            option
-            for option, value in (
-                ("certificate", request.certificate), ("self-signed", request.self_signed),
-                ("public", request.public), ("admin-email", request.admin_email),
-                ("domain", request.domain), ("allow-cidr", request.allow_cidr),
-                ("alb-subnets", request.alb_subnets),
-            )
-            if value or value == ""
-        ]
-        if given:
+        if request.access == LOAD_BALANCER:
+            balancer_only.insert(0, f"{request.origin('access')} {LOAD_BALANCER}")
+        if balancer_only:
             raise UsageError(
-                f"{', '.join('--' + o for o in given)}: the single EC2 host has no load "
+                f"{', '.join(balancer_only)}: the single EC2 host has no load "
                 "balancer; it is reached through an SSM port forward. Leave these out."
             )
+    elif request.access == SESSION_MANAGER and balancer_only:
+        raise UsageError(
+            f"{', '.join(balancer_only)}: only a load balancer has this, and "
+            f"{request.origin('access')} is {SESSION_MANAGER}. Leave one of them out."
+        )
     if request.certificate and request.self_signed:
         raise UsageError("Give either --certificate or --self-signed, not both.")
     if request.public:
@@ -1881,6 +2063,7 @@ def deploy(
     sleep: Callable[[float], None] = time.sleep,
     now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     run: Callable[..., Any] = subprocess.run,
+    which: Callable[[str], Optional[str]] = shutil.which,
 ) -> DeployResult:
     """Create the app stack, or update it when it exists.
 
@@ -1939,9 +2122,15 @@ def deploy(
         f"{'Updating' if job.previous is not None else 'Creating'} the {stack.label} {name} in "
         f"{aws.region}, account {job.account}."
     )
+    job.access = _choose_access(job)
     values = _new_values(job) if job.previous is None else _updated_values(job)
+    if not job.balanced and (job.previous is None or job.access.converts) and not which(PLUGIN):
+        job.notes.append(
+            f"Opening the app needs the program {PLUGIN}, which this machine does not have yet. "
+            f"{how_to_install_plugin()}"
+        )
     try:
-        if job.fargate:
+        if job.balanced:
             _certificate(job, values, now(), run)
         for key, value in values.items():
             template.check(key, value.value, value.origin)
@@ -1970,7 +2159,10 @@ def deploy(
         ask.say(f"Its address could not be read ({exc}) To see it: {look}")
     if job.previous is not None:
         return DeployResult()
-    return DeployResult(created=True, inputs=_inputs(job, values))
+    return DeployResult(
+        created=True, inputs=_inputs(job, values),
+        can_open=not job.balanced and (job.fargate or ready),
+    )
 
 
 def _deletes_the_failed_stack(
@@ -2016,10 +2208,12 @@ def _caller_account(aws: Aws) -> str:
 def _option_values(job: _Deploy) -> dict[str, Value]:
     """The parameters the options set by themselves, ``--set`` last."""
     request, values = job.request, {}
+    if job.fargate and (job.previous is None or request.access):
+        values["AppAccess"] = Value(job.access.way, job.access.origin)
     if request.public:
         values["AlbScheme"] = Value("internet-facing", request.origin("public"))
         values["EnableCognitoAuth"] = Value("true", request.origin("public"))
-    elif request.public is False and job.fargate:
+    elif request.public is False and job.balanced:
         values["AlbScheme"] = Value("internal", request.origin("public"))
     # An empty value is one that was given: it clears what the stack has.
     if request.admin_email is not None:
@@ -2045,12 +2239,12 @@ def _option_values(job: _Deploy) -> dict[str, Value]:
 def _check_rules(job: _Deploy, values: dict[str, Value]) -> None:
     """The template's own Rules, checked before anything is created; fills in the Cognito
     domain prefix they ask for."""
-    if job.fargate:
+    if job.balanced:
         cidr = job.effective(values, "AllowedIngressCidr")
         cognito = job.effective(values, "EnableCognitoAuth") == "true"
-        # --public also sets the load balancer's scheme, which a deployed stack cannot change.
+        # --public also sets the load balancer's scheme, which a deployed one cannot change.
         sign_in = "--set EnableCognitoAuth=true"
-        if job.previous is None:
+        if job.makes_balancer:
             sign_in += " (or --public, to put the app on the internet)"
         if ipaddress.ip_network(cidr, strict=False).prefixlen == 0 and not cognito:
             raise UsageError(
@@ -2073,6 +2267,7 @@ def _check_rules(job: _Deploy, values: dict[str, Value]) -> None:
             raise UsageError(
                 f"--admin-email is the first user of a Cognito sign-in: it needs {sign_in}."
             )
+    if job.fargate:
         cpu, memory = (job.effective(values, f"Container{p}") for p in ("Cpu", "Memory"))
         sizes, text = _FARGATE_MEMORY[cpu]
         if float(memory) not in sizes:
@@ -2165,15 +2360,25 @@ def _subnet_values(job: _Deploy, values: dict[str, Value], vpc_id: str) -> None:
             return option or tuple(filter(None, kept.split(",")))
 
         image = job.effective(values, "ContainerImageUri")
-        network = choose_fargate_network(
-            subnets, job.ask, vpc_id=vpc_id,
-            internet_facing=job.effective(values, "AlbScheme") == "internet-facing",
-            service_ids=ids(request.subnets, "ServiceSubnetIds"),
-            alb_ids=ids(request.alb_subnets, "AlbSubnetIds"),
-            custom_image=_repository(image)
-            != _repository(job.template.default("ContainerImageUri")),
-        )
-        if job.previous is None or request.subnets:
+        custom_image = _repository(image) != _repository(job.template.default("ContainerImageUri"))
+        service_ids = ids(request.subnets, "ServiceSubnetIds")
+        if job.balanced:
+            alb_ids = ids(request.alb_subnets, "AlbSubnetIds")
+            if job.access.converts:  # what the stack has was never used for a load balancer
+                alb_ids = request.alb_subnets
+                kept = [s for s in subnets if s.subnet_id in service_ids]
+                if not request.subnets and len(_zones(kept)) < 2:
+                    service_ids = ()  # a load balancer needs two zones, so they are found anew
+            network = choose_fargate_network(
+                subnets, job.ask, vpc_id=vpc_id,
+                internet_facing=job.effective(values, "AlbScheme") == "internet-facing",
+                service_ids=service_ids, alb_ids=alb_ids, custom_image=custom_image,
+            )
+        else:
+            network = choose_task_network(
+                subnets, job.ask, vpc_id=vpc_id, ids=service_ids, custom_image=custom_image
+            )
+        if job.previous is None or request.subnets or not service_ids:
             values["ServiceSubnetIds"] = Value(
                 ",".join(s.subnet_id for s in network.service), given
             )
@@ -2181,10 +2386,46 @@ def _subnet_values(job: _Deploy, values: dict[str, Value], vpc_id: str) -> None:
                 "AssignPublicIp",
                 Value("ENABLED" if network.public_ip else "DISABLED", "the task subnets' routes"),
             )
-        if job.previous is None or request.alb_subnets:
+        if job.makes_balancer or not job.balanced or request.alb_subnets:
             origin = request.origin("alb-subnets") if request.alb_subnets else given
+            if not job.balanced:
+                origin = "the task's: the template asks for them, and uses none"
             values["AlbSubnetIds"] = Value(",".join(s.subnet_id for s in network.alb), origin)
     job.notes.extend(network.notes)
+
+
+def _dsql_endpoint(job: _Deploy, values: dict[str, Value], vpc_id: str) -> None:
+    """The cluster's private host name, when the app's VPC has a VPC endpoint for it: the public
+    name often has no route from such a VPC. Without an answer from AWS the public name stays."""
+    cluster = _DSQL_ARN.fullmatch(job.effective(values, "DsqlClusterArn"))
+    if cluster is None or "DsqlEndpoint" in values:
+        return
+    try:
+        answer = job.aws.call(
+            "dsql", "get_vpc_endpoint_service_name", "read the cluster's VPC endpoint service",
+            identifier=cluster[3],
+        )
+        host = str(answer["clusterVpcEndpoint"])
+        job.template.check("DsqlEndpoint", host, "Aurora DSQL")
+        filters = {"vpc-id": vpc_id, "service-name": str(answer["serviceName"])}
+        found = [
+            row for row in job.aws.pages(
+                "ec2", "describe_vpc_endpoints", "list the VPC's endpoints", "VpcEndpoints",
+                Filters=[{"Name": name, "Values": [value]} for name, value in filters.items()],
+            )
+            if str(row.get("State")).lower() == "available"
+        ]
+    except (DeployError, KeyError):
+        return
+    named = [str(row["VpcEndpointId"]) for row in found if row.get("PrivateDnsEnabled")]
+    if named:
+        values["DsqlEndpoint"] = Value(host, f"Aurora DSQL through the VPC endpoint {named[0]}")
+    elif found:
+        job.notes.append(
+            f"The VPC endpoint {found[0]['VpcEndpointId']} for Aurora DSQL has no private DNS "
+            "names, so the app does not use it. To use it, turn on private DNS names for it and "
+            f"deploy with --set DsqlEndpoint={host}."
+        )
 
 
 def _choose_missing(job: _Deploy) -> None:
@@ -2259,16 +2500,7 @@ def _new_values(job: _Deploy) -> dict[str, Value]:
         _choose_missing(job)
     request, aws = job.request, job.aws
     values = _option_values(job)
-    _early_certificate_check(job, values)
-    if (
-        job.effective(values, "AlbScheme") == "internet-facing"
-        and not request.public and "AllowedIngressCidr" not in values
-    ):
-        raise UsageError(
-            "An internet-facing load balancer needs --allow-cidr: the range that can open the "
-            "app, such as your own public IP address as x.x.x.x/32. Or use --public, which puts "
-            "a Cognito sign-in in front of it."
-        )
+    _early_balancer_check(job, values)
     _choose_missing(job)
     request = job.request
     arn = find_dsql_cluster(aws, parse_dsql(str(request.dsql)), job.account)
@@ -2283,37 +2515,75 @@ def _new_values(job: _Deploy) -> dict[str, Value]:
     values["DsqlClusterArn"] = Value(arn, request.origin("dsql"))
     values["VpcId"] = Value(vpc_id, vpc_origin)
     ranges = find_vpc(aws, vpc_id, job.account)
-    if job.fargate and "AllowedIngressCidr" not in values:
-        if request.public:
-            values["AllowedIngressCidr"] = Value(
-                "0.0.0.0/0", "--public: the Cognito sign-in is the gate; --allow-cidr narrows it"
-            )
-        else:
-            values["AllowedIngressCidr"] = Value(ranges[0], "the VPC's own range")
-            job.notes.append(
-                f"Only addresses in {ranges[0]} can open the app. To open it over a VPN or "
-                "Direct Connect with another range, give that range with --allow-cidr"
-                + (f" (this VPC also has {', '.join(ranges[1:])})." if ranges[1:] else ".")
-            )
+    _allowed_range(job, values, ranges)
     _check_rules(job, values)
     _subnet_values(job, values, vpc_id)
+    if job.fargate:
+        _dsql_endpoint(job, values, vpc_id)
     return values
 
 
-def _early_certificate_check(job: _Deploy, values: Mapping[str, Value]) -> None:
-    """Stop before any discovery when no certificate can come of this command line."""
-    request = job.request
-    if not job.fargate or request.certificate:
+def _allowed_range(job: _Deploy, values: dict[str, Value], ranges: Sequence[str]) -> None:
+    """Who can reach a load balancer this run creates, unless an option says it."""
+    if not job.makes_balancer or "AllowedIngressCidr" in values:
         return
-    if job.effective(values, "AlbScheme") == "internet-facing":
-        raise UsageError(
-            "A public deployment needs --certificate <ACM certificate ARN> for a domain you own."
+    if job.request.public:
+        values["AllowedIngressCidr"] = Value(
+            "0.0.0.0/0", "--public: the Cognito sign-in is the gate; --allow-cidr narrows it"
         )
-    if not (request.self_signed or request.dry_run or job.ask.interactive):
+        return
+    values["AllowedIngressCidr"] = Value(ranges[0], "the VPC's own range")
+    job.notes.append(
+        f"Only addresses in {ranges[0]} can open the app. To open it over a VPN or "
+        "Direct Connect with another range, give that range with --allow-cidr"
+        + (f" (this VPC also has {', '.join(ranges[1:])})." if ranges[1:] else ".")
+    )
+
+
+def _early_balancer_check(job: _Deploy, values: Mapping[str, Value]) -> None:
+    """Stop before any discovery when no load balancer can come of this command line: no
+    certificate for it, or an internet-facing one without a word on who can reach it."""
+    request = job.request
+    if not job.makes_balancer:
+        return
+    internet_facing = job.effective(values, "AlbScheme") == "internet-facing"
+    if not request.certificate:
+        if internet_facing:
+            raise UsageError(
+                "A public deployment needs --certificate <ACM certificate ARN> for a domain you "
+                "own."
+            )
+        if not (request.self_signed or request.dry_run or job.ask.interactive):
+            raise UsageError(
+                "The load balancer needs an HTTPS certificate: give --certificate <ACM "
+                "certificate ARN>, or --self-signed for a self-signed TEST certificate (browsers "
+                "warn about it)."
+            )
+    if internet_facing and not request.public and "AllowedIngressCidr" not in values:
         raise UsageError(
-            "The load balancer needs an HTTPS certificate: give --certificate <ACM certificate "
-            "ARN>, or --self-signed for a self-signed TEST certificate (browsers warn about it)."
+            "An internet-facing load balancer needs --allow-cidr: the range that can open the "
+            "app, such as your own public IP address as x.x.x.x/32. Or use --public, which puts "
+            "a Cognito sign-in in front of it."
         )
+
+
+def _without_balancer(job: _Deploy, values: dict[str, Value]) -> None:
+    """For a stack that loses its load balancer: what only that used goes back to the template's
+    defaults. So nothing of it, such as a range open to the internet, is there again when the
+    stack is given a load balancer later."""
+    previous, origin = job.previous or {}, "only a load balancer uses it"
+    for name in LOAD_BALANCER_PARAMETERS:
+        default = job.template.default(name)
+        if name != "AlbSubnetIds" and previous.get(name, default) != default:
+            values[name] = Value(default, origin)
+    values["AlbSubnetIds"] = Value(
+        previous.get("ServiceSubnetIds", ""),
+        "the task's: the template asks for them, and uses none",
+    )
+    job.notes.append(
+        "This removes the load balancer: its address stops working, and who can open the app is "
+        "decided by IAM from then on (ssm:StartSession)."
+    )
 
 
 def _repository(image: str) -> str:
@@ -2333,6 +2603,7 @@ def _updated_values(job: _Deploy) -> dict[str, Value]:
     request, aws, template = job.request, job.aws, job.template
     previous = job.previous or {}
     values = _option_values(job)
+    _early_balancer_check(job, values)
     if request.dsql:
         values["DsqlClusterArn"] = Value(
             find_dsql_cluster(aws, parse_dsql(request.dsql), job.account), request.origin("dsql")
@@ -2352,7 +2623,8 @@ def _updated_values(job: _Deploy) -> dict[str, Value]:
         _typed_source_values(job, values)
     if request.vpc_id:
         values["VpcId"] = Value(request.vpc_id, request.origin("vpc-id"))
-    for key in _FIXED_ON_FARGATE if job.fargate else ("VpcId",):
+    keeps_balancer = job.balanced and not job.makes_balancer
+    for key in _FIXED_WITH_A_BALANCER if keeps_balancer else ("VpcId",):
         if key in values and values[key].value != previous.get(key, values[key].value):
             raise UsageError(
                 f"{values[key].origin}: {key} cannot change from {previous[key]} to "
@@ -2361,9 +2633,33 @@ def _updated_values(job: _Deploy) -> dict[str, Value]:
             )
     if job.fargate:
         _image_value(job, values)
+    if job.access.converts:
+        if job.balanced:
+            _allowed_range(job, values, find_vpc(aws, vpc_id, job.account))
+        else:
+            _without_balancer(job, values)
+        job.notes.append(  # the app finds a browser's work by a cookie of the address's host
+            "The app gets a new address, and a browser starts a new session there. Finish a "
+            "running migration first."
+        )
+        if request.origin("access") == "--access":
+            also = (
+                "" if job.balanced
+                else ", and take out what is only for a load balancer (certificate, allow-cidr, "
+                "alb-subnets)"
+            )
+            job.notes.append(
+                "This changes how the app is opened. If you deploy it from a config file, set "
+                f'access = "{job.access.way}" there too{also}.'
+            )
     _check_rules(job, values)
-    if request.subnets or request.alb_subnets:
+    chooses_network = bool(
+        request.subnets or request.alb_subnets or (job.fargate and job.makes_balancer)
+    )
+    if chooses_network:
         _subnet_values(job, values, vpc_id)
+    if job.fargate and (chooses_network or request.dsql):  # another cluster has another name
+        _dsql_endpoint(job, values, vpc_id)
     for key, value in previous.items():
         if key in template.parameters and key not in values:
             try:
@@ -2418,7 +2714,7 @@ def _certificate(
             )
         )
         return
-    if job.previous is not None and not request.self_signed:
+    if not (job.makes_balancer or request.self_signed):
         return  # the stack keeps its certificate
     if job.effective(values, "AlbScheme") == "internet-facing":
         raise UsageError(
@@ -2708,6 +3004,8 @@ def _apply(
             "Stopped, because of --yes: the update would replace or remove "
             f"{', '.join(risky)}. Nothing was changed. Run it again without --yes to decide."
         )
+    if risky:
+        ask.say(f"WARNING: this replaces or removes {', '.join(risky)}.")
     if not request.yes and not ask.confirm(f"Apply this to {name}?"):
         raise Declined("Declined: nothing was deployed.")
     seen: set[str] = set()
@@ -2959,23 +3257,29 @@ def _failed(job: _Deploy, status: str, causes: Sequence[str]) -> DeployError:
     return DeployError("\n".join(lines))
 
 
-def reach_lines(outputs: Mapping[str, str], parameters: Mapping[str, str]) -> list[str]:
-    """How to open the app of a deployed stack."""
-    if "SsmPortForwardCommand" in outputs:
-        # A stack from an earlier template ends it in a "# comment", which zsh does not ignore.
-        forward = outputs["SsmPortForwardCommand"].split("  # ")[0]
+def app_url(outputs: Mapping[str, str], parameters: Mapping[str, str]) -> str:
+    """The app's address on its load balancer; ``""`` while there is none."""
+    url, domain = outputs.get("AppUrl", ""), parameters.get("AppDomainName")
+    return f"https://{domain}" if url and domain else url
+
+
+def reach_lines(
+    access: str, outputs: Mapping[str, str], parameters: Mapping[str, str], opening: str
+) -> list[str]:
+    """How to open the app of a deployed stack; ``opening`` is the ``open`` command for it."""
+    if access == SESSION_MANAGER:
         return [
-            "Open the app through an SSM port forward (AWS CLI and its session-manager-plugin):",
-            f"  {forward}",
-            "Then open http://localhost:8080 in your browser.",
+            "To open the app, run this. It forwards a port of this machine to the app through "
+            "Session Manager:",
+            f"  {opening}",
         ]
-    url = outputs.get("AppUrl", "")
+    url = app_url(outputs, parameters)
     if not url:
         return []
-    domain = parameters.get("AppDomainName")
-    lines = [f"App URL: https://{domain}" if domain else f"App URL: {url}"]
-    if domain:
-        lines.append(f"  Point {domain} at {outputs.get('LoadBalancerDns', url)} in your DNS.")
+    lines = [f"App URL: {url}"]
+    if domain := parameters.get("AppDomainName"):
+        balancer = outputs.get("LoadBalancerDns", outputs["AppUrl"])
+        lines.append(f"  Point {domain} at {balancer} in your DNS.")
     cidr = parameters.get("AllowedIngressCidr", "")
     if parameters.get("AlbScheme") == "internet-facing":
         lines.append(f"  It is on the internet, open to {cidr}.")
@@ -2992,7 +3296,8 @@ def _say_how_to_reach(
 ) -> None:
     ask = job.ask
     parameters = {key: job.effective(values, key) for key in job.template.parameters}
-    for line in reach_lines(outputs, parameters):
+    opening = command("open", job.name, job.aws.region, job.request.profile)
+    for line in reach_lines(job.access.way, outputs, parameters, opening):
         ask.say(line)
     if "TEST certificate" in getattr(values.get("CertificateArn"), "origin", ""):
         ask.say("  The certificate is self-signed, so the browser warns before it opens.")
@@ -3034,12 +3339,15 @@ def _inputs(job: _Deploy, values: Mapping[str, Value]) -> dict[str, Any]:
     }
     if job.fargate:
         inputs |= {
-            "certificate": values["CertificateArn"].value, "public": request.public,
-            "admin-email": request.admin_email, "domain": request.domain,
-            "allow-cidr": values["AllowedIngressCidr"].value,
-            "subnets": values["ServiceSubnetIds"].value.split(","),
-            "alb-subnets": values["AlbSubnetIds"].value.split(","),
+            "access": job.access.way, "subnets": values["ServiceSubnetIds"].value.split(","),
         }
+        if job.balanced:
+            inputs |= {
+                "certificate": values["CertificateArn"].value, "public": request.public,
+                "admin-email": request.admin_email, "domain": request.domain,
+                "allow-cidr": values["AllowedIngressCidr"].value,
+                "alb-subnets": values["AlbSubnetIds"].value.split(","),
+            }
     else:
         inputs["subnets"] = [values["HostSubnetId"].value]
     inputs |= {"ai": request.ai, "set": dict(request.set)}
@@ -3107,7 +3415,7 @@ def _wait_for_the_host(job: _Deploy, sleep: Callable[[float], None]) -> bool:
                 failures = 0
             except DeployError as exc:
                 failures += 1
-                if exc.code in _DENIED or failures >= _READ_FAILURES_TOLERATED:
+                if exc.code in DENIED or failures >= _READ_FAILURES_TOLERATED:
                     raise
     except DeployError as exc:
         ask.say(
@@ -3137,6 +3445,18 @@ def _wait_for_the_host(job: _Deploy, sleep: Callable[[float], None]) -> bool:
     return said == "ready"
 
 
+def host_power(aws: Aws, host: str) -> str:
+    """The instance's state; ``running`` where it cannot be read, so that what else is known
+    of the host is still used."""
+    try:
+        (found,) = aws.call(
+            "ec2", "describe_instances", "read the host", InstanceIds=[host]
+        )["Reservations"]
+        return str(found["Instances"][0]["State"]["Name"])
+    except (DeployError, LookupError, ValueError):
+        return "running"
+
+
 def _host_lines(
     aws: Aws, name: str, profile: Optional[str], now: datetime, *, speaks: bool
 ) -> list[str]:
@@ -3146,13 +3466,7 @@ def _host_lines(
     host = str(row.get("PhysicalResourceId") or "")
     if not host:
         return []
-    try:
-        (found,) = aws.call(
-            "ec2", "describe_instances", "read the host", InstanceIds=[host]
-        )["Reservations"]
-        power = str(found["Instances"][0]["State"]["Name"])
-    except (DeployError, LookupError, ValueError):
-        power = "running"  # not known: what the console says still helps
+    power = host_power(aws, host)
     if power in ("stopping", "stopped"):  # its console still holds what it said before
         return [
             f"App: NOT running. The host {host} is {power}. To start it: aws ec2 start-instances "
@@ -3187,7 +3501,8 @@ def _host_lines(
 
 
 def _service_lines(aws: Aws, name: str, profile: Optional[str]) -> list[str]:
-    """Whether the app's task runs and the load balancer sees it healthy; else why not."""
+    """Whether the app's task runs and is healthy, by the load balancer's check or, without one,
+    by its own; else why not."""
     rows = _resources_by_type(aws, name)
     service = _resource_id(rows, "AWS::ECS::Service")
     if service.count("/") != 2:  # not made yet, or gone with a failed create
@@ -3204,9 +3519,11 @@ def _service_lines(aws: Aws, name: str, profile: Optional[str]) -> list[str]:
     if not running:
         lines = [f"App: NOT running ({count})."]
     else:
-        health = _target_health(aws, _resource_id(rows, "AWS::ElasticLoadBalancingV2::TargetGroup"))
+        group = _resource_id(rows, "AWS::ElasticLoadBalancingV2::TargetGroup")
+        health = _target_health(aws, group) if group else _task_health(aws, service)
+        seen = "the load balancer sees it healthy" if group else "it answers its health check"
         lines = [
-            f"App: running ({count}), and the load balancer sees it healthy."
+            f"App: running ({count}), and {seen}."
             if health == "healthy"
             else f"App: running ({count}). {health}"
         ]
@@ -3248,6 +3565,73 @@ def _target_health(aws: Aws, group: str) -> str:
     )
 
 
+class AppTask(NamedTuple):
+    """A task of the app's service that runs or starts."""
+
+    task_id: str
+    runtime_id: str  # of the app's container; "" until that runs
+    agent: str  # the state of Session Manager's agent in it, RUNNING when it can be used
+    health: str  # HEALTHY, UNHEALTHY or UNKNOWN
+
+
+_APP_CONTAINER = "app"  # its name in cloudformation.yaml
+
+
+def app_task(aws: Aws, service: str) -> Optional[AppTask]:
+    """The task of the ECS service (an ARN) that runs the app, the newest one where a deployment
+    has two; ``None`` when there is none."""
+    doing = "read the app's task"
+    cluster = service.split("/")[1]
+    arns = aws.call(
+        "ecs", "list_tasks", doing, cluster=cluster, serviceName=service, desiredStatus="RUNNING"
+    ).get("taskArns")
+    tasks = arns and aws.call(
+        "ecs", "describe_tasks", doing, cluster=cluster, tasks=arns
+    ).get("tasks")
+    found = []
+    for task in tasks or ():
+        containers = [c for c in task.get("containers") or () if c.get("name") == _APP_CONTAINER]
+        container = containers[0] if containers else {}
+        agents = [
+            str(a.get("lastStatus")) for a in container.get("managedAgents") or ()
+            if a.get("name") == "ExecuteCommandAgent"
+        ]
+        runs = container.get("lastStatus") == "RUNNING"
+        found.append((
+            runs, str(task.get("createdAt") or ""),
+            AppTask(
+                str(task["taskArn"]).rpartition("/")[2],
+                str(container.get("runtimeId") or "") if runs else "",
+                agents[0] if agents else "", str(container.get("healthStatus") or "UNKNOWN"),
+            ),
+        ))
+    return max(found)[2] if found else None
+
+
+def _task_health(aws: Aws, service: str) -> str:
+    """``healthy``, or a sentence on what the task's own health check says."""
+    try:
+        task = app_task(aws, service)
+    except DeployError:
+        return "Whether it answers its health check could not be read."
+    if task and task.health == "HEALTHY":
+        return "healthy"
+    if task and task.health == "UNHEALTHY":
+        return "It does not answer its health check, so ECS replaces it."
+    return "It has not answered its health check yet: it is starting."
+
+
+def app_lines(
+    aws: Aws, name: str, app: AppStack, parameters: Mapping[str, str], profile: Optional[str],
+    now: datetime,
+) -> list[str]:
+    """Whether the app of a deployed stack runs, and why not."""
+    if app.target == FARGATE:
+        return _service_lines(aws, name, profile)
+    speaks = "AssignPublicIp" in parameters  # both came with the same version
+    return _host_lines(aws, name, profile, now, speaks=speaks)
+
+
 def status(
     *, session: Any, ask: Operator, stack_name: Optional[str], region: Optional[str],
     profile: Optional[str] = None,
@@ -3255,19 +3639,9 @@ def status(
 ) -> None:
     """The app stack's state, whether the app runs, its version and its address."""
     aws = Aws(session, session_region(region, session))
-    name = stack_name or APP_STACKS[FARGATE].default_name
-    stack = describe_stack(aws, name)
-    if stack is None:
-        found = _app_stacks(aws)
-        if stack_name or len(found) != 1:
-            raise _no_stack(name, aws.region, found, "status", profile)
-        stack = found[0]
-        ask.say(f"No stack {name} in {aws.region}. This is the tool's only app stack there:")
-        name = str(stack["StackName"])
+    name, stack = find_app(aws, stack_name, "status", ask, profile)
     state = str(stack.get("StackStatus"))
     app = identify(stack)
-    if app is None and state != "REVIEW_IN_PROGRESS":
-        raise _not_ours(name)
     ask.say(f"Stack: {name} in {aws.region}{f' ({app.label})' if app else ''}")
     reason = stack.get("StackStatusReason")
     ask.say(f"State: {state}{f' ({reason})' if reason else ''}")
@@ -3285,13 +3659,7 @@ def status(
             "(as of the host's first boot)"
         )
     try:
-        for line in (
-            _service_lines(aws, name, profile) if app.target == FARGATE
-            else _host_lines(
-                aws, name, profile, now(),
-                speaks="AssignPublicIp" in parameters,  # both came with the same version
-            )
-        ):
+        for line in app_lines(aws, name, app, parameters, profile, now()):
             ask.say(line)
     except DeployError as exc:  # the stack's own state is known
         ask.say(f"App: whether it runs is not known. {exc}")
@@ -3299,7 +3667,8 @@ def status(
     if step:
         ask.say(step)
         return
-    for line in reach_lines(stack_outputs(stack), parameters):
+    opening = command("open", name, aws.region, profile)
+    for line in reach_lines(access_of(app, parameters), stack_outputs(stack), parameters, opening):
         ask.say(line)
 
 
@@ -3463,7 +3832,9 @@ __all__ = [
     "DeployResult",
     "EC2",
     "FARGATE",
+    "LOAD_BALANCER",
     "Operator",
+    "SESSION_MANAGER",
     "UsageError",
     "deploy",
     "destroy",

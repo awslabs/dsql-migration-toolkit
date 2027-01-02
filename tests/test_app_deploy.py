@@ -1,7 +1,8 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``dsql-migration-toolkit deploy | status | destroy``, against an in-memory AWS.
+"""``dsql-migration-toolkit deploy | status | destroy``, against an in-memory AWS. ``open`` is in
+``test_app_open.py``, which uses the same one.
 
 No test reaches AWS: :class:`FakeAws` stands in for the ``boto3.Session`` and records every
 call, so a test can say what was NOT called as well as what was.
@@ -9,11 +10,13 @@ call, so a test can say what was NOT called as well as what was.
 
 from __future__ import annotations
 
+import signal
 import stat
 import subprocess
 import sys
 from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -53,6 +56,11 @@ PUBLISHED = yaml.safe_load((DEPLOY / "cloudformation.yaml").read_text())["Parame
 
 SERVICE = f"arn:aws:ecs:{REGION}:{ME}:service/{NAME}-cluster/{NAME}-Service-1"
 LOGS = f"/ecs/{NAME}-mysql-dsql-migrator"
+TASK = "0123456789abcdef0123456789abcdef"
+SESSION = {"access": "session-manager"}
+BALANCER = {"access": "load-balancer"}
+PRIVATE_HOST = f"{CLUSTER}.dsql-fnh4.{REGION}.on.aws"
+DSQL_SERVICE = f"com.amazonaws.{REGION}.dsql-fnh4"
 # What the two stacks have one of, as far as the commands read it.
 APP_RESOURCES = {
     "fargate": [
@@ -84,6 +92,12 @@ def _check_against_botocore(service: str, operation: str, kwargs: dict) -> None:
     shape = model.operation_model(names[operation]).input_shape
     report = ParamValidator().validate(kwargs, shape)
     assert not report.has_errors(), report.generate_report()
+
+
+@lru_cache
+def _defaults(template: bytes) -> list[tuple[str, str]]:
+    parameters = yaml.safe_load(template)["Parameters"]
+    return [(name, str(p["Default"])) for name, p in parameters.items() if "Default" in p]
 
 
 @pytest.fixture(autouse=True)
@@ -177,6 +191,8 @@ class FakeAws:
         self.stopped: list[dict] = []  # the stopped ECS tasks
         self.rules: list[dict] = [_rule("sg-1", CidrIpv4="0.0.0.0/0", IsEgress=True)]
         self.tasks = (1, 1)  # running and desired, of the ECS service
+        self.running: list[dict] = [_running()]  # its tasks that run or start
+        self.endpoints: list[dict] = []  # the VPC's endpoints for Aurora DSQL
         self.targets: list[dict] = [{"State": "healthy"}]
         self.console: Any = BOOT + READY  # of the EC2 host; a list: one per read
         self.power = "running"
@@ -206,6 +222,10 @@ class FakeAws:
             raise _error("ResourceNotFoundException")
         return {"arn": DSQL_ARN.replace(CLUSTER, identifier), "status": self.cluster_status,
                 **self.dsql[identifier]}
+
+    def dsql_get_vpc_endpoint_service_name(self, identifier: str) -> dict:
+        return {"serviceName": DSQL_SERVICE,
+                "clusterVpcEndpoint": PRIVATE_HOST.replace(CLUSTER, identifier)}
 
     def dsql_list_clusters(self, nextToken: str = "") -> dict:
         rows = [{"identifier": i, "arn": DSQL_ARN.replace(CLUSTER, i)} for i in self.dsql]
@@ -241,6 +261,12 @@ class FakeAws:
         if VpcIds != ["vpc-1"]:
             raise _error("InvalidVpcID.NotFound")
         return {"Vpcs": [self.vpc]}
+
+    def ec2_describe_vpc_endpoints(self, Filters: list, NextToken: str = "") -> dict:
+        assert {f["Name"]: f["Values"] for f in Filters} == {
+            "vpc-id": ["vpc-1"], "service-name": [DSQL_SERVICE]}
+        return {"VpcEndpoints": self.endpoints} if NextToken else {
+            "VpcEndpoints": [], "NextToken": "2"}
 
     def ec2_describe_route_tables(self, Filters: list, NextToken: str = "") -> dict:
         rows = []
@@ -332,8 +358,8 @@ class FakeAws:
 
     def cloudformation_describe_stacks(self, StackName: str = "", NextToken: str = "") -> dict:
         if StackName:
-            return {"Stacks": [self._stack(StackName)]}
-        every = list(self.stacks.values())
+            return {"Stacks": [_as_described(self._stack(StackName))]}
+        every = [_as_described(stack) for stack in self.stacks.values()]
         return {"Stacks": every[1:]} if NextToken else {"Stacks": every[:1], "NextToken": "2"}
 
     def cloudformation_list_stacks(self) -> dict:
@@ -384,6 +410,11 @@ class FakeAws:
             {"ParameterKey": p["ParameterKey"],
              "ParameterValue": p.get("ParameterValue", previous.get(p["ParameterKey"]))}
             for p in self.change_set["Parameters"]]
+        sent = {p["ParameterKey"] for p in stack["Parameters"]}
+        if new:  # a stack also tells the parameters it took from the template's defaults
+            stack["Parameters"] += [
+                {"ParameterKey": name, "ParameterValue": value}
+                for name, value in _defaults(self.last("put_object")["Body"]) if name not in sent]
         for event in self.outcome:
             self.event(*event)
         final = self.final or ("CREATE_COMPLETE" if new else "UPDATE_COMPLETE")
@@ -411,8 +442,13 @@ class FakeAws:
     def cloudformation_list_stack_resources(self, StackName: str) -> dict:
         stack = self._stack(StackName)
         host = any(p["ParameterKey"] == "HostSubnetId" for p in stack["Parameters"])
-        rows = APP_RESOURCES["ec2" if host else "fargate"]
+        rows = [row for row in APP_RESOURCES["ec2" if host else "fargate"]
+                if row["LogicalResourceId"] != "TargetGroup" or _has_balancer(stack)]
         return {"StackResourceSummaries": stack.get("_resources", rows)}
+
+    def cloudformation_describe_stack_resources(self, StackName: str) -> dict:
+        rows = self.cloudformation_list_stack_resources(StackName)["StackResourceSummaries"]
+        return {"StackResources": rows}
 
     def ecs_describe_services(self, cluster: str, services: list) -> dict:
         assert (cluster, services) == (f"{NAME}-cluster", [SERVICE])
@@ -433,13 +469,19 @@ class FakeAws:
         assert InstanceIds == ["i-1"]
         return {"Reservations": [{"Instances": [{"State": {"Name": self.power}}]}]}
 
-    def ecs_list_tasks(self, cluster: str, desiredStatus: str) -> dict:
-        assert (cluster, desiredStatus) == (f"{NAME}-cluster", "STOPPED")
-        return {"taskArns": [t["taskArn"] for t in self.stopped]}
+    def ecs_list_tasks(self, cluster: str, desiredStatus: str, serviceName: str = "") -> dict:
+        assert cluster == f"{NAME}-cluster"
+        assert (desiredStatus, serviceName) in (("STOPPED", ""), ("RUNNING", SERVICE))
+        rows = self.stopped if desiredStatus == "STOPPED" else self.running
+        return {"taskArns": [t["taskArn"] for t in rows]}
 
     def ecs_describe_tasks(self, cluster: str, tasks: list) -> dict:
         assert tasks, "an empty list is refused"
-        return {"tasks": [t for t in self.stopped if t["taskArn"] in tasks]}
+        return {"tasks": [t for t in self.stopped + self.running if t["taskArn"] in tasks]}
+
+    def ssm_start_session(self, Target: str, DocumentName: str, Parameters: dict) -> dict:
+        return {"SessionId": "person-1", "TokenValue": "the-session-token",
+                "StreamUrl": f"wss://ssmmessages.{REGION}.example.test/person-1"}
 
     # --- setup ---
     def event(self, logical: str, status: str, reason: str, stack: bool = False) -> None:
@@ -469,11 +511,36 @@ class FakeAws:
             for p in self.last("create_change_set")["Parameters"]}
 
 
+def _running(task: str = TASK, **container: Any) -> dict:
+    """A task of the app's service; ``container`` says what differs from a healthy one."""
+    return {
+        "taskArn": f"arn:aws:ecs:{REGION}:{ME}:task/{NAME}-cluster/{task}", "createdAt": NOW,
+        "containers": [
+            {"name": "aws-guardduty-agent", "lastStatus": "RUNNING", "runtimeId": "other"},
+            {"name": "app", "lastStatus": "RUNNING", "runtimeId": f"{task}-1",
+             "healthStatus": "HEALTHY",
+             "managedAgents": [{"name": "ExecuteCommandAgent", "lastStatus": "RUNNING"}],
+             **container}]}
+
+
+def _has_balancer(stack: dict) -> bool:
+    return not {"HostSubnetId", "AppAccess"} & {
+        p["ParameterKey"] for p in stack["Parameters"]
+        if p["ParameterKey"] == "HostSubnetId" or p["ParameterValue"] == "session-manager"}
+
+
+def _as_described(stack: dict) -> dict:
+    """Only a stack with a load balancer has an address among its outputs."""
+    return stack if _has_balancer(stack) else {**stack, "Outputs": []}
+
+
 class _Client:
     def __init__(self, aws: FakeAws, service: str) -> None:
         self._aws, self._service = aws, service
 
     def __getattr__(self, operation: str) -> Any:
+        if operation == "meta" and self._service == "ssm":
+            return SimpleNamespace(endpoint_url=f"https://ssm.{REGION}.example.test")
         if operation.startswith("_") or operation == "meta":
             raise AttributeError(operation)
         answer = getattr(self._aws, f"{self._service}_{operation}")
@@ -548,10 +615,14 @@ def _openssl(command: list[str], **kwargs: Any) -> None:
         Path(command[command.index(option) + 1]).write_text(text)
 
 
-def _deploy(aws: FakeAws, ask: Person, run: Any = _openssl, **options: Any) -> Any:
+def _deploy(
+    aws: FakeAws, ask: Person, run: Any = _openssl, which: Any = lambda name: f"/bin/{name}",
+    **options: Any,
+) -> Any:
     request = DeployRequest(**options)
     return app_deploy.deploy(
-        request, session=aws, ask=ask, sleep=lambda _: None, now=lambda: NOW, run=run)
+        request, session=aws, ask=ask, sleep=lambda _: None, now=lambda: NOW, run=run,
+        which=which)
 
 
 FIRST = {"dsql": DSQL_ARN, "source": "shop", "certificate": CERT}
@@ -580,7 +651,7 @@ def test_first_deploy_finds_everything_from_the_cluster_and_the_source(aws: Fake
         "ServiceSubnetIds": "subnet-priv-a,subnet-priv-b", "CertificateArn": CERT,
         "AssignPublicIp": "DISABLED", "AllowedIngressCidr": "172.31.0.0/16",
         "DsqlClusterArn": DSQL_ARN, "SourceDbSecurityGroupId": "sg-1", "SourceDbPort": "3307",
-        "SourceDbHost": SHOP, "SourceDbEngine": "mysql",
+        "SourceDbHost": SHOP, "SourceDbEngine": "mysql", "AppAccess": "load-balancer",
     }
     made = aws.last("create_change_set")
     assert made["Capabilities"] == ["CAPABILITY_IAM", "CAPABILITY_NAMED_IAM"]
@@ -1503,7 +1574,7 @@ def test_public_with_public_subnets_only_shares_them(aws: FakeAws) -> None:
 
 
 def _no_certificate() -> dict:
-    return {**FIRST, "certificate": None}
+    return {**FIRST, **BALANCER, "certificate": None}
 
 
 def test_a_self_signed_certificate_is_created_only_after_a_yes(aws: FakeAws) -> None:
@@ -2451,7 +2522,7 @@ def test_an_update_reads_only_its_own_events(aws: FakeAws) -> None:
 
 
 HOST = "dsql-migration-toolkit-ec2"
-FORWARD = "aws ssm start-session --target i-1"
+FORWARD = f"  uv run {NAME} open --stack-name {HOST} --region {REGION}"
 
 
 def _host(aws: FakeAws, name: str = HOST) -> dict:
@@ -2460,7 +2531,6 @@ def _host(aws: FakeAws, name: str = HOST) -> dict:
         "SourceDbSecurityGroupId": "sg-1", "SourceDbPort": "3307", "StateVolumeSizeGiB": "20",
         "SourceMode": "git", "SourceRepoUrl": "https://example.test/x.git",
         "SourceRepoRef": "main"})
-    stack["Outputs"] = [{"OutputKey": "SsmPortForwardCommand", "OutputValue": FORWARD}]
     return stack
 
 
@@ -2555,7 +2625,7 @@ def test_an_update_of_a_host_does_not_wait_for_its_first_boot(aws: FakeAws) -> N
     assert "get_console_output" not in aws.names() and "installs the app, which" not in ask.text
 
 
-def test_an_ec2_update_prints_the_port_forward_and_what_it_does_not_do(aws: FakeAws) -> None:
+def test_an_ec2_update_says_how_to_open_it_and_what_it_does_not_do(aws: FakeAws) -> None:
     _host(aws)
     ask = Person(True)
     _deploy(aws, ask, target="ec2")
@@ -2603,16 +2673,6 @@ def test_an_older_image_of_ones_own_cannot_do_cdc_with_this_template(
     _deploy(aws, ask)
     assert f"its own image, {kept}, which is kept" in ask.text
     assert ("cannot deploy CDC infrastructure with this template" in ask.text) is older
-
-
-def test_the_port_forward_line_of_an_older_stack_can_be_pasted(aws: FakeAws) -> None:
-    # Its output ends in a shell comment, which zsh, the default on macOS, hands to the command.
-    _host(aws)["Outputs"][0]["OutputValue"] = f"{FORWARD}  # then open http://localhost:8080"
-    ask = Person(True)
-    _deploy(aws, ask, target="ec2")
-    for text in (ask.text, _status(aws, HOST)):
-        assert f"  {FORWARD}\n" in text and "#" not in text
-        assert "Then open http://localhost:8080" in text
 
 
 @pytest.mark.parametrize("yes", [False, True])
@@ -2783,19 +2843,323 @@ def test_an_ec2_host_goes_to_a_public_subnet_only_after_a_yes(aws: FakeAws) -> N
     assert aws.sent()["AssignPublicIp"] == "ENABLED"
 
 
-def test_a_fargate_deploy_without_two_zones_points_at_the_ec2_host(aws: FakeAws) -> None:
-    hint = "add --target ec2: a single EC2 host needs only one subnet"
+def test_a_load_balancer_without_two_zones_points_at_session_manager(aws: FakeAws) -> None:
+    hint = "deploy without a load balancer (--access session-manager"
     everything = aws.subnets
     for subnets, options, told in (
         (everything[2:3], {}, True),  # one private subnet
         (everything[:1], {}, True),  # one public subnet
         (everything[4:], {}, False),  # none with a way out
         (everything, {"subnets": ("subnet-priv-a",)}, True),
-        (everything[2:3], {**PUBLIC}, False),  # the host cannot be on the internet
+        (everything[2:3], {**PUBLIC}, False),  # only a load balancer is on the internet
     ):
         with pytest.raises(DeployError, match="(?s)two (different )?Availability Zones") as caught:
             _deploy(FakeAws._with(subnets=subnets), Person(), **{**FIRST, **options})
         assert (hint in str(caught.value)) is told, str(caught.value)
+
+
+# --- Session Manager or a load balancer ------------------------------------------------------
+
+
+NEW = {"dsql": DSQL_ARN, "source": "shop"}  # nothing that asks for a load balancer
+OPEN = f"  uv run {NAME} open --stack-name {NAME} --region {REGION}"
+_REMOVED = _change("Remove", "LoadBalancer", "AWS::ElasticLoadBalancingV2::LoadBalancer")
+
+
+def _opened_by_session_manager(aws: FakeAws, **more: str) -> dict:
+    return _deployed(aws, **{
+        "AppAccess": "session-manager", "CertificateArn": "", "AllowedIngressCidr": "10.0.0.0/8",
+        **more})
+
+
+def test_a_new_app_has_no_load_balancer(aws: FakeAws) -> None:
+    ask = Person(True)
+    result = _deploy(aws, ask, **NEW)
+    assert aws.sent() == {
+        "AppAccess": "session-manager", "VpcId": "vpc-1", "DsqlClusterArn": DSQL_ARN,
+        "ServiceSubnetIds": "subnet-priv-a,subnet-priv-b", "AssignPublicIp": "DISABLED",
+        # The template asks for a list of subnets and uses none of them.
+        "AlbSubnetIds": "subnet-priv-a,subnet-priv-b",
+        "SourceDbSecurityGroupId": "sg-1", "SourceDbPort": "3307", "SourceDbHost": SHOP,
+        "SourceDbEngine": "mysql",
+    }
+    assert ask.asked == [f"Apply this to {NAME}?"] and not aws.names("acm")
+    assert "AppAccess = session-manager  (a new stack's default; the other is" in ask.text
+    assert "--allow-cidr" not in ask.text and "App URL" not in ask.text
+    assert OPEN in ask.text.splitlines()
+    assert result.can_open
+    assert result.inputs["access"] == "session-manager"
+    assert not {"certificate", "allow-cidr", "alb-subnets"} & set(result.inputs)
+
+
+@pytest.mark.parametrize(("options", "why"), [
+    ({"certificate": CERT}, "--certificate was given"),
+    ({"self_signed": True}, "--self-signed was given"),
+    ({"certificate": CERT, "domain": "app.example.com"}, "--certificate, --domain were given"),
+    ({"self_signed": True, "allow_cidr": "10.0.0.0/8"}, "--self-signed, --allow-cidr were given"),
+    ({"self_signed": True, "alb_subnets": ("subnet-priv-a", "subnet-priv-b")},
+     "--self-signed, --alb-subnets were given"),
+    ({"certificate": CERT, "public": True, "admin_email": "a@example.com"},
+     "--certificate, --public, --admin-email were given"),
+    ({"allow_cidr": "10.0.0.0/8", "self_signed": True, "set": {"AlbScheme": "internal"}},
+     "--self-signed, --allow-cidr, --set AlbScheme were given"),
+    ({"self_signed": True, "admin_email": "a@example.com", "set": {"EnableCognitoAuth": "true"}},
+     "--self-signed, --admin-email, --set EnableCognitoAuth were given"),
+])
+def test_an_option_of_a_load_balancer_asks_for_one(
+    aws: FakeAws, options: dict, why: str
+) -> None:
+    ask = Person(True)
+    result = _deploy(aws, ask, **NEW, **options)
+    assert aws.sent()["AppAccess"] == "load-balancer" and aws.sent()["CertificateArn"]
+    assert f"AppAccess = load-balancer  (because {why})" in ask.text
+    assert "App URL: https://" in ask.text and OPEN not in ask.text
+    assert not result.can_open and result.inputs["access"] == "load-balancer"
+    # With --access it is said twice the same way, or contradicted.
+    _deploy(FakeAws(), Person(True), **NEW, **BALANCER, **options)
+    other = FakeAws()
+    with pytest.raises(UsageError, match="only a load balancer has this") as caught:
+        _deploy(other, Person(), **NEW, **SESSION, **options)
+    assert why.rpartition(" w")[0] in str(caught.value) and _changed_nothing(other)
+
+
+@pytest.mark.parametrize("options", [
+    {"public": False}, {"set": {"EnableCognitoAuth": "false"}}, {"certificate": None}, SESSION,
+])
+def test_an_option_that_asks_for_no_load_balancer_gives_none(aws: FakeAws, options: dict) -> None:
+    _deploy(aws, Person(True), **NEW, **options)
+    assert aws.sent()["AppAccess"] == "session-manager" and "AlbScheme" not in aws.sent()
+
+
+def test_a_wrong_way_to_open_it_is_refused(aws: FakeAws) -> None:
+    with pytest.raises(UsageError, match="'vpn' is not session-manager or load-balancer"):
+        _deploy(aws, Person(), **NEW, access="vpn")
+    with pytest.raises(UsageError, match="at most 28"):  # it may be given a load balancer later
+        _deploy(aws, Person(), **NEW, stack_name="a" * 29)
+    assert _changed_nothing(aws)
+
+
+def test_without_a_load_balancer_one_subnet_is_enough(aws: FakeAws) -> None:
+    _deploy(aws, Person(True), **NEW, subnets=("subnet-priv-b",))
+    assert aws.sent()["ServiceSubnetIds"] == aws.sent()["AlbSubnetIds"] == "subnet-priv-b"
+    one = FakeAws._with(subnets=aws.subnets[2:3])
+    _deploy(one, Person(True), **NEW)
+    assert one.sent()["ServiceSubnetIds"] == "subnet-priv-a"
+    public, ask = FakeAws._with(subnets=aws.subnets[:1]), Person(True)
+    _deploy(public, ask, **NEW)
+    assert public.sent()["AssignPublicIp"] == "ENABLED"
+    assert "Its security group takes no inbound traffic." in ask.text
+    with pytest.raises(DeployError, match="outbound route"):
+        _deploy(FakeAws._with(subnets=aws.subnets[4:]), Person(), **NEW)
+
+
+def test_a_missing_plugin_is_said_before_the_question(aws: FakeAws) -> None:
+    def said(of: FakeAws, which: Any = lambda _: None, **options: Any) -> bool:
+        ask = Person(True)
+        _deploy(of, ask, which=which, **options)
+        return "needs the program session-manager-plugin" in ask.text.split("Applying.")[0]
+
+    assert said(aws, **NEW)
+    assert not said(FakeAws(), which=lambda name: f"/bin/{name}", **NEW)
+    assert not said(FakeAws(), **FIRST)
+    assert said(FakeAws(), **NEW_HOST)
+    _opened_by_session_manager(old := FakeAws())
+    assert not said(old)  # whoever updates it has opened it before
+    _deployed(old := FakeAws())
+    assert said(old, **SESSION) and not said(old)
+    assert app_deploy.how_to_install_plugin("darwin").endswith(
+        "brew install --cask session-manager-plugin")
+    assert "https://docs.aws.amazon.com/" in app_deploy.how_to_install_plugin("linux")
+
+
+def test_an_update_keeps_how_the_app_is_opened(aws: FakeAws) -> None:
+    _opened_by_session_manager(aws)
+    ask = Person(True)
+    assert not _deploy(aws, ask, set={"ContainerCpu": "2048"}).can_open
+    assert aws.sent()["AppAccess"] is ... and aws.sent()["AlbSubnetIds"] is ...
+    assert OPEN in ask.text and "App URL" not in ask.text
+    with pytest.raises(UsageError, match="--allow-cidr: the stack .* has no load balancer.*"
+                                         "add --access load-balancer"):
+        _deploy(aws, Person(), allow_cidr="10.0.0.0/8")
+    _deploy(aws, Person(True), subnets=("subnet-priv-b",))
+    assert aws.sent()["ServiceSubnetIds"] == aws.sent()["AlbSubnetIds"] == "subnet-priv-b"
+    # A stack from before the parameter has a load balancer, and keeps it.
+    old, ask = FakeAws(), Person(True)
+    _deployed(old)
+    _deploy(old, ask, allow_cidr="10.0.0.0/8", **BALANCER)
+    sent = {k: v for k, v in old.sent().items() if v is not ...}
+    assert sent == {"AppAccess": "load-balancer", "AllowedIngressCidr": "10.0.0.0/8"}
+    assert "App URL" in ask.text and "changes how the app is opened" not in ask.text
+    assert "a new address" not in ask.text
+
+
+NEW_SESSION = "Note: The app gets a new address, and a browser starts a new session there. Finish"
+
+
+def test_an_update_can_take_the_load_balancer_away(aws: FakeAws) -> None:
+    _deployed(aws, AlbSubnetIds="subnet-pub-a,subnet-pub-b", AlbScheme="internet-facing",
+              AllowedIngressCidr="0.0.0.0/0", EnableCognitoAuth="true",
+              CognitoAdminEmail="a@example.com", CognitoDomainPrefix="mine")
+    aws.changes = [_REMOVED]
+    with pytest.raises(DeployError, match="because of --yes.*the app's address"):
+        _deploy(aws, _nobody(), **SESSION, **YES)
+    assert "execute_change_set" not in aws.names()
+    ask = Person(True)
+    _deploy(aws, ask, **SESSION)
+    sent = {k: v for k, v in aws.sent().items() if v is not ...}
+    assert sent == {  # nothing that opened it to the internet is there for a later one
+        "AppAccess": "session-manager", "AlbSubnetIds": "subnet-priv-a,subnet-priv-b",
+        "AlbScheme": "internal", "AllowedIngressCidr": "10.0.0.0/8", "CertificateArn": "",
+        "EnableCognitoAuth": "false", "CognitoAdminEmail": "", "CognitoDomainPrefix": ""}
+    before = ask.text.split("Applying.")[0]
+    assert "This removes the load balancer: its address stops working" in before
+    assert "WARNING: this replaces or removes LoadBalancer (the app's address)." in before
+    assert 'set access = "session-manager" there too, and take out' in before
+    assert before.count(NEW_SESSION) == 1
+    assert OPEN in ask.text
+    with pytest.raises(UsageError, match="only a load balancer has this"):
+        _deploy(aws, Person(), **SESSION, certificate=CERT)
+
+
+def test_an_update_can_give_the_app_a_load_balancer(aws: FakeAws) -> None:
+    _opened_by_session_manager(aws)
+    with pytest.raises(UsageError, match="needs an HTTPS certificate"):
+        _deploy(aws, _nobody(), **BALANCER, **YES)
+    assert _changed_nothing(aws)
+    ask = Person(True, True)
+    _deploy(aws, ask, **BALANCER)
+    sent = {k: v for k, v in aws.sent().items() if v is not ...}
+    assert sent == {
+        "AppAccess": "load-balancer", "CertificateArn": TEST_CERT,
+        "AlbSubnetIds": "subnet-priv-a,subnet-priv-b", "AllowedIngressCidr": "172.31.0.0/16"}
+    assert "self-signed TEST certificate" in ask.asked[0] and "App URL" in ask.text
+    assert 'set access = "load-balancer" there too.' in ask.text
+    assert ask.text.split("Applying.")[0].count(NEW_SESSION) == 1
+
+
+def test_a_new_load_balancer_of_a_deployed_app_gets_what_it_needs(aws: FakeAws) -> None:
+    # One task subnet was enough before. The scheme and the port are free: nothing has them yet.
+    _opened_by_session_manager(aws, ServiceSubnetIds="subnet-priv-a", AlbSubnetIds="subnet-priv-a")
+    _deploy(aws, Person(True), **BALANCER, certificate=CERT, allow_cidr="203.0.113.7/32",
+            set={"AlbScheme": "internet-facing", "AppPort": "9090"})
+    sent = {k: v for k, v in aws.sent().items() if v is not ...}
+    assert sent["ServiceSubnetIds"] == "subnet-priv-a,subnet-priv-b"
+    assert sent["AlbSubnetIds"] == "subnet-pub-a,subnet-pub-b"
+    assert sent["AllowedIngressCidr"] == "203.0.113.7/32" and sent["AppPort"] == "9090"
+    _opened_by_session_manager(again := FakeAws())
+    with pytest.raises(UsageError, match="needs --allow-cidr"):
+        _deploy(again, Person(), **BALANCER, certificate=CERT,
+                set={"AlbScheme": "internet-facing"})
+    with pytest.raises(UsageError, match="VpcId cannot change"):
+        _deploy(again, Person(), vpc_id="vpc-2", source_cidr="10.0.0.0/8", source_port=1)
+
+
+def test_the_way_to_open_it_means_nothing_to_an_ec2_host(aws: FakeAws) -> None:
+    with pytest.raises(UsageError, match="^--access load-balancer: the single EC2 host has no"):
+        _deploy(aws, Person(), **NEW_HOST, **BALANCER)
+    result = _deploy(aws, Person(True), **NEW_HOST, **SESSION)
+    assert "AppAccess" not in aws.sent() and "access" not in result.inputs
+    assert result.can_open
+    silent = FakeAws._with(console=BOOT)  # it never says that the app is ready
+    assert not _deploy(silent, Person(True), **NEW_HOST).can_open
+
+
+@pytest.mark.parametrize("first", [NEW, FIRST])
+def test_the_inputs_of_either_way_change_nothing_on_an_update(aws: FakeAws, first: dict) -> None:
+    result = _deploy(aws, Person(True), **first)
+    stack = aws.stacks[NAME]
+    stack["StackStatus"] = "CREATE_COMPLETE"
+    before = {p["ParameterKey"]: p["ParameterValue"] for p in stack["Parameters"]}
+    options = {k.replace("-", "_"): tuple(v) if isinstance(v, list) else v
+               for k, v in result.inputs.items()}
+    _deploy(aws, Person(True), **options)
+    assert {k: v for k, v in aws.sent().items() if v is not ... and v != before.get(k)} == {}
+
+
+@pytest.mark.parametrize(("task", "said"), [
+    (_running(), "App: running (1 of 1 task), and it answers its health check."),
+    (_running(healthStatus="UNHEALTHY"), "App: running (1 of 1 task). It does not answer its "
+     "health check, so ECS replaces it."),
+    (_running(healthStatus="UNKNOWN"), "App: running (1 of 1 task). It has not answered its "
+     "health check yet: it is starting."),
+    (_error("AccessDeniedException"), "App: running (1 of 1 task). Whether it answers its health "
+     "check could not be read."),
+])
+def test_status_without_a_load_balancer_asks_the_task(
+    aws: FakeAws, task: Any, said: str
+) -> None:
+    _opened_by_session_manager(aws)
+    if isinstance(task, dict):
+        # While a deployment has two, the one that runs counts.
+        aws.running = [_running("f" * 32, lastStatus="PENDING", healthStatus="UNKNOWN"), task]
+    else:
+        aws.errors["ecs", "describe_tasks"] = task
+    text = _status(aws, profile="work")
+    assert _app(text)[0] == said and f"{OPEN} --profile work" in text.splitlines()
+    assert "App URL" not in text and "describe_target_health" not in aws.names()
+
+
+# --- Aurora DSQL through a VPC endpoint ------------------------------------------------------
+
+
+def _endpoint(names: bool = True, state: str = "available", number: int = 1) -> dict:
+    return {"VpcEndpointId": f"vpce-{number}", "State": state, "PrivateDnsEnabled": names}
+
+
+def test_a_vpc_endpoint_of_the_cluster_gives_the_app_its_host_name(aws: FakeAws) -> None:
+    aws.endpoints = [_endpoint(state="deleting"), _endpoint(False, number=2), _endpoint(number=3)]
+    ask = Person(True)
+    _deploy(aws, ask, **NEW)
+    assert aws.sent()["DsqlEndpoint"] == PRIVATE_HOST
+    assert (f"DsqlEndpoint = {PRIVATE_HOST}  (Aurora DSQL through the VPC endpoint vpce-3)"
+            in ask.text)
+    # An update that leaves the network and the cluster alone does not look.
+    _deployed(old := FakeAws._with(endpoints=[_endpoint()]))
+    _deploy(old, Person(True), allow_cidr="10.0.0.0/8")
+    assert "DsqlEndpoint" not in old.sent() and not old.names("dsql")
+    _deploy(old, Person(True), subnets=("subnet-priv-a", "subnet-priv-b"))
+    assert old.sent()["DsqlEndpoint"] == PRIVATE_HOST
+    old.dsql[OTHER] = {}
+    _deploy(old, Person(True), dsql=OTHER)
+    assert old.sent()["DsqlEndpoint"] == PRIVATE_HOST.replace(CLUSTER, OTHER)
+
+
+def test_a_vpc_endpoint_without_private_names_is_only_said(aws: FakeAws) -> None:
+    aws.endpoints = [_endpoint(False)]
+    ask = Person(True)
+    _deploy(aws, ask, **NEW)
+    assert "DsqlEndpoint" not in aws.sent()
+    (note,) = [line for line in ask.lines if "vpce-1" in line]
+    assert "turn on private DNS names" in note and f"--set DsqlEndpoint={PRIVATE_HOST}" in note
+
+
+@pytest.mark.parametrize("change", [
+    {"endpoints": []},
+    {"endpoints": [_endpoint(state="pendingAcceptance")]},
+    {"errors": {("dsql", "get_vpc_endpoint_service_name"): _error("AccessDeniedException")}},
+    {"errors": {("ec2", "describe_vpc_endpoints"): _error("UnauthorizedOperation")}},
+    {"errors": {("dsql", "get_vpc_endpoint_service_name"): ConnectionError("reset")}},
+    {"dsql_get_vpc_endpoint_service_name": lambda identifier: {"serviceName": DSQL_SERVICE}},
+    {"dsql_get_vpc_endpoint_service_name": lambda identifier: {
+        "serviceName": DSQL_SERVICE, "clusterVpcEndpoint": "not.a.cluster"}},
+])
+def test_without_a_usable_vpc_endpoint_the_public_name_stays(aws: FakeAws, change: dict) -> None:
+    vars(aws).update({"endpoints": [_endpoint()], **change})
+    ask = Person(True)
+    _deploy(aws, ask, **NEW)
+    assert "DsqlEndpoint" not in aws.sent() and "DsqlEndpoint" not in ask.text
+    assert "Note:" not in ask.text
+
+
+def test_a_host_name_that_was_given_is_not_looked_up(aws: FakeAws) -> None:
+    aws.endpoints = [_endpoint()]
+    mine = f"{CLUSTER}.dsql-mine.{REGION}.on.aws"
+    _deploy(aws, Person(True), **NEW, set={"DsqlEndpoint": mine})
+    assert aws.sent()["DsqlEndpoint"] == mine and "describe_vpc_endpoints" not in aws.names()
+    with pytest.raises(UsageError, match="DsqlEndpoint"):
+        _deploy(FakeAws(), Person(), **NEW, set={"DsqlEndpoint": "vpce-1.example.com"})
+    _deploy(host := FakeAws._with(endpoints=[_endpoint()]), Person(True), **NEW_HOST)
+    assert "get_vpc_endpoint_service_name" not in host.names()
 
 
 # --- status and destroy ----------------------------------------------------------------------
@@ -3256,7 +3620,8 @@ def test_deploy_toml_holds_every_input_of_a_public_deploy(shell: FakeAws, tmp_pa
                  "app.example.com", "--profile", "work", "--ai", "--yes"]) == 0
     assert cli.read_config(str(tmp_path / "deploy.toml")) == {
         "target": "fargate", "stack-name": NAME, "region": REGION, "profile": "work",
-        "dsql": DSQL_ARN, "source": "shop", "certificate": CERT, "public": True,
+        "dsql": DSQL_ARN, "source": "shop", "access": "load-balancer", "certificate": CERT,
+        "public": True,
         "admin-email": "admin@example.com", "domain": "app.example.com",
         "allow-cidr": "0.0.0.0/0", "subnets": ["subnet-priv-a", "subnet-priv-b"],
         "alb-subnets": ["subnet-pub-a", "subnet-pub-b"], "ai": True}
@@ -3430,6 +3795,150 @@ def test_the_command_line_beats_the_config_file() -> None:
     assert request.origins["set.AppPort"] == "c.toml [set]"
 
 
+def test_the_command_line_decides_how_the_app_is_opened() -> None:
+    balanced = {"access": "load-balancer", "certificate": CERT, "allow-cidr": "10.0.0.0/8",
+                "alb-subnets": ["a", "b"], "public": True, "subnets": ["c"],
+                "set": {"EnableCognitoAuth": "true", "ContainerCpu": "512"}}
+    request = cli.merge_options({"access": "session-manager"}, balanced, "c.toml")
+    assert request.access == "session-manager" and request.subnets == ("c",)
+    assert not (request.certificate or request.allow_cidr or request.alb_subnets or request.public)
+    assert request.set == {"ContainerCpu": "512"}
+    app_deploy.check_request(request)
+    for given in ({"certificate": CERT}, {"set": {"AlbScheme": "internet-facing"}}):
+        assert cli.merge_options(given, {"access": "session-manager"}).access is None
+        assert cli.merge_options(given, {"access": "load-balancer"}).access == "load-balancer"
+    assert cli.merge_options({"set": {"ContainerCpu": "1"}}, {"access": "session-manager"}).access
+    assert cli.merge_options({"set": {"AppAccess": "load-balancer"}}, {}).access == "load-balancer"
+    # An older deploy.toml has no access, and what only a load balancer has.
+    del balanced["access"]
+    assert cli.merge_options({}, balanced).access is None
+    with pytest.raises(UsageError, match="c.toml certificate: only a load balancer.*c.toml access"):
+        app_deploy.check_request(cli.merge_options(
+            {}, {"access": "session-manager", "certificate": CERT}, "c.toml"))
+
+
+def _with_a_terminal(monkeypatch: pytest.MonkeyPatch, *answers: Any) -> list[str]:
+    """A terminal that gives ``answers``; the questions it was asked."""
+    asked: list[str] = []
+    left = list(answers)
+
+    def answer(question: str) -> str:
+        asked.append(question)
+        given = left.pop(0)
+        if isinstance(given, BaseException):
+            raise given
+        return given
+
+    monkeypatch.setattr(_Tty, "isatty", lambda self: True)
+    monkeypatch.setattr("builtins.input", answer)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/bin/{name}")
+    return asked
+
+
+SHORT = ARGS[:5]  # no option of a load balancer
+
+
+@pytest.mark.parametrize(
+    ("answer", "opens"), [("y", True), ("", False), (KeyboardInterrupt(), False)])
+@pytest.mark.parametrize("config", [False, True])
+def test_a_new_app_can_be_opened_at_once(
+    shell: FakeAws, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answer: Any, opens: bool,
+    config: bool,
+) -> None:
+    opened: list[dict] = []
+
+    def open_app(**options: Any) -> None:
+        assert config or (tmp_path / "deploy.toml").exists()
+        opened.append(options)
+
+    monkeypatch.setattr(cli.app_open, "open_app", open_app)
+    (tmp_path / "my.toml").write_text("")
+    asked = _with_a_terminal(monkeypatch, "y", answer)
+    more = ["--config", "my.toml"] if config else []
+    assert main([*SHORT, *more, "--profile", "work"]) == 0
+    assert "Open the app now?" in asked[1]
+    assert [(o["stack_name"], o["region"], o["profile"]) for o in opened] == (
+        [(NAME, REGION, "work")] if opens else [])
+
+
+def test_an_app_that_does_not_open_is_deployed(
+    shell: FakeAws, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    def refuse(**_: Any) -> None:
+        raise DeployError("no session")
+
+    monkeypatch.setattr(cli.app_open, "open_app", refuse)
+    _with_a_terminal(monkeypatch, "y", "y")
+    assert main(SHORT) == 0
+    assert "The app is deployed, but it was not opened: no session" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("why", ["--yes", "load balancer", "no plugin", "dry run", "update"])
+def test_the_question_to_open_it_needs_someone_and_something_to_open(
+    shell: FakeAws, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    monkeypatch.setattr(cli.app_open, "open_app", lambda **_: pytest.fail("opened"))
+    asked = _with_a_terminal(monkeypatch, "y")
+    args = {"--yes": [*SHORT, "--yes"], "load balancer": ARGS, "dry run": [*SHORT, "--dry-run"],
+            "update": ["deploy"]}.get(why, SHORT)
+    if why == "no plugin":
+        monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    if why == "update":
+        _opened_by_session_manager(shell)
+    assert main(args) == 0
+    assert not [q for q in asked if "Open the app" in q]
+
+
+def test_deploy_toml_of_an_app_without_a_load_balancer(shell: FakeAws, tmp_path: Path) -> None:
+    assert main([*SHORT, "--yes"]) == 0
+    assert cli.read_config(str(tmp_path / "deploy.toml")) == {
+        "target": "fargate", "stack-name": NAME, "region": REGION, "dsql": DSQL_ARN,
+        "source": "shop", "access": "session-manager",
+        "subnets": ["subnet-priv-a", "subnet-priv-b"]}
+    shell.stacks[NAME]["StackStatus"] = "CREATE_COMPLETE"
+    assert main(["deploy", "--config", "deploy.toml", "--yes"]) == 0
+
+
+def test_open_takes_the_stack_from_the_command_line_or_the_file(
+    shell: FakeAws, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    opened: list[dict] = []
+    monkeypatch.setattr(cli.app_open, "open_app", lambda **options: opened.append(options))
+    _from_file(tmp_path, f'stack-name = "mine"\nregion = "{REGION}"\nprofile = "work"\n')
+    before = signal.getsignal(signal.SIGTERM)
+    assert main(["open"]) == 0
+    assert main(["open", "--stack-name", "other", "--port", "9000", "--no-browser"]) == 0
+    for options in opened:
+        assert options.pop("session") is shell and isinstance(options.pop("ask"), cli.Terminal)
+    assert opened == [
+        {"stack_name": "mine", "region": REGION, "profile": "work", "port": None, "browser": True},
+        {"stack_name": "other", "region": None, "profile": None, "port": 9000, "browser": False}]
+    assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_open_ends_what_it_started_when_it_is_told_to_end(
+    shell: FakeAws, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ends: list[str] = []
+
+    def open_app(**_: Any) -> None:
+        for name in ("SIGTERM", "SIGHUP"):
+            try:
+                signal.raise_signal(getattr(signal, name))
+            except KeyboardInterrupt:  # what Ctrl-C is: the plugin is stopped on the way out
+                ends.append(name)
+
+    monkeypatch.setattr(cli.app_open, "open_app", open_app)
+    assert main(["open", "--stack-name", NAME]) == 0
+    assert ends == ["SIGTERM", "SIGHUP"]
+    before = signal.signal(signal.SIGHUP, signal.SIG_IGN)  # what nohup does
+    try:
+        assert main(["open", "--stack-name", NAME]) == 0
+    finally:
+        signal.signal(signal.SIGHUP, before)
+    assert ends == ["SIGTERM", "SIGHUP", "SIGTERM"]
+
+
 def test_a_certificate_given_beats_self_signed_in_the_file() -> None:
     request = cli.merge_options({"certificate": CERT}, {"self-signed": True})
     assert request.certificate == CERT and not request.self_signed
@@ -3481,7 +3990,7 @@ def test_every_alias_is_a_parameter_of_its_template() -> None:
     for target, stack in app_deploy.APP_STACKS.items():
         parameters = app_deploy.load_template(stack).parameters
         assert stack.marks <= set(parameters)
-        only_fargate = {"CertificateArn", "CognitoAdminEmail", "AppDomainName",
+        only_fargate = {"AppAccess", "CertificateArn", "CognitoAdminEmail", "AppDomainName",
                         "AllowedIngressCidr"}
         aliases = set(app_deploy.set_aliases(target))
         assert (aliases - only_fargate if target == "ec2" else aliases) <= set(parameters)
