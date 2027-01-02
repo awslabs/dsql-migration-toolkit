@@ -3054,6 +3054,47 @@ def test_a_new_load_balancer_of_a_deployed_app_gets_what_it_needs(aws: FakeAws) 
         _deploy(again, Person(), vpc_id="vpc-2", source_cidr="10.0.0.0/8", source_port=1)
 
 
+@pytest.mark.parametrize(("name", "options", "why"), [
+    ("dsql-migration-toolkit-production", {}, "33 characters are too many"),
+    ("internal-orders", {}, "cannot start with internal-"),
+    ("Orders", {"public": True, "admin_email": "a@example.com"}, "needs it in lower case"),
+])
+def test_a_stack_whose_name_a_load_balancer_cannot_have(
+    aws: FakeAws, name: str, options: dict, why: str
+) -> None:
+    # Made in the Console, where any name works without one. AWS refused it after minutes.
+    _opened_by_session_manager(aws)
+    aws.stacks[name] = {**aws.stacks.pop(NAME), "StackName": name}
+    with pytest.raises(UsageError, match=f"{name} cannot get a load balancer.*{why}"):
+        _deploy(aws, Person(), stack_name=name, **BALANCER, certificate=CERT, **options)
+    assert _changed_nothing(aws)
+    _deploy(aws, Person(True), stack_name=name)  # what it has goes on working
+
+
+def test_taking_the_load_balancer_away_says_what_cut_off_subnets_need(aws: FakeAws) -> None:
+    said = "The app can then be opened only if the VPC has a VPC endpoint for Session Manager"
+    _deployed(aws, ServiceSubnetIds="subnet-priv-a,subnet-db-a", 
+              ContainerImageUri=f"{ME}.dkr.ecr.{REGION}.amazonaws.com/copy:1")
+    _deploy(aws, ask := Person(True), **SESSION)
+    (note,) = [line for line in ask.text.split("Applying.")[0].splitlines() if said in line]
+    assert "subnet-db-a" in note and "subnet-priv-a" not in note
+    for stack, change in (({}, {}), ({"ServiceSubnetIds": "subnet-db-a"}, {
+            "errors": {("ec2", "describe_route_tables"): _error("UnauthorizedOperation")}})):
+        _deployed(other := FakeAws._with(**change), **stack)
+        _deploy(other, ask := Person(True), **SESSION)
+        assert said not in ask.text and other.sent()["AppAccess"] == "session-manager"
+
+
+def test_what_only_a_load_balancer_has_is_not_listed_without_one(aws: FakeAws) -> None:
+    _deploy(aws, ask := Person(True), **NEW)
+    values = ask.text.split("Values:")[1].split("Changes")[0]
+    for name in app_deploy.LOAD_BALANCER_PARAMETERS:
+        assert f"  {name} = " not in values, name
+    assert "  AppAccess = session-manager" in values
+    _deploy(FakeAws(), ask := Person(True), **NEW, **BALANCER, certificate=CERT)
+    assert "  AlbScheme = internal" in ask.text and "  AllowedIngressCidr = " in ask.text
+
+
 def test_the_way_to_open_it_means_nothing_to_an_ec2_host(aws: FakeAws) -> None:
     with pytest.raises(UsageError, match="^--access load-balancer: the single EC2 host has no"):
         _deploy(aws, Person(), **NEW_HOST, **BALANCER)
@@ -3158,6 +3199,16 @@ def test_a_host_name_that_was_given_is_not_looked_up(aws: FakeAws) -> None:
     assert aws.sent()["DsqlEndpoint"] == mine and "describe_vpc_endpoints" not in aws.names()
     with pytest.raises(UsageError, match="DsqlEndpoint"):
         _deploy(FakeAws(), Person(), **NEW, set={"DsqlEndpoint": "vpce-1.example.com"})
+    # One of another cluster, as a file from before --dsql was changed has it: the app ignores it.
+    _deployed(old := FakeAws())
+    old.dsql[OTHER] = {}
+    with pytest.raises(UsageError, match=f"{CLUSTER}.dsql-mine.* is not a host name of the "
+                                         f"cluster {OTHER}"):
+        _deploy(old, Person(), set={"DsqlEndpoint": mine}, dsql=OTHER)
+    theirs = mine.replace(CLUSTER, OTHER)
+    with pytest.raises(UsageError, match=f"is not a host name of the cluster {CLUSTER}"):
+        _deploy(old, Person(), set={"DsqlEndpoint": theirs})
+    assert _changed_nothing(old)
     _deploy(host := FakeAws._with(endpoints=[_endpoint()]), Person(True), **NEW_HOST)
     assert "get_vpc_endpoint_service_name" not in host.names()
 

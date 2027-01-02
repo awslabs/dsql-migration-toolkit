@@ -548,6 +548,28 @@ def check_stack_name(name: str, stack: AppStack, *, new: bool) -> None:
         )
 
 
+def _check_balancer_name(job: _Deploy) -> None:
+    """Whether a deployed stack that had none can get a load balancer: it is named after the
+    stack. One made without this command may have any name."""
+    name, longest, previous = job.name, job.stack.max_name, job.previous or {}
+    signs_in = job.request.public or job.request.set.get(
+        "EnableCognitoAuth", previous.get("EnableCognitoAuth")
+    ) == "true"
+    if len(name) > longest:
+        why = f"{len(name)} characters are too many"
+    elif name.lower().startswith("internal-"):
+        why = "a load balancer name cannot start with internal-"
+    elif signs_in and name != name.lower():
+        why = "the Cognito sign-in needs it in lower case"
+    else:
+        return
+    raise UsageError(
+        f"The stack {name} cannot get a load balancer, which is named after the stack: {why}. "
+        "The name of a stack cannot be changed, so deploy a new one under another --stack-name: "
+        f"at most {longest} characters, in lower case."
+    )
+
+
 def resolve_region(request: DeployRequest, session: Any) -> str:
     """The region to work in: the DSQL cluster's, else ``--region``, else the session's."""
     dsql = parse_dsql(request.dsql).region if request.dsql else None
@@ -2123,6 +2145,8 @@ def deploy(
         f"{aws.region}, account {job.account}."
     )
     job.access = _choose_access(job)
+    if job.makes_balancer and job.previous is not None:
+        _check_balancer_name(job)
     values = _new_values(job) if job.previous is None else _updated_values(job)
     if not job.balanced and (job.previous is None or job.access.converts) and not which(PLUGIN):
         job.notes.append(
@@ -2398,7 +2422,15 @@ def _dsql_endpoint(job: _Deploy, values: dict[str, Value], vpc_id: str) -> None:
     """The cluster's private host name, when the app's VPC has a VPC endpoint for it: the public
     name often has no route from such a VPC. Without an answer from AWS the public name stays."""
     cluster = _DSQL_ARN.fullmatch(job.effective(values, "DsqlClusterArn"))
-    if cluster is None or "DsqlEndpoint" in values:
+    if cluster is None:
+        return
+    given = values.get("DsqlEndpoint")
+    if given is not None:
+        if given.value and given.value.partition(".")[0] != cluster[3]:
+            raise UsageError(
+                f"{given.origin}: DsqlEndpoint={given.value} is not a host name of the cluster "
+                f"{cluster[3]}. Give that cluster's, or leave it out to have it looked up."
+            )
         return
     try:
         answer = job.aws.call(
@@ -2586,6 +2618,24 @@ def _without_balancer(job: _Deploy, values: dict[str, Value]) -> None:
     )
 
 
+def _cut_off_from_session_manager(job: _Deploy, vpc_id: str) -> list[str]:
+    """The note on task subnets that a stack keeps and that have no way out: behind a load
+    balancer the app needed none to Session Manager."""
+    kept = (job.previous or {}).get("ServiceSubnetIds", "").split(",")
+    try:
+        cut_off = [
+            str(s) for s in read_subnets(job.aws, vpc_id)
+            if s.subnet_id in kept and s.kind == NO_EGRESS
+        ]
+    except DeployError:
+        return []
+    return [
+        f"{', '.join(cut_off)}: no route to the internet. The app can then be opened only if the "
+        "VPC has a VPC endpoint for Session Manager (ssmmessages) with private DNS. This is not "
+        "checked."
+    ] if cut_off else []
+
+
 def _repository(image: str) -> str:
     """An image URI without its tag or digest."""
     path = image.partition("@")[0]
@@ -2638,6 +2688,8 @@ def _updated_values(job: _Deploy) -> dict[str, Value]:
             _allowed_range(job, values, find_vpc(aws, vpc_id, job.account))
         else:
             _without_balancer(job, values)
+            if not request.subnets:  # new subnets get this check below
+                job.notes.extend(_cut_off_from_session_manager(job, vpc_id))
         job.notes.append(  # the app finds a browser's work by a cookie of the address's host
             "The app gets a new address, and a browser starts a new session there. Finish a "
             "running migration first."
@@ -2658,7 +2710,8 @@ def _updated_values(job: _Deploy) -> dict[str, Value]:
     )
     if chooses_network:
         _subnet_values(job, values, vpc_id)
-    if job.fargate and (chooses_network or request.dsql):  # another cluster has another name
+    # Another cluster has another name.
+    if job.fargate and (chooses_network or request.dsql or "DsqlEndpoint" in values):
         _dsql_endpoint(job, values, vpc_id)
     for key, value in previous.items():
         if key in template.parameters and key not in values:
@@ -2752,12 +2805,13 @@ def _certificate(
 
 def _show_values(job: _Deploy, values: Mapping[str, Value]) -> None:
     ask, previous = job.ask, job.previous
+    unused = LOAD_BALANCER_PARAMETERS if job.fargate and not job.balanced else ()
     ask.say("")
     ask.say("Values:")
     if previous is None:
         for key in job.template.parameters:
             shown = values.get(key) or Value(job.template.default(key), "the template's default")
-            if shown.value:
+            if shown.value and key not in unused:
                 ask.say(f"  {key} = {shown.value}  ({shown.origin})")
     else:
         changed = {k: v for k, v in values.items() if v.value != previous.get(k)}
@@ -2768,7 +2822,7 @@ def _show_values(job: _Deploy, values: Mapping[str, Value]) -> None:
         kept = sum(k in job.template.parameters and k not in changed for k in previous)
         ask.say(f"  {kept} other parameters keep the values the stack has.")
         for key in job.template.parameters:
-            if key not in previous and key not in values:
+            if key not in previous and key not in values and key not in unused:
                 default = job.template.default(key) or "(empty)"
                 ask.say(f"  {key} = {default}  (new in this version, the template's default)")
     for note in job.notes:

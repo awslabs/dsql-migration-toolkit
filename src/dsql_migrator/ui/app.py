@@ -21,6 +21,8 @@ the process ends (Property 7 / Requirement 9.2).
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import ipaddress
 import logging
 import os
@@ -1670,6 +1672,50 @@ def restrict_allowed_hosts(app: object, config: AppConfig) -> None:
     )
 
 
+_SESSION_COOKIE = "session"  # Starlette's default, which every version before 0.1.623 used
+
+
+def session_cookie_name(config: AppConfig, configured_secret: str) -> str:
+    """The name of the cookie that holds the browser's session ID.
+
+    A browser sends its cookies to every port of a host name. Apps that are opened on
+    ``localhost``, each through its own port forward or the one that runs there, would replace
+    each other's cookie, and with it the way back to the saved session. So each has a name of
+    its own there, from the secret that signs the cookie. A tool without a configured secret
+    forgets its sessions at every start, so it keeps the plain name.
+    """
+    if not (configured_secret and _is_loopback(config.app_host)):
+        return _SESSION_COOKIE
+    own = hmac.new(configured_secret.encode(), b"session cookie name", hashlib.sha256)
+    return f"{_SESSION_COOKIE}_{own.hexdigest()[:8]}"
+
+
+class EarlierSessionCookieMiddleware:
+    """Keep the session of a browser that has only the cookie of an earlier version.
+
+    Its name is changed as the request comes in. The signature is checked after that, so the
+    cookie of another app counts for nothing, as before.
+    """
+
+    def __init__(self, app: object, name: str) -> None:
+        self.app, self.name = app, name
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] in ("http", "websocket") and self.name != _SESSION_COOKIE:
+            headers = [(k, self._renamed(v) if k == b"cookie" else v) for k, v in scope["headers"]]
+            scope = {**scope, "headers": headers}
+        await self.app(scope, receive, send)  # type: ignore[operator]
+
+    def _renamed(self, header: bytes) -> bytes:
+        own, earlier = f"{self.name}=".encode(), f"{_SESSION_COOKIE}=".encode()
+        cookies = [cookie.strip() for cookie in header.split(b";")]
+        if any(cookie.startswith(own) for cookie in cookies):
+            return header
+        return b"; ".join(
+            own + c.removeprefix(earlier) if c.startswith(earlier) else c for c in cookies
+        )
+
+
 # What a page of the tool may load and submit to: nothing outside the tool, so markup in a
 # text that a database, a log or the AI supplied cannot send data out as it renders. NiceGUI
 # starts each page with inline scripts and evaluates handlers, so a script-src would have to
@@ -1871,9 +1917,9 @@ def main() -> None:
     # which only survives page refreshes within one running process. Read from the
     # merged env (.env + os.environ, os.environ wins) like the other dev settings;
     # it is a secret, so it is intentionally NOT placed on the log-safe AppConfig.
-    storage_secret = (
-        merged_env.get("DSQL_MIGRATOR_STORAGE_SECRET") or _secrets.token_urlsafe(32)
-    )
+    configured_secret = merged_env.get("DSQL_MIGRATOR_STORAGE_SECRET") or ""
+    storage_secret = configured_secret or _secrets.token_urlsafe(32)
+    session_cookie = session_cookie_name(config, configured_secret)
 
     @ui.page("/")
     async def _index(client: Client) -> None:
@@ -1901,7 +1947,9 @@ def main() -> None:
     # middleware that is added.
     build_middleware_stack = app.build_middleware_stack
     app.build_middleware_stack = (  # type: ignore[method-assign]
-        lambda: ContentSecurityPolicyMiddleware(build_middleware_stack())
+        lambda: ContentSecurityPolicyMiddleware(
+            EarlierSessionCookieMiddleware(build_middleware_stack(), session_cookie)
+        )
     )
     ui.run(
         host=config.app_host,
@@ -1914,7 +1962,9 @@ def main() -> None:
         show=False,
         storage_secret=storage_secret,
         # The default is 14 days, shorter than a CDC migration waiting for its cut over.
-        session_middleware_kwargs={"max_age": _SESSION_COOKIE_MAX_AGE},
+        session_middleware_kwargs={
+            "max_age": _SESSION_COOKIE_MAX_AGE, "session_cookie": session_cookie,
+        },
         # Behind an ALB on Fargate the UI WebSocket can briefly drop (load-balancer
         # connection recycling, brief network blips). NiceGUI's default 3s
         # reconnect window is too short to ride those out, so the page would give

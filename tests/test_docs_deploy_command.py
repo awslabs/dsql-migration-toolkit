@@ -25,7 +25,7 @@ from tests._deploy_docs import deploy_docs
 _ROOT = Path(__file__).resolve().parents[1]
 _GUIDES = ["deploy/DEPLOYMENT.md", "deploy/DEPLOYMENT.ko.md", "deploy/DEPLOYMENT.ja.md"]
 _READMES = ["README.md", "README.ko.md", "README.ja.md"]
-_COMMANDS = ("deploy", "status", "destroy")
+_COMMANDS = ("deploy", "open", "status", "destroy")
 
 #: Options the guides name on their own that belong to ``aws cloudformation deploy``.
 _AWS_OPTIONS = {"--parameter-overrides", "--no-execute-changeset", "--template-file"}
@@ -82,10 +82,11 @@ def _spans(text: str) -> list[tuple[str, str]]:
 @pytest.mark.parametrize("name", _GUIDES + _READMES)
 def test_every_command_shown_parses(name: str, capsys: pytest.CaptureFixture[str]) -> None:
     commands = _commands(_text(name))
-    # Guide: each of the three commands, and both targets. README: deploy, once per target.
-    assert {c[0] for c in commands} == (set(_COMMANDS) if name in _GUIDES else {"deploy"})
+    # Guide: each of the commands, and both targets. README: deploy, once per target, and open.
+    assert {c[0] for c in commands} == (set(_COMMANDS) if name in _GUIDES else {"deploy", "open"})
     if name in _READMES:  # a command that does not say its target reads as either one
-        assert ["--target" in c for c in commands] == [False, True], name
+        deploys = [c for c in commands if c[0] == "deploy"]
+        assert ["--target" in c for c in deploys] == [False, True], name
     for arguments in commands:
         try:
             build_parser().parse_args(arguments)
@@ -145,7 +146,7 @@ def test_the_three_languages_name_the_same_options_and_commands(names: list[str]
 @pytest.mark.parametrize("name", _GUIDES + _READMES)
 def test_the_first_version_with_the_command_is_stated(name: str) -> None:
     text = _text(name)
-    assert "v0.1.603" in text[: text.index("dsql-migration-toolkit deploy --dsql")], name
+    assert "v0.1.623" in text[: text.index("dsql-migration-toolkit deploy --dsql")], name
 
 
 @pytest.mark.parametrize("name", _GUIDES)

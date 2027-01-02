@@ -271,6 +271,28 @@ def test_a_replaced_task_is_connected_to_again(aws: FakeAws) -> None:
         "", "The connection is closed. The app goes on running in AWS."]
 
 
+def test_a_port_that_another_program_took_meanwhile_is_not_the_app(aws: FakeAws) -> None:
+    # Nothing holds the port while `open` waits for a task. An answer of another program on it
+    # read as the app's: "is there again", with the address of a page that is not the app.
+    desk = Desk(
+        (100, _sets(aws, running=[], tasks=(0, 1))),
+        (100, lambda: _sets(desk, app_answers=False)()),
+        (150, lambda: desk.taken.update({8080: "is in use"})),
+        (200, _sets(aws, running=[_running(NEXT)])),
+        (200, lambda: _sets(desk, app_answers=True)()),
+        (300, lambda: desk.taken.clear()), (400, CTRL_C))
+    text = _open(aws, desk)
+    assert _targets(aws) == [TARGET, TARGET.replace(TASK, NEXT)], "no session while it is taken"
+    assert text.count("Port 8080 of this machine is in use. Waiting, for up to 10 minutes.") == 1
+    assert text.count(f"The connection was lost, and is there again: {URL}") == 1
+    # Before the app was ever open there is nothing to hold on to.
+    aws.running = []
+    desk = Desk((50, lambda: desk.taken.update({8080: "is in use"})),
+                (60, _sets(aws, running=[_running()])), (400, CTRL_C))
+    with pytest.raises(DeployError, match="^Port 8080 of this machine is in use.$"):
+        _open(aws, desk)
+
+
 def test_an_ended_session_is_started_again_with_one_line(aws: FakeAws) -> None:
     desk = Desk((400, CTRL_C))
     desk.life = 100.0  # the plugin itself ends, as when a session was idle for too long

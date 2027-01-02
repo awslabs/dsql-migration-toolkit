@@ -405,6 +405,11 @@ class _Connection:
         return _Target(f"ecs:{self.resource.split('/')[1]}_{task.task_id}_{task.runtime_id}")
 
     def _start(self, target: str) -> _Plugin:
+        # Nothing holds the port while this waits for the app. Another program that took it
+        # would answer in the app's place.
+        problem = self.machine.port_problem(self.port)
+        if problem:
+            raise DeployError(f"Port {self.port} of this machine {problem}.")
         request = {
             "Target": target,
             "DocumentName": _DOCUMENT,
