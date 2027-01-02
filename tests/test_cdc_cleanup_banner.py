@@ -1380,6 +1380,14 @@ def no_stack(rig, monkeypatch):
     return rig
 
 
+@pytest.mark.parametrize("name", ["dsql", "dsql-fnh4"])
+def test_the_region_comes_from_the_clusters_public_and_private_host_name(no_stack, name) -> None:
+    no_stack.session.target_config = SimpleNamespace(
+        cluster_endpoint=f"abc.{name}.eu-west-1.on.aws", region=None
+    )
+    assert no_stack.found()["region"] == "eu-west-1"
+
+
 def test_start_over_offers_to_drop_a_slot_no_stack_uses(no_stack) -> None:
     rig = no_stack
     found = rig.found()

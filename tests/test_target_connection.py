@@ -630,6 +630,47 @@ def test_granted_cluster_endpoint_is_derived_from_the_arn(monkeypatch) -> None:
     assert granted_dsql_cluster_endpoint() is None
 
 
+def test_the_granted_clusters_private_host_name_is_used_for_that_cluster_only(monkeypatch) -> None:
+    from dsql_migrator.core.target_connection import (
+        GRANTED_CLUSTER_ENV,
+        GRANTED_ENDPOINT_ENV,
+        granted_dsql_cluster_endpoint,
+    )
+
+    private, public = "abc123.dsql-fnh4.us-east-1.on.aws", "abc123.dsql.us-east-1.on.aws"
+    monkeypatch.setenv(GRANTED_ENDPOINT_ENV, private)
+    monkeypatch.delenv(GRANTED_CLUSTER_ENV, raising=False)
+    assert granted_dsql_cluster_endpoint() is None
+    monkeypatch.setenv(
+        GRANTED_CLUSTER_ENV, "arn:aws:dsql:us-east-1:123456789012:cluster/abc123"
+    )
+    assert granted_dsql_cluster_endpoint() == private
+    # The stack was moved to another cluster, or has no private name for it.
+    for other in ("zzz999.dsql-fnh4.us-east-1.on.aws", "abc1234.dsql-fnh4.us-east-1.on.aws", " "):
+        monkeypatch.setenv(GRANTED_ENDPOINT_ENV, other)
+        assert granted_dsql_cluster_endpoint() == public
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "told"),
+    [
+        ("abc123.dsql.us-east-1.on.aws", True),
+        (" ABC123.dsql.us-east-1.on.aws. ", True),
+        ("abc123.dsql-fnh4.us-east-1.on.aws", False),
+        ("dsql.example.com", False),
+    ],
+)
+def test_a_public_name_without_an_answer_points_at_the_private_one(endpoint, told) -> None:
+    from dsql_migrator.core.target_connection import explain_target_error
+
+    config = TargetConnectionConfig(cluster_endpoint=endpoint, region="us-east-1")
+    header, body = explain_target_error("connection timeout expired", config)
+    assert header == "The cluster cannot be reached"
+    assert ("abc123.dsql-<suffix>.us-east-1.on.aws" in body) is told
+    assert ("get-vpc-endpoint-service-name --identifier abc123 returns it as clusterVpcEndpoint"
+            in body) is told
+
+
 def test_an_unmanaged_run_keeps_the_original_iam_wording(monkeypatch) -> None:
     from dsql_migrator.core.target_connection import (
         GRANTED_CLUSTER_ENV,

@@ -602,12 +602,12 @@ def build_cdc_teardown_hooks(
 
     def _target_region(session) -> Optional[str]:
         """The session's target region, from the endpoint when it is not set."""
+        from dsql_migrator.ui.connect import parse_region_from_endpoint
+
         target = getattr(session, "target_config", None)
         region = getattr(target, "region", None) if target else None
         if not region and target is not None:
-            endpoint = getattr(target, "cluster_endpoint", "") or ""
-            if ".dsql." in endpoint and ".on.aws" in endpoint:
-                region = endpoint.split(".dsql.")[1].split(".on.aws")[0]
+            region = parse_region_from_endpoint(getattr(target, "cluster_endpoint", "") or "")
         return region
 
     def _find_leftover_slot(migration_state, session) -> Optional[dict]:

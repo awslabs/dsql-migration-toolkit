@@ -706,6 +706,9 @@ def _safe_close(closeable: Any) -> None:
 # deployment. Absent entirely = not a managed deployment (laptop / hand-rolled host),
 # where the ambient credentials really are what decides.
 GRANTED_CLUSTER_ENV = "DSQL_MIGRATOR_DSQL_CLUSTER_ARN"
+# The ``DsqlEndpoint`` parameter: that cluster's host name when this deployment reaches it
+# through a VPC endpoint, where its public name has no answer.
+GRANTED_ENDPOINT_ENV = "DSQL_MIGRATOR_DSQL_ENDPOINT"
 
 
 def granted_dsql_cluster_arn() -> Optional[str]:
@@ -720,9 +723,10 @@ def granted_dsql_cluster_arn() -> Optional[str]:
 
 
 def granted_dsql_cluster_endpoint() -> Optional[str]:
-    """The DSQL endpoint hostname derived from the granted ARN, or ``None``. Pure.
+    """The host name of the granted cluster, or ``None``.
 
-    ``arn:aws:dsql:<region>:<acct>:cluster/<id>`` -> ``<id>.dsql.<region>.on.aws``.
+    ``arn:aws:dsql:<region>:<acct>:cluster/<id>`` -> ``<id>.dsql.<region>.on.aws``, or the
+    host name the deployment was given for that same cluster (``GRANTED_ENDPOINT_ENV``).
     Returns ``None`` for an unset/blank marker or a wildcard grant (``cluster/*``),
     where there is no single endpoint to name.
     """
@@ -735,7 +739,27 @@ def granted_dsql_cluster_endpoint() -> Optional[str]:
     region, identifier = parts[3].strip(), parts[5].split("/", 1)[1].strip()
     if not region or not identifier or "*" in identifier:
         return None
+    given = os.environ.get(GRANTED_ENDPOINT_ENV, "").strip().lower()
+    if given.split(".")[0] == identifier:
+        return given
     return f"{identifier}.dsql.{region}.on.aws"
+
+
+# The public name only: a private endpoint's second label is ``dsql-<suffix>``.
+_PUBLIC_ENDPOINT = re.compile(r"([a-z0-9]+)\.dsql\.([a-z0-9-]+)\.on\.aws")
+
+
+def _private_name_hint(endpoint: str) -> str:
+    """Where to find the cluster's other host name, when its public one was entered."""
+    public = _PUBLIC_ENDPOINT.fullmatch(endpoint.strip().rstrip(".").lower())
+    if public is None:
+        return ""
+    return (
+        " If the network has a VPC endpoint for Aurora DSQL, the cluster has another host name "
+        f"there, {public[1]}.dsql-<suffix>.{public[2]}.on.aws: aws dsql "
+        f"get-vpc-endpoint-service-name --identifier {public[1]} returns it as "
+        "clusterVpcEndpoint."
+    )
 
 
 def _access_denied(config: TargetConnectionConfig) -> str:
@@ -870,7 +894,7 @@ def explain_target_error(
             f"No connection to {redact_credentials(config.cluster_endpoint)} on port 5432 could "
             "be opened. Check the endpoint, and that the network this app runs in has a route "
             "to it (in a VPC: a NAT gateway or PrivateLink) and allows outbound traffic to port "
-            "5432.",
+            f"5432.{_private_name_hint(config.cluster_endpoint)}",
         )
     if "does not support ssl" in low:
         return (
