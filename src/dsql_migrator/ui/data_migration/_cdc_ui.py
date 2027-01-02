@@ -203,6 +203,7 @@ from dsql_migrator.ui.data_migration._models import (
     topic_name_hold_remedy,
 )
 from dsql_migrator.core.cdc_stack_deployer import (
+    NOTHING_OFFERED,
     is_stable_stack_status,
     stack_update_needs_undo,
     stuck_stack_remedy,
@@ -11251,6 +11252,8 @@ def _start_cdc_deploy(
                 migration_state.note_cdc_offered_seed(
                     SimpleNamespace(binlog_file=_offer[0], binlog_position=_offer[1])
                 )
+            elif _offer == NOTHING_OFFERED:
+                _pre_status = ""  # nothing streamed: judged as a first Start
         _newer = newer_start_point_refusal(
             migration_state, seed, SourceType.MYSQL, origin=seed_origin,
             job_watermark=watermark,

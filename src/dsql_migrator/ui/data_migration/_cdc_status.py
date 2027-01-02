@@ -42,6 +42,7 @@ from dsql_migrator.core.cdc import (
     stack_has_seeder_lambda,
     unescape_include_entry,
 )
+from dsql_migrator.core.cdc_stack_deployer import NOTHING_OFFERED
 from dsql_migrator.core.dsql_metadata import parse_dsql_cluster_id
 from dsql_migrator.core.job_manager import JobManager, JobNotFoundError
 from dsql_migrator.core.msk_connect_controller import LAG_BUCKET_SECONDS
@@ -1155,10 +1156,13 @@ def cdc_start_rolled_back(migration_state) -> bool:
     ``UPDATE_ROLLBACK_*`` -- complete, still in progress, or failed. Only a Start updates an
     infra stack, and the rollback restores the parameters it had before, so ``DeploySink`` and
     ``MskBootstrapServers`` no longer say a Start happened: that Start's source connector may
-    have streamed into the CDC topics before the rollback deleted it. Either engine. Pure
-    (state reads only)."""
+    have streamed into the CDC topics before the rollback deleted it. Not when the stack's
+    events say that no Start came as far as the connectors. Either engine. Pure (state reads
+    only)."""
     status = str(getattr(migration_state, "cdc_stack_phase_status", None) or "")
-    return status.strip().upper().startswith("UPDATE_ROLLBACK")
+    return status.strip().upper().startswith("UPDATE_ROLLBACK") and not getattr(
+        migration_state, "cdc_rolled_back_before_connectors", False
+    )
 
 
 def cdc_stack_has_streamed(migration_state) -> bool:
@@ -1499,7 +1503,8 @@ def mysql_start_facts_from_params(seed, parameters, *, history_missing: bool):
 def _rolled_back_offer(deployer, stack_name: str, status: Optional[str]):
     """The ``(file, pos)`` start offset the stack's last Start offered, read from the stack's
     events (``CdcStackDeployer.rolled_back_start_offer``) when ``status`` is a rollback one
-    (G26); ``None`` for any other status, or when it is unknown. Never raises. The stack-phase
+    (G26), or its ``NOTHING_OFFERED``; ``None`` for any other status, or when it is unknown.
+    Never raises. The stack-phase
     probe reads it for its describe, the Start CDC worker for its own (G26 repair)."""
     if not str(status or "").strip().upper().startswith("UPDATE_ROLLBACK"):
         return None
@@ -1572,7 +1577,9 @@ def _probe_cdc_stack_phase(migration_state, session) -> None:
     # as this process records one it makes (in memory, cleared with the stack), so an app
     # restart keeps the gapless retry. Unknown: nothing is recorded (fail closed).
     offer = _rolled_back_offer(deployer, mine, status)
-    migration_state.set_cdc_stack_phase(phase, status=status)
+    migration_state.set_cdc_stack_phase(
+        phase, status=status, rolled_back_before_connectors=offer == NOTHING_OFFERED
+    )
     arns = {mine: own_params.get("DsqlClusterArn")}
     _set_arns = getattr(migration_state, "set_cdc_stack_cluster_arns", None)
     if callable(_set_arns):

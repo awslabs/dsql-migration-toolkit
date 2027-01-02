@@ -635,6 +635,9 @@ class DataMigrationState:
         # back -- so an earlier start point would silently not apply.
         # Transient; cleared when the stack is gone.
         self.cdc_offered_seed: Optional[tuple[str, int]] = None
+        #: CloudFormation rolled back the last Start, and by the stack's events no Start of it
+        #: came as far as the connectors: nothing streamed, and no position was offered.
+        self.cdc_rolled_back_before_connectors = False
         # MySQL: the SnapshotMode of a stack whose connectors EXIST (MskBootstrapServers
         # set), from the same phase probe; None when stopped / infra-only / no stack. A
         # Start keeps it (core.cdc.mysql_snapshot_mode) so it never re-creates running
@@ -1851,6 +1854,7 @@ class DataMigrationState:
                 # check). The stack-phase probe reads a rolled-back stack's offer back from
                 # its events.
                 self.cdc_offered_seed = None
+                self.cdc_rolled_back_before_connectors = False
                 # ...and so does why its connectors stopped (names embed the stack name).
                 self._clear_cdc_connector_diagnoses_locked(None)
                 # ...and so does a table set taken from it: the operator chose none. (Not on
@@ -1876,11 +1880,18 @@ class DataMigrationState:
         self._cdc_stack_phase_checked = read
 
     def set_cdc_stack_phase(
-        self, phase: Optional[str], *, status: Optional[str] = None
+        self,
+        phase: Optional[str],
+        *,
+        status: Optional[str] = None,
+        rolled_back_before_connectors: bool = False,
     ) -> None:
         """Cache the probed cdc-stack lifecycle phase + raw status (best-effort)."""
         with self._lock:
             self.cdc_stack_phase = phase
+            self.cdc_rolled_back_before_connectors = rolled_back_before_connectors
+            if rolled_back_before_connectors:
+                self.cdc_offered_seed = None  # the source connector never got it
             self.cdc_stack_phase_status = status
             self.cdc_stack_phase_checked = True
             self.cdc_probe_error = None  # a successful probe clears any prior failure
@@ -2031,6 +2042,7 @@ class DataMigrationState:
             self.cdc_deployed_watermark_gtids = None
             self.cdc_deployed_gtid_mode = None
             self.cdc_offered_seed = None
+            self.cdc_rolled_back_before_connectors = False
             self.cdc_deployed_snapshot_mode = None
             self.cdc_history_missing = False
             self._clear_cdc_connector_diagnoses_locked(None)

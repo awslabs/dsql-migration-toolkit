@@ -14,6 +14,10 @@ import pytest
 
 from dsql_migrator.core import cdc, cdc_deployer, s3_provision
 from dsql_migrator.core.cdc_deployer import CdcDeployError, run_cdc_start
+from dsql_migrator.core.cdc_stack_deployer import (
+    NOTHING_OFFERED,
+    rolled_back_start_offer_from_events,
+)
 from dsql_migrator.core.models import SourceInventory, SourceType
 from dsql_migrator.core.s3_provision import PluginUploadResult, S3ProvisionError
 from dsql_migrator.ui.data_migration import DataMigrationState, MigrationType
@@ -27,6 +31,11 @@ from tests.test_data_migration_states import BOTH, _state as pipeline_state
 from tests.test_exclusion_review_fixes import _missing_col_state
 from tests.test_g25_pg import AT_START
 from tests.test_g25_pg_r4 import _start as _start_job
+from tests.test_g26_cdc import (
+    _BEGAN, _CONNECTOR, _OFFER, _ROLLING_BACK, _event, _rolled_back_start, _stack_event,
+)
+from tests.test_g26_cdc import _STACK as STACK_A
+from tests.test_g26_repair_cdc import _W0, _W1, _W2, _click, _LiveCfn, _page, _probe, _stale_page
 from tests.test_g27_cdc import _dialog as _start_dialog
 from tests.test_ui_data_migration import _ConfirmDialogUi, _RecordingUi
 
@@ -497,3 +506,72 @@ def test_stop_returns_the_job_to_follow(monkeypatch) -> None:
     assert _cdc_ui._start_cdc_stop(
         ui, state, None, lambda: None, session=_session()) == "job-7"
     assert (state.cdc_deploy_job_id, state.cdc_action_kind) == ("job-7", "stop")
+
+
+# ---------------------------------------------------------------------------
+# A first start that failed before its connectors were created
+# ---------------------------------------------------------------------------
+
+
+_PLUGIN = "AWS::KafkaConnect::CustomPlugin"
+_INFRA = _rolled_back_start()[_rolled_back_start().index(_BEGAN) + 1:]
+#: Newest first: the new sink plugin was refused, so no connector was created.
+_PLUGIN_REFUSED = [
+    _stack_event("UPDATE_ROLLBACK_COMPLETE"),
+    _event("DsqlSinkPlugin", "DELETE_COMPLETE", "{}", _PLUGIN),
+    _ROLLING_BACK,
+    _event("DsqlSinkPlugin", "CREATE_FAILED", "{}", _PLUGIN),
+    _event("DsqlSinkPlugin", "UPDATE_IN_PROGRESS", "{}", _PLUGIN),
+    _BEGAN,
+]
+
+
+@pytest.mark.parametrize(("events", "offer"), [
+    (_PLUGIN_REFUSED + _INFRA, NOTHING_OFFERED),
+    # Two of them, and one after a start that did offer a position.
+    (_PLUGIN_REFUSED + _PLUGIN_REFUSED + _INFRA, NOTHING_OFFERED),
+    (_PLUGIN_REFUSED + _rolled_back_start(), _OFFER),
+    # Not known: the creation is not reached, a start that offered none, one that completed.
+    (_PLUGIN_REFUSED, None),
+    (_PLUGIN_REFUSED + _INFRA[:-1], None),
+    (_PLUGIN_REFUSED + _rolled_back_start(seeder=False), None),
+    (_PLUGIN_REFUSED + [
+        _stack_event("UPDATE_COMPLETE"),
+        _event("PostgresSourceConnector", "CREATE_COMPLETE", "{}", _CONNECTOR), _BEGAN, *_INFRA,
+    ], None),
+    (_INFRA, None),
+])
+def test_a_start_that_never_came_to_its_connectors_offered_nothing(events, offer) -> None:
+    assert rolled_back_start_offer_from_events(events, STACK_A) == offer
+
+
+def test_after_it_cdc_starts_from_any_point_also_after_an_app_restart(monkeypatch) -> None:
+    """FAILS WITHOUT THE FIX: the position was called "no longer known", so CDC could only be
+    deployed again."""
+    cfn = _LiveCfn()
+    cfn.status, cfn.events = "UPDATE_ROLLBACK_COMPLETE", _PLUGIN_REFUSED + _INFRA
+    state = _page(monkeypatch, cfn)
+    assert state.cdc_stack_phase == "infra" and state.cdc_rolled_back_before_connectors
+    assert not _cdc_status.cdc_start_rolled_back(state)
+    assert not _cdc_status.cdc_stack_has_streamed(state)
+    for point in (_W0, _W1, _W2):
+        assert _cdc_ui.newer_start_point_refusal(state, point, SourceType.MYSQL) is None
+    run = _click(monkeypatch, cfn, state, _W2)
+    assert run["error"] is None and run["kwargs"]["watermark"].binlog_file == _W2.binlog_file
+    # Another stack, or a later start that came further, is judged by itself.
+    cfn.first_start_rolled_back()
+    state = _page(monkeypatch, cfn)
+    assert _cdc_status.cdc_start_rolled_back(state) and state.cdc_offered_seed == _OFFER
+    cfn.events = _PLUGIN_REFUSED + _INFRA
+    _probe(monkeypatch, cfn, state)
+    assert state.cdc_offered_seed is None and state.cdc_rolled_back_before_connectors
+    assert state.set_cdc_stack_name("dsql-cdc-orders")
+    assert not state.cdc_rolled_back_before_connectors
+
+
+def test_the_job_reads_it_when_the_page_has_not(monkeypatch) -> None:
+    cfn, state = _stale_page(monkeypatch)
+    cfn.events = _PLUGIN_REFUSED + _INFRA
+    run = _click(monkeypatch, cfn, state, _W2)
+    assert run["error"] is None and run["kwargs"]["watermark"].binlog_file == _W2.binlog_file
+    assert cfn.event_calls == [None]

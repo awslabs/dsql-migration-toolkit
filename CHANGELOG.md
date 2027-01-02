@@ -14,6 +14,10 @@ From this release on, you can update the CDC plugins without a new CDC deploymen
 - **CDC infrastructure gets the CDC plugins of a later version in 6–8 minutes.** While CDC runs, choose **Update CDC plugins** on the CDC step. The tool makes the checks of Start CDC, stops CDC and starts it again. CDC continues from where it stopped, so no change is lost.
 - **Start CDC updates the plugins of a stopped stack.** If that start fails, the stack keeps its earlier plugins, and the next Start CDC uses them.
 
+### Fixed
+
+- **Start CDC works again after a first start that failed before its connectors were created,** also when the app was restarted in between. Before, the tool said that it did not know the start point.
+
 ### Upgrade notes
 
 - **CDC infrastructure deployed by a version before 0.1.618** still needs **Delete CDC infrastructure** and a new deploy.

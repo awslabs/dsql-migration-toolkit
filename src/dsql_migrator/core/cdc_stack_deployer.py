@@ -166,6 +166,10 @@ class CdcStackDiscovery:
 MYSQL_SOURCE_RESOURCE_ID = "DebeziumSourceConnector"
 SEEDER_RESOURCE_ID = "CdcStartPrepResource"
 _STACK_RESOURCE_TYPE = "AWS::CloudFormation::Stack"
+_CONNECTOR_RESOURCE_TYPE = "AWS::KafkaConnect::Connector"
+#: :func:`rolled_back_start_offer_from_events` when no Start of the stack came as far as its
+#: connectors: none of them offered a position, and nothing streamed. ``None`` is "unknown".
+NOTHING_OFFERED: tuple = ()
 # At most this many DescribeStackEvents pages (newest first) are read for a rolled-back
 # Start's offer; that Start's update and its rollback normally fit in the first.
 _OFFER_EVENT_PAGES = 5
@@ -201,7 +205,7 @@ def _offer_from_properties(logical_id: object, blob: object) -> Optional[tuple[s
 
 def rolled_back_start_offer_from_events(
     events: "Iterable[Mapping]", stack_name: str
-) -> Optional[tuple[str, int]]:
+) -> "Optional[tuple[str, int] | tuple[()]]":
     """The binlog ``(file, pos)`` the stack's latest update -- a Start CloudFormation rolled
     back -- offered, from the stack's events NEWEST FIRST (as ``DescribeStackEvents``
     returns them); ``None`` when unknown. Pure (G26).
@@ -221,11 +225,16 @@ def rolled_back_start_offer_from_events(
     ``CONFIGURATION_COMPLETE`` before a connector's ``CREATE_FAILED`` therefore does not end
     the scan too early (G26 repair).
 
-    ``None`` (the caller fails closed) when that event is not reached, the update did not roll
-    back, or no event of its forward phase names a start position (an update that failed
-    before that resource, or malformed properties).
+    An update that was rolled back before it came to a connector (its new plugins were
+    refused, for example) offered nothing, so the update before it is judged, and so on back to
+    the creation of the stack: :data:`NOTHING_OFFERED`. CloudFormation writes an event before it
+    creates a resource, so a connector without one was never created.
+
+    ``None`` (the caller fails closed) when the events end before that, the update did not roll
+    back, or it came to a connector and no event of its forward phase names a start position
+    (malformed properties, or a PostgreSQL source).
     """
-    forward = False
+    forward = rolled_back = connectors = False
     offer = None
     for event in events:
         logical = event.get("LogicalResourceId")
@@ -233,11 +242,18 @@ def rolled_back_start_offer_from_events(
             if event.get("DetailedStatus"):
                 continue  # a point within a phase, not its start
             status = str(event.get("ResourceStatus") or "")
-            if status == "UPDATE_IN_PROGRESS":
-                return offer if forward else None
             if status == "UPDATE_ROLLBACK_IN_PROGRESS":
-                forward, offer = True, None
+                forward = rolled_back = True
+                offer = None
+            elif status == "UPDATE_IN_PROGRESS":
+                if connectors or not rolled_back:
+                    return offer if forward else None
+                forward = False
+            elif status == "CREATE_IN_PROGRESS":
+                return NOTHING_OFFERED if rolled_back and not connectors else None
             continue
+        if event.get("ResourceType") == _CONNECTOR_RESOURCE_TYPE or logical == SEEDER_RESOURCE_ID:
+            connectors = True
         if forward and offer is None:
             offer = _offer_from_properties(logical, event.get("ResourceProperties"))
     return None
@@ -742,11 +758,15 @@ class CdcStackDeployer:
         out.sort(key=lambda x: x[0])
         return out
 
-    def rolled_back_start_offer(self, stack_name: str) -> Optional[tuple[str, int]]:
+    def rolled_back_start_offer(
+        self, stack_name: str
+    ) -> "Optional[tuple[str, int] | tuple[()]]":
         """The binlog ``(file, pos)`` the stack's latest update -- a Start CloudFormation
-        rolled back -- offered (:func:`rolled_back_start_offer_from_events`), or ``None``. Read-only ``DescribeStackEvents``: at most :data:`_OFFER_EVENT_PAGES`
-        pages, and none after the one holding the stack-level ``UPDATE_IN_PROGRESS`` (with no
-        ``DetailedStatus``) that began that update. ``None`` on ANY read error: unknown, which
+        rolled back -- offered, :data:`NOTHING_OFFERED`, or ``None``
+        (:func:`rolled_back_start_offer_from_events`). Read-only ``DescribeStackEvents``: at
+        most :data:`_OFFER_EVENT_PAGES` pages, and none after the one holding the stack-level
+        ``UPDATE_IN_PROGRESS`` (with no ``DetailedStatus``) that began the update that says it.
+        ``None`` on ANY read error: unknown, which
         the caller fails closed on (G26). The stack-phase probe reads it, and so does the
         Start CDC worker for its own describe (G26 repair)."""
         try:
