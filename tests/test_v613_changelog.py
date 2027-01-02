@@ -92,8 +92,8 @@ def test_the_manual_names_the_permissions_and_what_other_sources_do(language: st
 @pytest.mark.parametrize("language", ("en", "ko", "ja"))
 def test_the_deployment_guide_lists_the_rds_endpoint(language: str) -> None:
     guide = (_ROOT / "deploy" / _DEPLOYMENT[language]).read_text(encoding="utf-8")
-    row = next(line for line in guide.splitlines() if line.startswith("|") and "ecr.dkr" in line)
-    assert re.search(r"\brds\b", row.split("secretsmanager", 1)[1], re.ASCII), row
+    needed = next(part for part in guide.split("\n- ") if "ecr.dkr" in part)
+    assert re.search(r"\brds\b", needed.split("secretsmanager", 1)[1], re.ASCII), needed
     reference = (_ROOT / "deploy" / _DEPLOYMENT[language].replace("DEPLOYMENT", "REFERENCE"))
     text = reference.read_text(encoding="utf-8")
     apis = re.findall(r"AWS APIs? ?[:(（][^)）]+[)）]", text)

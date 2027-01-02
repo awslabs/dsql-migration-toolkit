@@ -292,10 +292,9 @@ All three Cognito fields are required together — the template enforces it.
 >   `0.0.0.0/0` (fully-open additionally requires `EnableCognitoAuth=true`).
 > - **Custom domain:** add `AppDomainName=<your-domain>` — see
 >   [Point DNS at the ALB](#point-dns-at-the-alb--optional-custom-domain-only).
-> - **Custom image:** override `ContainerImageUri` — your own private ECR copy
->   ([pull-through cache](https://docs.aws.amazon.com/AmazonECR/latest/userguide/pull-through-cache.html)
->   or build from `deploy/Dockerfile`, see the Appendix) for a restricted network, or
->   any other image you maintain.
+> - **Custom image:** override `ContainerImageUri` — for a restricted network, a
+>   [copy of the published image in your own ECR repository](DEPLOYMENT.md#copy-the-published-image-to-your-own-ecr-repository),
+>   or any other image you maintain.
 > - **Review changes before applying (production):** add `--no-execute-changeset`
 >   to the command above; it prints a change-set ARN instead of deploying. Inspect
 >   it with `aws cloudformation describe-change-set --change-set-name <the ARN>
@@ -327,7 +326,7 @@ Key outputs: `LoadBalancerDns`, `AppUrl`, `ClusterName`, `ServiceName`,
 | `ServiceSubnetIds` | yes | — | Private subnets for the Fargate task. |
 | `AlbScheme` | no | `internal` | `internal` or `internet-facing`. **Recommended: `internal`** (reach via VPN/Direct Connect/peering); use `internet-facing` only with Cognito on. |
 | `CertificateArn` | yes | — | ACM cert ARN for the HTTPS (443) listener. |
-| `ContainerImageUri` | no | published ECR Public image | Defaults to the image published on ECR Public — no build needed. Override only for a restricted network (your private ECR copy / pull-through cache) or a custom build; prefer an immutable tag or digest. |
+| `ContainerImageUri` | no | published ECR Public image | Defaults to the image published on ECR Public — no build needed. Override only for a restricted network ([your own copy in ECR](DEPLOYMENT.md#copy-the-published-image-to-your-own-ecr-repository)) or a custom build; prefer an immutable tag or digest. |
 | `ContainerCpu` | no | `512` | Fargate task CPU units. **A MySQL Full Load is CPU-bound** (reading and converting rows keeps about one core busy per table loading at once), so raise this for a large migration and set the Full Load's *Tables in parallel* to the vCPU count, up to 16 — measured, `16384` (16 vCPU) with *Tables in parallel* 16 loaded 16 MySQL tables at **~193K rows/s** with every core busy; `32768` (32 vCPU) is accepted too, but loads no more tables or parts at once (not measured). A PostgreSQL Full Load needs far fewer cores (it is bound by Aurora DSQL). Default `512` is fine for evaluation; use **4096 or higher** for a real large-scale Full Load. See [manual §7.2](../docs/manual/en/07-performance-and-tuning.md#72-tuning-parallelism). |
 | `ContainerMemory` | no | `1024` | Fargate task memory (MiB) — a **hard limit**: exceed it and the kernel OOM-kills the task (no graceful shutdown, only a CloudWatch spike + ELB timeout). Memory is bounded by the buffered pipeline — roughly `table_parallelism × (prefetch + batch_parallelism) × per-batch-bytes` **summed across the worker processes**, not by table size — and **wide / oversized-LOB rows push per-batch bytes up**, so the `1024` default can be tight for a real load with concurrent source writes. **Sizing:** `1024` is fine for evaluation / small tables; use **≥ 2048** for a real Full Load, and **≥ 8192** (`8192` itself is valid with `ContainerCpu` `1024`, `2048` or `4096`) when tables have large `TEXT`/`BLOB` values or you raise the parallelism settings. Must be valid for the CPU (Fargate pairs `256` CPU with 512 MiB, 1 GB or 2 GB, `512` with 1–4 GB, `1024` with 2–8 GB, `2048` with 4–16 GB, `4096` with 8–30 GB, `8192` with 16–60 GB in 4 GB steps, `16384` with 32–120 GB in 8 GB steps, `32768` with 60 GB, 120 GB or 244 GB — see the sizing table below). The app logs a memory high-water and an ~80% pressure warning (in the activity log too) so an approaching OOM is visible before the kill. |
 | `AppPort` | no | `8080` | Container listen port. |
@@ -1288,9 +1287,10 @@ Full background on the tuning knobs: manual
 > from source and uses no container image, so it never needs this.
 >
 > **And most Fargate deployments skip it too.** The image is published to ECR Public and
-> CloudFormation pulls it by default — you build nothing. Build your own image only
-> if your network can't reach ECR Public (then pass the result with
-> `deploy --set ContainerImageUri=<image URI>`). Pick Option A or B below; both create the ECR repository,
+> CloudFormation pulls it by default — you build nothing. If your network can't reach
+> ECR Public, [copy the published image](DEPLOYMENT.md#copy-the-published-image-to-your-own-ecr-repository)
+> instead: it is simpler. Build your own image only if you cannot use the published one (then pass the
+> result with `deploy --set ContainerImageUri=<image URI>`). Pick Option A or B below; both create the ECR repository,
 > build `deploy/Dockerfile` for `linux/amd64`, push to ECR, and print the image URI.
 
 ### Option A — local build (requires a Docker-compatible runtime)

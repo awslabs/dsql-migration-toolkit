@@ -162,7 +162,8 @@ uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<R
   （[作成方法](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/getting-started.html)）
 - **このアカウントが所有する VPC** — ソースに到達でき、2 つのアベイラビリティーゾーンのサブネットから
   インターネットへ出られる必要があります（[単一 EC2 ホスト](#単一-ec2-ホストで実行-ソースから) ならサブネットは 1 つで足ります）。
-  指定しなければ、ソースの VPC を使います。
+  指定しなければ、ソースの VPC を使います。インターネットへ出られない場合は、
+  [イメージを自分の ECR リポジトリにコピー](#公開イメージを自分の-ecr-リポジトリにコピーする)してください。
 - **VPC 内にあるソース** — express configuration で作成した Aurora PostgreSQL クラスターは、どの VPC にも属しません。先に VPC へ
   移すか、スナップショットを VPC 内に復元してください。
 
@@ -270,6 +271,52 @@ uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<R
 - デプロイ済みのスタックは、internal と公開を切り替えられません。新しい `--stack-name` でもう 1 つデプロイして
   ください。
 
+#### 公開イメージを自分の ECR リポジトリにコピーする
+
+タスクのサブネットにインターネットへの経路がない場合に必要です。公開イメージは ECR Public にあり、VPC
+エンドポイント経由では取得できません。
+
+次のコマンドは、インターネットに接続でき、Docker または互換ツールがあるマシンで、ソースのリージョンを指定して
+実行します。`<バージョン>` には、チェックアウトのバージョン、つまり `pyproject.toml` の `version` を入れます。
+イメージは、タスクのアーキテクチャである `linux/amd64` 用です。
+
+```bash
+export AWS_REGION=us-east-1
+export VERSION="<バージョン>"
+export REGISTRY="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com"
+export IMAGE="$REGISTRY/dsql-migration-toolkit:$VERSION"
+
+aws ecr create-repository --repository-name dsql-migration-toolkit \
+  --image-tag-mutability IMMUTABLE --region "$AWS_REGION"
+aws ecr get-login-password --region "$AWS_REGION" \
+  | docker login --username AWS --password-stdin "$REGISTRY"
+
+docker pull --platform linux/amd64 "public.ecr.aws/z0q0i9j0/mysql-dsql-migrator:$VERSION"
+docker tag "public.ecr.aws/z0q0i9j0/mysql-dsql-migrator:$VERSION" "$IMAGE"
+docker push "$IMAGE"
+```
+
+次に、コピーしたイメージでデプロイします。インターネットへの経路がないサブネットは、コマンドが自動では選ばない
+ため、ご自身で指定します。
+
+```bash
+uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<RDS 識別子>" \
+  --subnets "<サブネット ID>,<サブネット ID>" --set ContainerImageUri="$IMAGE"
+```
+
+- **VPC エンドポイント。** タスクには ecr.api、ecr.dkr、S3（ゲートウェイ）、logs、secretsmanager、sts と
+  Aurora DSQL クラスターのエンドポイントが必要です。ソースのパスワードが Secrets Manager にある場合は、rds の
+  エンドポイントも必要です。AI アシストを使う場合は、Bedrock runtime のエンドポイントも必要です。CDC は、
+  CloudFormation や Amazon MSK など、さらに多くの AWS API を呼び出します。
+- **このリポジトリのタグは変更できないため、** 常に同じイメージを指します。タグの代わりにダイジェストで
+  指定するには、`docker push` が表示するダイジェストを使います。
+- **更新では、コピーしたイメージはそのままで、** テンプレートだけがチェックアウトの
+  バージョンに変わります。そのため、そのバージョンのイメージもコピーし（`create-repository` は不要）、更新時に指定します:
+  `deploy --set ContainerImageUri="$IMAGE"`。
+- **この場合、ECR の pull-through キャッシュは簡単な方法ではありません。** ECR を AWS PrivateLink 経由で使うと、
+  キャッシュを通してイメージを初めて取得するときに
+  [インターネットへの経路が必要です](https://docs.aws.amazon.com/AmazonECR/latest/userguide/vpc-endpoints.html#ecr-vpc-endpoint-considerations)。
+
 #### オプションをファイルに保存する
 
 `--config` なしで初めてデプロイすると、そのときの入力を `./deploy.toml` に保存します（ファイルがすでにあれば
@@ -358,8 +405,8 @@ uv run dsql-migration-toolkit deploy
 **実行中のジョブを先に終えるか停止してください。** 更新でアプリが再起動することがあります。
 
 設定を変えるときは、`deploy --set ContainerCpu=4096 --set ContainerMemory=8192` のように変えるものだけを指定します。
-自前のイメージで動いているスタックは、`--set ContainerImageUri=<イメージ URI>` で別のイメージを指定するまで、
-そのイメージを使い続けます。
+自前のイメージで動いているスタックは、`--set ContainerImageUri=<イメージ URI>` で別のイメージ（例:
+[新しいバージョンのコピー](#公開イメージを自分の-ecr-リポジトリにコピーする)）を指定するまで、そのイメージを使い続けます。
 
 このガイドの以前のバージョンで作成したアプリスタックの名前は `mysql-dsql-migrator`(シングル EC2
 ホストでは `mysql-dsql-migrator-ec2`)のままです: CloudFormation はスタック名を変更できません。
@@ -432,7 +479,7 @@ AI アシストは、ご自身の AWS 認証情報を使って Amazon Bedrock �
 | ノート PC から URL を開くとタイムアウトする | アプリは `internal` です。接続元が VPC に到達でき、許可した範囲に入っている必要があります。VPN 経由なら `deploy --allow-cidr <VPN の範囲>` をもう一度実行してください。VPN がない場合は [アプリの開き方](#最初に決めること-アプリの開き方) を参照。 |
 | Connect がソース DB に到達できない | ソースのセキュリティグループが、アプリのサブネットからの接続を許可していません。[ルールを追加](#ソースでアプリからの接続を許可する) してください。次に、`SourceDbPort` と `SourceDbSecurityGroupId`（または `SourceDbCidr`）が正しいデータベースを指しているか確認してください。 |
 | サービスが `runningCount=1` に達しない | 多くの場合、タスクがイメージを取得できていません。タスクが停止すると `deploy` がすぐに理由を表示し、後からは `status` で確認できます。起動に 2 回失敗すると ECS は試行をやめます。初回のデプロイは失敗し、更新は前のバージョンに戻ります。すぐに止めるには、[デプロイが失敗したとき、または中断したとき](#デプロイが失敗したときまたは中断したとき)を参照してください。古いスタックを手動で更新し、イメージだけを変えると、ECS は何時間も試行を続けます。[テンプレートも更新](REFERENCE.ja.md#手動での更新残るものロールバック)してください。 |
-| タスクがイメージの取得で停止 / egress なし（プライベートサブネット、NAT なし） | デフォルトのイメージは ECR Public にあり、VPC エンドポイント経由では取得できません。NAT ゲートウェイを追加するか、`--subnets` でパブリックサブネットを指定してください。VPC エンドポイントしか使えない場合は、[自前のイメージをビルド](REFERENCE.ja.md#付録--自前のイメージをビルドする-ecs-fargate-専用-制限されたネットワークのみ) して ECR に置き、`--set ContainerImageUri=<イメージ URI>` と `--subnets` の両方を指定します。タスクには ecr.api、ecr.dkr、S3（ゲートウェイ）、logs、secretsmanager、sts と Aurora DSQL クラスターのエンドポイントも必要です。ソースのパスワードが Secrets Manager にある場合は、rds のエンドポイントも必要です。 |
+| タスクがイメージの取得で停止 / egress なし（プライベートサブネット、NAT なし） | デフォルトのイメージは ECR Public にあり、VPC エンドポイント経由では取得できません。NAT ゲートウェイを追加するか、`--subnets` でパブリックサブネットを指定してください。VPC エンドポイントしか使えない場合は、[イメージを自分の ECR リポジトリにコピー](#公開イメージを自分の-ecr-リポジトリにコピーする)し、そのセクションにあるエンドポイントがそろっているか確認してください。 |
 | ターゲットグループが unhealthy / 502 | アプリが `0.0.0.0:AppPort` でリッスンしていない、またはヘルスチェックパス `/` が失敗している — コンテナログを確認。 |
 | ALB からの 504 / タイムアウト | タスク SG が ALB SG からのインバウンドを許可していない、またはタスクが egress のないサブネットにある。 |
 | Cognito リダイレクトループ / 401 | `AppDomainName` は証明書および Cognito コールバック `https://AppDomainName/oauth2/idpresponse` と一致する必要がある。ユーザーが未作成/未確認。 |

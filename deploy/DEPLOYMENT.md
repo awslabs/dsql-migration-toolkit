@@ -167,7 +167,8 @@ Add `--dry-run` to see all of that first and create nothing but the tool's own S
   ([create one](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/getting-started.html)).
 - **A VPC this account owns** that reaches the source, with outbound internet access from
   subnets in two Availability Zones ([a single EC2 host](#run-on-a-single-ec2-host-from-source)
-  needs only one subnet). The source's own VPC is used unless you say otherwise.
+  needs only one subnet). The source's own VPC is used unless you say otherwise. Without internet
+  access, [copy the image to your own ECR repository](#copy-the-published-image-to-your-own-ecr-repository).
 - **A source inside a VPC.** An Aurora PostgreSQL cluster made with express configuration is in
   none: move it into a VPC first, or restore a snapshot of it into one.
 
@@ -278,6 +279,52 @@ uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" --source "<RDS ident
 - A deployed stack cannot switch between internal and public. Deploy another one under a new
   `--stack-name`.
 
+#### Copy the published image to your own ECR repository
+
+Do this if the task's subnets have no route to the internet. The published image is on ECR Public,
+and VPC endpoints do not carry its image pulls.
+
+Run these commands in the source's Region, on a machine with internet access and Docker or a
+compatible tool. `<version>` is the version of your checkout, `version` in `pyproject.toml`. The image is
+for `linux/amd64`, which the task runs on.
+
+```bash
+export AWS_REGION=us-east-1
+export VERSION="<version>"
+export REGISTRY="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com"
+export IMAGE="$REGISTRY/dsql-migration-toolkit:$VERSION"
+
+aws ecr create-repository --repository-name dsql-migration-toolkit \
+  --image-tag-mutability IMMUTABLE --region "$AWS_REGION"
+aws ecr get-login-password --region "$AWS_REGION" \
+  | docker login --username AWS --password-stdin "$REGISTRY"
+
+docker pull --platform linux/amd64 "public.ecr.aws/z0q0i9j0/mysql-dsql-migrator:$VERSION"
+docker tag "public.ecr.aws/z0q0i9j0/mysql-dsql-migrator:$VERSION" "$IMAGE"
+docker push "$IMAGE"
+```
+
+Then deploy with your copy. Name the subnets, because the command does not choose subnets without a
+route to the internet by itself:
+
+```bash
+uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" --source "<RDS identifier>" \
+  --subnets "<subnet ID>,<subnet ID>" --set ContainerImageUri="$IMAGE"
+```
+
+- **VPC endpoints.** The task needs endpoints for ecr.api, ecr.dkr, S3 (gateway), logs,
+  secretsmanager, sts and your Aurora DSQL cluster, and for rds if the source's password is in
+  Secrets Manager. AI assist also needs one for the Bedrock runtime. CDC calls more AWS APIs, such as
+  CloudFormation and Amazon MSK.
+- **The tag is immutable** in this repository, so it always names the same image. To name the image
+  by its digest instead, use the one that `docker push` prints.
+- **An update keeps your copy** and moves only the template to the checkout's version. So copy the
+  image of that version too, without `create-repository`, and give it to the update:
+  `deploy --set ContainerImageUri="$IMAGE"`.
+- **An ECR pull-through cache is not simpler here.** With ECR over AWS PrivateLink, the first pull
+  of an image through the cache
+  [needs a route to the internet](https://docs.aws.amazon.com/AmazonECR/latest/userguide/vpc-endpoints.html#ecr-vpc-endpoint-considerations).
+
 #### Keep the options in a file
 
 A first deploy without `--config` writes its inputs to `./deploy.toml`, unless that file exists.
@@ -373,7 +420,8 @@ can restart the app.
 
 To change a setting, give only that one, such as
 `deploy --set ContainerCpu=4096 --set ContainerMemory=8192`. A stack that runs your own image
-keeps it until you name another with `--set ContainerImageUri=<image URI>`.
+keeps it until you name another with `--set ContainerImageUri=<image URI>`, such as a
+[copy of the new version](#copy-the-published-image-to-your-own-ecr-repository).
 
 An app stack created from an earlier version of this guide is named `mysql-dsql-migrator`
 (`mysql-dsql-migrator-ec2` on a single EC2 host) and keeps that name: CloudFormation cannot
@@ -447,7 +495,7 @@ Remove things in this order, so that nothing is left running and billing:
 | The URL times out from your laptop | The app is `internal`: your address must reach the VPC and be in the allowed range. Over a VPN, run `deploy --allow-cidr <VPN range>` again. With no VPN, see [how you will open the app](#first-how-will-you-open-the-app). |
 | Connect cannot reach the source DB | Its security group does not accept the app's subnets: [add the rules](#let-the-source-accept-the-app). Then check that `SourceDbPort` and `SourceDbSecurityGroupId` (or `SourceDbCidr`) name the right database. |
 | Service never reaches `runningCount=1` | Usually the task cannot pull its image. `deploy` prints the reason as soon as a task stops, and `status` shows it later. After two failed starts ECS gives up: a first deploy fails, and an update goes back to the version before. To stop sooner, see [If the deploy fails or you stop it](#if-the-deploy-fails-or-you-stop-it). If you update by hand and change only the image of an older stack, ECS keeps trying for hours: [update the template too](REFERENCE.md#update-by-hand-what-survives-and-rolling-back). |
-| Task stuck pulling image / no egress (private subnets, no NAT) | The default image is on ECR Public, and VPC endpoints do not carry its image pulls. Add a NAT gateway, or name public subnets with `--subnets`. With VPC endpoints only, [build your own image](REFERENCE.md#appendix--build-your-own-image-ecs-fargate-restricted-network-only) into ECR and give both `--set ContainerImageUri=<image URI>` and `--subnets`; the task also needs endpoints for ecr.api, ecr.dkr, S3 (gateway), logs, secretsmanager, sts and your Aurora DSQL cluster, and for rds if the source's password is in Secrets Manager. |
+| Task stuck pulling image / no egress (private subnets, no NAT) | The default image is on ECR Public, and VPC endpoints do not carry its image pulls. Add a NAT gateway, or name public subnets with `--subnets`. With VPC endpoints only, [copy the image to your own ECR repository](#copy-the-published-image-to-your-own-ecr-repository), and check the endpoints that section lists. |
 | Target group unhealthy / 502 | App not listening on `0.0.0.0:AppPort`, or health check path `/` failing — check container logs. |
 | 504 / timeout from ALB | Task SG does not allow inbound from the ALB SG, or task is in a subnet without egress. |
 | Cognito redirect loop / 401 | `AppDomainName` must match the cert and the Cognito callback `https://AppDomainName/oauth2/idpresponse`; user not created/confirmed. |

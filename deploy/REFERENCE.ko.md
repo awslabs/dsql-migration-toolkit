@@ -273,9 +273,9 @@ Cognito 필드 3개는 항상 함께 필요합니다 — 템플릿이 강제합�
 >   `10.0.0.0/8`은 내부 전용이라 외부 브라우저를 차단; `0.0.0.0/0`(완전 개방)은 금물(추가로
 >   `EnableCognitoAuth=true` 필요).
 > - **커스텀 도메인:** `AppDomainName=<내 도메인>`을 추가 — [DNS를 ALB로 지정](#dns를-alb로-지정--optional-커스텀-도메인만) 참고.
-> - **커스텀 이미지:** `ContainerImageUri`를 오버라이드 — 제한된 네트워크라면 자체 프라이빗 ECR 사본
->   ([pull-through 캐시](https://docs.aws.amazon.com/AmazonECR/latest/userguide/pull-through-cache.html)
->   또는 `deploy/Dockerfile`에서 빌드, 부록 참고)으로, 그 외에는 직접 관리하는 다른 이미지로.
+> - **커스텀 이미지:** `ContainerImageUri`를 오버라이드 — 제한된 네트워크라면
+>   [내 ECR 저장소로 복사한 게시 이미지](DEPLOYMENT.ko.md#게시된-이미지를-내-ecr-저장소로-복사하기)로,
+>   그 외에는 직접 관리하는 다른 이미지로.
 > - **적용 전 변경사항 검토(운영):** 위 명령에 `--no-execute-changeset`을 추가하면 배포 대신
 >   change-set ARN을 출력합니다. `aws cloudformation describe-change-set --change-set-name <그 ARN>
 >   --region "$AWS_REGION" --query 'Changes[].ResourceChange.[Action,LogicalResourceId,ResourceType,Replacement]' --output table`로
@@ -306,7 +306,7 @@ aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
 | `ServiceSubnetIds` | yes | — | Fargate 태스크용 프라이빗 서브넷. |
 | `AlbScheme` | no | `internal` | `internal` 또는 `internet-facing`. **권장: `internal`**(VPN/Direct Connect/피어링으로 도달); `internet-facing`은 Cognito 켤 때만. |
 | `CertificateArn` | yes | — | HTTPS(443) 리스너용 ACM 인증서 ARN. |
-| `ContainerImageUri` | no | 게시된 ECR Public 이미지 | ECR Public에 게시된 이미지가 기본 — 빌드 불필요. 제한된 네트워크(자체 프라이빗 ECR 사본 / pull-through 캐시)나 커스텀 빌드에만 오버라이드; immutable 태그 또는 digest 권장. |
+| `ContainerImageUri` | no | 게시된 ECR Public 이미지 | ECR Public에 게시된 이미지가 기본 — 빌드 불필요. 제한된 네트워크([ECR에 둔 내 복사본](DEPLOYMENT.ko.md#게시된-이미지를-내-ecr-저장소로-복사하기))나 커스텀 빌드에만 오버라이드; immutable 태그 또는 digest 권장. |
 | `ContainerCpu` | no | `512` | Fargate 태스크 CPU 단위. **MySQL Full Load는 CPU-bound**(행을 읽고 변환하느라 동시에 로드되는 테이블마다 코어 약 하나가 바쁨)이므로 대규모 마이그레이션에서는 올리고 Full Load의 *Tables in parallel*을 vCPU 수(최대 16)로 설정 — 실측에서 `16384`(16 vCPU)에 *Tables in parallel* 16으로 MySQL 테이블 16개를 **~193K rows/s**로 로드했고 모든 코어가 바빴음. `32768`(32 vCPU)도 허용되지만 동시에 로드하는 테이블이나 부분은 늘지 않음(미측정). PostgreSQL Full Load는 코어가 훨씬 적게 필요(Aurora DSQL에 묶임). 평가용은 기본 `512`로 충분, 실제 대용량 Full Load에는 **4096 이상** 권장. [매뉴얼 §7.2](../docs/manual/ko/07-performance-and-tuning.md#72-병렬수-튜닝) 참고. |
 | `ContainerMemory` | no | `1024` | Fargate 태스크 메모리(MiB) — **hard limit**: 초과하면 커널이 태스크를 OOM-kill(graceful shutdown 없음, CloudWatch 급등 + ELB 타임아웃만 남음). 메모리는 테이블 크기가 아니라 버퍼링된 파이프라인 — 대략 `table_parallelism × (prefetch + batch_parallelism) × 배치당 바이트`를 **워커 프로세스에 걸쳐 합산** — 으로 제한되며, **넓은/대형 LOB 행이 배치당 바이트를 키우므로** 동시 소스 쓰기가 있는 실제 로드에선 `1024` 기본이 빠듯할 수 있음. **사이징:** 평가/소형은 `1024`로 충분, 실제 Full Load엔 **≥ 2048**, 큰 `TEXT`/`BLOB`이나 병렬도 상향 시 **≥ 8192**(`8192` 자체는 `ContainerCpu` `1024`, `2048`, `4096`과 조합 가능). CPU에 유효해야 함(아래 사이징 표 참고). 앱이 메모리 high-water와 ~80% 압박 경고를 로그(+활동 로그)에 남겨 OOM 접근을 kill 전에 볼 수 있음. |
 | `AppPort` | no | `8080` | 컨테이너 수신 포트. |
@@ -1171,8 +1171,9 @@ access** 사전 점검도 제공합니다. 각 모델은 AWS 계정에서 한 �
 > 이미지를 쓰지 않으므로 이 절이 전혀 필요 없습니다.
 >
 > **그리고 Fargate 배포도 대부분 이 절을 건너뜁니다.** 이미지는 ECR Public에 게시돼 있고
-> CloudFormation이 기본으로 가져오므로 빌드할 게 없습니다. 네트워크가 ECR Public에 도달할 수 없을
-> 때만 자체 이미지를 빌드해(`deploy --set ContainerImageUri=<이미지 URI>`로 전달) 사용하세요. 아래 Option A/B 중 하나 — 둘 다 ECR 저장소를 만들고
+> CloudFormation이 기본으로 가져오므로 빌드할 게 없습니다. 네트워크가 ECR Public에 도달할 수
+> 없으면 [게시된 이미지를 복사](DEPLOYMENT.ko.md#게시된-이미지를-내-ecr-저장소로-복사하기)하는 것이 더 간단합니다.
+> 게시된 이미지를 쓸 수 없을 때만 자체 이미지를 빌드해(`deploy --set ContainerImageUri=<이미지 URI>`로 전달) 사용하세요. 아래 Option A/B 중 하나 — 둘 다 ECR 저장소를 만들고
 > `deploy/Dockerfile`을 `linux/amd64`로 빌드해 ECR에 푸시하고 이미지 URI를 출력합니다.
 
 ### Option A — 로컬 빌드 (Docker 호환 런타임 필요)

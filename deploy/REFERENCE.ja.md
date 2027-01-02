@@ -292,9 +292,8 @@ Cognito の 3 つのフィールドは常にセットで必要です — テン�
 > - **カスタムドメイン:** `AppDomainName=<あなたのドメイン>` を追加 —
 >   [DNS を ALB に向ける](#dns-を-alb-に向ける--オプション-カスタムドメインのみ) を参照。
 > - **カスタムイメージ:** `ContainerImageUri` をオーバーライド — 制限されたネットワークなら
->   ご自身のプライベート ECR コピー（[pull-through キャッシュ](https://docs.aws.amazon.com/AmazonECR/latest/userguide/pull-through-cache.html)
->   または `deploy/Dockerfile` からビルド。付録を参照）で、それ以外なら管理している
->   任意のイメージで。
+>   [自分の ECR リポジトリにコピーした公開イメージ](DEPLOYMENT.ja.md#公開イメージを自分の-ecr-リポジトリにコピーする)で、
+>   それ以外なら管理している任意のイメージで。
 > - **適用前に変更内容を確認する（本番）:** 上のコマンドに `--no-execute-changeset` を
 >   追加すると、デプロイの代わりに change-set の ARN が出力されます。`aws cloudformation
 >   describe-change-set --change-set-name <その ARN> --region "$AWS_REGION" --query
@@ -326,7 +325,7 @@ aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
 | `ServiceSubnetIds` | yes | — | Fargate タスク用のプライベートサブネット。 |
 | `AlbScheme` | no | `internal` | `internal` または `internet-facing`。**推奨: `internal`**（VPN/Direct Connect/ピアリング経由で到達）。`internet-facing` は Cognito オンの場合のみ使用。 |
 | `CertificateArn` | yes | — | HTTPS (443) リスナー用の ACM 証明書 ARN。 |
-| `ContainerImageUri` | no | 公開された ECR Public イメージ | デフォルトは ECR Public に公開されたイメージ — ビルド不要。制限されたネットワーク（ご自身のプライベート ECR コピー / pull-through キャッシュ）またはカスタムビルドの場合のみオーバーライド。イミュータブルなタグまたはダイジェストを推奨。 |
+| `ContainerImageUri` | no | 公開された ECR Public イメージ | デフォルトは ECR Public に公開されたイメージ — ビルド不要。制限されたネットワーク（[ECR に置いた自分のコピー](DEPLOYMENT.ja.md#公開イメージを自分の-ecr-リポジトリにコピーする)）またはカスタムビルドの場合のみオーバーライド。イミュータブルなタグまたはダイジェストを推奨。 |
 | `ContainerCpu` | no | `512` | Fargate タスクの CPU ユニット。**MySQL の Full Load は CPU バウンド**（行の読み取りと変換が、同時にロードするテーブルごとにほぼ 1 コアを使う）なので、大規模移行では引き上げ、Full Load の *Tables in parallel* を vCPU 数（最大 16）に設定すること — 実測では、`16384`（16 vCPU）で *Tables in parallel* を 16 にすると、MySQL の 16 テーブルを全コアが稼働した状態で **約 193K rows/s** でロードした。`32768`（32 vCPU）も指定できるが、同時にロードするテーブルや部分は増えない（未測定）。PostgreSQL の Full Load が必要とするコアははるかに少ない（Aurora DSQL に律速される）。評価用途はデフォルト `512` で十分、実際の大規模 Full Load には **4096 以上** を推奨。[マニュアル §7.2](../docs/manual/ja/07-performance-and-tuning.md#72-並列度のチューニング) 参照。 |
 | `ContainerMemory` | no | `1024` | Fargate タスクのメモリ（MiB）— **ハード制限**: 超えるとカーネルがタスクを OOM-kill します（graceful shutdown なし、CloudWatch のスパイクと ELB タイムアウトのみ）。メモリはテーブルサイズではなくバッファされたパイプライン — おおよそ `table_parallelism × (prefetch + batch_parallelism) × バッチあたりバイト` を**ワーカープロセスにわたって合算** — で制限され、**広い / 大きな LOB 行がバッチあたりバイトを増やす**ため、同時にソース書き込みがある実運用ロードでは `1024` デフォルトが厳しいことがあります。**サイジング:** 評価/小規模は `1024` で十分、実運用の Full Load には **≥ 2048**、大きな `TEXT`/`BLOB` や並列度を上げる場合は **≥ 8192**（`8192` 自体は `ContainerCpu` `1024`、`2048`、`4096` と組み合わせ可能）。CPU に対して有効な値であること（下のサイジング表を参照）。アプリはメモリの high-water と約 80% の圧迫警告をログ（+アクティビティログ）に残すので、kill の前に OOM の接近が見えます。 |
 | `AppPort` | no | `8080` | コンテナのリッスンポート。 |
@@ -1270,7 +1269,9 @@ AI アシストは既定でオフです。UI からオンにできます。UI �
 >
 > **さらに Fargate デプロイでもほとんどはスキップします。** イメージは ECR Public に
 > 公開されており、CloudFormation がデフォルトでそれを取得するため、何もビルドしません。
-> ネットワークが ECR Public に到達できない場合にのみ、自前のイメージをビルドしてください
+> ネットワークが ECR Public に到達できない場合は、
+> [公開イメージをコピー](DEPLOYMENT.ja.md#公開イメージを自分の-ecr-リポジトリにコピーする)する方が簡単です。
+> 公開イメージを使えない場合にのみ、自前のイメージをビルドしてください
 > （その結果を `deploy --set ContainerImageUri=<イメージ URI>` で渡します）。以下の Option A または B を選んで
 > ください。どちらも ECR リポジトリを作成し、`deploy/Dockerfile` を `linux/amd64` 向けに
 > ビルドし、ECR にプッシュして、イメージ URI を出力します。

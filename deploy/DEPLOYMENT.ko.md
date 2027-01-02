@@ -158,7 +158,8 @@ S3 버킷 말고는 아무것도 만들지 않습니다.
   ([만드는 방법](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/getting-started.html)).
 - **이 계정이 소유한 VPC** — 소스에 닿을 수 있고, 두 가용 영역의 서브넷에서 인터넷으로 나갈 수
   있어야 합니다([단일 EC2 호스트](#단일-ec2-호스트에서-실행-소스에서)는 서브넷 하나면 됩니다). 따로 지정하지
-  않으면 소스의 VPC를 씁니다.
+  않으면 소스의 VPC를 씁니다. 인터넷으로 나갈 수 없으면
+  [이미지를 내 ECR 저장소로 복사](#게시된-이미지를-내-ecr-저장소로-복사하기)하세요.
 - **VPC 안에 있는 소스** — express configuration으로 만든 Aurora PostgreSQL 클러스터는 VPC에 속하지
   않습니다. 먼저 VPC로 옮기거나, 스냅샷을 VPC 안에 복원하세요.
 
@@ -266,6 +267,52 @@ uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" --source "<RDS 
 - 로그인 페이지는 어디서나 열립니다. 범위를 좁히려면 `--allow-cidr`를 쓰세요.
 - 배포한 스택은 internal과 공개를 서로 바꿀 수 없습니다. 새 `--stack-name`으로 하나 더 배포하세요.
 
+#### 게시된 이미지를 내 ECR 저장소로 복사하기
+
+태스크의 서브넷에 인터넷으로 나가는 경로가 없을 때 필요합니다. 게시된 이미지는 ECR Public에 있고, VPC
+엔드포인트로는 ECR Public의 이미지를 가져올 수 없습니다.
+
+다음 명령은 인터넷에 연결되고 Docker나 호환 도구가 있는 머신에서, 소스의 리전을 지정해 실행하세요.
+`<버전>`에는 체크아웃의 버전, 곧 `pyproject.toml`의 `version`을 넣습니다. 이미지는 태스크의 아키텍처인
+`linux/amd64`용입니다.
+
+```bash
+export AWS_REGION=us-east-1
+export VERSION="<버전>"
+export REGISTRY="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com"
+export IMAGE="$REGISTRY/dsql-migration-toolkit:$VERSION"
+
+aws ecr create-repository --repository-name dsql-migration-toolkit \
+  --image-tag-mutability IMMUTABLE --region "$AWS_REGION"
+aws ecr get-login-password --region "$AWS_REGION" \
+  | docker login --username AWS --password-stdin "$REGISTRY"
+
+docker pull --platform linux/amd64 "public.ecr.aws/z0q0i9j0/mysql-dsql-migrator:$VERSION"
+docker tag "public.ecr.aws/z0q0i9j0/mysql-dsql-migrator:$VERSION" "$IMAGE"
+docker push "$IMAGE"
+```
+
+그다음 복사한 이미지로 배포하세요. 인터넷으로 나가는 경로가 없는 서브넷은 명령이 스스로 고르지 않으므로
+직접 지정합니다.
+
+```bash
+uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" --source "<RDS 식별자>" \
+  --subnets "<서브넷 ID>,<서브넷 ID>" --set ContainerImageUri="$IMAGE"
+```
+
+- **VPC 엔드포인트.** 태스크에는 ecr.api, ecr.dkr, S3(gateway), logs, secretsmanager, sts와 Aurora DSQL
+  클러스터의 엔드포인트가 필요합니다. 소스 비밀번호가 Secrets Manager에 있으면 rds의 엔드포인트도 필요합니다.
+  AI 어시스트를 쓰면 Bedrock runtime의 엔드포인트도 필요합니다. CDC는 CloudFormation, Amazon MSK 등 더 많은
+  AWS API를 호출합니다.
+- **이 저장소의 태그는 변경할 수 없으므로** 항상 같은 이미지를 가리킵니다. 태그 대신 digest로 지정하려면
+  `docker push`가 출력하는 digest를 쓰세요.
+- **업데이트는 복사한 이미지를 유지하고** 템플릿만 체크아웃의 버전으로 바꿉니다. 그러므로 그 버전의
+  이미지도 복사한 다음(`create-repository`는 생략) 업데이트할 때 지정하세요:
+  `deploy --set ContainerImageUri="$IMAGE"`.
+- **이 경우에는 ECR pull-through 캐시가 더 간단하지 않습니다.** ECR을 AWS PrivateLink로 쓰면, 캐시를 통해
+  이미지를 처음 가져올 때
+  [인터넷으로 나가는 경로가 필요합니다](https://docs.aws.amazon.com/AmazonECR/latest/userguide/vpc-endpoints.html#ecr-vpc-endpoint-considerations).
+
 #### 옵션을 파일에 두기
 
 `--config` 없이 처음 배포하면 그때의 입력값을 `./deploy.toml`에 저장합니다(파일이 이미 있으면 그대로
@@ -352,8 +399,8 @@ uv run dsql-migration-toolkit deploy
 **실행 중인 작업을 먼저 끝내거나 정지하세요.** 업데이트로 앱이 재시작될 수 있습니다.
 
 설정을 바꿀 때는 `deploy --set ContainerCpu=4096 --set ContainerMemory=8192`처럼 바꿀 것만 주면 됩니다.
-직접 만든 이미지로 실행 중인 스택은 `--set ContainerImageUri=<이미지 URI>`로 다른 이미지를 지정하기
-전까지 그 이미지를 유지합니다.
+직접 지정한 이미지로 실행 중인 스택은 `--set ContainerImageUri=<이미지 URI>`로 다른 이미지(예:
+[새 버전의 복사본](#게시된-이미지를-내-ecr-저장소로-복사하기))를 지정하기 전까지 그 이미지를 유지합니다.
 
 이 가이드의 이전 버전으로 만든 앱 스택의 이름은 `mysql-dsql-migrator`(단일 EC2 호스트는
 `mysql-dsql-migrator-ec2`)이며 그대로 유지됩니다: CloudFormation은 스택 이름을 바꿀 수 없습니다.
@@ -426,7 +473,7 @@ AI 어시스트는 내 AWS 자격증명으로 Amazon Bedrock에서만 동작합�
 | 노트북에서 URL이 타임아웃됨 | 앱이 `internal`입니다. 내 주소가 VPC에 닿을 수 있고 허용된 범위 안에 있어야 합니다. VPN을 쓴다면 `deploy --allow-cidr <VPN 범위>`를 다시 실행하세요. VPN이 없으면 [앱을 어떻게 열지](#먼저-앱을-어떻게-열지-정하기)를 보세요. |
 | Connect에서 소스 DB에 연결 못 함 | 소스의 보안 그룹이 앱의 서브넷을 허용하지 않습니다. [규칙을 추가](#소스가-앱의-접속을-받게-하기)하세요. 그다음 `SourceDbPort`와 `SourceDbSecurityGroupId`(또는 `SourceDbCidr`)가 맞는 데이터베이스를 가리키는지 확인하세요. |
 | 서비스가 `runningCount=1`에 도달 못 함 | 대개 태스크가 이미지를 가져오지 못한 것입니다. 태스크가 중지되면 `deploy`가 바로 원인을 출력하고, 나중에는 `status`가 보여 줍니다. 시작이 두 번 실패하면 ECS가 포기합니다. 첫 배포는 실패로 끝나고, 업데이트는 이전 버전으로 돌아갑니다. 더 빨리 멈추려면 [배포가 실패하거나 중단했을 때](#배포가-실패하거나-중단했을-때)를 보세요. 예전 스택을 직접 업데이트하면서 이미지만 바꾸면 ECS가 몇 시간 동안 계속 시도합니다. [템플릿도 함께 업데이트](REFERENCE.ko.md#직접-업데이트하기-유지되는-것-롤백)하세요. |
-| 이미지 pull에서 멈춤 / egress 없음(프라이빗 서브넷, NAT 없음) | 기본 이미지는 ECR Public에 있고, VPC 엔드포인트로는 ECR Public의 이미지를 가져올 수 없습니다. NAT 게이트웨이를 추가하거나 `--subnets`로 퍼블릭 서브넷을 지정하세요. VPC 엔드포인트만 쓸 수 있다면 ECR에 [자체 이미지를 빌드](REFERENCE.ko.md#부록--자체-이미지-빌드-ecs-fargate-전용-제한된-네트워크만)하고 `--set ContainerImageUri=<이미지 URI>`와 `--subnets`를 함께 주세요. 이때 태스크에는 ecr.api, ecr.dkr, S3(gateway), logs, secretsmanager, sts와 Aurora DSQL 클러스터의 엔드포인트도 필요합니다. 소스 비밀번호가 Secrets Manager에 있으면 rds의 엔드포인트도 필요합니다. |
+| 이미지 pull에서 멈춤 / egress 없음(프라이빗 서브넷, NAT 없음) | 기본 이미지는 ECR Public에 있고, VPC 엔드포인트로는 ECR Public의 이미지를 가져올 수 없습니다. NAT 게이트웨이를 추가하거나 `--subnets`로 퍼블릭 서브넷을 지정하세요. VPC 엔드포인트만 쓸 수 있다면 [이미지를 내 ECR 저장소로 복사](#게시된-이미지를-내-ecr-저장소로-복사하기)하고, 그 절에 나오는 엔드포인트가 있는지 확인하세요. |
 | 타깃 그룹 unhealthy / 502 | 앱이 `0.0.0.0:AppPort`에서 수신 안 함, 또는 헬스 체크 경로 `/` 실패 — 컨테이너 로그 확인. |
 | ALB에서 504 / 타임아웃 | 태스크 SG가 ALB SG 인바운드를 허용 안 함, 또는 태스크가 egress 없는 서브넷에 있음. |
 | Cognito 리디렉션 루프 / 401 | `AppDomainName`이 인증서와 Cognito 콜백 `https://AppDomainName/oauth2/idpresponse`와 일치해야 함; 사용자 미생성/미확인. |
