@@ -12511,7 +12511,7 @@ def test_accept_quarantine_syncs_identity_over_migration_scope(monkeypatch) -> N
     assert "def _sync_after_accept" in src
     # It runs as a background job (target write, not on the click thread) and is gated
     # on having a target + a non-empty migration scope.
-    assert "job_manager.submit(_sync_after_accept)" in src
+    assert "job_manager.submit(_sync_after_accept)" in "".join(src.split())
     assert "if target_config is not None and selected_names:" in src
 
 
