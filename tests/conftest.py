@@ -33,6 +33,7 @@ for a fake or passes its own session seam still wins: it patches after this fixt
 from __future__ import annotations
 
 import os
+import sys
 
 import pytest
 
@@ -164,6 +165,24 @@ def no_shared_managed_bucket():
         patch.setattr(s3_provision, "_MANAGED_BUCKETS", {})
         patch.setattr(s3_provision, "_REGIONAL_REFUSED", {})
         yield
+
+
+@pytest.fixture(autouse=True)
+def no_nicegui_client_of_another_test():
+    """Start every test with no NiceGUI client, whichever tests ran before it.
+
+    Code that asks NiceGUI for its client outside a page gets a pseudo client, which NiceGUI
+    makes only while the process has none: one test's pseudo client, or a client it left, made
+    the same code fail in a later test.
+    """
+    if "nicegui" in sys.modules:
+        from nicegui import Client, core
+        from nicegui.slot import Slot
+
+        core.script_mode, core.script_client = False, None
+        Client.instances.clear()
+        Slot.stacks.clear()
+    yield
 
 
 @pytest.fixture(autouse=True)

@@ -33,7 +33,7 @@ jobs:
       - name: Install zsh, which the tests of the documented commands run
         run: sudo apt-get update -q && sudo apt-get install -qy zsh
       - run: uv sync --frozen
-      - run: uv run --no-sync pytest -q -n auto --dist loadfile
+      - run: uv run --no-sync python -m pytest -q -n auto --dist loadfile
 
   connectors:
     name: Connector ${{ matrix.module }}

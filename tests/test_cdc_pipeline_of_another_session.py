@@ -596,9 +596,12 @@ def _finished_session(monkeypatch, mtype, *, loaded=True):
     validated, their foreign keys applied and an accepted gap -- or nothing run yet."""
     from dsql_migrator.core.job_manager import JobManager
     from dsql_migrator.core.models import IndexBuild, IndexBuilds
+    from dsql_migrator.ui.data_migration import _index_builds
     from dsql_migrator.ui.validation import ValidationState
     from tests.test_g12_table_set_after_load import _report
 
+    # The page follows the missing index in a job of its own, which reads Aurora DSQL.
+    monkeypatch.setattr(_index_builds, "run_index_build_watch", lambda *_a, **_k: None)
     jobs = JobManager(stall_timeout_seconds=None)
     job = None
     if loaded:
