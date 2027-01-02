@@ -215,6 +215,25 @@ def test_cdc_deploy_role_can_manage_connector_alarms(template: dict) -> None:
     } <= actions
 
 
+@pytest.mark.parametrize("name", ["cloudformation.yaml", "cloudformation-ec2.yaml"])
+def test_the_app_can_give_its_tags_to_the_cdc_stack(name: str) -> None:
+    role = _load_template(name)["Resources"]["CdcDeployRole"]["Properties"]
+    by_sid = {
+        s["Sid"]: s for p in role["Policies"] for s in p["PolicyDocument"]["Statement"] if "Sid" in s
+    }
+    assert "cloudformation:TagResource" in by_sid["CloudFormationStack"]["Action"]
+    own = by_sid["ReadOwnStackTags"]
+    assert own["Action"] == "cloudformation:DescribeStacks"
+    assert own["Resource"]["Fn::Sub"].endswith(":stack/${AWS::StackName}/*")
+
+
+def test_the_running_task_has_the_stacks_tags(template: dict) -> None:
+    (service,) = [
+        r for r in template["Resources"].values() if r["Type"] == "AWS::ECS::Service"
+    ]
+    assert service["Properties"]["PropagateTags"] == "SERVICE"
+
+
 def test_cloudformation_parses_as_yaml(template: dict) -> None:
     assert template["AWSTemplateFormatVersion"] == "2010-09-09"
     assert "Resources" in template

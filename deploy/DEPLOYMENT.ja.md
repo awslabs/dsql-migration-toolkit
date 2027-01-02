@@ -52,7 +52,8 @@ _言語: [English](DEPLOYMENT.md) | [한국어](DEPLOYMENT.ko.md) | **日本語*
 - **クラスター用の VPC エンドポイント**（[AWS PrivateLink](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/privatelink-managing-clusters.html)）:
   1 TB あたり約 $10 と、アベイラビリティーゾーンごとに 1 時間 $0.01 です。プライベート DNS 名を有効にし、アプリの
   セキュリティグループと、CDC を使う場合はコネクタのセキュリティグループから、ポート 5432 で接続できるようにして
-  ください。あとは `deploy` がエンドポイントを自動で見つけます。
+  ください。新しくデプロイする場合は、`deploy` がエンドポイントを自動で見つけます。デプロイ済みのアプリでは、
+  `deploy --dsql "<クラスター ARN>"` をもう一度実行してください。
 - **アプリをパブリックサブネットに置く**（`--subnets`）: 1 GB あたりの料金はなく、タスクのパブリック IP アドレスに
   1 時間あたり約 $0.005 かかります。この場合も、セキュリティグループはインターネットからの接続を受け付けません。
 
@@ -527,7 +528,8 @@ uv run dsql-migration-toolkit deploy
 
 **実行中のジョブを先に終えるか停止してください。** 更新でアプリが再起動することがあります。ECS Fargate では、コマンドが
 実行中の Full Load を確認して進み具合を表示し、`--yes` を付けた場合は Full Load を終わらせずに停止します。
-`destroy` も同じです。
+`destroy` も同じです。v0.1.623 以前のアプリは、どのジョブが自分のものかを記録しません。その場合は、`--yes` を
+付けても警告だけを表示して続行します。
 
 設定を変えるときは、`deploy --set ContainerCpu=4096 --set ContainerMemory=8192` のように変えるものだけを指定します。
 自前のイメージで動いているスタックは、`--set ContainerImageUri=<イメージ URI>` で別のイメージ（例:

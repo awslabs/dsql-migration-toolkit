@@ -51,8 +51,8 @@ varies by region and usage; price it for your account with the
 
 - **A VPC endpoint for the cluster** ([AWS PrivateLink](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/privatelink-managing-clusters.html)):
   about $10 per TB, plus $0.01 an hour per Availability Zone. Turn on private DNS names, and let the
-  app's security group and, with CDC, the connectors' reach it on port 5432. `deploy` then finds the
-  endpoint by itself.
+  app's security group and, with CDC, the connectors' reach it on port 5432. A new `deploy` finds the
+  endpoint by itself. For an app that is already deployed, run `deploy --dsql "<cluster ARN>"` again.
 - **Public subnets for the app**, with `--subnets`: nothing per GB, and about $0.005 an hour for the
   task's public IP address. Its security group still accepts nothing from the internet.
 
@@ -539,7 +539,8 @@ remove the sign-in users or the load balancer. A single EC2 host updates
 
 **Finish or stop running jobs first**: the update can restart the app. On ECS Fargate the command
 looks for a running Full Load, says how far it is, and with `--yes` stops instead of ending it.
-`destroy` does the same.
+`destroy` does the same. An app of v0.1.623 or earlier does not say which jobs are its own: for that
+one, the command only warns, also with `--yes`.
 
 To change a setting, give only that one, such as
 `deploy --set ContainerCpu=4096 --set ContainerMemory=8192`. A stack that runs your own image

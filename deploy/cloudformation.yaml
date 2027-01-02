@@ -234,8 +234,7 @@ Parameters:
   FullLoadTableParallelism:
     Type: Number
     Default: 4
-    MinValue: 1
-    MaxValue: 16
+    AllowedValues: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     Description: >
       How many tables, or parts of a large table, a Full Load reads and writes at once.
       Each one uses a connection to the source and about one vCPU, so use the task's vCPU
@@ -1016,6 +1015,8 @@ Resources:
                 Effect: Allow
                 Action:
                   - cloudformation:CreateStack
+                  # Listed by AWS for CreateStack with tags: the CDC stack gets the app's.
+                  - cloudformation:TagResource
                   - cloudformation:UpdateStack
                   - cloudformation:DeleteStack
                   # Finishes a rollback that failed on a connector (UPDATE_ROLLBACK_FAILED);
@@ -2055,6 +2056,8 @@ Resources:
         MaximumPercent: 100
       TaskDefinition:
         Ref: TaskDefinition
+      # Without it, a task has none of the stack's tags, and its cost has no tag.
+      PropagateTags: SERVICE
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp:

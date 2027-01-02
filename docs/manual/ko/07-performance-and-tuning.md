@@ -109,8 +109,8 @@ Load에서 중요한 설정은 *Tables in parallel*입니다. CDC의 크기는 �
 
 **Settings**에서 먼저 시험해 보고, 계속 쓸 값은 환경 변수에 넣으세요.
 
-- **ECS Fargate:** `deploy/cloudformation.yaml`이나 자신의 태스크 정의에서 컨테이너의 `Environment` 블록에
-  추가하고 다시 배포합니다.
+- **ECS Fargate:** *Tables in parallel*은 `deploy --set FullLoadTableParallelism=<숫자>`로 정합니다. 나머지는
+  `deploy/cloudformation.yaml`이나 자신의 태스크 정의에서 컨테이너의 `Environment` 블록에 추가하고 다시 배포합니다.
 - **단일 EC2 호스트:** 다음 명령으로 `/etc/dsql-migrator.env`에 한 줄씩 추가합니다. 이 파일에는 앱의 쿠키 서명
   시크릿도 들어 있으므로 열지 마세요.
 
@@ -301,6 +301,9 @@ v0.1.618 이상이 배포한 CDC 인프라에서만 이렇게 동작합니다. �
 | `ContainerCpu` | 1 vCPU(`1024`) | 4–16 vCPU(`4096`–`16384`) |
 | `ContainerMemory` | `2048` MiB | 4 vCPU에는 `8192` MiB 이상, 16 vCPU에는 `32768` MiB 이상 |
 | `FullLoadTableParallelism` | `4` | vCPU 수(최대 16) |
+
+v0.1.623 이하로 처음 배포한 앱은 바꾸기 전까지 원래 크기(기본값 0.5 vCPU, 1 GB)를 유지합니다. 대규모 적재에는 너무
+작습니다.
 
 > [!WARNING]
 > 메모리는 넘을 수 없는 한도입니다. 태스크가 한도를 넘으면 앱에 아무 메시지도 남기지 않고 강제 종료됩니다.

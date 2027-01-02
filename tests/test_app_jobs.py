@@ -99,7 +99,7 @@ def test_a_running_full_load_is_found_with_its_progress(name: str) -> None:
     bucket = _Bucket(name)
     _save(bucket, "done", "DONE")
     _save(bucket, "load")
-    assert _look(bucket) == ("A Full Load is running: 1 of 3 tables are done.", True)
+    assert _look(bucket) == ("A Full Load is running: 1 of 3 tables are done.", True, True)
 
 
 def test_what_another_app_or_an_earlier_task_left_is_not_this_apps() -> None:
@@ -125,7 +125,7 @@ def test_a_full_load_comes_before_another_job() -> None:
     found = _look(bucket)
     assert found is not None and found.text.startswith("A Full Load is running")
     del bucket.objects["jobs/load.json"]
-    assert _look(bucket) == ("A job is running.", True)
+    assert _look(bucket) == ("A job is running.", True, False)
 
 
 def test_what_cannot_be_read_is_not_claimed() -> None:

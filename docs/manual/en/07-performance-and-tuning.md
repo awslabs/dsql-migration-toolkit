@@ -112,8 +112,9 @@ For a Full Load, the setting that matters is *Tables in parallel*. CDC is sized 
 
 Experiment in **Settings**. Then put the values that you want to keep in environment variables:
 
-- **ECS Fargate:** add them to the container's `Environment` block in `deploy/cloudformation.yaml`, or in
-  your own task definition, and redeploy.
+- **ECS Fargate:** for *Tables in parallel*, run `deploy --set FullLoadTableParallelism=<number>`. Add the
+  others to the container's `Environment` block in `deploy/cloudformation.yaml`, or in your own task
+  definition, and redeploy.
 - **Single EC2 host:** append each one to `/etc/dsql-migrator.env` with the following commands. Do not
   open the file, because it also holds the app's cookie-signing secret.
 
@@ -312,6 +313,9 @@ restarts; the parameter `FullLoadTableParallelism` keeps it. Then give the task 
 | `ContainerCpu` | 1 vCPU (`1024`) | 4–16 vCPU (`4096`–`16384`) |
 | `ContainerMemory` | `2048` MiB | At least `8192` MiB with 4 vCPU, or `32768` MiB with 16 vCPU |
 | `FullLoadTableParallelism` | `4` | The vCPU count, up to 16 |
+
+An app first deployed with v0.1.623 or earlier keeps its size, by default 0.5 vCPU and 1 GB, until you
+change it. That is too small for a large load.
 
 > [!WARNING]
 > Memory is a hard limit. If the task exceeds it, the task is killed without a message in the app. You see

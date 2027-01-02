@@ -88,7 +88,7 @@ _言語: [English](../en/07-performance-and-tuning.md) | [한국어](../ko/07-pe
 
 まず **Settings** で試してください。残しておきたい値は、環境変数に設定します。
 
-- **ECS Fargate:** `deploy/cloudformation.yaml` のコンテナの `Environment` ブロック、または独自のタスク定義に追加し、再デプロイします。
+- **ECS Fargate:** *Tables in parallel* は、`deploy --set FullLoadTableParallelism=<数>` で設定します。その他の値は、`deploy/cloudformation.yaml` のコンテナの `Environment` ブロック、または独自のタスク定義に追加し、再デプロイします。
 - **単一の EC2 ホスト:** 次のコマンドで、変数を 1 つずつ `/etc/dsql-migrator.env` に追記します。このファイルにはアプリのクッキー署名シークレットも含まれるため、ファイルを開かないでください。
 
   ```bash
@@ -243,6 +243,8 @@ PostgreSQL ソースがレプリケーションスロットを失った状態で
 | `ContainerCpu` | 1 vCPU (`1024`) | 4〜16 vCPU (`4096`〜`16384`) |
 | `ContainerMemory` | `2048` MiB | 4 vCPU なら `8192` MiB 以上、16 vCPU なら `32768` MiB 以上 |
 | `FullLoadTableParallelism` | `4` | vCPU 数（最大 16） |
+
+v0.1.623 以前で最初にデプロイしたアプリは、変更するまで元のサイズ（既定では 0.5 vCPU、1 GB）のままです。大規模なロードには小さすぎます。
 
 > [!WARNING]
 > メモリの上限はハード制限です。超えるとタスクは強制終了され、アプリには何も表示されません。手がかりは、CloudWatch でのメモリの急上昇と、ページがしばらく応答しなくなることだけです。ロードのワーカーだけが強制終了された場合は、"a load worker process ended unexpectedly" というメッセージとともにロードが失敗します。

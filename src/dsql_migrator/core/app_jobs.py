@@ -30,6 +30,7 @@ class RunningJob(NamedTuple):
     text: str  # a sentence
     #: The job says that it is this app's. An app of v0.1.623 or earlier does not say it.
     known: bool
+    full_load: bool
 
 
 def running_job(
@@ -69,8 +70,8 @@ def running_job(
         return None
     if not found:
         return None
-    known, _load, text = max(found)
-    return RunningJob(text, known)
+    known, full_load, text = max(found)
+    return RunningJob(text, known, full_load)
 
 
 def _tables(job: dict) -> str:

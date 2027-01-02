@@ -49,8 +49,8 @@ UI이며 **어디서 실행하느냐**만 다릅니다. 선택적 스트리밍 *
 
 - **클러스터용 VPC 엔드포인트**([AWS PrivateLink](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/privatelink-managing-clusters.html)):
   TB당 약 $10에, 가용 영역마다 시간당 $0.01가 더해집니다. 프라이빗 DNS 이름을 켜고, 앱의 보안 그룹과
-  (CDC를 쓴다면) 커넥터의 보안 그룹이 5432 포트로 접근할 수 있게 하세요. 그러면 `deploy`가 엔드포인트를
-  스스로 찾습니다.
+  (CDC를 쓴다면) 커넥터의 보안 그룹이 5432 포트로 접근할 수 있게 하세요. 새로 배포할 때는 `deploy`가
+  엔드포인트를 스스로 찾습니다. 이미 배포한 앱이라면 `deploy --dsql "<클러스터 ARN>"`을 다시 실행하세요.
 - **앱을 퍼블릭 서브넷에 배치**(`--subnets`): GB당 비용이 없고, 태스크의 퍼블릭 IP 주소에 시간당 약
   $0.005가 듭니다. 보안 그룹은 이때도 인터넷에서 오는 연결을 받지 않습니다.
 
@@ -517,7 +517,8 @@ uv run dsql-migration-toolkit deploy
 
 **실행 중인 작업을 먼저 끝내거나 정지하세요.** 업데이트로 앱이 재시작될 수 있습니다. ECS Fargate에서는 명령이
 실행 중인 Full Load가 있는지 확인해 진행 상황을 알려 주고, `--yes`를 주면 Full Load를 끝내는 대신 멈춥니다.
-`destroy`도 마찬가지입니다.
+`destroy`도 마찬가지입니다. v0.1.623 이하의 앱은 어느 작업이 자기 것인지 남기지 않으므로, 이때는 `--yes`를
+주어도 경고만 하고 계속합니다.
 
 설정을 바꿀 때는 `deploy --set ContainerCpu=4096 --set ContainerMemory=8192`처럼 바꿀 것만 주면 됩니다.
 직접 지정한 이미지로 실행 중인 스택은 `--set ContainerImageUri=<이미지 URI>`로 다른 이미지(예:

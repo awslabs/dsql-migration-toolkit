@@ -208,7 +208,9 @@ and `destroy` deletes it.
 ### Settings for a real migration
 
 - **Run the task in private subnets** that have a NAT gateway. The command chooses them when it
-  finds them. Otherwise, it uses public subnets and gives the task a public IP address.
+  finds them. Otherwise, it uses public subnets and gives the task a public IP address. For a large
+  source, add a VPC endpoint for the cluster, because the gateway costs about $45 per TB: see
+  [Estimated cost](../../../deploy/DEPLOYMENT.md#estimated-cost).
 - **Keep the activity log** in CloudWatch with `--set EnableActivityLogCloudWatch=true`. The
   switch under **Settings → Activity log** also turns this on, but returns to the deployed
   value when the app restarts.

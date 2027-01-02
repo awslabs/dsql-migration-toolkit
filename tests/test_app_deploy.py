@@ -2706,7 +2706,7 @@ def test_an_update_that_may_replace_the_host_says_what_happens_then(aws: FakeAws
 
 def _detail(name: str, needs: str, by: str = "") -> dict:
     return {"Target": {"Attribute": "Properties", "Name": name, "RequiresRecreation": needs},
-            **({"CausingEntity": by} if by else {})}
+            **({"CausingEntity": by, "Evaluation": "Dynamic"} if by else {})}
 
 
 def _host_update(*details: dict) -> list:
@@ -2729,6 +2729,18 @@ def test_an_update_that_only_restarts_the_host_is_applied(aws: FakeAws, name: st
     assert "execute_change_set" in aws.names()
     assert "MAY BE REPLACED" not in ask.text and "may replace" not in ask.text
     assert "The update can restart the app" in ask.text
+
+
+def test_a_new_tag_does_not_replace_the_host(aws: FakeAws) -> None:
+    _host(aws)
+    aws.changes = [
+        _change("Modify", "HostSecurityGroup", "AWS::EC2::SecurityGroup", scope="Tags"),
+        *_host_update(_detail("SecurityGroupIds", "Conditionally", "HostSecurityGroup.GroupId")),
+    ]
+    ask = Person()
+    _deploy(aws, ask, target="ec2", tags={"team": "data"}, yes=True)
+    assert "execute_change_set" in aws.names()
+    assert "REPLACED" not in ask.text and "can restart" not in ask.text
 
 
 @pytest.mark.parametrize("details", [
@@ -4097,7 +4109,7 @@ def _busy(monkeypatch: pytest.MonkeyPatch, known: bool = True) -> list[dict]:
 
     def look(_s3: Any, account: str, region: str, **about: Any) -> RunningJob:
         looks.append({"account": account, "region": region, **about})
-        return RunningJob(LOADING, known)
+        return RunningJob(LOADING, known, True)
 
     monkeypatch.setattr(app_deploy, "running_job", look)
     return looks
@@ -4152,6 +4164,54 @@ def test_an_update_that_keeps_the_task_warns_about_no_job(
     assert not looks and "Full Load or Validation" not in ask.text
 
 
+def _tag_changes(service: list[dict]) -> list:
+    """What CloudFormation lists for a new tag (read on AWS), and ``service``'s own details."""
+    group = _change("Modify", "ServiceSecurityGroup", "AWS::EC2::SecurityGroup", scope="Tags")
+    role = _change("Modify", "CdcDeployRole", "AWS::IAM::Role")
+    role["ResourceChange"]["Details"] = [_detail("AssumeRolePolicyDocument", "Never", "TaskRole.Arn")]
+    rule = _change(
+        "Modify", "SourceDbEgressByCidr", "AWS::EC2::SecurityGroupEgress", "Conditional"
+    )
+    rule["ResourceChange"]["Details"] = [
+        _detail("GroupId", "Always", "ServiceSecurityGroup.GroupId")
+    ]
+    task = _change("Modify", "TaskDefinition", "AWS::ECS::TaskDefinition", "Conditional")
+    task["ResourceChange"]["Details"] = [
+        _detail("ContainerDefinitions", "Always", "CdcDeployRole.Arn"),
+        {"Target": {"Attribute": "Tags", "RequiresRecreation": "Never"}, "Evaluation": "Static"},
+    ]
+    runs = _change("Modify", "Service", "AWS::ECS::Service")
+    runs["ResourceChange"]["Details"] = [
+        _detail("NetworkConfiguration", "Never", "ServiceSecurityGroup.GroupId"),
+        _detail("TaskDefinition", "Never", "TaskDefinition"), *service,
+    ]
+    return [
+        group, _change("Modify", "TaskRole", "AWS::IAM::Role", scope="Tags"), role, rule, task, runs,
+    ]
+
+
+def test_a_new_tag_neither_replaces_nor_restarts_anything(
+    aws: FakeAws, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _busy(monkeypatch)
+    _deployed(aws)
+    aws.changes = _tag_changes([])
+    ask = _nobody()
+    _deploy(aws, ask, tags={"team": "data"}, **YES)
+    assert "execute_change_set" in aws.names()
+    assert "REPLACED" not in ask.text and "restart" not in ask.text.split("Applying.")[0]
+
+
+def test_what_a_tag_does_not_explain_still_counts(
+    aws: FakeAws, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _busy(monkeypatch)
+    _deployed(aws)
+    aws.changes = _tag_changes([{**_detail("DesiredCount", "Never"), "Evaluation": "Static"}])
+    with pytest.raises(DeployError, match="a job is running in the app"):
+        _deploy(aws, _nobody(), tags={"team": "data"}, **YES)
+
+
 def test_destroy_says_that_it_ends_a_running_full_load(
     aws: FakeAws, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4163,6 +4223,20 @@ def test_destroy_says_that_it_ends_a_running_full_load(
     ask = Person(NAME)
     _destroy(aws, ask)
     assert f"WARNING: {LOADING}" in ask.text and "delete_stack" in aws.names()
+    assert "does not continue this load" in ask.text and "when you retry it" not in ask.text
+
+
+def test_another_jobs_warning_speaks_of_no_tables(
+    aws: FakeAws, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        app_deploy, "running_job", lambda *_, **__: RunningJob("A job is running.", True, False)
+    )
+    _deployed(aws)
+    aws.changes = NEW_TASK
+    ask = Person(True)
+    _deploy(aws, ask, set={"ContainerCpu": "2048"})
+    assert "What it already started in AWS" in ask.text and "table" not in ask.text
 
 
 def test_without_a_task_or_an_answer_the_general_warning_stays(aws: FakeAws) -> None:
@@ -4192,7 +4266,10 @@ def test_a_new_stack_gets_its_tags(aws: FakeAws) -> None:
 
 
 def test_an_update_adds_tags_and_keeps_the_others(aws: FakeAws) -> None:
-    _deployed(aws)["Tags"] = [{"Key": "team", "Value": "data"}, {"Key": "env", "Value": "dev"}]
+    _deployed(aws)["Tags"] = [
+        {"Key": "team", "Value": "data"}, {"Key": "env", "Value": "dev"},
+        {"Key": "aws:servicecatalog:productArn", "Value": "arn"},  # no request can name it
+    ]
     _deploy(aws, Person(True))
     assert _tags_sent(aws) == {"team": "data", "env": "dev"}
     ask = Person(True)

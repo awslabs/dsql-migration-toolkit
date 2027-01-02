@@ -125,7 +125,7 @@ def test_the_config_file_example_is_accepted(name: str, tmp_path: Path) -> None:
     path.write_text(example, encoding="utf-8")
     config = read_config(str(path))
     merge_options({}, config, "deploy.toml")
-    assert {"--" + key for key in config if key != "set"} <= _options("deploy")
+    assert {"--" + key for key in config if key not in ("set", "tags")} <= _options("deploy")
     assert set(config["set"]) <= set(load_template(APP_STACKS[FARGATE]).parameters)
 
 

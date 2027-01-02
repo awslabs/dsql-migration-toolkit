@@ -2020,6 +2020,11 @@ def _choose_access(job: _Deploy) -> _Access:
     return _Access(way, request.origin("access"), converts=way != has)
 
 
+def _tag_of_aws(key: str) -> bool:
+    """AWS's own tags, such as Service Catalog's, stay on a stack, and no request can name them."""
+    return key.lower().startswith("aws:")
+
+
 def check_request(request: DeployRequest) -> None:
     """The option combinations that are wrong whatever AWS holds."""
     if request.source and (
@@ -2035,7 +2040,7 @@ def check_request(request: DeployRequest) -> None:
             f"{LOAD_BALANCER}."
         )
     for key in request.tags:
-        if not key or key.lower().startswith("aws:"):
+        if not key or _tag_of_aws(key):
             raise UsageError(f"The tag {key!r} is not allowed: AWS reserves names with aws:.")
     balancer_only = _balancer_only(request)
     if request.target == EC2:
@@ -2135,7 +2140,10 @@ def deploy(
                 raise DeployError(f"The stack {name} is {status}. {step}")
             else:
                 job.previous = stack_parameters(existing)
-                job.had_tags = {t["Key"]: t["Value"] for t in existing.get("Tags") or ()}
+                job.had_tags = {
+                    t["Key"]: t["Value"]
+                    for t in existing.get("Tags") or () if not _tag_of_aws(t["Key"])
+                }
     if existing is None and not (request.dsql or request.source):  # an update was meant
         found = _app_stacks(aws)
         if found:
@@ -3073,6 +3081,7 @@ def _apply(
         )
         if item.get("ResourceChange")
     ]
+    changes = _without_effects_of_tags(changes)
     if not job.fargate:
         changes = _host_restarts_only(changes)
     risky = _show_changes(ask, changes)
@@ -3087,7 +3096,7 @@ def _apply(
             ask.say("This can be done while the stack is being created.")
         ask.say("")
     ends = None
-    if job.previous is not None and (any(map(_restarts_the_app, changes)) if job.fargate else changes):
+    if job.previous is not None and any(_restarts_the_app(c, job.fargate) for c in changes):
         ends = _running_job(aws, job.account, name) if job.fargate else None
         for line in _what_ends(ends, f"The update {'restarts' if job.fargate else 'can restart'} the app"):
             ask.say(line)
@@ -3147,13 +3156,50 @@ _STOPPED_FOR_A_JOB = "Stopped, because of --yes: a job is running in the app, an
 _WAIT_OR_DECIDE = "Run it again when the job has ended, or without --yes to decide."
 
 
-def _restarts_the_app(change: Mapping[str, Any]) -> bool:
-    """Whether a Fargate stack's change makes ECS start a new task: a change of its service or
-    task definition, other than of their tags."""
-    return (
-        change.get("LogicalResourceId") in ("Service", "TaskDefinition")
-        and list(change.get("Scope") or ()) != ["Tags"]
+def _restarts_the_app(change: Mapping[str, Any], fargate: bool) -> bool:
+    """Whether a change makes ECS start a new task, which one of the service or the task
+    definition does, or can restart the host. New tags do neither."""
+    return list(change.get("Scope") or ()) != ["Tags"] and (
+        not fargate or change.get("LogicalResourceId") in ("Service", "TaskDefinition")
     )
+
+
+def _without_effects_of_tags(changes: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """``changes``, without what is listed only because a resource it refers to changes, where
+    that one changes in its tags only.
+
+    CloudFormation does not know a changed resource's ID or ARN in advance, so a new tag on a
+    security group is listed as a change of the service too, and as "may be replaced" for a
+    rule of the group. A tag changes no ID, name or ARN.
+    """
+    changes = list(changes)
+    while True:
+        tagged = {
+            str(c.get("LogicalResourceId")) for c in changes if list(c.get("Scope") or ()) == ["Tags"]
+        }
+        left = [_without_causes(change, tagged) for change in changes]
+        if left == changes:
+            return changes
+        changes = left
+
+
+def _without_causes(change: Mapping[str, Any], names: set[str]) -> Mapping[str, Any]:
+    """``change`` without the details that only follow from a change of ``names``."""
+    details = list(change.get("Details") or ())
+    kept = [
+        d for d in details
+        if d.get("Evaluation") != "Dynamic"
+        or str(d.get("CausingEntity") or "").partition(".")[0] not in names
+    ]
+    if len(kept) == len(details):
+        return change
+    targets = [d.get("Target") or {} for d in kept]
+    recreated = any(t.get("RequiresRecreation") not in (None, "Never") for t in targets)
+    return {
+        **change, "Details": kept,
+        "Scope": sorted({str(t.get("Attribute")) for t in targets}) or ["Tags"],
+        "Replacement": change.get("Replacement") if recreated else "False",
+    }
 
 
 def _running_job(aws: Aws, account: str, name: str) -> Optional[RunningJob]:
@@ -3170,19 +3216,24 @@ def _running_job(aws: Aws, account: str, name: str) -> Optional[RunningJob]:
     )
 
 
-def _what_ends(job: Optional[RunningJob], what: str) -> list[str]:
-    """What the operator is told before the app is restarted or deleted."""
+def _what_ends(job: Optional[RunningJob], what: str, retry: bool = True) -> list[str]:
+    """What the operator is told before the app is restarted, or deleted (no ``retry``)."""
     if job is None:
         return [
             f"{what}: a Full Load or Validation running in it is interrupted. Finish or stop "
             "running jobs first."
         ]
     whose = "" if job.known else " It may be another app's: this version of the app does not say."
-    return [
-        f"WARNING: {job.text}{whose}",
-        f"{what} and ends it. Tables that are done stay. A table that is being loaded is read "
-        "again from its start when you retry it.",
-    ]
+    if not job.full_load:
+        after = "What it already started in AWS, such as a CDC deployment, goes on."
+    elif retry:
+        after = (
+            "Tables that are done stay. A table that is being loaded is read again from its "
+            "start when you retry it."
+        )
+    else:
+        after = "The rows already loaded stay in Aurora DSQL. A new app does not continue this load."
+    return [f"WARNING: {job.text}{whose}", f"{what} and ends it. {after}"]
 
 
 # CloudFormation says "Conditional" for these two: they replace an instance-store host and only
@@ -3920,7 +3971,7 @@ def destroy(
         "drop it)"
     )
     ends = _running_job(aws, account, name) if app.target == FARGATE else None
-    for line in _what_ends(ends, "This deletes the app"):
+    for line in _what_ends(ends, "This deletes the app", retry=False):
         ask.say(line)
     if ends and ends.known and yes:
         raise DeployError(f"{_STOPPED_FOR_A_JOB} Nothing was deleted. {_WAIT_OR_DECIDE}")

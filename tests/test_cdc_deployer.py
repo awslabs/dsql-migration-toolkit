@@ -580,8 +580,9 @@ def test_create_stack_sends_full_params_and_named_iam() -> None:
 
 
 @pytest.mark.parametrize(("stack", "answer", "sent"), [
-    ("my-app", {"Stacks": [{"Tags": [{"Key": "team", "Value": "data"}]}]},
-     [{"Key": "team", "Value": "data"}]),
+    ("my-app", {"Stacks": [{"Tags": [
+        {"Key": "team", "Value": "data"}, {"Key": "aws:servicecatalog:productArn", "Value": "arn"},
+    ]}]}, [{"Key": "team", "Value": "data"}]),
     ("my-app", {"Stacks": [{}]}, None),
     ("my-app", {}, None),  # it could not be read: the deploy goes on
     ("", {"Stacks": [{"Tags": [{"Key": "team", "Value": "data"}]}]}, None),

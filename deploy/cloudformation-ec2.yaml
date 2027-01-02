@@ -859,6 +859,8 @@ Resources:
                 Effect: Allow
                 Action:
                   - cloudformation:CreateStack
+                  # Listed by AWS for CreateStack with tags: the CDC stack gets the app's.
+                  - cloudformation:TagResource
                   - cloudformation:UpdateStack
                   - cloudformation:DeleteStack
                   # Finishes a rollback that failed on a connector (UPDATE_ROLLBACK_FAILED);

@@ -1024,14 +1024,19 @@ class CdcStackDeployer:
 
     @staticmethod
     def _app_stack_tags(client: object) -> list[dict]:
-        """The tags of the stack this app runs in; none on a local machine. A failed read is
-        logged: where tags are required, CloudFormation then says what is missing."""
+        """The tags of the stack this app runs in, without the ones AWS gave it, which a request
+        cannot name; none on a local machine. A failed read is logged: where tags are required,
+        CloudFormation then says what is missing."""
         name = app_stack_name()
         if not name:
             return []
         try:
             found = client.describe_stacks(StackName=name)["Stacks"]  # type: ignore[attr-defined]
-            return [{"Key": tag["Key"], "Value": tag["Value"]} for tag in found[0].get("Tags") or ()]
+            return [
+                {"Key": tag["Key"], "Value": tag["Value"]}
+                for tag in found[0].get("Tags") or ()
+                if not tag["Key"].lower().startswith("aws:")
+            ]
         except Exception:  # noqa: BLE001 - tags must not stop a deploy
             _LOGGER.warning(
                 "The tags of the app's stack %s could not be read, so the CDC stack gets none.",
