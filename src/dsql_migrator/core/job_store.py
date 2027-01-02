@@ -313,8 +313,12 @@ class S3JobStore:
         min_write_interval_seconds: float = 5.0,
         clock=None,
         background: bool = False,
+        app_stack: str = "",
     ) -> None:
         self._bucket = bucket
+        # Every app of the account and Region saves to this bucket: whose job it is, for the
+        # commands that end an app's task (core.app_jobs).
+        self._metadata = {"app": app_stack} if app_stack else {}
         self._region = region
         self._aws_profile = aws_profile
         self._prefix = prefix if prefix.endswith("/") else prefix + "/"
@@ -490,7 +494,7 @@ class S3JobStore:
                 self._key(job_id),
                 body.encode("utf-8"),
                 ContentType="application/json",
-                Metadata={"status": snapshot.status},
+                Metadata={"status": snapshot.status, **self._metadata},
             )
         except Exception as exc:  # noqa: BLE001 - best-effort; must never break the UI
             with self._save_lock:

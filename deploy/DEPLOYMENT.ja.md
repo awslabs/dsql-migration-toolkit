@@ -40,11 +40,21 @@ _言語: [English](DEPLOYMENT.md) | [한국어](DEPLOYMENT.ko.md) | **日本語*
 
 | リソース | 概算コスト | 備考 |
 |---|---|---|
-| ECS Fargate タスク | ~$0.02–0.15/hr | 評価用 0.5 vCPU/1 GB → 大規模 Full Load 時 4 vCPU/8 GB; 選んだ CPU/メモリに比例 |
+| ECS Fargate タスク | ~$0.05–0.20/hr | デフォルト 1 vCPU/2 GB → 大規模 Full Load 時 4 vCPU/8 GB; 選んだ CPU/メモリに比例 |
+| NAT ゲートウェイ（アプリのサブネットが使う場合） | 1 GB あたり ~$0.045 | Full Load が Aurora DSQL に書き込むデータはすべてここを通ります: 1 TB あたり約 $45 |
 | Application Load Balancer | ~$0.0225/hr + LCU | ロードバランサーを選んだ場合のみ |
 | EC2 インスタンス + EBS ボリューム | インスタンスタイプの時間料金 + ボリューム料金 | EC2 モードのみ、Fargate タスクとロードバランサーの代わり。ボリュームは削除するまで課金 |
 | S3（ジョブ/セッション状態・プラグインバケット）+ CloudWatch Logs | セント単位 | ごく僅か |
 | Cognito（任意） | 管理者数名は無料枠内 | OIDC ログイン有効時のみ |
+
+**大規模な Full Load は、NAT ゲートウェイを通さないほうが安くなります。** 方法は 2 つあります。
+
+- **クラスター用の VPC エンドポイント**（[AWS PrivateLink](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/privatelink-managing-clusters.html)）:
+  1 TB あたり約 $10 と、アベイラビリティーゾーンごとに 1 時間 $0.01 です。プライベート DNS 名を有効にし、アプリの
+  セキュリティグループと、CDC を使う場合はコネクタのセキュリティグループから、ポート 5432 で接続できるようにして
+  ください。あとは `deploy` がエンドポイントを自動で見つけます。
+- **アプリをパブリックサブネットに置く**（`--subnets`）: 1 GB あたりの料金はなく、タスクのパブリック IP アドレスに
+  1 時間あたり約 $0.005 かかります。この場合も、セキュリティグループはインターネットからの接続を受け付けません。
 
 Aurora **DSQL**（ターゲット）とリージョン間**データ転送**は**使用量ベース**（書き込み・ストレージ・
 egress）で事前算定不可 — 計算機を参照。
@@ -57,8 +67,8 @@ egress）で事前算定不可 — 計算機を参照。
 | **MSK Connect**（ソース + シンク） | ~6 MCU × $0.11 ≈ $0.66/hr |
 | NAT ゲートウェイ（スタックが自前で作る場合のみ） | ~$0.045/hr + GB あたりデータ処理 |
 
-→ **≈ デプロイ中は 1 時間あたり $1.4–$2.0**（アプリが CDC デプロイダイアログで
-`estimate_cdc_hourly_cost` により表示する範囲と同じ）。CDC パイプラインは**デプロイした時点から
+→ **CDC の実行中は 1 時間あたり ≈ $1.5–$2.0、開始前と停止中は 1 時間あたり ≈ $0.8–$1.1**: コネクタは CDC の
+実行中にだけ存在します。CDC パイプラインは**デプロイした時点から
 削除するまで課金が続く**ため、**移行が完了したらすぐに「CDC インフラの削除」を
 実行**してください。CDC なしの Full Load はこれらを**一切**作りません。（アプリもデプロイ時に同じ
 概算を文脈内で表示し、後片付けの段階で残存課金を警告します。）
@@ -219,6 +229,7 @@ uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" \
 | `--allow-cidr 10.0.0.0/8` | ロードバランサーを使う場合に、アプリを開けるアドレス範囲を 1 つ指定します。VPN や Direct Connect で接続する場合は、その範囲を指定してください。 |
 | `--ai` | [AI アシスト](REFERENCE.ja.md#ai-アシスト変換の有効化-オプション) を有効にします。 |
 | `--set ContainerCpu=4096 --set ContainerMemory=8192` | その他の [テンプレートパラメータ](REFERENCE.ja.md#パラメータリファレンス) を設定します。この例は、実運用の Full Load 向けの [タスクサイズ](REFERENCE.ja.md#タスクのサイジング--containercpu--containermemory) です。 |
+| `--tag team=data` | スタックとそのリソースにタグを付けます。複数のタグには繰り返して指定します。アプリが後で作成する CDC スタックにも同じタグが付きます。 |
 | `--stack-name` | デフォルトは `dsql-migration-toolkit`。小文字で、最大 28 文字。 |
 | `--profile` | 使用する AWS プロファイル。 |
 
@@ -429,7 +440,7 @@ uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<R
 
 `--config` なしで初めてデプロイすると、そのときの入力を `./deploy.toml` に保存します（ファイルがすでにあれば
 そのまま残します）。シークレットは含まれず、git の対象からも外れています。自分で書く場合もオプション名をそのまま
-使い、テンプレートパラメータは `[set]` に入れます。
+使い、テンプレートパラメータは `[set]` に、タグは `[tags]` に入れます。
 
 ```toml
 dsql = "arn:aws:dsql:us-east-1:123456789012:cluster/f0a1b2c3d4e5f6a7b8c9d0e1f2"
@@ -439,6 +450,9 @@ access = "session-manager"
 [set]
 ContainerCpu = 4096
 ContainerMemory = 8192
+
+[tags]
+team = "data"
 ```
 
 ```bash
@@ -510,7 +524,10 @@ uv run dsql-migration-toolkit deploy
 `--source` は不要です。変更内容を表示し、置き換えや削除になるものに印を付けてから、確認を求めます。`--yes` を
 付けた場合、サインインユーザーやロードバランサーを置き換えたり削除したりする更新は、適用せずに停止します。
 単一 EC2 ホストの更新は [手順が異なります](#4-ホストの更新)。
-**実行中のジョブを先に終えるか停止してください。** 更新でアプリが再起動することがあります。
+
+**実行中のジョブを先に終えるか停止してください。** 更新でアプリが再起動することがあります。ECS Fargate では、コマンドが
+実行中の Full Load を確認して進み具合を表示し、`--yes` を付けた場合は Full Load を終わらせずに停止します。
+`destroy` も同じです。
 
 設定を変えるときは、`deploy --set ContainerCpu=4096 --set ContainerMemory=8192` のように変えるものだけを指定します。
 自前のイメージで動いているスタックは、`--set ContainerImageUri=<イメージ URI>` で別のイメージ（例:

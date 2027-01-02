@@ -682,14 +682,15 @@ def test_the_memory_row_recommends_what_the_template_and_the_sizing_bullet_do(
     lang: str, template: dict
 ) -> None:
     described = _memory_description(template)
-    full_load = int(re.search(r"use (\d+)\+ for a Full Load", described).group(1))
-    lobs = int(re.search(r"(\d+)\+ for large LOBs", described).group(1))
-    assert (full_load, lobs) == (2048, 8192)
+    lobs = int(
+        re.search(r"use (\d+)\+ for a large Full Load or large LOBs", described).group(1)
+    )
+    assert lobs == 8192
 
     row = _reference_rows(lang)["ContainerMemory"][3]
-    # "≥ 2048" for a real Full Load, then "≥ 8192 (`8192` itself is valid with `ContainerCpu`
-    # `1024`, `2048` or `4096`)" for large TEXT/BLOB values (it said ≥ 4096 with 512-2048).
-    assert [int(n) for n in re.findall(r"\*\*≥ (\d+)\*\*", row)] == [full_load, lobs], lang
+    # "≥ 8192 (`8192` itself is valid with `ContainerCpu` `1024`, `2048` or `4096`)" (it said
+    # ≥ 4096 with 512-2048).
+    assert [int(n) for n in re.findall(r"\*\*≥ (\d+)\*\*", row)] == [lobs], lang
     clause = re.search(rf"\*\*≥ {lobs}\*\*\s*[(（]`{lobs}` ([^)）]*)[)）]", row).group(1)
     assert _ITSELF[lang] in clause, lang
     assert [int(n) for n in re.findall(r"`(\d+)`", clause)] == _cpus_taking(lobs), lang

@@ -163,6 +163,11 @@ def add_parsers(subparsers: Any) -> None:
         "--set", action="append", default=[], metavar="PARAMETER=VALUE",
         help="set any other parameter of the CloudFormation template (repeatable)",
     )
+    more.add_argument(
+        "--tag", action="append", default=[], metavar="KEY=VALUE",
+        help="tag the stack and its resources, and the CDC stack that the app creates "
+        "(repeatable; on a deployed app, the other tags stay)",
+    )
     more.add_argument("--config", metavar="FILE", help="read these options from a TOML file")
     more.add_argument("--yes", action="store_true", help="do not ask; stop where it is unclear")
     more.add_argument("--dry-run", action="store_true", help="show the changes, apply none")
@@ -225,7 +230,7 @@ def _ids(text: str) -> list[str]:
 
 
 def read_config(path: str) -> dict[str, Any]:
-    """The config file's options, by option name, with ``set`` as a table."""
+    """The config file's options, by option name, with ``set`` and ``tags`` as tables."""
     try:
         import tomllib
     except ModuleNotFoundError:  # Python 3.10
@@ -253,11 +258,18 @@ def read_config(path: str) -> dict[str, Any]:
                 k: str(v).lower() if isinstance(v, bool) else str(v) for k, v in value.items()
             }
             continue
+        if key == "tags":
+            if not isinstance(value, dict) or any(not isinstance(v, str) for v in value.values()):
+                raise UsageError(
+                    f'{path}: tags is a table of text, such as [tags] and then team = "data".'
+                )
+            options["tags"] = value
+            continue
         kind = _OPTIONS.get(key)
         if kind is None:
             raise UsageError(
                 f"{path}: unknown option {key}. A config file takes: "
-                f"{', '.join(sorted(_OPTIONS))} and a [set] table."
+                f"{', '.join(sorted(_OPTIONS))}, and the tables [set] and [tags]."
             )
         if kind is list and isinstance(value, str):
             value = _ids(value)
@@ -273,12 +285,12 @@ def read_config(path: str) -> dict[str, Any]:
     return options
 
 
-def _parse_set(items: Sequence[str]) -> dict[str, str]:
+def _parse_pairs(option: str, items: Sequence[str], form: str) -> dict[str, str]:
     values: dict[str, str] = {}
     for item in items:
         name, equals, value = item.partition("=")
         if not equals or not name.strip():
-            raise UsageError(f"--set {item!r}: write it as Parameter=Value.")
+            raise UsageError(f"{option} {item!r}: write it as {form}.")
         values[name.strip()] = value.strip()
     return values
 
@@ -312,9 +324,12 @@ def merge_options(
     """One request from the command line's options and the config file's; the command line
     wins, also where its option rules out another one in the file."""
     target = given.get("target") or config.get("target") or app_deploy.FARGATE
+    tags = {**config.get("tags", {}), **given.get("tags", {})}
     first = _without_aliases(given, target, "--set ")
     second = _without_aliases(config, target, f"{config_name} [set] ")
     first_set, second_set = first.pop("set"), second.pop("set")
+    first.pop("tags", None)
+    second.pop("tags", None)
     for one, other in _EITHER_OR:
         if any(first.get(o) for o in one):
             for option in other:
@@ -350,7 +365,9 @@ def merge_options(
         for option, value in merged.items()
     }
     fields["target"] = target
-    return DeployRequest(**fields, set={**second_set, **first_set}, origins=origins)
+    return DeployRequest(
+        **fields, set={**second_set, **first_set}, tags=tags, origins=origins
+    )
 
 
 def write_config(path: Path, inputs: Mapping[str, Any]) -> bool:
@@ -361,12 +378,15 @@ def write_config(path: Path, inputs: Mapping[str, Any]) -> bool:
         f"# To update with all of it: {app_deploy.LAUNCH} deploy --config {path.name}",
     ]
     inputs = dict(inputs)
-    parameters = inputs.pop("set", {})
+    tables = {name: inputs.pop(name, {}) for name in ("set", "tags")}
     # A JSON string, number, boolean or list of strings is also its TOML form.
     lines += [f"{k} = {json.dumps(v, ensure_ascii=False)}" for k, v in inputs.items()]
-    if parameters:
-        lines += ["", "[set]", *(f"{k} = {json.dumps(v, ensure_ascii=False)}"
-                                 for k, v in parameters.items())]
+    for name, table in tables.items():
+        if table:  # a tag's key is not always a bare TOML key, and a quoted one always is one
+            lines += ["", f"[{name}]", *(
+                f"{k if k.isidentifier() and k.isascii() else json.dumps(k, ensure_ascii=False)}"
+                f" = {json.dumps(v, ensure_ascii=False)}" for k, v in table.items()
+            )]
     try:
         with path.open("x", encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n")
@@ -461,7 +481,8 @@ def _cmd_deploy(args: argparse.Namespace) -> int:
             for option in _OPTIONS
             if (value := getattr(args, option.replace("-", "_"))) is not None
         }
-        given["set"] = _parse_set(args.set)
+        given["set"] = _parse_pairs("--set", args.set, "Parameter=Value")
+        given["tags"] = _parse_pairs("--tag", args.tag, "Key=Value")
         request = merge_options(given, config, Path(args.config).name if args.config else "")
         terminal = Terminal(yes=args.yes)
         if not (args.config or request.dsql or request.source):  # an update

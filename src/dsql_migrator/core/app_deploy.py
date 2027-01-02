@@ -36,12 +36,14 @@ from itertools import combinations, product
 from pathlib import Path
 from typing import Any, NamedTuple, Optional, Protocol
 
+from dsql_migrator.core.app_jobs import RunningJob, running_job
 from dsql_migrator.core.cdc import CDC_STACK_NAME_LEGACY_PREFIX, CDC_STACK_NAME_PREFIX
 from dsql_migrator.core.ec2_metadata import (
     NO_EGRESS,
     PRIVATE,
     PUBLIC,
     VIA_FIREWALL,
+    VIA_NAT_GATEWAY,
     classify_route_table,
 )
 from dsql_migrator.core.rds_metadata import (
@@ -144,6 +146,7 @@ class DeployRequest:
     alb_subnets: tuple[str, ...] = ()
     access: Optional[str] = None
     set: Mapping[str, str] = field(default_factory=dict)
+    tags: Mapping[str, str] = field(default_factory=dict)
     yes: bool = False
     dry_run: bool = False
     origins: Mapping[str, str] = field(default_factory=dict)
@@ -1953,6 +1956,7 @@ class _Deploy:
     template: Template
     account: str = ""
     previous: Optional[dict] = None  # the existing stack's parameters; None for a new stack
+    had_tags: Mapping[str, str] = field(default_factory=dict)  # the existing stack's
     notes: list[str] = field(default_factory=list)
     undo: _Undo = field(default_factory=_Undo)
     host_replaced: bool = False  # the update replaces the EC2 host, or may
@@ -2030,6 +2034,9 @@ def check_request(request: DeployRequest) -> None:
             f"{request.origin('access')} {request.access!r} is not {SESSION_MANAGER} or "
             f"{LOAD_BALANCER}."
         )
+    for key in request.tags:
+        if not key or key.lower().startswith("aws:"):
+            raise UsageError(f"The tag {key!r} is not allowed: AWS reserves names with aws:.")
     balancer_only = _balancer_only(request)
     if request.target == EC2:
         if request.access == LOAD_BALANCER:
@@ -2128,6 +2135,7 @@ def deploy(
                 raise DeployError(f"The stack {name} is {status}. {step}")
             else:
                 job.previous = stack_parameters(existing)
+                job.had_tags = {t["Key"]: t["Value"] for t in existing.get("Tags") or ()}
     if existing is None and not (request.dsql or request.source):  # an update was meant
         found = _app_stacks(aws)
         if found:
@@ -2362,8 +2370,9 @@ def _typed_source_values(job: _Deploy, values: dict[str, Value]) -> None:
         values["SourceDbPort"] = Value(str(request.source_port), request.origin("source-port"))
 
 
-def _subnet_values(job: _Deploy, values: dict[str, Value], vpc_id: str) -> None:
-    """Find or check the subnets; on an update only what the options name is changed."""
+def _subnet_values(job: _Deploy, values: dict[str, Value], vpc_id: str) -> list[Subnet]:
+    """Find or check the subnets, and return the app's; on an update only what the options name
+    is changed."""
     request, previous = job.request, job.previous or {}
     subnets = _mark_unfit(
         job, read_subnets(job.aws, vpc_id), job.effective(values, "InstanceType")
@@ -2418,6 +2427,32 @@ def _subnet_values(job: _Deploy, values: dict[str, Value], vpc_id: str) -> None:
                 origin = "the task's: the template asks for them, and uses none"
             values["AlbSubnetIds"] = Value(",".join(s.subnet_id for s in network.alb), origin)
     job.notes.extend(network.notes)
+    return network.service
+
+
+def _size_notes(job: _Deploy, values: Mapping[str, Value], subnets: Sequence[Subnet] = ()) -> None:
+    """What a large Full Load needs to know of the task's size and way out. ``subnets``: a new
+    app's."""
+    cpus = int(job.effective(values, "ContainerCpu")) // 1024
+    tables = int(job.effective(values, "FullLoadTableParallelism"))
+    if job.previous is None and "ContainerCpu" not in values:
+        job.notes.append(
+            "The task's size is for evaluation and small loads. For a large Full Load: --set "
+            "ContainerCpu=4096 --set ContainerMemory=8192 (about $0.20 an hour in us-east-1, "
+            "not $0.05). It can also be given later; the app then restarts."
+        )
+    elif "ContainerCpu" in values and cpus > tables and tables < 16:
+        job.notes.append(
+            f"A Full Load loads {tables} tables at once, and the task gets {cpus} vCPUs. To use "
+            f"them: --set FullLoadTableParallelism={min(cpus, 16)}, if the source can serve that "
+            "many readers."
+        )
+    if "DsqlEndpoint" not in values and any(s.via == VIA_NAT_GATEWAY for s in subnets):
+        job.notes.append(
+            "The rows of a Full Load reach Aurora DSQL through a NAT gateway, which costs about "
+            "$45 per TB in us-east-1. For a large source, a VPC endpoint for the cluster is "
+            "cheaper: see Estimated cost in deploy/DEPLOYMENT.md."
+        )
 
 
 def _dsql_endpoint(job: _Deploy, values: dict[str, Value], vpc_id: str) -> None:
@@ -2551,9 +2586,10 @@ def _new_values(job: _Deploy) -> dict[str, Value]:
     ranges = find_vpc(aws, vpc_id, job.account)
     _allowed_range(job, values, ranges)
     _check_rules(job, values)
-    _subnet_values(job, values, vpc_id)
+    subnets = _subnet_values(job, values, vpc_id)
     if job.fargate:
         _dsql_endpoint(job, values, vpc_id)
+        _size_notes(job, values, subnets)
     return values
 
 
@@ -2715,6 +2751,8 @@ def _updated_values(job: _Deploy) -> dict[str, Value]:
     # Another cluster has another name.
     if job.fargate and (chooses_network or request.dsql or "DsqlEndpoint" in values):
         _dsql_endpoint(job, values, vpc_id)
+    if job.fargate:
+        _size_notes(job, values)
     for key, value in previous.items():
         if key in template.parameters and key not in values:
             try:
@@ -2827,6 +2865,9 @@ def _show_values(job: _Deploy, values: Mapping[str, Value]) -> None:
             if key not in previous and key not in values and key not in unused:
                 default = job.template.default(key) or "(empty)"
                 ask.say(f"  {key} = {default}  (new in this version, the template's default)")
+    new = {k: v for k, v in job.request.tags.items() if job.had_tags.get(k) != v}
+    if new:
+        ask.say(f"  Tags: {', '.join(f'{k}={v}' for k, v in new.items())}")
     for note in job.notes:
         ask.say(f"Note: {note}")
     ask.say("")
@@ -2966,6 +3007,12 @@ def stage_template(aws: Aws, account: str, template: Template) -> str:
     return f"https://{name}.s3.{aws.region}.amazonaws.com/{key}"
 
 
+def _tags(job: _Deploy) -> list[dict]:
+    """Every tag of the stack after this run. CloudFormation replaces the whole list, so an
+    update gives the ones the stack has, too."""
+    return [{"Key": k, "Value": v} for k, v in {**job.had_tags, **job.request.tags}.items()]
+
+
 def _change_set_parameters(job: _Deploy, values: Mapping[str, Value]) -> list[dict]:
     rows: list[dict] = []
     for key in job.template.parameters:
@@ -2998,7 +3045,7 @@ def _apply(
         StackName=name, ChangeSetName=change_set, TemplateURL=url,
         ChangeSetType="CREATE" if job.previous is None else "UPDATE",
         Parameters=_change_set_parameters(job, values),
-        Capabilities=["CAPABILITY_IAM", "CAPABILITY_NAMED_IAM"],
+        Capabilities=["CAPABILITY_IAM", "CAPABILITY_NAMED_IAM"], Tags=_tags(job),
     )
     stack_id = str(made["StackId"])
     for _ in range(_CHANGE_SET_POLLS):
@@ -3039,11 +3086,11 @@ def _apply(
         if not access.accepts and job.previous is None:
             ask.say("This can be done while the stack is being created.")
         ask.say("")
-    if job.previous is not None and changes:
-        ask.say(
-            "The update can restart the app: a Full Load or Validation running in it is "
-            "interrupted. Finish or stop running jobs first."
-        )
+    ends = None
+    if job.previous is not None and (any(map(_restarts_the_app, changes)) if job.fargate else changes):
+        ends = _running_job(aws, job.account, name) if job.fargate else None
+        for line in _what_ends(ends, f"The update {'restarts' if job.fargate else 'can restart'} the app"):
+            ask.say(line)
     if job.previous is None and not job.others_named:
         others = [s for s in _app_stacks(aws) if s.get("StackStatus") in _UPDATABLE]
         if others:
@@ -3060,9 +3107,13 @@ def _apply(
             "Stopped, because of --yes: the update would replace or remove "
             f"{', '.join(risky)}. Nothing was changed. Run it again without --yes to decide."
         )
+    if ends and ends.known and request.yes:
+        raise DeployError(f"{_STOPPED_FOR_A_JOB} Nothing was changed. {_WAIT_OR_DECIDE}")
     if risky:
         ask.say(f"WARNING: this replaces or removes {', '.join(risky)}.")
-    if not request.yes and not ask.confirm(f"Apply this to {name}?"):
+    if not request.yes and not ask.confirm(
+        f"Apply this to {name}{', and end the running job' if ends else ''}?"
+    ):
         raise Declined("Declined: nothing was deployed.")
     seen: set[str] = set()
     _events(aws, stack_id, seen)
@@ -3090,6 +3141,48 @@ def _apply(
     ask.say("")
     ask.say("Applying. This takes a few minutes.")
     return stack_id, seen
+
+
+_STOPPED_FOR_A_JOB = "Stopped, because of --yes: a job is running in the app, and this ends it."
+_WAIT_OR_DECIDE = "Run it again when the job has ended, or without --yes to decide."
+
+
+def _restarts_the_app(change: Mapping[str, Any]) -> bool:
+    """Whether a Fargate stack's change makes ECS start a new task: a change of its service or
+    task definition, other than of their tags."""
+    return (
+        change.get("LogicalResourceId") in ("Service", "TaskDefinition")
+        and list(change.get("Scope") or ()) != ["Tags"]
+    )
+
+
+def _running_job(aws: Aws, account: str, name: str) -> Optional[RunningJob]:
+    """The job the app of the Fargate stack ``name`` is running, if that can be read."""
+    try:
+        service = _resource_id(_resources_by_type(aws, name), "AWS::ECS::Service")
+        task = app_task(aws, service) if service.count("/") == 2 else None
+    except DeployError:
+        return None
+    if task is None or task.created is None:
+        return None
+    return running_job(
+        aws.client("s3"), account, aws.region, stack=name, since=task.created
+    )
+
+
+def _what_ends(job: Optional[RunningJob], what: str) -> list[str]:
+    """What the operator is told before the app is restarted or deleted."""
+    if job is None:
+        return [
+            f"{what}: a Full Load or Validation running in it is interrupted. Finish or stop "
+            "running jobs first."
+        ]
+    whose = "" if job.known else " It may be another app's: this version of the app does not say."
+    return [
+        f"WARNING: {job.text}{whose}",
+        f"{what} and ends it. Tables that are done stay. A table that is being loaded is read "
+        "again from its start when you retry it.",
+    ]
 
 
 # CloudFormation says "Conditional" for these two: they replace an instance-store host and only
@@ -3406,7 +3499,7 @@ def _inputs(job: _Deploy, values: Mapping[str, Value]) -> dict[str, Any]:
             }
     else:
         inputs["subnets"] = [values["HostSubnetId"].value]
-    inputs |= {"ai": request.ai, "set": dict(request.set)}
+    inputs |= {"ai": request.ai, "set": dict(request.set), "tags": dict(request.tags)}
     return {key: value for key, value in inputs.items() if value}
 
 
@@ -3628,6 +3721,7 @@ class AppTask(NamedTuple):
     runtime_id: str  # of the app's container; "" until that runs
     agent: str  # the state of Session Manager's agent in it, RUNNING when it can be used
     health: str  # HEALTHY, UNHEALTHY or UNKNOWN
+    created: Optional[datetime] = None
 
 
 _APP_CONTAINER = "app"  # its name in cloudformation.yaml
@@ -3659,6 +3753,7 @@ def app_task(aws: Aws, service: str) -> Optional[AppTask]:
                 str(task["taskArn"]).rpartition("/")[2],
                 str(container.get("runtimeId") or "") if runs else "",
                 agents[0] if agents else "", str(container.get("healthStatus") or "UNKNOWN"),
+                task.get("createdAt"),
             ),
         ))
     return max(found)[2] if found else None
@@ -3824,7 +3919,11 @@ def destroy(
         "over did not drop (it keeps WAL there; while the app is up, Start over offers to "
         "drop it)"
     )
-    ask.say("A Full Load or Validation running in the app stops.")
+    ends = _running_job(aws, account, name) if app.target == FARGATE else None
+    for line in _what_ends(ends, "This deletes the app"):
+        ask.say(line)
+    if ends and ends.known and yes:
+        raise DeployError(f"{_STOPPED_FOR_A_JOB} Nothing was deleted. {_WAIT_OR_DECIDE}")
     if not yes and ask.type_name(f"Type the stack name ({name}) to delete it:") != name:
         raise Declined("Declined: nothing was deleted.")
     _delete(aws, name, str(stack["StackId"]), ask, profile, sleep)

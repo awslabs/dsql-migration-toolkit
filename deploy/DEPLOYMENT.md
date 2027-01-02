@@ -40,11 +40,21 @@ varies by region and usage; price it for your account with the
 
 | Resource | Rough cost | Notes |
 |---|---|---|
-| ECS Fargate task | ~$0.02–0.15/hr | 0.5 vCPU/1 GB eval → 4 vCPU/8 GB for a large Full Load; the CPU/memory you pick |
+| ECS Fargate task | ~$0.05–0.20/hr | 1 vCPU/2 GB by default → 4 vCPU/8 GB for a large Full Load; the CPU/memory you pick |
+| NAT gateway, if the app's subnets use one | ~$0.045 per GB | Everything that a Full Load writes to Aurora DSQL goes through it: about $45 per TB |
 | Application Load Balancer | ~$0.0225/hr + LCU | Only if you choose a load balancer |
 | EC2 instance + EBS volume | the instance type's hourly price + the volume's | EC2 mode only, in place of the Fargate task and the load balancer; the volume bills until you delete it |
 | S3 (job/session state, plugin bucket) + CloudWatch Logs | cents | tiny |
 | Cognito (optional) | free tier covers a few admins | only if you enable OIDC login |
+
+**A large Full Load is cheaper without the NAT gateway.** Two ways around it:
+
+- **A VPC endpoint for the cluster** ([AWS PrivateLink](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/privatelink-managing-clusters.html)):
+  about $10 per TB, plus $0.01 an hour per Availability Zone. Turn on private DNS names, and let the
+  app's security group and, with CDC, the connectors' reach it on port 5432. `deploy` then finds the
+  endpoint by itself.
+- **Public subnets for the app**, with `--subnets`: nothing per GB, and about $0.005 an hour for the
+  task's public IP address. Its security group still accepts nothing from the internet.
 
 Aurora **DSQL** (the target) and cross-region **data transfer** are **usage-based** (writes,
 storage, egress) — not estimable up front; see the calculator.
@@ -57,8 +67,8 @@ storage, egress) — not estimable up front; see the calculator.
 | **MSK Connect** (source + sink) | ~6 MCU × $0.11 ≈ $0.66/hr |
 | NAT gateway (only if the stack creates its own) | ~$0.045/hr + per-GB data processing |
 
-→ **≈ $1.4–$2.0 / hour while deployed** (the exact range the app shows on the CDC deploy
-dialog via `estimate_cdc_hourly_cost`). The CDC pipeline **bills from the moment you deploy it
+→ **≈ $1.5–$2.0 / hour while CDC runs, and ≈ $0.8–$1.1 / hour before you start it and while it is
+stopped**: the connectors exist only while CDC runs. The CDC pipeline **bills from the moment you deploy it
 until you delete it** — so **run "Delete CDC
 infrastructure" as soon as the migration completes**. Full Load without CDC provisions **none**
 of this. (The app surfaces this same estimate in-context at deploy time and warns about leftover
@@ -223,6 +233,7 @@ uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" \
 | `--allow-cidr 10.0.0.0/8` | With a load balancer: the one address range that can open the app. Give your VPN or Direct Connect range here. |
 | `--ai` | Turns on [AI assist](REFERENCE.md#enable-ai-assisted-conversion-optional). |
 | `--set ContainerCpu=4096 --set ContainerMemory=8192` | Sets any other [template parameter](REFERENCE.md#parameter-reference), here the [task size](REFERENCE.md#task-sizing--containercpu--containermemory) for a real Full Load. |
+| `--tag team=data` | Tags the stack and its resources. Repeat it for more tags. The CDC stack that the app creates later gets the same tags. |
 | `--stack-name` | Default `dsql-migration-toolkit`. Lower case, at most 28 characters. |
 | `--profile` | The AWS named profile to use. |
 
@@ -435,7 +446,7 @@ uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" --source "<RDS ident
 
 A first deploy without `--config` writes its inputs to `./deploy.toml`, unless that file exists.
 It holds no secrets, and git ignores it. A file you write yourself takes the same option names,
-and `[set]` holds the template parameters:
+and `[set]` holds the template parameters. Tags go in a `[tags]` table:
 
 ```toml
 dsql = "arn:aws:dsql:us-east-1:123456789012:cluster/f0a1b2c3d4e5f6a7b8c9d0e1f2"
@@ -445,6 +456,9 @@ access = "session-manager"
 [set]
 ContainerCpu = 4096
 ContainerMemory = 8192
+
+[tags]
+team = "data"
 ```
 
 ```bash
@@ -521,8 +535,11 @@ app's permissions and to its ECS service. Every parameter you do not give keeps 
 `--dsql` and `--source` are not needed. The command shows the changes, marks what would be
 replaced or removed, and asks. With `--yes` it stops instead if the update would replace or
 remove the sign-in users or the load balancer. A single EC2 host updates
-[differently](#4-update-a-host). **Finish or stop running jobs first**: the update
-can restart the app.
+[differently](#4-update-a-host).
+
+**Finish or stop running jobs first**: the update can restart the app. On ECS Fargate the command
+looks for a running Full Load, says how far it is, and with `--yes` stops instead of ending it.
+`destroy` does the same.
 
 To change a setting, give only that one, such as
 `deploy --set ContainerCpu=4096 --set ContainerMemory=8192`. A stack that runs your own image

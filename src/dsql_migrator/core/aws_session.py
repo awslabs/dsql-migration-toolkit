@@ -158,6 +158,16 @@ def ensure_default_region(
     return region
 
 
+#: The CloudFormation stack this app runs in, set by the app templates.
+APP_STACK_ENV = "DSQL_MIGRATOR_APP_STACK"
+
+
+def app_stack_name() -> str:
+    """The name of the stack this app was deployed with; ``""`` on a local machine, and in a
+    stack of v0.1.623 or earlier."""
+    return os.environ.get(APP_STACK_ENV, "").strip()
+
+
 class AssumeRoleError(RuntimeError):
     """An ``sts:AssumeRole`` for the CDC deploy role failed."""
 
@@ -285,6 +295,8 @@ def build_assumed_role_session(
 
 
 __all__ = [
+    "APP_STACK_ENV",
+    "app_stack_name",
     "BotoSessionLike",
     "SessionFactory",
     "build_session",

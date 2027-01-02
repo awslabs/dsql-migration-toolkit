@@ -236,15 +236,16 @@ PostgreSQL ソースがレプリケーションスロットを失った状態で
 
 ### タスクのサイズを決める (ECS Fargate)
 
-*Tables in parallel* を、タスクの vCPU 数（最大 16）に設定します。次に、十分なメモリを割り当てます。
+*Tables in parallel* を、タスクの vCPU 数（最大 16）に設定します。Settings で変えた値は、アプリが再起動すると元に戻ります。パラメータ `FullLoadTableParallelism` で設定した値は残ります。次に、十分なメモリを割り当てます。
 
-| パラメータ | Evaluation のみ | 大規模な Full Load |
+| パラメータ | Evaluation と小規模なロード (既定) | 大規模な Full Load |
 |---|---|---|
-| `ContainerCpu` | 0.5〜1 vCPU (`512`〜`1024`) | 4〜16 vCPU (`4096`〜`16384`) |
-| `ContainerMemory` | `512` なら `1024` MiB、`1024` なら `2048` MiB | 4 vCPU なら `8192` MiB 以上、16 vCPU なら `32768` MiB 以上 |
+| `ContainerCpu` | 1 vCPU (`1024`) | 4〜16 vCPU (`4096`〜`16384`) |
+| `ContainerMemory` | `2048` MiB | 4 vCPU なら `8192` MiB 以上、16 vCPU なら `32768` MiB 以上 |
+| `FullLoadTableParallelism` | `4` | vCPU 数（最大 16） |
 
 > [!WARNING]
-> メモリの上限はハード制限です。超えるとタスクは強制終了され、アプリには何も表示されません。手がかりは、CloudWatch でのメモリの急上昇と、ページがしばらく応答しなくなることだけです。既定のサイズ (CPU `512`、`1024` MiB) は、実際のロード中にこのように停止したことがあります。ロードのワーカーだけが強制終了された場合は、"a load worker process ended unexpectedly" というメッセージとともにロードが失敗します。
+> メモリの上限はハード制限です。超えるとタスクは強制終了され、アプリには何も表示されません。手がかりは、CloudWatch でのメモリの急上昇と、ページがしばらく応答しなくなることだけです。ロードのワーカーだけが強制終了された場合は、"a load worker process ended unexpectedly" というメッセージとともにロードが失敗します。
 
 - **幅の広い行には、より多くのメモリが必要です。** `TEXT` や `BLOB` の大きな値を持つ行では、各バッチが約 8 MiB まで大きくなります。
 - **アクティビティログを確認してください。** アプリは、メモリ使用量のピークを記録します。上限の約 80% に達すると、警告も記録します。

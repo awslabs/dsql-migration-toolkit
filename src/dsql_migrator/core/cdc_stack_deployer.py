@@ -24,6 +24,7 @@ from typing import Iterable, Mapping, Optional, Sequence
 
 from dsql_migrator.core.aws_session import (
     BotoSessionLike,
+    app_stack_name,
     build_assumed_role_session,
     build_session,
 )
@@ -1021,6 +1022,23 @@ class CdcStackDeployer:
         except Exception:  # noqa: BLE001 - best-effort; discovery must never block
             return False, []
 
+    @staticmethod
+    def _app_stack_tags(client: object) -> list[dict]:
+        """The tags of the stack this app runs in; none on a local machine. A failed read is
+        logged: where tags are required, CloudFormation then says what is missing."""
+        name = app_stack_name()
+        if not name:
+            return []
+        try:
+            found = client.describe_stacks(StackName=name)["Stacks"]  # type: ignore[attr-defined]
+            return [{"Key": tag["Key"], "Value": tag["Value"]} for tag in found[0].get("Tags") or ()]
+        except Exception:  # noqa: BLE001 - tags must not stop a deploy
+            _LOGGER.warning(
+                "The tags of the app's stack %s could not be read, so the CDC stack gets none.",
+                name, exc_info=True,
+            )
+            return []
+
     def create_stack(
         self, stack_name: str, template_body: str, parameters: Sequence[tuple[str, str]]
     ) -> None:
@@ -1032,6 +1050,10 @@ class CdcStackDeployer:
         creates a named execution role). Raises :class:`CdcDeployError` if the
         stack already exists (the caller should use the Start flow instead) or on
         any other API error. Does not wait; the caller polls ``stack_status``.
+
+        The stack gets the tags of the app's own stack, and its resources get them from it:
+        the CDC infrastructure is most of what a migration costs, and a company that requires
+        tags refuses a resource without them. An update that gives no tags keeps them.
         """
         client = self._client("cloudformation")
         param_list = [
@@ -1040,6 +1062,9 @@ class CdcStackDeployer:
         # Staged before the create call, outside its error handling (as in submit_update): a
         # template that could not be staged is reported as itself, never as "already exists".
         template_kwargs = self._template_kwargs(template_body)
+        tags = self._app_stack_tags(client)
+        if tags:
+            template_kwargs = {**template_kwargs, "Tags": tags}
         try:
             client.create_stack(  # type: ignore[attr-defined]
                 StackName=stack_name,

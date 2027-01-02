@@ -293,17 +293,18 @@ v0.1.618 이상이 배포한 CDC 인프라에서만 이렇게 동작합니다. �
 
 ### 태스크 크기 정하기(ECS Fargate)
 
-*Tables in parallel*을 태스크의 vCPU 수(최대 16)에 맞추세요. 그런 다음 태스크에 메모리를 충분히 주세요.
+*Tables in parallel*을 태스크의 vCPU 수(최대 16)에 맞추세요. Settings에서 바꾼 값은 앱이 재시작하면
+사라지고, 파라미터 `FullLoadTableParallelism`으로 정한 값은 유지됩니다. 그런 다음 태스크에 메모리를 충분히 주세요.
 
-| 파라미터 | Evaluation만 할 때 | 대규모 Full Load |
+| 파라미터 | Evaluation과 소규모 적재(기본값) | 대규모 Full Load |
 |---|---|---|
-| `ContainerCpu` | 0.5–1 vCPU(`512`–`1024`) | 4–16 vCPU(`4096`–`16384`) |
-| `ContainerMemory` | `512`에는 `1024` MiB, `1024`에는 `2048` MiB | 4 vCPU에는 `8192` MiB 이상, 16 vCPU에는 `32768` MiB 이상 |
+| `ContainerCpu` | 1 vCPU(`1024`) | 4–16 vCPU(`4096`–`16384`) |
+| `ContainerMemory` | `2048` MiB | 4 vCPU에는 `8192` MiB 이상, 16 vCPU에는 `32768` MiB 이상 |
+| `FullLoadTableParallelism` | `4` | vCPU 수(최대 16) |
 
 > [!WARNING]
 > 메모리는 넘을 수 없는 한도입니다. 태스크가 한도를 넘으면 앱에 아무 메시지도 남기지 않고 강제 종료됩니다.
-> CloudWatch의 메모리 급증만 보이고, 페이지가 한동안 응답하지 않습니다. 기본 크기(`512` CPU, `1024` MiB)는 실제 적재 중에
-> 이렇게 종료된 적이 있습니다. 적재 worker만 강제 종료되면 "a load worker process ended unexpectedly"라는 메시지와
+> CloudWatch의 메모리 급증만 보이고, 페이지가 한동안 응답하지 않습니다. 적재 worker만 강제 종료되면 "a load worker process ended unexpectedly"라는 메시지와
 > 함께 적재가 실패합니다.
 
 - **넓은 행에는 메모리가 더 필요합니다.** `TEXT`나 `BLOB` 값이 큰 행은 배치마다 약 8 MiB를 채웁니다.

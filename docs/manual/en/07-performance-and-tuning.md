@@ -304,17 +304,18 @@ fail during a reboot. Stop and start CDC then.
 
 ### Size the task (ECS Fargate)
 
-Set *Tables in parallel* to the task's vCPU count, up to 16. Then give the task enough memory:
+Set *Tables in parallel* to the task's vCPU count, up to 16. In Settings it lasts until the app
+restarts; the parameter `FullLoadTableParallelism` keeps it. Then give the task enough memory:
 
-| Parameter | Evaluation only | A large Full Load |
+| Parameter | Evaluation and small loads (default) | A large Full Load |
 |---|---|---|
-| `ContainerCpu` | 0.5–1 vCPU (`512`–`1024`) | 4–16 vCPU (`4096`–`16384`) |
-| `ContainerMemory` | `1024` MiB with `512`, `2048` MiB with `1024` | At least `8192` MiB with 4 vCPU, or `32768` MiB with 16 vCPU |
+| `ContainerCpu` | 1 vCPU (`1024`) | 4–16 vCPU (`4096`–`16384`) |
+| `ContainerMemory` | `2048` MiB | At least `8192` MiB with 4 vCPU, or `32768` MiB with 16 vCPU |
+| `FullLoadTableParallelism` | `4` | The vCPU count, up to 16 |
 
 > [!WARNING]
 > Memory is a hard limit. If the task exceeds it, the task is killed without a message in the app. You see
-> only a memory spike in CloudWatch, and the page stops answering for a while. The default size (`512` CPU, `1024` MiB)
-> has failed this way during a real load. If only a load worker is killed, the load fails with the message
+> only a memory spike in CloudWatch, and the page stops answering for a while. If only a load worker is killed, the load fails with the message
 > "a load worker process ended unexpectedly".
 
 - **Wide rows need more memory.** Rows with large `TEXT` or `BLOB` values fill each batch to about 8 MiB.

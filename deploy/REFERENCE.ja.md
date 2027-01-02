@@ -329,8 +329,9 @@ aws cloudformation describe-stacks --stack-name dsql-migration-toolkit \
 | `AlbScheme` | no | `internal` | `internal` または `internet-facing`。**推奨: `internal`**（VPN/Direct Connect/ピアリング経由で到達）。`internet-facing` は Cognito オンの場合のみ使用。 |
 | `CertificateArn` | ロードバランサー使用時 | `""` | HTTPS (443) リスナー用の ACM 証明書 ARN。 |
 | `ContainerImageUri` | no | 公開された ECR Public イメージ | デフォルトは ECR Public に公開されたイメージ — ビルド不要。制限されたネットワーク（[ECR に置いた自分のコピー](DEPLOYMENT.ja.md#公開イメージを自分の-ecr-リポジトリにコピーする)）またはカスタムビルドの場合のみオーバーライド。イミュータブルなタグまたはダイジェストを推奨。 |
-| `ContainerCpu` | no | `512` | Fargate タスクの CPU ユニット。**MySQL の Full Load は CPU バウンド**（行の読み取りと変換が、同時にロードするテーブルごとにほぼ 1 コアを使う）なので、大規模移行では引き上げ、Full Load の *Tables in parallel* を vCPU 数（最大 16）に設定すること — 実測では、`16384`（16 vCPU）で *Tables in parallel* を 16 にすると、MySQL の 16 テーブルを全コアが稼働した状態で **約 193K rows/s** でロードした。`32768`（32 vCPU）も指定できるが、同時にロードするテーブルや部分は増えない（未測定）。PostgreSQL の Full Load が必要とするコアははるかに少ない（Aurora DSQL に律速される）。評価用途はデフォルト `512` で十分、実際の大規模 Full Load には **4096 以上** を推奨。[マニュアル §7.2](../docs/manual/ja/07-performance-and-tuning.md#72-並列度のチューニング) 参照。 |
-| `ContainerMemory` | no | `1024` | Fargate タスクのメモリ（MiB）— **ハード制限**: 超えるとカーネルがタスクを OOM-kill します（graceful shutdown なし、CloudWatch のスパイクと ELB タイムアウトのみ）。メモリはテーブルサイズではなくバッファされたパイプライン — おおよそ `table_parallelism × (prefetch + batch_parallelism) × バッチあたりバイト` を**ワーカープロセスにわたって合算** — で制限され、**広い / 大きな LOB 行がバッチあたりバイトを増やす**ため、同時にソース書き込みがある実運用ロードでは `1024` デフォルトが厳しいことがあります。**サイジング:** 評価/小規模は `1024` で十分、実運用の Full Load には **≥ 2048**、大きな `TEXT`/`BLOB` や並列度を上げる場合は **≥ 8192**（`8192` 自体は `ContainerCpu` `1024`、`2048`、`4096` と組み合わせ可能）。CPU に対して有効な値であること（下のサイジング表を参照）。アプリはメモリの high-water と約 80% の圧迫警告をログ（+アクティビティログ）に残すので、kill の前に OOM の接近が見えます。 |
+| `ContainerCpu` | no | `1024` | Fargate タスクの CPU ユニット。**MySQL の Full Load は CPU バウンド**（行の読み取りと変換が、同時にロードするテーブルごとにほぼ 1 コアを使う）なので、大規模移行では引き上げ、Full Load の *Tables in parallel* を vCPU 数（最大 16）に設定すること — 実測では、`16384`（16 vCPU）で *Tables in parallel* を 16 にすると、MySQL の 16 テーブルを全コアが稼働した状態で **約 193K rows/s** でロードした。`32768`（32 vCPU）も指定できるが、同時にロードするテーブルや部分は増えない（未測定）。PostgreSQL の Full Load が必要とするコアははるかに少ない（Aurora DSQL に律速される）。デフォルト `1024` は評価と小規模なロード向け、大規模な Full Load には **4096 以上** を推奨。[マニュアル §7.2](../docs/manual/ja/07-performance-and-tuning.md#72-並列度のチューニング) 参照。 |
+| `ContainerMemory` | no | `2048` | Fargate タスクのメモリ（MiB）— **ハード制限**: 超えるとカーネルがタスクを OOM-kill します（graceful shutdown なし、CloudWatch のスパイクと ELB タイムアウトのみ）。メモリはテーブルサイズではなくバッファされたパイプライン — おおよそ `table_parallelism × (prefetch + batch_parallelism) × バッチあたりバイト` を**ワーカープロセスにわたって合算** — で制限され、**広い / 大きな LOB 行がバッチあたりバイトを増やします**。**サイジング:** デフォルト `2048` は評価と小規模なロード向け、大規模な Full Load や大きな `TEXT`/`BLOB`、並列度を上げる場合は **≥ 8192**（`8192` 自体は `ContainerCpu` `1024`、`2048`、`4096` と組み合わせ可能）。CPU に対して有効な値であること（下のサイジング表を参照）。アプリはメモリの high-water と約 80% の圧迫警告をログ（+アクティビティログ）に残すので、kill の前に OOM の接近が見えます。 |
+| `FullLoadTableParallelism` | no | `4` | Full Load が同時にロードするテーブル（または大きなテーブルの部分）の数（1–16）。アプリの Settings の *Tables in parallel* で、そこで変えた値はアプリが再起動するとこの値に戻ります。大規模なロードではタスクの vCPU 数（最大 16）に、ソースが本番トラフィックを処理中なら 2–4 に設定。 |
 | `AppPort` | no | `8080` | コンテナのリッスンポート。 |
 | `AssignPublicIp` | no | `DISABLED` | NAT なしでタスクをパブリックサブネットで実行するには `ENABLED`（テスト）。**推奨: 本番では `DISABLED` のまま**（NAT ゲートウェイまたは VPC エンドポイント）。 |
 | `AllowedIngressCidr` | no | `10.0.0.0/8` | ALB の 443 に到達を許可する CIDR。**推奨: `0.0.0.0/0` ではなく、ご自身のネットワークに絞り込む**。 |
@@ -371,13 +372,12 @@ Fargate では CPU とメモリを**独立に選べません**: CPU 値ごとに
 
 **ワークロード別の推奨:**
 
-- **評価 / 小規模テーブル:** `512` / `1024` MiB のデフォルトで十分。
-- **実運用の Full Load:** **`1024` CPU / `2048` MiB** 以上。*Tables in parallel* を vCPU 数（最大 16）にした大規模な
+- **評価と小規模なロード:** デフォルトの `1024` CPU / `2048` MiB。
+- **実運用の Full Load:** **`4096` CPU / `8192` MiB** 以上。*Tables in parallel* を vCPU 数（最大 16）にした大規模な
   MySQL のロードでは最大 **`16384` CPU** まで（MySQL のロードは同時にロードするテーブルごとにほぼ 1 コアを
   使い、PostgreSQL のロードははるかに少ない）。*Tables in parallel* の上限は 16 なので、
   `32768` にしても同時にロードするテーブルや部分は増えません。メモリはワーカープロセスにわたって
-  `table_parallelism × batch_parallelism` で増加します — 同時にソース書き込みがあるロードで
-  `512`/`1024` デフォルトが OOM-kill された事例があります。
+  `table_parallelism × batch_parallelism` で増加します。
 - **大きな `TEXT`/`BLOB` テーブル、または並列度を上げる場合:** **`4096` CPU / `8192`+ MiB** — 広い行が
   バッチを大きくします。（メモリと CPU は一緒に上がります: 4 GB 超は CPU ≥ `1024`、8 GB 超は ≥ `2048`、
   16 GB 超は ≥ `4096` が必要で、逆に `4096` CPU にはメモリ 8 GB 以上が必要です — 上の表を参照。）
@@ -1110,6 +1110,7 @@ MSK Connect *上で*動作するオープンソースソフトウェアです。
 | `DSQL_MIGRATOR_APP_PORT` | `8080` | UI がリッスンするポート。 |
 | `DSQL_MIGRATOR_UPDATE_CHECK` | `true` | アプリが 1 日に 1 回、`api.github.com` から最新リリースの番号を読み取り、新しいバージョンがあればサイドバーに表示する。デプロイに関する情報は送信しない。インターネットに接続できない場合は何も表示しない。`false` で無効。 |
 | `DSQL_MIGRATOR_AWS_REGION` | _(未設定)_ | boto3 クライアント用の AWS リージョン。 |
+| `DSQL_MIGRATOR_APP_STACK` | _(未設定)_ | アプリが動く CloudFormation スタック。アプリのテンプレートが設定します。アプリは保存するジョブごとにこの名前を残し、作成する CDC スタックにこのスタックのタグを付けます。 |
 | `DSQL_MIGRATOR_AWS_PROFILE` | _(未設定)_ | 任意のグローバル AWS 名前付きプロファイル。未設定時は標準チェーンにフォールバック。プロファイル名（非機密）のみ保存。 |
 | `DSQL_MIGRATOR_JOB_STATE_PATH` | `job_state.sqlite` | Full Load ジョブのスナップショット（状態、テーブルごとの進捗、ウォーターマーク）— 再起動後の再開用。 |
 | `DSQL_MIGRATOR_ACTIVITY_LOG_PATH` | `migration_activity.log` | 構造化アクティビティログ（イベントごとに UTC タイムスタンプ付きの JSON 1 行）。UI からダウンロード可、サイズ上限・ローテーション（約 20 MB × バックアップ 4 個）。 |

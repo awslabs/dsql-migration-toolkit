@@ -1768,7 +1768,7 @@ def main() -> None:
     # from DSQL_MIGRATOR_AWS_REGION (= ${AWS::Region}) when nothing else set it, so
     # every region-less client has a floor. Clients that parse a region from their
     # endpoint (DSQL/Secrets/CDC) are unaffected.
-    from dsql_migrator.core.aws_session import ensure_default_region
+    from dsql_migrator.core.aws_session import app_stack_name, ensure_default_region
 
     ensure_default_region(config.aws_region)
 
@@ -1853,6 +1853,7 @@ def main() -> None:
                 aws_profile=config.aws_profile,
                 # Jobs are saved under the lock of every status read: the PUT runs beside it.
                 background=True,
+                app_stack=app_stack_name(),
             )
         )
     else:

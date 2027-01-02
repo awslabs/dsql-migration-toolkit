@@ -65,6 +65,7 @@ Metadata:
           - ContainerImageUri
           - ContainerCpu
           - ContainerMemory
+          - FullLoadTableParallelism
           - AppPort
           - EnableActivityLogCloudWatch
       - Label:
@@ -120,9 +121,11 @@ Metadata:
       ContainerImageUri:
         default: "Container image URI  [Optional] — blank = published ECR Public image (no build needed)"
       ContainerCpu:
-        default: "Task CPU units  [Optional, default 512] — 512 for evaluation; 1024+ (ideally 4096) for a real Full Load (CPU-bound)"
+        default: "Task CPU units  [Optional, default 1024] — 1024 for evaluation and small loads; 4096+ for a large Full Load (CPU-bound)"
       ContainerMemory:
-        default: "Task memory (MiB)  [Optional, default 1024] — HARD limit (over it = OOM kill). 1024 eval; 2048+ real load; 8192+ for large TEXT/BLOB. Must be valid for the chosen CPU"
+        default: "Task memory (MiB)  [Optional, default 2048] — HARD limit (over it = OOM kill). 8192+ for a large load or large TEXT/BLOB. Must be valid for the chosen CPU"
+      FullLoadTableParallelism:
+        default: "Full Load: tables in parallel  [Optional, default 4] — the task's vCPU count for a large load, if the source can serve that many readers"
       AppPort:
         default: "Container listen port  [Optional, default 8080]"
       EnableActivityLogCloudWatch:
@@ -209,24 +212,35 @@ Parameters:
 
   ContainerCpu:
     Type: Number
-    Default: 512
+    Default: 1024
     AllowedValues: [256, 512, 1024, 2048, 4096, 8192, 16384, 32768]
     Description: >
       Fargate task CPU units (1024 = 1 vCPU, 4096 = 4 vCPU, 16384 = 16 vCPU,
-      32768 = 32 vCPU). Full Load is CPU-bound (per-row type conversion): 512 is fine for
-      evaluation, but use 1024+ (ideally 4096) for a real large-scale Full Load. Also gates
+      32768 = 32 vCPU). Full Load is CPU-bound (per-row type conversion): the default is
+      for evaluation and small loads; use 4096 or more for a large Full Load. Also gates
       the valid memory range.
 
   ContainerMemory:
     Type: Number
-    Default: 1024
+    Default: 2048
     Description: >
       Fargate task memory (MiB) -- a HARD limit; exceeding it OOM-kills the task with no
       app log. Memory scales with table_parallelism x batch_parallelism across worker
-      processes and with wide TEXT/BLOB rows, so 1024 can be tight for a real load: use
-      2048+ for a Full Load, 8192+ for large LOBs. Must be valid for the chosen CPU
+      processes and with wide TEXT/BLOB rows: use 8192+ for a large Full Load or
+      large LOBs. Must be valid for the chosen CPU
       (256->512MiB/1GB/2GB, 512->1-4GB, 1024->2-8GB, 2048->4-16GB, 4096->8-30GB,
       8192->16-60GB in 4GB steps, 16384->32-120GB in 8GB steps, 32768->60GB/120GB/244GB).
+
+  FullLoadTableParallelism:
+    Type: Number
+    Default: 4
+    MinValue: 1
+    MaxValue: 16
+    Description: >
+      How many tables, or parts of a large table, a Full Load reads and writes at once.
+      Each one uses a connection to the source and about one vCPU, so use the task's vCPU
+      count for a large load, and less when the source serves production traffic. The app's
+      Settings change it until the app restarts.
 
   AppPort:
     Type: Number
@@ -1016,6 +1030,12 @@ Resources:
                   - Fn::Sub: arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/dsql-cdc-*
                   - Fn::Sub: arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/mysql-dsql-cdc-*/*
                   - Fn::Sub: arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/mysql-dsql-cdc-*
+              # The tags of this app's own stack, which the app gives to the CDC stack.
+              - Sid: ReadOwnStackTags
+                Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource:
+                  Fn::Sub: arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}/*
               # ValidateTemplate + ListStacks have no stack ARN (they are account/
               # region-wide); read-only. ListStacks lets the CDC screen discover an
               # existing cdc-stack (dsql-cdc-* or legacy mysql-dsql-cdc-*) that a reset
@@ -1879,6 +1899,14 @@ Resources:
                 Fn::GetAtt: [CdcDeployRole, Arn]
             - Name: DSQL_MIGRATOR_LOG_LEVEL
               Value: INFO
+            # This stack. The app names it with each job it saves, because every app of the
+            # account and Region saves to one bucket, and gives its tags to the CDC stack.
+            - Name: DSQL_MIGRATOR_APP_STACK
+              Value:
+                Ref: AWS::StackName
+            - Name: DSQL_MIGRATOR_FULL_LOAD_TABLE_PARALLELISM
+              Value:
+                Ref: FullLoadTableParallelism
             # Local SQLite path is the fallback when no JOB bucket is set; on
             # Fargate the DURABLE S3 job store below takes precedence.
             - Name: DSQL_MIGRATOR_JOB_STATE_PATH

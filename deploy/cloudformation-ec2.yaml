@@ -873,6 +873,12 @@ Resources:
                   - Fn::Sub: arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/dsql-cdc-*
                   - Fn::Sub: arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/mysql-dsql-cdc-*/*
                   - Fn::Sub: arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/mysql-dsql-cdc-*
+              # The tags of this app's own stack, which the app gives to the CDC stack.
+              - Sid: ReadOwnStackTags
+                Effect: Allow
+                Action: cloudformation:DescribeStacks
+                Resource:
+                  Fn::Sub: arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${AWS::StackName}/*
               # ValidateTemplate + ListStacks have no stack ARN (they are account/
               # region-wide); read-only. ListStacks lets the CDC screen discover an
               # existing cdc-stack (dsql-cdc-* or legacy mysql-dsql-cdc-*) that a reset
@@ -1508,6 +1514,8 @@ Resources:
             DSQL_MIGRATOR_ACTIVITY_LOG_STDOUT=${EnableActivityLogCloudWatch}
             AWS_STS_REGIONAL_ENDPOINTS=regional
             DSQL_MIGRATOR_AWS_REGION=${AWS::Region}
+            # This stack, whose tags the app gives to the CDC stack.
+            DSQL_MIGRATOR_APP_STACK=${AWS::StackName}
             DSQL_MIGRATOR_CDC_DEPLOY_ROLE_ARN=${!CDC_DEPLOY_ROLE_ARN}
             BEDROCK_MODEL_ID=${BedrockModelId}
             BEDROCK_REGION=${BedrockRegion}

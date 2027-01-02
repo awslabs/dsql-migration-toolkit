@@ -9771,6 +9771,9 @@ def _open_cdc_stop_dialog(
         # coordinates by hand, or re-running the Full Load, to recover something the
         # connector never lost.
         _is_pg = _cdc_source_type(session) is SourceType.POSTGRES
+        from dsql_migrator.core.cdc import estimate_cdc_hourly_cost
+
+        idle = estimate_cdc_hourly_cost(source_mcu=0, sink_mcu=0)
         # The resume is gapless only while the CDC topics retain what the sink had not
         # applied (G25): Stop deletes the source and the sink in parallel, with no drain, and
         # the sink resumes from its last commit -- both engines. PostgreSQL also names the
@@ -9811,6 +9814,8 @@ def _open_cdc_stop_dialog(
             )
             + f" {_topics}"
             + " Restart as often as you like — but do not LEAVE it stopped."
+            + f" Until you delete the infrastructure, it costs about ${idle.hourly_low_usd:.2f}–"
+            f"${idle.hourly_high_usd:.2f} an hour."
         )
         if _is_pg:
             # WHY the position survives is also why the source keeps paying for it: the

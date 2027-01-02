@@ -31,6 +31,7 @@ from botocore.validate import ParamValidator
 from dsql_migrator.cli import deploy as cli
 from dsql_migrator.cli.main import main
 from dsql_migrator.core import app_deploy, s3_provision
+from dsql_migrator.core.app_jobs import RunningJob
 from dsql_migrator.core.app_deploy import (
     Declined,
     DeployError,
@@ -559,10 +560,12 @@ class _Client:
         return call
 
 
-def _change(action: str, logical: str, kind: str, replacement: str = "False") -> dict:
+def _change(
+    action: str, logical: str, kind: str, replacement: str = "False", scope: str = "Properties"
+) -> dict:
     return {"Type": "Resource", "ResourceChange": {
         "Action": action, "LogicalResourceId": logical, "ResourceType": kind,
-        "Replacement": replacement}}
+        "Replacement": replacement, "Scope": [scope] if action == "Modify" else []}}
 
 
 class Person:
@@ -812,7 +815,7 @@ def test_a_source_outside_rds(aws: FakeAws) -> None:
         ({**FIRST, "admin_email": "a@example.com"}, "EnableCognitoAuth=true .or --public"),
         ({**FIRST, "set": {"AlbScheme": "internet-facing"}}, "needs --allow-cidr"),
         ({**FIRST, "set": {"ContainerCpu": "4096"}}, "ContainerMemory is 8192 to 30720"),
-        ({**FIRST, "set": {"ContainerMemory": "1500"}}, "ContainerMemory is 1024 to 4096"),
+        ({**FIRST, "set": {"ContainerMemory": "1500"}}, "ContainerMemory is 2048 to 8192"),
         ({**FIRST, "source_port": 0}, "Give either --source"),
         ({**FIRST, "admin_email": "a"}, "not an email"),
         ({**FIRST, "allow_cidr": "10.0.0.1/8"}, "not an IPv4 range"),
@@ -3190,7 +3193,7 @@ def test_without_a_usable_vpc_endpoint_the_public_name_stays(aws: FakeAws, chang
     ask = Person(True)
     _deploy(aws, ask, **NEW)
     assert "DsqlEndpoint" not in aws.sent() and "DsqlEndpoint" not in ask.text
-    assert "Note:" not in ask.text
+    assert "private DNS" not in ask.text
 
 
 def test_a_host_name_that_was_given_is_not_looked_up(aws: FakeAws) -> None:
@@ -4029,7 +4032,7 @@ def test_set_of_a_parameter_with_its_own_option_is_that_option() -> None:
     with pytest.raises(UsageError, match="different things"):
         cli.merge_options({"certificate": "x", "set": {"CertificateArn": "y"}}, {})
     with pytest.raises(UsageError, match="Parameter=Value"):
-        cli._parse_set(["ContainerCpu"])
+        cli._parse_pairs("--set", ["ContainerCpu"], "Parameter=Value")
 
 
 def test_open_ingress_through_set_is_refused(shell: FakeAws, capsys: pytest.CaptureFixture) -> None:
@@ -4080,3 +4083,168 @@ def test_a_terminal_without_input_declines(monkeypatch: pytest.MonkeyPatch) -> N
 
     monkeypatch.setattr("builtins.input", closed)
     assert cli.Terminal().confirm("?") is False
+
+
+# --- A job that runs in the app --------------------------------------------------------------
+
+LOADING = "A Full Load is running: 1 of 3 tables are done."
+NEW_TASK = [_change("Modify", "TaskDefinition", "AWS::ECS::TaskDefinition", "True")]
+
+
+def _busy(monkeypatch: pytest.MonkeyPatch, known: bool = True) -> list[dict]:
+    """The app runs a Full Load; the list gets how each look for it was made."""
+    looks: list[dict] = []
+
+    def look(_s3: Any, account: str, region: str, **about: Any) -> RunningJob:
+        looks.append({"account": account, "region": region, **about})
+        return RunningJob(LOADING, known)
+
+    monkeypatch.setattr(app_deploy, "running_job", look)
+    return looks
+
+
+def test_an_update_says_that_it_ends_a_running_full_load(
+    aws: FakeAws, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    looks = _busy(monkeypatch)
+    _deployed(aws)
+    aws.changes = NEW_TASK
+    ask = Person(True)
+    _deploy(aws, ask, set={"ContainerCpu": "2048"})
+    assert f"WARNING: {LOADING}" in ask.text and "read again from its start" in ask.text
+    assert "may be another app's" not in ask.text
+    assert ask.asked == [f"Apply this to {NAME}, and end the running job?"]
+    assert looks == [{"account": ME, "region": REGION, "stack": NAME, "since": NOW}]
+
+
+def test_yes_ends_no_running_full_load(aws: FakeAws, monkeypatch: pytest.MonkeyPatch) -> None:
+    _busy(monkeypatch)
+    _deployed(aws)
+    aws.changes = NEW_TASK
+    with pytest.raises(DeployError, match="because of --yes: a job is running"):
+        _deploy(aws, _nobody(), set={"ContainerCpu": "2048"}, **YES)
+    assert "execute_change_set" not in aws.names() and aws.change_set is None
+
+
+def test_a_job_that_may_be_another_apps_stops_no_update(
+    aws: FakeAws, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _busy(monkeypatch, known=False)
+    _deployed(aws)
+    aws.changes = NEW_TASK
+    ask = _nobody()
+    _deploy(aws, ask, set={"ContainerCpu": "2048"}, **YES)
+    assert "may be another app's" in ask.text and "execute_change_set" in aws.names()
+
+
+@pytest.mark.parametrize("change", [
+    _change("Modify", "CdcDeployRole", "AWS::IAM::Role"),
+    _change("Modify", "TaskDefinition", "AWS::ECS::TaskDefinition", scope="Tags"),
+])
+def test_an_update_that_keeps_the_task_warns_about_no_job(
+    aws: FakeAws, monkeypatch: pytest.MonkeyPatch, change: dict
+) -> None:
+    looks = _busy(monkeypatch)
+    _deployed(aws)
+    aws.changes = [change]
+    ask = _nobody()
+    _deploy(aws, ask, tags={"team": "data"}, **YES)
+    assert not looks and "Full Load or Validation" not in ask.text
+
+
+def test_destroy_says_that_it_ends_a_running_full_load(
+    aws: FakeAws, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _busy(monkeypatch)
+    _deployed(aws)
+    with pytest.raises(DeployError, match="because of --yes: a job is running"):
+        _destroy(aws, _nobody(), yes=True)
+    assert "delete_stack" not in aws.names()
+    ask = Person(NAME)
+    _destroy(aws, ask)
+    assert f"WARNING: {LOADING}" in ask.text and "delete_stack" in aws.names()
+
+
+def test_without_a_task_or_an_answer_the_general_warning_stays(aws: FakeAws) -> None:
+    _deployed(aws)
+    aws.changes = NEW_TASK
+    for change in ({"running": []}, {"errors": {("ecs", "list_tasks"): _error("AccessDenied")}}):
+        vars(aws).update(change)
+        ask = Person(False)
+        with pytest.raises(Declined):
+            _deploy(aws, ask, set={"ContainerCpu": "2048"})
+        assert "a Full Load or Validation running in it is interrupted" in ask.text
+
+
+# --- Tags, size and cost ---------------------------------------------------------------------
+
+
+def _tags_sent(aws: FakeAws) -> dict[str, str]:
+    return {t["Key"]: t["Value"] for t in aws.last("create_change_set")["Tags"]}
+
+
+def test_a_new_stack_gets_its_tags(aws: FakeAws) -> None:
+    ask = Person(True)
+    result = _deploy(aws, ask, **NEW, tags={"team": "data", "cost center": "42"})
+    assert _tags_sent(aws) == {"team": "data", "cost center": "42"}
+    assert "Tags: team=data, cost center=42" in ask.text
+    assert result.inputs["tags"] == {"team": "data", "cost center": "42"}
+
+
+def test_an_update_adds_tags_and_keeps_the_others(aws: FakeAws) -> None:
+    _deployed(aws)["Tags"] = [{"Key": "team", "Value": "data"}, {"Key": "env", "Value": "dev"}]
+    _deploy(aws, Person(True))
+    assert _tags_sent(aws) == {"team": "data", "env": "dev"}
+    ask = Person(True)
+    _deploy(aws, ask, tags={"env": "prod", "team": "data"})
+    assert _tags_sent(aws) == {"team": "data", "env": "prod"} and "  Tags: env=prod" in ask.text
+
+
+@pytest.mark.parametrize("key", ["", "aws:team", "AWS:x"])
+def test_a_tag_that_aws_reserves_is_refused(aws: FakeAws, key: str) -> None:
+    with pytest.raises(UsageError, match="not allowed"):
+        _deploy(aws, Person(True), **NEW, tags={key: "x"})
+    assert not aws.calls
+
+
+def test_tags_from_the_command_line_and_a_file(tmp_path: Path) -> None:
+    path = tmp_path / "deploy.toml"
+    assert cli.write_config(path, {"target": "fargate", "tags": {"team": "data", "cost center": "1"}})
+    config = cli.read_config(str(path))
+    assert config["tags"] == {"team": "data", "cost center": "1"}
+    request = cli.merge_options(
+        {"set": {}, "tags": cli._parse_pairs("--tag", ["team=core=x"], "Key=Value")}, config, "f")
+    assert request.tags == {"team": "core=x", "cost center": "1"}
+    path.write_text("[tags]\nteam = 1\n")
+    with pytest.raises(UsageError, match="tags is a table of text"):
+        cli.read_config(str(path))
+
+
+def test_a_new_app_is_told_what_a_large_load_needs(aws: FakeAws) -> None:
+    ask = Person(True)
+    _deploy(aws, ask, **NEW)
+    assert "--set ContainerCpu=4096 --set ContainerMemory=8192" in ask.text
+    assert "$45 per TB" in ask.text
+
+
+@pytest.mark.parametrize(("size", "said"), [
+    ({"ContainerCpu": "16384", "ContainerMemory": "32768"}, "FullLoadTableParallelism=16"),
+    ({"ContainerCpu": "32768", "ContainerMemory": "61440"}, "FullLoadTableParallelism=16"),
+    ({"ContainerCpu": "4096", "ContainerMemory": "8192"}, ""),
+    ({"ContainerCpu": "16384", "ContainerMemory": "32768", "FullLoadTableParallelism": "16"}, ""),
+])
+def test_a_large_task_is_told_how_to_use_its_cpus(aws: FakeAws, size: dict, said: str) -> None:
+    _deployed(aws)
+    ask = Person(True)
+    _deploy(aws, ask, set=size)
+    assert ("--set FullLoadTableParallelism" in ask.text) is bool(said) and said in ask.text
+
+
+def test_no_nat_cost_is_named_where_none_is_paid(aws: FakeAws) -> None:
+    aws.endpoints = [_endpoint()]
+    ask = Person(True)
+    _deploy(aws, ask, **NEW)
+    assert "per TB" not in ask.text
+    ask = Person(True)
+    _deploy(FakeAws(), ask, **NEW, subnets=("subnet-pub-a",))
+    assert "per TB" not in ask.text

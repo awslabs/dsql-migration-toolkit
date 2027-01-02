@@ -579,6 +579,25 @@ def test_create_stack_sends_full_params_and_named_iam() -> None:
     assert all("UsePreviousValue" not in p for p in kw["Parameters"])
 
 
+@pytest.mark.parametrize(("stack", "answer", "sent"), [
+    ("my-app", {"Stacks": [{"Tags": [{"Key": "team", "Value": "data"}]}]},
+     [{"Key": "team", "Value": "data"}]),
+    ("my-app", {"Stacks": [{}]}, None),
+    ("my-app", {}, None),  # it could not be read: the deploy goes on
+    ("", {"Stacks": [{"Tags": [{"Key": "team", "Value": "data"}]}]}, None),
+])
+def test_the_cdc_stack_gets_the_tags_of_the_apps_stack(
+    monkeypatch: pytest.MonkeyPatch, stack: str, answer: dict, sent: Any
+) -> None:
+    monkeypatch.setenv("DSQL_MIGRATOR_APP_STACK", stack)
+    client = _FakeClient({"describe_stacks": answer})
+    _dep(client).create_stack("dsql-cdc-stack", "T", [("VpcId", "vpc-1")])
+    assert [kw for op, kw in client.calls if op == "describe_stacks"] == (
+        [{"StackName": stack}] if stack else []
+    )
+    assert client.calls[-1][1].get("Tags") == sent
+
+
 def test_create_stack_oversize_template_uses_template_url() -> None:
     # A template over the 51,200-byte inline limit is staged in the plugin bucket
     # and passed as TemplateURL (not TemplateBody), with a put_object upload.

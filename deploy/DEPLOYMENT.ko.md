@@ -38,11 +38,21 @@ UI이며 **어디서 실행하느냐**만 다릅니다. 선택적 스트리밍 *
 
 | 리소스 | 대략 비용 | 비고 |
 |---|---|---|
-| ECS Fargate 태스크 | ~$0.02–0.15/hr | 평가용 0.5 vCPU/1 GB → 대형 Full Load 시 4 vCPU/8 GB; 선택한 CPU/메모리에 비례 |
+| ECS Fargate 태스크 | ~$0.05–0.20/hr | 기본 1 vCPU/2 GB → 대형 Full Load 시 4 vCPU/8 GB; 선택한 CPU/메모리에 비례 |
+| NAT 게이트웨이(앱의 서브넷이 쓰는 경우) | GB당 ~$0.045 | Full Load가 Aurora DSQL에 쓰는 데이터가 모두 거쳐 갑니다: TB당 약 $45 |
 | Application Load Balancer | ~$0.0225/hr + LCU | 로드 밸런서를 선택했을 때만 |
 | EC2 인스턴스 + EBS 볼륨 | 인스턴스 유형의 시간당 요금 + 볼륨 요금 | EC2 모드만. Fargate 태스크와 로드 밸런서 대신 듭니다. 볼륨은 삭제할 때까지 과금됩니다 |
 | S3(잡/세션 상태·플러그인 버킷) + CloudWatch Logs | 센트 수준 | 미미 |
 | Cognito (선택) | 관리자 소수는 프리티어 | OIDC 로그인 활성화 시에만 |
+
+**대형 Full Load는 NAT 게이트웨이를 거치지 않으면 더 저렴합니다.** 방법은 두 가지입니다.
+
+- **클러스터용 VPC 엔드포인트**([AWS PrivateLink](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/privatelink-managing-clusters.html)):
+  TB당 약 $10에, 가용 영역마다 시간당 $0.01가 더해집니다. 프라이빗 DNS 이름을 켜고, 앱의 보안 그룹과
+  (CDC를 쓴다면) 커넥터의 보안 그룹이 5432 포트로 접근할 수 있게 하세요. 그러면 `deploy`가 엔드포인트를
+  스스로 찾습니다.
+- **앱을 퍼블릭 서브넷에 배치**(`--subnets`): GB당 비용이 없고, 태스크의 퍼블릭 IP 주소에 시간당 약
+  $0.005가 듭니다. 보안 그룹은 이때도 인터넷에서 오는 연결을 받지 않습니다.
 
 Aurora **DSQL**(타깃)과 리전 간 **데이터 전송**은 **사용량 기반**(쓰기·스토리지·egress)이라 사전
 산정 불가 — 계산기 참고.
@@ -55,8 +65,8 @@ Aurora **DSQL**(타깃)과 리전 간 **데이터 전송**은 **사용량 기반
 | **MSK Connect** (소스 + 싱크) | ~6 MCU × $0.11 ≈ $0.66/hr |
 | NAT 게이트웨이 (스택이 자체 생성할 때만) | ~$0.045/hr + GB당 데이터 처리 |
 
-→ **≈ 배포 중 시간당 $1.4–$2.0** (앱이 CDC 배포 대화 상자에서 `estimate_cdc_hourly_cost`로
-보여주는 범위와 동일). CDC 파이프라인은 **배포한 순간부터 삭제할 때까지
+→ **CDC 실행 중에는 시간당 ≈ $1.5–$2.0, 시작하기 전과 멈춘 동안에는 시간당 ≈ $0.8–$1.1**: 커넥터는
+CDC를 실행하는 동안에만 있습니다. CDC 파이프라인은 **배포한 순간부터 삭제할 때까지
 과금**되므로 — **마이그레이션 완료 즉시 "CDC 인프라 삭제"를 실행**하세요. CDC 없는 Full Load는 이
 중 **아무것도** 만들지 않습니다. (앱도 배포 시점에 같은 추정치를 문맥에 맞춰 보여주고, 정리 단계에서
 잔여 과금을 경고합니다.)
@@ -213,6 +223,7 @@ uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" \
 | `--allow-cidr 10.0.0.0/8` | 로드 밸런서를 쓸 때, 앱을 열 수 있는 주소 범위 하나를 정합니다. VPN이나 Direct Connect로 접속한다면 그 범위를 넣으세요. |
 | `--ai` | [AI 어시스트](REFERENCE.ko.md#ai-어시스트-변환-활성화-optional)를 켭니다. |
 | `--set ContainerCpu=4096 --set ContainerMemory=8192` | 그 밖의 [템플릿 파라미터](REFERENCE.ko.md#파라미터-레퍼런스)를 정합니다. 이 예는 실제 Full Load에 맞는 [태스크 크기](REFERENCE.ko.md#태스크-사이징--containercpu--containermemory)입니다. |
+| `--tag team=data` | 스택과 그 리소스에 태그를 답니다. 태그가 여러 개면 반복해서 쓰세요. 앱이 나중에 만드는 CDC 스택에도 같은 태그가 달립니다. |
 | `--stack-name` | 기본값은 `dsql-migration-toolkit`입니다. 소문자, 최대 28자. |
 | `--profile` | 사용할 AWS 프로파일입니다. |
 
@@ -421,7 +432,7 @@ uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" --source "<RDS 
 
 `--config` 없이 처음 배포하면 그때의 입력값을 `./deploy.toml`에 저장합니다(파일이 이미 있으면 그대로
 둡니다). 비밀 값은 들어 있지 않고 git에서도 제외됩니다. 직접 작성할 때도 옵션 이름을 그대로 쓰고,
-템플릿 파라미터는 `[set]`에 넣습니다.
+템플릿 파라미터는 `[set]`에, 태그는 `[tags]`에 넣습니다.
 
 ```toml
 dsql = "arn:aws:dsql:us-east-1:123456789012:cluster/f0a1b2c3d4e5f6a7b8c9d0e1f2"
@@ -431,6 +442,9 @@ access = "session-manager"
 [set]
 ContainerCpu = 4096
 ContainerMemory = 8192
+
+[tags]
+team = "data"
 ```
 
 ```bash
@@ -500,7 +514,10 @@ uv run dsql-migration-toolkit deploy
 `--source`는 필요 없습니다. 변경 내용을 보여 주고 교체되거나 제거되는 것을 표시한 다음 확인을 받습니다.
 `--yes`를 주면, 로그인 사용자나 로드 밸런서를 교체하거나 제거하는 업데이트에서는 적용하지 않고 멈춥니다.
 단일 EC2 호스트는 업데이트 방식이 [다릅니다](#4-호스트-업데이트).
-**실행 중인 작업을 먼저 끝내거나 정지하세요.** 업데이트로 앱이 재시작될 수 있습니다.
+
+**실행 중인 작업을 먼저 끝내거나 정지하세요.** 업데이트로 앱이 재시작될 수 있습니다. ECS Fargate에서는 명령이
+실행 중인 Full Load가 있는지 확인해 진행 상황을 알려 주고, `--yes`를 주면 Full Load를 끝내는 대신 멈춥니다.
+`destroy`도 마찬가지입니다.
 
 설정을 바꿀 때는 `deploy --set ContainerCpu=4096 --set ContainerMemory=8192`처럼 바꿀 것만 주면 됩니다.
 직접 지정한 이미지로 실행 중인 스택은 `--set ContainerImageUri=<이미지 URI>`로 다른 이미지(예:
