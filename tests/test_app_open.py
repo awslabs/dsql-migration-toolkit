@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from typing import Any, Optional
 
 import pytest
+from botocore.exceptions import LoginRefreshRequired, RefreshWithMFAUnsupportedError
 
 from dsql_migrator.core import app_open
 from dsql_migrator.core.app_deploy import CredentialsError, DeployError, UsageError
@@ -375,11 +376,17 @@ def test_only_an_app_that_was_open_outlives_a_failed_call(aws: FakeAws, error: A
     text = _open(aws, desk)
     assert text.count("Could not open a session to the app") == 1
     assert f"is there again: {URL}" in text
-    # Credentials that ran out do not come back by themselves.
-    desk = Desk((50, lambda: aws.errors.update({("ssm", "start_session"): _error("ExpiredToken")})))
+
+
+@pytest.mark.parametrize("error", [
+    _error("ExpiredToken"), RefreshWithMFAUnsupportedError(), LoginRefreshRequired(),
+])
+def test_credentials_that_ran_out_are_not_waited_for(aws: FakeAws, error: Any) -> None:
+    desk = Desk((50, lambda: aws.errors.update({("ssm", "start_session"): error})))
     desk.life = 60.0
     with pytest.raises(CredentialsError, match="Sign in again"):
         _open(aws, desk)
+    assert desk.time < 120
 
 
 def test_a_taken_port(aws: FakeAws) -> None:

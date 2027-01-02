@@ -306,6 +306,8 @@ _CREDENTIAL_ERRORS = frozenset(
     {
         "NoCredentialsError", "PartialCredentialsError", "CredentialRetrievalError",
         "SSOTokenLoadError", "UnauthorizedSSOTokenError", "TokenRetrievalError",
+        "RefreshWithMFAUnsupportedError",  # a role with MFA, at its second renewal
+        "LoginRefreshRequired", "LoginTokenLoadError",  # `aws login`
     }
 )
 

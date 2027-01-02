@@ -3980,10 +3980,11 @@ def test_open_ends_what_it_started_when_it_is_told_to_end(
                 ends.append(name)
 
     monkeypatch.setattr(cli.app_open, "open_app", open_app)
-    assert main(["open", "--stack-name", NAME]) == 0
-    assert ends == ["SIGTERM", "SIGHUP"]
-    before = signal.signal(signal.SIGHUP, signal.SIG_IGN)  # what nohup does
+    before = signal.signal(signal.SIGHUP, signal.SIG_DFL)  # the tests may run under nohup
     try:
+        assert main(["open", "--stack-name", NAME]) == 0
+        assert ends == ["SIGTERM", "SIGHUP"]
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)  # what nohup does
         assert main(["open", "--stack-name", NAME]) == 0
     finally:
         signal.signal(signal.SIGHUP, before)
