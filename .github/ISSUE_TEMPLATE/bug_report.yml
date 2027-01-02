@@ -1,0 +1,65 @@
+name: Bug report
+description: Something in the tool does not work as expected.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This issue is public. Do not include passwords, AWS account IDs, host names or row data.**
+        Replace them in error text and logs before you paste.
+
+        Do not report a security issue here. Follow [SECURITY.md](https://github.com/awslabs/dsql-migration-toolkit/blob/main/SECURITY.md) instead.
+  - type: input
+    id: version
+    attributes:
+      label: Tool version
+      description: The sidebar of the UI shows it.
+      placeholder: "0.1.x"
+    validations:
+      required: true
+  - type: dropdown
+    id: runs-on
+    attributes:
+      label: Where the tool runs
+      options:
+        - Local machine
+        - ECS Fargate
+        - Single EC2 host
+    validations:
+      required: true
+  - type: input
+    id: source
+    attributes:
+      label: Source engine and version
+      placeholder: "Aurora MySQL 8.0, or RDS for PostgreSQL 16"
+    validations:
+      required: true
+  - type: dropdown
+    id: step
+    attributes:
+      label: Step
+      options:
+        - Install or deploy
+        - Connect
+        - Evaluation
+        - Schema Conversion
+        - "Data Migration: Full Load"
+        - "Data Migration: CDC"
+        - Validation
+        - Cut over
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what did you expect?
+      description: Include the steps that reproduce it. For a schema problem, add the smallest table definition that shows it.
+    validations:
+      required: true
+  - type: textarea
+    id: error
+    attributes:
+      label: Error text
+      description: The message on the page or the lines of the activity log, without passwords, account IDs, host names or row data.
+      render: text
