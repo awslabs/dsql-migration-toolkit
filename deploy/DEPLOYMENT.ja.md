@@ -276,13 +276,13 @@ uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<R
 タスクのサブネットにインターネットへの経路がない場合に必要です。公開イメージは ECR Public にあり、VPC
 エンドポイント経由では取得できません。
 
-次のコマンドは、インターネットに接続でき、Docker または互換ツールがあるマシンで、ソースのリージョンを指定して
-実行します。`<バージョン>` には、チェックアウトのバージョン、つまり `pyproject.toml` の `version` を入れます。
-イメージは、タスクのアーキテクチャである `linux/amd64` 用です。
+次のコマンドは、インターネットに接続でき、Docker または互換ツールがあるマシンで、リポジトリのルートから
+実行します。チェックアウトがデプロイするイメージをそのままコピーします。`AWS_REGION` にはソースのリージョンを
+指定します。イメージは、タスクのアーキテクチャである `linux/amd64` 用です。
 
 ```bash
 export AWS_REGION=us-east-1
-export VERSION="<バージョン>"
+export VERSION="$(sed -n 's|^ *Default: public.ecr.aws/z0q0i9j0/mysql-dsql-migrator:||p' deploy/cloudformation.yaml)"
 export REGISTRY="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com"
 export IMAGE="$REGISTRY/dsql-migration-toolkit:$VERSION"
 
@@ -296,6 +296,18 @@ docker tag "public.ecr.aws/z0q0i9j0/mysql-dsql-migrator:$VERSION" "$IMAGE"
 docker push "$IMAGE"
 ```
 
+デプロイする前に、VPC に次のエンドポイントがあることを確認してください。
+
+- **すべてのデプロイ:** ecr.api、ecr.dkr、S3（ゲートウェイ）、logs、secretsmanager、sts と、Aurora DSQL クラスターの
+  [接続エンドポイント](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/privatelink-managing-clusters.html#privatelink-connecting-clusters)。
+  ソースのパスワードが Secrets Manager にある場合は、rds も必要です。
+- **AI アシストを使う場合:** Bedrock runtime。
+- **CDC を使う場合:** CloudFormation や Amazon MSK など、CDC がさらに呼び出す AWS API。
+
+インターフェイスエンドポイントでは、プライベート DNS を有効にしてください。エンドポイントのセキュリティグループでは、
+アプリのサブネットのアドレス範囲からのポート 443 の接続を許可し、Aurora DSQL クラスターのエンドポイントでは
+ポート 5432 の接続を許可してください。
+
 次に、コピーしたイメージでデプロイします。インターネットへの経路がないサブネットは、コマンドが自動では選ばない
 ため、ご自身で指定します。
 
@@ -304,10 +316,6 @@ uv run dsql-migration-toolkit deploy --dsql "<クラスター ARN>" --source "<R
   --subnets "<サブネット ID>,<サブネット ID>" --set ContainerImageUri="$IMAGE"
 ```
 
-- **VPC エンドポイント。** タスクには ecr.api、ecr.dkr、S3（ゲートウェイ）、logs、secretsmanager、sts と
-  Aurora DSQL クラスターのエンドポイントが必要です。ソースのパスワードが Secrets Manager にある場合は、rds の
-  エンドポイントも必要です。AI アシストを使う場合は、Bedrock runtime のエンドポイントも必要です。CDC は、
-  CloudFormation や Amazon MSK など、さらに多くの AWS API を呼び出します。
 - **このリポジトリのタグは変更できないため、** 常に同じイメージを指します。タグの代わりにダイジェストで
   指定するには、`docker push` が表示するダイジェストを使います。
 - **更新では、コピーしたイメージはそのままで、** テンプレートだけがチェックアウトの
@@ -682,4 +690,4 @@ uv run dsql-migration-toolkit destroy --stack-name dsql-migration-toolkit-ec2
 | AWS サービスとアーキテクチャ図 | [使用する AWS サービス](REFERENCE.ja.md#使用する-aws-サービス) |
 | 環境変数 | [環境変数](REFERENCE.ja.md#環境変数) |
 | セキュリティに関する注記 | [セキュリティに関する注記](REFERENCE.ja.md#セキュリティに関する注記) |
-| 自前のイメージのビルド | [付録 — 自前のイメージをビルドする (ECS Fargate 専用; 制限されたネットワークのみ)](REFERENCE.ja.md#付録--自前のイメージをビルドする-ecs-fargate-専用-制限されたネットワークのみ) |
+| 自前のイメージのビルド | [付録 — 自前のイメージをビルドする (ECS Fargate 専用)](REFERENCE.ja.md#付録--自前のイメージをビルドする-ecs-fargate-専用) |

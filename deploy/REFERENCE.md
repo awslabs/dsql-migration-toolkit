@@ -19,7 +19,7 @@ for a security review.
 - [AWS services used](#aws-services-used)
 - [Environment variables](#environment-variables)
 - [Security notes](#security-notes)
-- [Appendix — Build your own image (ECS Fargate; restricted network only)](#appendix--build-your-own-image-ecs-fargate-restricted-network-only)
+- [Appendix — Build your own image (ECS Fargate only)](#appendix--build-your-own-image-ecs-fargate-only)
 
 ## Deploy by hand (Console or AWS CLI)
 
@@ -1079,8 +1079,8 @@ to both stacks. Debezium is open-source software running *on* MSK Connect.
 | AWS CloudFormation | Infrastructure-as-code for both stacks. |
 
 > **Note** — A normal deploy uses the ECR Public image as-is (no build). **AWS CodeBuild** is not a
-> runtime component — it's an optional build tool (`deploy/codebuild.yaml`) used once
-> only when you must build your own image on a restricted network.
+> runtime component — it's an optional build tool (`deploy/codebuild.yaml`), used
+> only if you build your own image.
 
 > **Important** — **EC2 (from-source) deploy** uses **Amazon EC2 + a retained EBS volume + AWS Systems
 > Manager** (Session Manager) in place of ECS / ECR / ALB / Cognito, and keeps **app
@@ -1280,7 +1280,7 @@ Full background on the tuning knobs: manual
   a base without perl (e.g. a distroless Python image) — note this is a larger change that
   needs its own validation.
 
-## Appendix — Build your own image (ECS Fargate; restricted network only)
+## Appendix — Build your own image (ECS Fargate only)
 
 > [!NOTE]
 > **This applies to the ECS Fargate deployment only** — the single-EC2-host mode runs

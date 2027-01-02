@@ -23,9 +23,9 @@ converts what converts deterministically, loads the data, optionally keeps it in
 | 4. Validation | Compares row counts, checksums and primary keys, and reports drift. |
 | 5. Cut over | A runbook for switching your application; the tool does not switch it for you. |
 
-**Measured, not guaranteed:** on a 16 vCPU Fargate task, a Full Load from Aurora ran at about 205,000
-rows/s for one PostgreSQL table of 150M rows, and about 193,000 rows/s for 16 MySQL tables of 20M
-rows in parallel ([conditions and results](docs/manual/en/12-performance-test-results.md)).
+**Measured, not guaranteed:** on a 16 vCPU Fargate task, a Full Load from an Aurora `db.r8g.16xlarge`
+source ran at about 205,000 rows/s for one PostgreSQL table of 150M rows, and about 193,000 rows/s
+for 16 MySQL tables of 20M rows in parallel ([conditions and results](docs/manual/en/12-performance-test-results.md)).
 
 <details>
 <summary><b>Screenshot</b></summary>

@@ -272,13 +272,13 @@ uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" --source "<RDS 
 태스크의 서브넷에 인터넷으로 나가는 경로가 없을 때 필요합니다. 게시된 이미지는 ECR Public에 있고, VPC
 엔드포인트로는 ECR Public의 이미지를 가져올 수 없습니다.
 
-다음 명령은 인터넷에 연결되고 Docker나 호환 도구가 있는 머신에서, 소스의 리전을 지정해 실행하세요.
-`<버전>`에는 체크아웃의 버전, 곧 `pyproject.toml`의 `version`을 넣습니다. 이미지는 태스크의 아키텍처인
+다음 명령은 인터넷에 연결되고 Docker나 호환 도구가 있는 머신의 저장소 루트에서 실행하세요. 체크아웃이
+배포하는 이미지를 그대로 복사합니다. `AWS_REGION`에는 소스의 리전을 지정하세요. 이미지는 태스크의 아키텍처인
 `linux/amd64`용입니다.
 
 ```bash
 export AWS_REGION=us-east-1
-export VERSION="<버전>"
+export VERSION="$(sed -n 's|^ *Default: public.ecr.aws/z0q0i9j0/mysql-dsql-migrator:||p' deploy/cloudformation.yaml)"
 export REGISTRY="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com"
 export IMAGE="$REGISTRY/dsql-migration-toolkit:$VERSION"
 
@@ -292,6 +292,17 @@ docker tag "public.ecr.aws/z0q0i9j0/mysql-dsql-migrator:$VERSION" "$IMAGE"
 docker push "$IMAGE"
 ```
 
+배포하기 전에, VPC에 다음 엔드포인트가 있는지 확인하세요.
+
+- **모든 배포:** ecr.api, ecr.dkr, S3(gateway), logs, secretsmanager, sts와 Aurora DSQL 클러스터의
+  [연결 엔드포인트](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/privatelink-managing-clusters.html#privatelink-connecting-clusters).
+  소스 비밀번호가 Secrets Manager에 있으면 rds도 필요합니다.
+- **AI 어시스트를 쓸 때:** Bedrock runtime.
+- **CDC를 쓸 때:** CloudFormation, Amazon MSK 등 CDC가 추가로 호출하는 AWS API.
+
+인터페이스 엔드포인트에는 프라이빗 DNS를 켜세요. 엔드포인트의 보안 그룹은 앱 서브넷의 주소 범위에서 오는
+443 포트 연결을 허용해야 하고, Aurora DSQL 클러스터의 엔드포인트는 5432 포트를 허용해야 합니다.
+
 그다음 복사한 이미지로 배포하세요. 인터넷으로 나가는 경로가 없는 서브넷은 명령이 스스로 고르지 않으므로
 직접 지정합니다.
 
@@ -300,10 +311,6 @@ uv run dsql-migration-toolkit deploy --dsql "<클러스터 ARN>" --source "<RDS 
   --subnets "<서브넷 ID>,<서브넷 ID>" --set ContainerImageUri="$IMAGE"
 ```
 
-- **VPC 엔드포인트.** 태스크에는 ecr.api, ecr.dkr, S3(gateway), logs, secretsmanager, sts와 Aurora DSQL
-  클러스터의 엔드포인트가 필요합니다. 소스 비밀번호가 Secrets Manager에 있으면 rds의 엔드포인트도 필요합니다.
-  AI 어시스트를 쓰면 Bedrock runtime의 엔드포인트도 필요합니다. CDC는 CloudFormation, Amazon MSK 등 더 많은
-  AWS API를 호출합니다.
 - **이 저장소의 태그는 변경할 수 없으므로** 항상 같은 이미지를 가리킵니다. 태그 대신 digest로 지정하려면
   `docker push`가 출력하는 digest를 쓰세요.
 - **업데이트는 복사한 이미지를 유지하고** 템플릿만 체크아웃의 버전으로 바꿉니다. 그러므로 그 버전의
@@ -671,4 +678,4 @@ uv run dsql-migration-toolkit destroy --stack-name dsql-migration-toolkit-ec2
 | AWS 서비스와 아키텍처 다이어그램 | [사용되는 AWS 서비스](REFERENCE.ko.md#사용되는-aws-서비스) |
 | 환경 변수 | [환경 변수](REFERENCE.ko.md#환경-변수) |
 | 보안 노트 | [보안 노트](REFERENCE.ko.md#보안-노트) |
-| 자체 이미지 빌드 | [부록 — 자체 이미지 빌드 (ECS Fargate 전용; 제한된 네트워크만)](REFERENCE.ko.md#부록--자체-이미지-빌드-ecs-fargate-전용-제한된-네트워크만) |
+| 자체 이미지 빌드 | [부록 — 자체 이미지 빌드 (ECS Fargate 전용)](REFERENCE.ko.md#부록--자체-이미지-빌드-ecs-fargate-전용) |

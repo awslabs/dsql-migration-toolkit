@@ -17,7 +17,7 @@ sure somebody else hasn't already reported the issue. Please try to include as m
 information as you can. Details like the following are incredibly useful:
 
 - A reproducible test case or series of steps
-- The version of the tool being used (the sidebar of the UI shows it)
+- The version of the tool being used (the sidebar of the UI shows it, or `version` in `pyproject.toml`)
 - Any modifications you've made relevant to the bug
 - Anything unusual about your environment or deployment
 

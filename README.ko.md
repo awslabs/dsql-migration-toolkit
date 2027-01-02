@@ -23,8 +23,8 @@ Amazon RDS / Aurora **MySQL** 또는 **PostgreSQL**을 분산형 PostgreSQL 호�
 | 4. Validation | 행 수, 체크섬, 기본 키를 비교하고 차이를 보고합니다. |
 | 5. Cut over | 애플리케이션 전환 런북입니다. 전환 자체는 직접 합니다. |
 
-**실제로 측정한 속도이며 보장하는 값은 아닙니다.** 16 vCPU Fargate 태스크에서 Aurora의 데이터를
-Full Load로 적재한 속도는, 1억 5,000만 행 PostgreSQL 테이블 하나에서 초당 약 205,000행, 2,000만 행 MySQL
+**실제로 측정한 속도이며 보장하는 값은 아닙니다.** 16 vCPU Fargate 태스크에서 Aurora `db.r8g.16xlarge`
+소스의 데이터를 Full Load로 적재한 속도는, 1억 5,000만 행 PostgreSQL 테이블 하나에서 초당 약 205,000행, 2,000만 행 MySQL
 테이블 16개를 병렬로 적재할 때 초당 약 193,000행이었습니다([측정 조건과 결과](docs/manual/ko/12-performance-test-results.md)).
 
 <details>

@@ -284,13 +284,13 @@ uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" --source "<RDS ident
 Do this if the task's subnets have no route to the internet. The published image is on ECR Public,
 and VPC endpoints do not carry its image pulls.
 
-Run these commands in the source's Region, on a machine with internet access and Docker or a
-compatible tool. `<version>` is the version of your checkout, `version` in `pyproject.toml`. The image is
-for `linux/amd64`, which the task runs on.
+Run these commands in the repository root, on a machine with internet access and Docker or a
+compatible tool. They copy the image that your checkout deploys. Set `AWS_REGION` to the source's
+Region. The image is for `linux/amd64`, which the task runs on.
 
 ```bash
 export AWS_REGION=us-east-1
-export VERSION="<version>"
+export VERSION="$(sed -n 's|^ *Default: public.ecr.aws/z0q0i9j0/mysql-dsql-migrator:||p' deploy/cloudformation.yaml)"
 export REGISTRY="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com"
 export IMAGE="$REGISTRY/dsql-migration-toolkit:$VERSION"
 
@@ -304,6 +304,17 @@ docker tag "public.ecr.aws/z0q0i9j0/mysql-dsql-migrator:$VERSION" "$IMAGE"
 docker push "$IMAGE"
 ```
 
+Before you deploy, make sure that the VPC has these endpoints:
+
+- **For every deploy:** ecr.api, ecr.dkr, S3 (gateway), logs, secretsmanager, sts and the
+  [connection endpoint](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/privatelink-managing-clusters.html#privatelink-connecting-clusters)
+  of your Aurora DSQL cluster. If the source's password is in Secrets Manager, rds too.
+- **For AI assist:** the Bedrock runtime.
+- **For CDC:** the other AWS APIs that it calls, such as CloudFormation and Amazon MSK.
+
+Turn on private DNS for the interface endpoints. Let their security groups accept the address ranges
+of the app's subnets on port 443, and on port 5432 for the Aurora DSQL cluster.
+
 Then deploy with your copy. Name the subnets, because the command does not choose subnets without a
 route to the internet by itself:
 
@@ -312,10 +323,6 @@ uv run dsql-migration-toolkit deploy --dsql "<cluster ARN>" --source "<RDS ident
   --subnets "<subnet ID>,<subnet ID>" --set ContainerImageUri="$IMAGE"
 ```
 
-- **VPC endpoints.** The task needs endpoints for ecr.api, ecr.dkr, S3 (gateway), logs,
-  secretsmanager, sts and your Aurora DSQL cluster, and for rds if the source's password is in
-  Secrets Manager. AI assist also needs one for the Bedrock runtime. CDC calls more AWS APIs, such as
-  CloudFormation and Amazon MSK.
 - **The tag is immutable** in this repository, so it always names the same image. To name the image
   by its digest instead, use the one that `docker push` prints.
 - **An update keeps your copy** and moves only the template to the checkout's version. So copy the
@@ -701,4 +708,4 @@ It lists what it deletes and what it keeps, and asks you to type the stack's nam
 | AWS services and the architecture diagram | [AWS services used](REFERENCE.md#aws-services-used) |
 | Environment variables | [Environment variables](REFERENCE.md#environment-variables) |
 | Security notes | [Security notes](REFERENCE.md#security-notes) |
-| Building your own image | [Appendix — Build your own image (ECS Fargate; restricted network only)](REFERENCE.md#appendix--build-your-own-image-ecs-fargate-restricted-network-only) |
+| Building your own image | [Appendix — Build your own image (ECS Fargate only)](REFERENCE.md#appendix--build-your-own-image-ecs-fargate-only) |

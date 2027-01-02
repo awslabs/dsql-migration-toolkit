@@ -23,8 +23,8 @@ Amazon RDS / Aurora の **MySQL** または **PostgreSQL** を、分散型の Po
 | 4. Validation | 行数、チェックサム、主キーを比較し、差異を報告します。 |
 | 5. Cut over | アプリケーション切り替えのランブックです。切り替え自体はご自身で行います。 |
 
-**実測した速度であり、保証値ではありません。** 16 vCPU の Fargate タスクで Aurora から
-Full Load を実行したときの速度は、150M 行の PostgreSQL テーブル 1 個で約 205,000 行/秒、20M 行の MySQL
+**実測した速度であり、保証値ではありません。** 16 vCPU の Fargate タスクで Aurora `db.r8g.16xlarge`
+のソースから Full Load を実行したときの速度は、150M 行の PostgreSQL テーブル 1 個で約 205,000 行/秒、20M 行の MySQL
 テーブル 16 個の並列ロードで約 193,000 行/秒でした（[測定条件と結果](docs/manual/ja/12-performance-test-results.md)）。
 
 <details>

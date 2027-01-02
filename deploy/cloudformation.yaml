@@ -9,8 +9,8 @@ Description: >
   Amazon ECS Fargate service in private subnets, fronted by an Application Load
   Balancer (HTTPS) with optional Amazon Cognito (OIDC) auth. The container image
   is pulled from Amazon ECR -- the ContainerImageUri default is the published ECR
-  Public image, so a normal deploy needs NO build (build your own only on a
-  restricted network; see deploy/Dockerfile + README). IAM is least privilege
+  Public image, so a normal deploy needs NO build (build your own only if
+  you cannot use it; see deploy/Dockerfile + README). IAM is least privilege
   (scoped task + execution roles); job/session state is kept in the tool's managed
   S3 bucket so it survives a task replacement; no credentials are stored in this
   template. The optional streaming CDC pipeline (MSK + Debezium + Fargate sink) is

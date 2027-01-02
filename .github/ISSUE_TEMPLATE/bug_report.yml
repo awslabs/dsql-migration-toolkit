@@ -13,7 +13,7 @@ body:
     id: version
     attributes:
       label: Tool version
-      description: The sidebar of the UI shows it.
+      description: The sidebar of the UI shows it. Without the UI, run `uv run dsql-migration-toolkit --version`, or see `version` in `pyproject.toml`.
       placeholder: "0.1.x"
     validations:
       required: true

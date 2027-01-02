@@ -18,7 +18,7 @@ _언어: [English](REFERENCE.md) | **한국어** | [日本語](REFERENCE.ja.md)_
 - [사용되는 AWS 서비스](#사용되는-aws-서비스)
 - [환경 변수](#환경-변수)
 - [보안 노트](#보안-노트)
-- [부록 — 자체 이미지 빌드 (ECS Fargate 전용; 제한된 네트워크만)](#부록--자체-이미지-빌드-ecs-fargate-전용-제한된-네트워크만)
+- [부록 — 자체 이미지 빌드 (ECS Fargate 전용)](#부록--자체-이미지-빌드-ecs-fargate-전용)
 
 ## 직접 배포하기 (Console 또는 AWS CLI)
 
@@ -1001,8 +1001,7 @@ Debezium은 MSK Connect *위에서* 실행되는 오픈소스 소프트웨어입
 | AWS CloudFormation | 두 스택의 IaC. |
 
 > **참고** — 일반 배포는 ECR Public 이미지를 그대로 사용하므로 빌드가 없습니다. **AWS CodeBuild**는 런타임
-> 구성요소가 아니라, 로컬 Docker가 없는 제한된 네트워크에서 자체 이미지를 빌드해야 할 때만 한 번
-> 쓰는 선택적 빌드 도구(`deploy/codebuild.yaml`)입니다.
+> 구성요소가 아니라, 자체 이미지를 빌드할 때만 쓰는 선택적 빌드 도구(`deploy/codebuild.yaml`)입니다.
 
 > **중요** — **EC2(소스 실행) 배포**는 ECS / ECR / ALB / Cognito 대신 **Amazon EC2 + 보존형 EBS 볼륨 +
 > AWS Systems Manager**(Session Manager)를 쓰고, **앱 상태를 S3 대신 그 EBS 볼륨에 둡니다.**
@@ -1164,7 +1163,7 @@ access** 사전 점검도 제공합니다. 각 모델은 AWS 계정에서 한 �
   scan이 컴플라이언스상 필요하면 perl이 없는 base(예: distroless Python 이미지)로 재빌드하세요 — 단, 이는
   별도 검증이 필요한 더 큰 변경입니다.
 
-## 부록 — 자체 이미지 빌드 (ECS Fargate 전용; 제한된 네트워크만)
+## 부록 — 자체 이미지 빌드 (ECS Fargate 전용)
 
 > [!NOTE]
 > **이 절은 ECS Fargate 배포에만 해당합니다** — 단일 EC2 호스트 모드는 소스에서 실행되어 컨테이너
