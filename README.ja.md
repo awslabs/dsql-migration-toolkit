@@ -23,6 +23,10 @@ Amazon RDS / Aurora の **MySQL** または **PostgreSQL** を、分散型の Po
 | 4. Validation | 行数、チェックサム、主キーを比較し、差異を報告します。 |
 | 5. Cut over | アプリケーション切り替えのランブックです。切り替え自体はご自身で行います。 |
 
+**実測した速度であり、保証値ではありません。** 16 vCPU の Fargate タスクで Aurora から
+Full Load を実行したときの速度は、150M 行の PostgreSQL テーブル 1 個で約 205,000 行/秒、20M 行の MySQL
+テーブル 16 個の並列ロードで約 193,000 行/秒でした（[測定条件と結果](docs/manual/ja/12-performance-test-results.md)）。
+
 <details>
 <summary><b>スクリーンショット</b></summary>
 
@@ -47,6 +51,22 @@ Amazon RDS / Aurora の **MySQL** または **PostgreSQL** を、分散型の Po
 > [AWS の全体図](docs/images/architecture-aws.png) ·
 > [使用する AWS サービス](deploy/REFERENCE.ja.md#使用する-aws-サービス)
 
+## 前提条件
+
+- **[`uv`](https://docs.astral.sh/uv/)**（実行にもデプロイにも必要）と Python 3.10 以降。
+- **AWS 認証情報:** シェルに設定します。`dsql:DbConnect` 権限（`admin` ユーザーは
+  `dsql:DbConnectAdmin`）が必要です。デプロイには
+  [追加の権限](deploy/DEPLOYMENT.ja.md#1-前提条件)が必要です。
+- **ソース:** RDS / Aurora MySQL 5.7、8.0、8.4 または RDS / Aurora PostgreSQL 13–18 と、読み取り専用
+  ユーザー。ツールを実行する場所からネットワークで到達できる必要があります。CDC には
+  レプリケーション権限も必要で、MySQL の Full load + CDC 実行には、ソースが `gtid_mode=ON` でない限り
+  `RELOAD` も必要です（[§1.6](docs/manual/ja/01-setup.md#16-cdc-のためのソース準備)）。
+- **ターゲット:** ソースと**同じ AWS リージョン**にある既存の Aurora DSQL クラスター。ツールは
+  クラスターを作成しないため、先に
+  [作成](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/getting-started.html)してください。
+
+> 完全なチェックリスト: [§1.1](docs/manual/ja/01-setup.md#11-前提条件)。
+
 ## クイックスタート
 
 | | **ローカル** | **ECS Fargate** | **EC2（ソースから）** |
@@ -56,7 +76,7 @@ Amazon RDS / Aurora の **MySQL** または **PostgreSQL** を、分散型の Po
 | データ経路 | ご自身のマシンを経由 | AWS 内にとどまる | AWS 内にとどまる |
 | ガイド | 下記 | [ECS Fargate へのデプロイ](deploy/DEPLOYMENT.ja.md#ecs-fargate-にデプロイ) | [単一 EC2 ホストで実行](deploy/DEPLOYMENT.ja.md#単一-ec2-ホストで実行-ソースから) |
 
-ローカルで実行するには、シェルに AWS 認証情報があり、両方のデータベースにネットワークで到達できる必要があります。
+ローカルでは次のように実行します。
 
 ```bash
 git clone --filter=blob:none https://github.com/awslabs/dsql-migration-toolkit.git
@@ -90,18 +110,6 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<クラスター ARN>"
 ソースのセキュリティグループで、アプリからの接続を許可する必要があります。コマンドがこれを確認し、ルールがなければ
 [ルールを追加するコマンド](deploy/DEPLOYMENT.ja.md#ソースでアプリからの接続を許可する) を表示します。
 
-## 前提条件
-
-- **ソース:** RDS / Aurora MySQL 5.7、8.0、8.4 または RDS / Aurora PostgreSQL 13–18 と、読み取り専用
-  ユーザー。CDC にはレプリケーション権限も必要で、MySQL の Full load + CDC 実行には、ソースが
-  `gtid_mode=ON` でない限り `RELOAD` も必要です（[§1.6](docs/manual/ja/01-setup.md#16-cdc-のためのソース準備)）。
-- **ターゲット:** ソースと**同じ AWS リージョン**の Aurora DSQL クラスター。
-- **AWS 認証情報:** `dsql:DbConnect` 権限（`admin` ユーザーは `dsql:DbConnectAdmin`）。デプロイには
-  [追加の権限](deploy/DEPLOYMENT.ja.md#1-前提条件)が必要です。
-- **[`uv`](https://docs.astral.sh/uv/)**（実行にもデプロイにも必要）と Python 3.10 以降。
-
-> 完全なチェックリスト: [§1.1](docs/manual/ja/01-setup.md#11-前提条件)。
-
 ## 最初に知っておくこと
 
 - **ソースの行と列は変更しません。** CDC がソースで実行するのは、監査される次のステートメントだけです
@@ -128,6 +136,11 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<クラスター ARN>"
 - [**デプロイガイド**](deploy/DEPLOYMENT.ja.md): アプリの開き方、更新、AI アシスト、削除、
   [環境変数](deploy/REFERENCE.ja.md#環境変数)
 - [**変更履歴**](CHANGELOG.ja.md)
+
+## 質問とバグの報告
+
+[GitHub Issues](https://github.com/awslabs/dsql-migration-toolkit/issues) をご利用ください。セキュリティの
+問題は Issue に書かず、[`SECURITY.md`](SECURITY.md) の手順に従ってください。
 
 ## ライセンス
 

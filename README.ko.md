@@ -23,6 +23,10 @@ Amazon RDS / Aurora **MySQL** 또는 **PostgreSQL**을 분산형 PostgreSQL 호�
 | 4. Validation | 행 수, 체크섬, 기본 키를 비교하고 차이를 보고합니다. |
 | 5. Cut over | 애플리케이션 전환 런북입니다. 전환 자체는 직접 합니다. |
 
+**실제로 측정한 속도이며 보장하는 값은 아닙니다.** 16 vCPU Fargate 태스크에서 Aurora의 데이터를
+Full Load로 적재한 속도는, 1억 5,000만 행 PostgreSQL 테이블 하나에서 초당 약 205,000행, 2,000만 행 MySQL
+테이블 16개를 병렬로 적재할 때 초당 약 193,000행이었습니다([측정 조건과 결과](docs/manual/ko/12-performance-test-results.md)).
+
 <details>
 <summary><b>스크린샷</b></summary>
 
@@ -47,6 +51,20 @@ Amazon RDS / Aurora **MySQL** 또는 **PostgreSQL**을 분산형 PostgreSQL 호�
 > [전체 AWS 다이어그램](docs/images/architecture-aws.png) ·
 > [사용되는 AWS 서비스](deploy/REFERENCE.ko.md#사용되는-aws-서비스)
 
+## 사전 요구사항
+
+- **[`uv`](https://docs.astral.sh/uv/)** (실행과 배포에 모두 필요)와 Python 3.10+.
+- **AWS 자격증명:** 셸에 설정하며, `dsql:DbConnect` 권한(`admin` 사용자는 `dsql:DbConnectAdmin`)이
+  있어야 합니다. 배포에는 [권한이 더](deploy/DEPLOYMENT.ko.md#1-사전-요구사항) 필요합니다.
+- **소스:** RDS / Aurora MySQL 5.7, 8.0, 8.4 또는 RDS / Aurora PostgreSQL 13–18과 읽기 전용
+  사용자. 도구를 실행하는 곳에서 네트워크로 닿을 수 있어야 합니다. CDC에는 복제 권한이 더 필요하고,
+  MySQL Full load + CDC 실행에는 소스가 `gtid_mode=ON`이 아니면 `RELOAD`도
+  필요합니다([§1.6](docs/manual/ko/01-setup.md#16-cdc를-위한-소스-준비)).
+- **타깃:** 소스와 **같은 AWS 리전**에 이미 있는 Aurora DSQL 클러스터. 도구가 클러스터를 만들지는
+  않으므로 먼저 [만들어 두세요](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/getting-started.html).
+
+> 전체 체크리스트: [§1.1](docs/manual/ko/01-setup.md#11-사전-요구사항).
+
 ## 빠른 시작
 
 | | **로컬** | **ECS Fargate** | **EC2 (소스 실행)** |
@@ -56,7 +74,7 @@ Amazon RDS / Aurora **MySQL** 또는 **PostgreSQL**을 분산형 PostgreSQL 호�
 | 데이터 경로 | 내 머신을 경유 | AWS 내부에 머무름 | AWS 내부에 머무름 |
 | 안내 | 아래 | [ECS Fargate 배포](deploy/DEPLOYMENT.ko.md#ecs-fargate에-배포) | [단일 EC2 호스트에서 실행](deploy/DEPLOYMENT.ko.md#단일-ec2-호스트에서-실행-소스에서) |
 
-로컬에서 실행하려면 셸에 AWS 자격증명이 있고 두 데이터베이스에 네트워크로 닿을 수 있어야 합니다.
+로컬에서는 이렇게 실행합니다.
 
 ```bash
 git clone --filter=blob:none https://github.com/awslabs/dsql-migration-toolkit.git
@@ -89,18 +107,6 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<클러스터 ARN>" --
 소스의 보안 그룹이 앱의 접속을 허용해야 합니다. 명령이 이를 확인하고, 규칙이 없으면
 [규칙을 추가하는 명령](deploy/DEPLOYMENT.ko.md#소스가-앱의-접속을-받게-하기)을 출력합니다.
 
-## 사전 요구사항
-
-- **소스:** RDS / Aurora MySQL 5.7, 8.0, 8.4 또는 RDS / Aurora PostgreSQL 13–18과 읽기 전용
-  사용자. CDC에는 복제 권한이 더 필요하고, MySQL Full load + CDC 실행에는 소스가
-  `gtid_mode=ON`이 아니면 `RELOAD`도 필요합니다([§1.6](docs/manual/ko/01-setup.md#16-cdc를-위한-소스-준비)).
-- **타깃:** 소스와 **같은 AWS 리전**의 Aurora DSQL 클러스터.
-- **AWS 자격증명:** `dsql:DbConnect` 권한(`admin` 사용자는 `dsql:DbConnectAdmin`).
-  배포에는 [권한이 더](deploy/DEPLOYMENT.ko.md#1-사전-요구사항) 필요합니다.
-- **[`uv`](https://docs.astral.sh/uv/)** (실행과 배포에 모두 필요)와 Python 3.10+.
-
-> 전체 체크리스트: [§1.1](docs/manual/ko/01-setup.md#11-사전-요구사항).
-
 ## 먼저 알아둘 것
 
 - **소스의 행과 컬럼은 바꾸지 않습니다.** CDC가 소스에 실행하는 구문은 감사 기록되는 다음 몇 가지뿐입니다
@@ -126,6 +132,11 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<클러스터 ARN>" --
 - [**배포 가이드**](deploy/DEPLOYMENT.ko.md): 앱 열기, 업데이트, AI 어시스트, 삭제,
   [환경 변수](deploy/REFERENCE.ko.md#환경-변수)
 - [**변경 이력**](CHANGELOG.ko.md)
+
+## 질문과 버그 신고
+
+[GitHub Issues](https://github.com/awslabs/dsql-migration-toolkit/issues)에 올려 주세요. 보안 문제는
+이슈로 올리지 말고 [`SECURITY.md`](SECURITY.md)의 안내를 따라 주세요.
 
 ## 라이선스
 

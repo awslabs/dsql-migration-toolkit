@@ -23,6 +23,10 @@ converts what converts deterministically, loads the data, optionally keeps it in
 | 4. Validation | Compares row counts, checksums and primary keys, and reports drift. |
 | 5. Cut over | A runbook for switching your application; the tool does not switch it for you. |
 
+**Measured, not guaranteed:** on a 16 vCPU Fargate task, a Full Load from Aurora ran at about 205,000
+rows/s for one PostgreSQL table of 150M rows, and about 193,000 rows/s for 16 MySQL tables of 20M
+rows in parallel ([conditions and results](docs/manual/en/12-performance-test-results.md)).
+
 <details>
 <summary><b>Screenshot</b></summary>
 
@@ -47,6 +51,21 @@ converts what converts deterministically, loads the data, optionally keeps it in
 > [Full AWS diagram](docs/images/architecture-aws.png) ·
 > [AWS services used](deploy/REFERENCE.md#aws-services-used)
 
+## Prerequisites
+
+- **[`uv`](https://docs.astral.sh/uv/)** and Python 3.10+, to run or deploy the tool.
+- **AWS credentials** in your shell, with `dsql:DbConnect` (`dsql:DbConnectAdmin` for the `admin`
+  user). Deploying needs [more](deploy/DEPLOYMENT.md#1-prerequisites).
+- **Source:** RDS / Aurora MySQL 5.7, 8.0 or 8.4, or RDS / Aurora PostgreSQL 13–18, with a
+  read-only user, reachable from where the tool runs. CDC needs more: replication
+  privileges, and `RELOAD` for a MySQL Full load + CDC run unless the source runs
+  `gtid_mode=ON` ([§1.6](docs/manual/en/01-setup.md#16-prepare-the-source-for-cdc)).
+- **Target:** an existing Aurora DSQL cluster in the **same AWS Region** as the source.
+  [Create it](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/getting-started.html) first:
+  the tool does not.
+
+> Full checklist: [§1.1](docs/manual/en/01-setup.md#11-prerequisites).
+
 ## Quick start
 
 | | **Local** | **ECS Fargate** | **EC2 (from source)** |
@@ -56,7 +75,7 @@ converts what converts deterministically, loads the data, optionally keeps it in
 | Data path | Through your machine | Stays in AWS | Stays in AWS |
 | Guide | below | [Deploy on ECS Fargate](deploy/DEPLOYMENT.md#deploy-on-ecs-fargate) | [Run on a single EC2 host](deploy/DEPLOYMENT.md#run-on-a-single-ec2-host-from-source) |
 
-To run it locally, with AWS credentials in your shell and network access to both databases:
+To run it locally:
 
 ```bash
 git clone --filter=blob:none https://github.com/awslabs/dsql-migration-toolkit.git
@@ -90,19 +109,6 @@ uv run dsql-migration-toolkit deploy --target ec2 --dsql "<cluster ARN>" --sourc
 The source's security group must accept the app. The command checks that, and prints the
 [commands that add the rules](deploy/DEPLOYMENT.md#let-the-source-accept-the-app) when they are missing.
 
-## Prerequisites
-
-- **Source:** RDS / Aurora MySQL 5.7, 8.0 or 8.4, or RDS / Aurora PostgreSQL 13–18, with a
-  read-only user. CDC needs more: replication privileges, and `RELOAD` for a MySQL Full
-  load + CDC run unless the source runs `gtid_mode=ON`
-  ([§1.6](docs/manual/en/01-setup.md#16-prepare-the-source-for-cdc)).
-- **Target:** an Aurora DSQL cluster in the **same AWS region** as the source.
-- **AWS credentials** with `dsql:DbConnect` (`dsql:DbConnectAdmin` for the `admin` user).
-  Deploying needs [more](deploy/DEPLOYMENT.md#1-prerequisites).
-- **[`uv`](https://docs.astral.sh/uv/)**, to run or deploy it, and Python 3.10+.
-
-> Full checklist: [§1.1](docs/manual/en/01-setup.md#11-prerequisites).
-
 ## What to know first
 
 - **The source's rows and columns are never changed.** The only statements CDC runs on it
@@ -131,6 +137,11 @@ The source's security group must accept the app. The command checks that, and pr
 - [**Deployment guide**](deploy/DEPLOYMENT.md): opening the app, updating, AI assist, teardown,
   [environment variables](deploy/REFERENCE.md#environment-variables)
 - [**Changelog**](CHANGELOG.md)
+
+## Questions and bug reports
+
+Use [GitHub Issues](https://github.com/awslabs/dsql-migration-toolkit/issues). For a security
+issue, follow [`SECURITY.md`](SECURITY.md) instead.
 
 ## License
 
