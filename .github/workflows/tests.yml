@@ -25,6 +25,8 @@ jobs:
         python: ["3.10", "3.12"]
     env:
       UV_PYTHON: ${{ matrix.python }}
+      # The newest patch release, as in the image, and not the runner's own Python.
+      UV_PYTHON_PREFERENCE: only-managed
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

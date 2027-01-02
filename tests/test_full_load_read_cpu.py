@@ -30,6 +30,7 @@ types PyMySQL returns.
 from __future__ import annotations
 
 import itertools
+import sys
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from typing import Optional, Sequence
@@ -584,6 +585,10 @@ def test_a_refused_value_stops_both_reads_alike_and_ends_the_snapshot() -> None:
         assert outcomes[1] == outcomes[0] and len(outcomes[0][0]) == 49
 
 
+@pytest.mark.skipif(
+    (3, 12) <= sys.version_info[:3] < (3, 12, 4),
+    reason="Python 3.12.0 to 3.12.3 keeps a closed generator's variables until it is deleted",
+)
 def test_a_refused_value_lets_the_page_go_before_the_snapshot_ends() -> None:
     # The row stream converted the rows itself before: the page's result was let go when the
     # failed stream closed its pages, so its cursor ended before the snapshot's COMMIT (on

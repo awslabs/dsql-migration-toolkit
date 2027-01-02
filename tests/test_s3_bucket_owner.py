@@ -1933,9 +1933,13 @@ def _stub_bin(tmp_path: Path, scripts: dict[str, str]) -> Path:
 
 
 def _logging_stub(name: str, output: str = "") -> str:
-    """A stub command that records its arguments and prints ``output``."""
+    """A stub command that records its arguments and prints ``output``. With
+    ``--password-stdin`` it first reads its input to the end, as `docker login` does: the
+    command before it in the pipe has then recorded its own call, so the two never write at
+    the same time."""
     return (
         "#!/bin/sh\n"
+        'case " $* " in *" --password-stdin "*) while read -r _; do :; done ;; esac\n'
         f"{{ printf '{name}'; for a in \"$@\"; do printf '\\t%s' \"$a\"; done; printf '\\n'; }}"
         ' >> "$STUB_LOG"\n'
         + (f"echo {output}\n" if output else "")
