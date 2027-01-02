@@ -236,7 +236,7 @@ CDC only에는 다시 적재할 Full Load 단계가 없습니다. 이 장에서 
 
 #### 배너에 나올 수 있는 다른 테이블
 
-이 표의 거부도 배너에 행으로 나옵니다. 그 아래의 알림은 마이그레이션 유형에 따라 다릅니다.
+이 표의 거부도 배너에 행으로 나옵니다. 그 아래의 안내는 마이그레이션 유형에 따라 다릅니다.
 
 - **Full load + CDC:** *Stop CDC and reload these tables*
 - **CDC only:** *Stop CDC and repair these tables*

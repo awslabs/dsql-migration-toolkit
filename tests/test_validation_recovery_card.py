@@ -28,6 +28,7 @@ from dsql_migrator.core.models import (
 )
 from dsql_migrator.core.validator import render_text_report
 from dsql_migrator.ui.data_migration import MigrationType
+from dsql_migrator.ui.data_migration._cdc_state import CdcShown
 from dsql_migrator.ui.validation import (
     _render_readiness_checks,
     _render_recovery_section,
@@ -282,6 +283,13 @@ def test_while_cdc_streams_the_rebuild_is_only_for_a_difference_that_stays(mtype
     assert "A difference that stays the same after CDC has caught up is a standing gap" in body
     # The rebuild is long; the reload of a few tables keeps the start point.
     assert "so the CDC infrastructure stays as it is" in body
+    # The note at the top of the page says how to do the final check, while CDC streams. A
+    # stop that runs has another note, and the connectors can still be listed.
+    final = "For the final check, stop source writes first and let CDC drain."
+    assert final in body
+    streams = _card(_SHORT, migration_type=mtype, cdc_stack_streamed=True, cdc_running=True,
+                    cdc=CdcShown.STREAMING)
+    assert final not in streams.body() and _LAG in streams.texts
 
 
 @pytest.mark.parametrize("streamed", [False, True])

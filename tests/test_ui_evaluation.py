@@ -1601,6 +1601,18 @@ def test_the_classification_counts_stand_once_on_the_score_card() -> None:
     assert not any(t.endswith(" Unsupported") for t in below.texts)
 
 
+def test_the_readiness_band_stands_once_on_the_score_card() -> None:
+    """It was the state beside the gauge and, in the same card, the header of a notice."""
+    from dsql_migrator.ui.evaluation import _render_score_card, compute_migration_score
+
+    report = _mixed_effort_report()
+    score = compute_migration_score(report)
+    ui = _ItemUi()
+    _render_score_card(ui, report)
+    assert ui.texts.count(score.band) == 1 and ui.texts.count(score.summary) == 1
+    assert ui.texts.index(score.band) < ui.texts.index(score.summary)
+
+
 def test_effort_summary_states_how_many_objects_need_work() -> None:
     # The buckets do not sum to the object total, so the row says so itself rather than
     # leaving the reader to wonder which objects went missing.

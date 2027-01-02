@@ -473,11 +473,13 @@ def test_a_foreign_key_toggle_reaches_the_schema_conversion_screen_and_cut_over(
     s.conv.generated_node_ids = ["table:app.orders"]
     s.conv.expanded_objects = {"app.orders"}
     shown = " ".join(s.render("schema"))
-    assert pending() == 1 and "ADD CONSTRAINT" in shown and "are preserved" in shown
+    section = "Foreign keys (read-only, applied after the load)"
+    assert pending() == 1 and section in shown and "are preserved" in shown
     s.conv.preserve_foreign_keys = False
     assert pending() == 0
     shown = " ".join(s.render("schema"))
-    assert "ADD CONSTRAINT" not in shown and "removed at your request" in shown
+    assert section not in shown and "ADD CONSTRAINT" not in shown
+    assert "removed at your request" in shown
     assert len(conversions) == 1
 
 

@@ -1302,12 +1302,17 @@ _DLQ_CARD_FULL_LOAD = (
     "CHECKSUM cannot value-compare json columns (nor, from a MySQL source, floating-point "
     "ones); the result names them per table."
 )
-_DLQ_CARD_LEAD = "A dead-lettered record is a row the stream did NOT apply"
+# What is left of it when the banner above gives the repair of every dead-lettered table.
+_DLQ_CARD_REPAIR_ABOVE = (
+    "Rows MISSING on the target are a dropped insert; rows EXTRA on the target are a dropped "
+    "delete." + _DLQ_CARD_FULL_LOAD[_DLQ_CARD_FULL_LOAD.index(" A dropped UPDATE"):]
+)
 
 
-def _dlq_card(mtype, kind):
+def _dlq_card(mtype, kind, *, other=None):
     """The REAL dead-letter card for 3 dead-lettered rows of shop.customers: (the whole card's
-    text, its "Confirm the effect of these drops in Validation" body)."""
+    text, its "Confirm the effect of these drops in Validation" body). ``other``: a second
+    dead-lettered table, which the banner does not name."""
     from dsql_migrator.core.cdc import build_cdc_status_view
     from dsql_migrator.core.models import ErrorLogSummary, MigrationJob
     from dsql_migrator.ui.data_migration._state import DataMigrationState
@@ -1316,13 +1321,45 @@ def _dlq_card(mtype, kind):
     state = DataMigrationState()
     state.migration_type = mtype
     view = build_cdc_status_view(
-        [], ErrorLogSummary(total_errors=3, errors_by_table={"shop.customers": 3}),
+        [],
+        ErrorLogSummary(
+            total_errors=3, errors_by_table={"shop.customers": 3, **({other: 1} if other else {})}
+        ),
         dlq_depth=3, schema_drift=_drift({"table": "shop.customers", "kind": kind, "count": 3}),
     )
     ui = _DlqUi()
     cm._render_cdc_dlq_panel(ui, state, _JobJM(MigrationJob(job_id="job-cdc")), view)
-    (card,) = [text for text in ui.texts if text.startswith(_DLQ_CARD_LEAD)]
+    card = ui.texts[ui.texts.index("Confirm the effect of these drops in Validation") + 1]
     return " ".join(ui.texts), card
+
+
+@pytest.mark.parametrize("kind", ["unique-conflict", "missing-table", "unbindable-value"])
+@pytest.mark.parametrize("mtype, repair", [
+    (MigrationType.FULL_LOAD_AND_CDC, "Stop CDC and reload these tables"),
+    (MigrationType.CDC_ONLY, "Stop CDC and repair these tables"),
+])
+def test_the_dead_letter_card_gives_the_repair_once(mtype, repair, kind) -> None:
+    """The banner's repair and the card's told the same thing one above the other."""
+    blob, card = _dlq_card(mtype, kind)
+    assert card == _DLQ_CARD_REPAIR_ABOVE
+    assert blob.count(repair) == 1
+    for fact in ("Dead-lettered rows are never replayed", "3,000 rows per transaction"
+                 if mtype is MigrationType.CDC_ONLY else "reload just that table",
+                 "is what proves the gap is closed"):
+        assert blob.count(fact) == 1, fact
+    assert "never retried" not in blob
+    # A table that the banner does not name has its repair only in the card.
+    blob, card = _dlq_card(mtype, kind, other="shop.blobs")
+    assert repair in blob and "shop.blobs will not catch up" not in blob
+    assert "never retried" in card
+    assert ("with CDC stopped" if mtype is MigrationType.CDC_ONLY else "need Stop CDC first") in card
+
+
+def test_the_banners_repair_is_text_and_not_a_box_in_the_box(monkeypatch) -> None:
+    boxes: list = []
+    monkeypatch.setattr(cm, "render_notice", lambda _ui, *, header, **_k: boxes.append(header))
+    blob, _ = _render_drift([{"table": "shop.customers", "kind": "unique-conflict", "count": 3}])
+    assert "Stop CDC and reload these tables" in blob and boxes == []
 
 
 @pytest.mark.parametrize("kind", ["unique-conflict", "missing-table", "unbindable-value"])
@@ -1330,7 +1367,7 @@ def test_a_cdc_only_dlq_card_repairs_like_the_banner_never_by_a_reload(kind) -> 
     # Before the fix the card under the banner's "Stop CDC and repair these tables" said
     # "reload that table to backfill it ... Full Load collides with it": a Full Load step CDC
     # only does not have, contradicting the notice right above it.
-    blob, card = _dlq_card(MigrationType.CDC_ONLY, kind)
+    blob, card = _dlq_card(MigrationType.CDC_ONLY, kind, other="shop.blobs")
     assert "Stop CDC and repair these tables" in blob
     assert (
         "Rows MISSING on the target, or holding a stale value, are a dropped insert or update: "
@@ -1353,7 +1390,9 @@ def test_the_full_load_and_cdc_dlq_card_is_unchanged() -> None:
     from dsql_migrator.core.models import ErrorLogSummary
     from tests.test_ui_data_migration import _DlqUi
 
-    _blob, card = _dlq_card(MigrationType.FULL_LOAD_AND_CDC, "unique-conflict")
+    _blob, card = _dlq_card(
+        MigrationType.FULL_LOAD_AND_CDC, "unique-conflict", other="shop.blobs"
+    )
     assert card == _DLQ_CARD_FULL_LOAD
     # A caller that names no migration type (the earlier signature) gets the same card.
     ui = _DlqUi()
@@ -1445,11 +1484,12 @@ def test_a_postgres_resume_never_promises_a_stream_the_stack_does_not_record(
     )
     slot = "dsqlmig_s1" if watermark is not None else pg_slot_name(state.cdc_stack_name)
     assert "Ready to resume CDC" in start
-    assert "Resuming from this stack's replication slot" in card
-    for surface in (start, card):
-        assert f"not replication slot {slot}." in surface, surface
-        assert _BOTH_OUTCOMES in surface, surface
-        assert _RETAINED in surface and "with no gap" not in surface, surface
+    assert f"not replication slot {slot}." in start
+    assert _BOTH_OUTCOMES in start
+    assert _RETAINED in start and "with no gap" not in start
+    # The start-point card above it has one line for all of it.
+    assert "Continues from this stack's replication slot, so no start point is needed." in card
+    assert _BOTH_OUTCOMES not in card and _RETAINED not in card
     # G25 round 6: no unconditional "no gap" -- the sink's unapplied changes at the Stop come
     # from the CDC topics, so the condition and the route past it are stated.
     assert (
@@ -1474,12 +1514,13 @@ def test_a_postgres_resume_with_snapshot_mode_never_says_no_snapshot_runs() -> N
     _state, start, card, stop = _pg_resume_surfaces(
         MigrationType.FULL_LOAD_AND_CDC, watermark=_WM_WITH_TABLE
     )
+    assert "not replication slot dsqlmig_s1." in start
+    assert _NO_SNAPSHOT in start
+    assert _RETAINED in start and "No gap either way" not in start
+    # Its route once the topics no longer hold them: new topics, then the Full Load re-run.
+    assert "so instead use Delete CDC infrastructure and deploy it again" in start
+    assert "Continues from this stack's replication slot, so no start point is needed." in card
     for surface in (start, card):
-        assert "not replication slot dsqlmig_s1." in surface
-        assert _NO_SNAPSHOT in surface, surface
-        assert _RETAINED in surface and "No gap either way" not in surface, surface
-        # Its route once the topics no longer hold them: new topics, then the Full Load re-run.
-        assert "so instead use Delete CDC infrastructure and deploy it again" in surface
         assert "snapshots every selected table" not in surface, surface
     for surface in (start, card, stop):
         for claim in _UNRECORDED:
@@ -1517,11 +1558,8 @@ def test_the_mysql_resume_surfaces_keep_their_wording() -> None:
         f"need to re-enter a start point. {retained} It takes a few minutes; progress appears "
         "below."
     ) in " ".join(start.texts)
-    assert (
-        "This pipeline has streamed before, so its resume position is already committed on MSK "
-        "(stopping CDC deleted the connectors, not the position). Streaming continues from "
-        f"there — no start point needed and no Full Load watermark required. {retained}"
-    ) in " ".join(card.texts)
+    assert "Continues from the last streamed position, so no start point is needed." in " ".join(card.texts)
+    assert retained not in " ".join(card.texts)
     assert (
         "and so is the recorded stream position. Start CDC re-creates the connectors and "
         "continues from exactly where streaming stopped, with no Full Load or start point "
@@ -1972,10 +2010,8 @@ def test_a_cdc_only_hand_repair_says_which_key_values_the_record_list_shows() ->
         "whose key values it withholds, or instead of the repair by hand, use Start over to "
         "migrate the table again with a Full Load."
     ) in blob
-    assert (
-        f"The record list below {_KEY_VALUES_SHOWN}: for a table whose key values it "
-        "withholds, use Start over."
-    ) in blob
+    # Once: the banner names every dead-lettered table, so the card does not repeat it.
+    assert blob.count(_KEY_VALUES_SHOWN) == 1
     for claim in ("lists each record's primary key;", "names each record's primary key;"):
         assert claim not in blob, claim
     # The list shows what the two say: an integer key's value, never a natural key's.

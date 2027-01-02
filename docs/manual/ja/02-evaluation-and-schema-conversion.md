@@ -244,7 +244,7 @@ MySQL の `BIGINT UNSIGNED` の `AUTO_INCREMENT` キーでも、これが既定�
 
 Aurora DSQL は外部キーを強制します。ツールは、既定で外部キーを保持します (**Preserve foreign keys**)。**Schema Apply の直後にターゲットに外部キーがないのは正常です。** ツールは、データのロードが終わった後に外部キーを適用します。ロード中は子の行が親の行より先に届くことがあり、強制された外部キーがあると拒否されるためです。
 
-各テーブルの外部キーは、読み取り専用のペイン **Foreign keys — applied by a separate action, not at Schema Apply** に表示されます。
+各テーブルの外部キーは、読み取り専用のペイン **Foreign keys (read-only, applied after the load)** に表示されます。
 
 **適用するタイミング:**
 

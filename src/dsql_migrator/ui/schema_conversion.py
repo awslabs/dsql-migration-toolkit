@@ -4054,31 +4054,6 @@ def build_schema_conversion_screen(
                         "(Aurora DSQL) browser above; use its refresh icon to "
                         "refresh again."
                     ).classes("text-xs text-gray-500")
-                    # Make the applied set's exclusion of foreign keys explicit, so a
-                    # target with zero FKs right after Apply reads as "deferred by
-                    # design" rather than "silently dropped". The FK ADD CONSTRAINTs
-                    # are a post-load pass (Full Load end / CDC cut over), never part
-                    # of Schema Apply (the concurrent bulk load has no
-                    # parent-before-child ordering). Only meaningful while FKs are
-                    # preserved; when stripped there is nothing deferred to explain.
-                    if conv_state.preserve_foreign_keys:
-                        render_notice(
-                            ui,
-                            tone="info",
-                            header=(
-                                "Foreign keys are applied by a separate action, not here"
-                            ),
-                            body=(
-                                "Preserved foreign keys are intentionally NOT in this "
-                                "apply. You apply them YOURSELF with the "
-                                "\"Apply foreign keys\" button — on Data Migration once "
-                                "the load finishes, or at cut over for a CDC migration. "
-                                "Each key is then added at once and enforces every new "
-                                "write, and Aurora DSQL validates the rows already loaded "
-                                "in the background. A target with no foreign keys "
-                                "immediately after Schema Apply is expected, not a failure."
-                            ),
-                        )
 
                 # Auto-refresh the target browser once after a successful apply so
                 # newly created objects appear without a manual refresh. refresh_target
@@ -5090,7 +5065,8 @@ def _render_browser_and_preview(
                 "design — the concurrent bulk load has no parent-before-child ordering. "
                 "Applying takes seconds: each key is added at once and enforces every new "
                 "write, and Aurora DSQL then validates the rows already loaded in the "
-                "background."
+                "background. A target with no foreign keys immediately after Schema Apply "
+                "is expected, not a failure."
             ),
         )
 
@@ -7197,24 +7173,14 @@ def _render_fk_section(ui: object, fk_ddl: str) -> None:
     ADD CONSTRAINT`` statements that Schema Apply does NOT run (the concurrent,
     cross-table bulk load has no parent-before-child ordering); they are
     (re)created AFTER Full Load (at cut over for a CDC migration). Presenting them
-    in their own read-only "applied after Full Load" section -- rather than
-    intermixed in the editable box -- signals "this runs later, separately," which
-    is why the target has no foreign keys immediately after Apply. A no-op when
-    there are no foreign keys (e.g. FK preservation is off, or the table has none).
+    in their own read-only "applied after the load" section -- rather than
+    intermixed in the editable box -- signals "this runs later, separately". A caption
+    only: one is drawn per open table, and the notice under "Preserve foreign keys" says
+    once who applies them and when. A no-op when there are no foreign keys (e.g. FK
+    preservation is off, or the table has none).
     """
     if not fk_ddl.strip():
         return
-    render_notice(
-        ui,
-        tone="info",
-        header="Foreign keys — applied by a separate action, not at Schema Apply",
-        body=(
-            "These ALTER TABLE … ADD CONSTRAINT statements are applied when YOU click "
-            "\"Apply foreign keys\" — on Data Migration after the load finishes, or at cut "
-            "over for a CDC migration. They are shown read-only here and are NOT part of "
-            "this object's Schema Apply."
-        ),
-    )
     ui.add_css(_DDL_PANE_CSS)  # type: ignore[attr-defined]
     with ui.element("div").classes("w-full min-w-0"):  # type: ignore[attr-defined]
         # Expand sits WITH the compact pane, not instead of it: two lines is enough to see
@@ -7222,6 +7188,9 @@ def _render_fk_section(ui: object, fk_ddl: str) -> None:
         # target, offering it here cannot invite edits into a discarded copy -- both this
         # pane and the dialog are read-only.)
         with ui.row().classes("items-center gap-1 w-full no-wrap"):  # type: ignore[attr-defined]
+            ui.label("Foreign keys (read-only, applied after the load)").classes(  # type: ignore[attr-defined]
+                "text-xs text-gray-500"
+            )
             ui.space()  # type: ignore[attr-defined]
             _render_expand_ddl_button(
                 ui, fk_ddl, title="Foreign keys", language="PostgreSQL"

@@ -594,8 +594,8 @@ _UNSUPPORTED_BAND = (
     "the Unsupported items below).",
 )
 
-# Score notice tone -> Quasar color for the circular gauge, so the gauge color
-# agrees with the tone-colored notice beneath it (one severity language).
+# Score tone -> Quasar color for the circular gauge, so the gauge color agrees with the
+# band's state beside it (one severity language).
 _SCORE_GAUGE_COLOR: dict[str, str] = {
     "success": "positive",
     "warning": "amber",
@@ -2608,11 +2608,10 @@ def _render_result(
 def _render_score_card(ui: object, report: AssessmentReport) -> None:
     """Render the migration-readiness score as a leading gauge card.
 
-    Shows a 0-100 circular gauge (colored by the score's tone), the band label,
-    the evidence counts the score is built from (total / automatic / review
-    needed / unsupported; the page shows them here only), and a tone-colored
-    one-line notice explaining the band. Nothing is rendered for an empty report (no
-    objects to score).
+    Shows a 0-100 circular gauge (colored by the score's tone), the band label, the
+    sentence that explains the band, and the evidence counts the score is built from
+    (total / automatic / review needed / unsupported; the page shows them here only).
+    Nothing is rendered for an empty report (no objects to score).
     """
     score = compute_migration_score(report)
     if score is None:
@@ -2639,6 +2638,7 @@ def _render_score_card(ui: object, report: AssessmentReport) -> None:
                     ui.label(f"{score.score} / 100 {caption}").classes(  # type: ignore[attr-defined]
                         "text-sm text-gray-500"
                     )
+                ui.label(score.summary).classes("text-sm text-gray-700")  # type: ignore[attr-defined]
                 with ui.row().classes("items-center gap-3 flex-wrap"):  # type: ignore[attr-defined]
                     render_tag(
                         ui, f"{score.total:,} object{'' if score.total == 1 else 's'}"
@@ -2649,7 +2649,6 @@ def _render_score_card(ui: object, report: AssessmentReport) -> None:
                         ("UNSUPPORTED", score.unsupported),
                     ):
                         render_classification(ui, value, count=count)
-        render_notice(ui, tone=score.tone, header=score.band, body=score.summary)
 
 
 def empty_inventory_message(result: EvaluationResult) -> "Optional[str]":

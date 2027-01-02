@@ -1358,6 +1358,22 @@ def test_an_automatic_note_is_shown_for_information(monkeypatch) -> None:
     assert [tone for tone, _h, _b in notices[1:]] == ["info", "info"]
 
 
+@pytest.mark.parametrize("sql", ["INSERT INTO t (a) VALUES (1)", "DELETE FROM t WHERE a = 1"])
+def test_a_data_changing_statement_is_said_not_to_run_once_beside_its_result(sql) -> None:
+    """A notice said it again between the grey line and the green box above the input."""
+    from dsql_migrator.ui.query_playground import _SAFETY_POINTS, _render_conversion, kind_meta
+    from tests.test_ui_connect_ai_status import _Ui
+
+    result = QueryConverter().convert(sql)
+    assert result.statement_kind is StatementKind.DML
+    ui = _Ui()
+    _render_conversion(ui, result)
+    told = [t for t in (el.text or "" for el in ui.els) if "never executes" in t or "NOT run" in t]
+    assert told == [kind_meta(StatementKind.DML)[1]]
+    # The box is on the page before a statement is converted, too.
+    assert "INSERT / UPDATE / DELETE are never executed" in [lead for _i, lead, _t in _SAFETY_POINTS]
+
+
 # ---------------------------------------------------------------------------
 # v0.1.595 C2: each note's header says what the note says, and the original
 # statement's card names the source engine

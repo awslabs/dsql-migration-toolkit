@@ -47,10 +47,12 @@ def data_migration_step_view(session, migration_state, job_manager) -> Optional[
     view = cdc_step_view(session, migration_state, job_manager) or load_step_view(
         session, migration_state, job_manager
     )
-    if migration_state.migration_type is not MigrationType.CDC_ONLY:
-        return view
-    # CDC only has no Full Load, and a run from the header would be one.
     status = get_status(session.workflow, WorkflowStep.FULL_LOAD)
+    if migration_state.migration_type is not MigrationType.CDC_ONLY:
+        # The step is also DONE when only CDC ran before the type was changed.
+        phase = full_load_phase_status(status, full_load_ran=migration_state.job_id is not None)
+        return view or (None if phase is status else status_view(phase))
+    # CDC only has no Full Load, and a run from the header would be one.
     return replace(view or status_view(status), can_run=False)
 
 

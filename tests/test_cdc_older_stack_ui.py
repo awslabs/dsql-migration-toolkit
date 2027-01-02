@@ -296,11 +296,12 @@ def _lock_text(state) -> str:
     return " ".join(cdc_delete_eta(state))
 
 
-def _card_text(state) -> str:
+def _other_stack_text(state) -> str:
+    from dsql_migrator.ui.data_migration import _render_cdc_existing_infra_banner
+
     ui = _RecordingUi()
-    _cdc_ui._render_cdc_adopt_or_deploy_choice(
-        ui, state, None, lambda: None, [("other", "DELETE_IN_PROGRESS")]
-    )
+    state.set_cdc_other_stacks([("other", "DELETE_IN_PROGRESS")])
+    _render_cdc_existing_infra_banner(ui, state, lambda: None)
     return " ".join(ui.texts)
 
 
@@ -313,7 +314,7 @@ def _banner_text(state) -> str:
     })[2]
 
 
-@pytest.mark.parametrize("text_of", [_lock_text, _card_text, _banner_text])
+@pytest.mark.parametrize("text_of", [_lock_text, _other_stack_text, _banner_text])
 def test_only_a_stack_with_the_lambda_is_said_to_take_long(text_of) -> None:
     new = text_of(_deleting(False))
     assert _SHORT in new and _LONG not in new

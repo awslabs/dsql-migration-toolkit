@@ -302,8 +302,7 @@ Aurora DSQL은 외래 키를 강제하며, 도구는 기본적으로 외래 키�
 **Schema Apply 직후 타깃에 외래 키가 없는 것은 정상입니다.** 도구가 데이터 적재 후에 적용하기 때문입니다.
 적재 중에는 자식 행이 부모 행보다 먼저 도착할 수 있는데, 외래 키가 있으면 그런 행이 거부됩니다.
 
-각 테이블의 키는 읽기 전용 창 **Foreign keys — applied by a separate action, not at Schema Apply**에
-나옵니다.
+각 테이블의 키는 읽기 전용인 **Foreign keys (read-only, applied after the load)** 창에 나옵니다.
 
 **언제 적용하는가:**
 

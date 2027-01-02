@@ -385,8 +385,8 @@ def cdc_card_state(migration_state) -> CdcCardState:
 class CdcShown(Enum):
     """The state of CDC as the screens name it: ``(label, tone)``.
 
-    One source for the Data Migration header, its status box, the sidebar, and the pages
-    that come after it. Display only: the gates of the later steps do not read it.
+    One source for the header of Data Migration, the sidebar, and the pages that come after it.
+    Display only: the gates of the later steps do not read it.
     """
 
     NOT_STARTED = ("CDC not started", "neutral")

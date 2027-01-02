@@ -192,7 +192,8 @@ def test_after_a_restart_the_cards_refuse_and_claim_no_continuity(monkeypatch, m
     assert start.start_disabled is True
     assert start.start_tooltip == _LINE[mtype]
     card = " ".join(_point_card(state, _W2).texts)
-    assert OFFER_UNKNOWN_HEADER in card and _UNKNOWN_LEAD in card and "Action needed" in card
+    assert _cdc_ui._REFUSED_BELOW in card and "Action needed" in card
+    assert OFFER_UNKNOWN_HEADER not in card and _UNKNOWN_LEAD not in card
     assert "Automatic — from the Full Load watermark" in card
     assert "Automatic — from the Full Load watermark (recommended)" not in card
     assert "Starting again after a rolled-back Start" not in card

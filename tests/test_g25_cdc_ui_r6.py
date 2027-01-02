@@ -88,7 +88,8 @@ def test_the_mysql_stop_dialog_states_the_topics_condition() -> None:
 
 def test_the_mysql_resume_cards_state_the_topics_condition() -> None:
     # FAILS WITHOUT THE FIX: "Ready to resume CDC ... no gap, no re-load" and the start-point
-    # card's "... and nothing re-applied".
+    # card's "... and nothing re-applied". The start-point card leaves the condition to the
+    # Start card below it.
     from dsql_migrator.ui.data_migration import _cdc_ui
     from tests.test_cdc_restart_start_point import _CardUi, _JM, _WM, _job, _state as _mysql
     from tests.test_ui_data_migration import _RecordingUi
@@ -103,9 +104,9 @@ def test_the_mysql_resume_cards_state_the_topics_condition() -> None:
         card, _mysql(deployed=deployed), _JM(_job(_WM)), lambda: None, inventory=None,
         migration_type=MigrationType.FULL_LOAD_AND_CDC, session=None,
     )
-    for ui, header in ((start, "Ready to resume CDC"),
-                       (card, "Resuming from the last streamed position")):
+    for ui, line, states_it in ((start, "Ready to resume CDC", True),
+                                (card, "Continues from the last streamed position", False)):
         blob = " ".join(ui.texts)
-        assert header in blob
-        assert _CARD_CONDITION in blob, blob
+        assert line in blob
+        assert (_CARD_CONDITION in blob) is states_it, blob
         assert "no gap" not in blob and "nothing re-applied" not in blob, blob

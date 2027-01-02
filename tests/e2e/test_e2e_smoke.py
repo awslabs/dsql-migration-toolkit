@@ -59,8 +59,9 @@ def test_first_run_orientation_panel_expands(page: Page) -> None:
 
 
 def test_locked_step_is_gated_before_connect(page: Page) -> None:
-    # A workflow step advertises it is locked until a connection is verified.
-    expect(page.get_by_text("Locked until connected").first).to_be_visible()
+    # The workflow advertises once that its steps are locked until a connection is verified.
+    expect(page.get_by_text("Locked until connected")).to_have_count(1)
+    expect(page.get_by_text("Locked until connected")).to_be_visible()
 
 
 def test_no_page_breaks_the_content_security_policy(page_unlocked: Page) -> None:

@@ -10095,13 +10095,11 @@ def test_a_stuck_stack_of_this_session_gives_its_own_name_and_region(
         assert "color=negative outline" in badges["Stuck"].props_seen
 
 
-@pytest.mark.parametrize("panel", ["plan", "adopt"])
-def test_another_stack_whose_update_was_not_undone_is_not_called_partly_deleted(panel) -> None:
+def test_another_stack_whose_update_was_not_undone_is_not_called_partly_deleted() -> None:
     from types import SimpleNamespace
 
     from dsql_migrator.ui.data_migration import (
         DataMigrationState,
-        _cdc_ui,
         _render_cdc_existing_infra_banner,
     )
 
@@ -10113,12 +10111,7 @@ def test_another_stack_whose_update_was_not_undone_is_not_called_partly_deleted(
     state.set_cdc_other_stacks(stacks)
     session = SimpleNamespace(target_config=SimpleNamespace(region="eu-west-1"))
     ui = _RecordingUi()
-    if panel == "plan":
-        _render_cdc_existing_infra_banner(ui, state, lambda: None, session=session)
-    else:
-        _cdc_ui._render_cdc_adopt_or_deploy_choice(
-            ui, state, None, lambda: None, stacks, session=session
-        )
+    _render_cdc_existing_infra_banner(ui, state, lambda: None, session=session)
     leftover = next(t for t in ui.texts if "A previous teardown did not finish" in t)
     assert "dsql-cdc-b (DELETE_FAILED)" in leftover and "dsql-cdc-a" not in leftover
     assert any("--stack-name dsql-cdc-a --region eu-west-1" in t for t in ui.texts)
@@ -16752,7 +16745,9 @@ class _CdcPanelUi(_DetailRowUi):
 
 
 def _cdc_prep_panel(*, streamed, selected):
+    """The notices under the migration type, and the CDC infrastructure of Prerequisites."""
     from dsql_migrator.core.models import TableSelection
+    from dsql_migrator.ui.data_migration import _render_cdc_existing_infra_banner
     from dsql_migrator.ui.data_migration._cdc_ui import _render_cdc_infra_prep_section
 
     state = DataMigrationState()
@@ -16764,6 +16759,7 @@ def _cdc_prep_panel(*, streamed, selected):
     state.set_selection(TableSelection(selected_tables=list(selected)))
 
     ui = _CdcPanelUi()
+    _render_cdc_existing_infra_banner(ui, state, lambda: None, job_manager=_StubJobManager({}))
     _render_cdc_infra_prep_section(
         ui, state, _StubJobManager({}), lambda: None, inventory=None, session=None
     )
@@ -16790,7 +16786,7 @@ def test_cdc_step_hides_attach_and_leads_with_deploy_on_a_scope_mismatch() -> No
     # The attach button is gone, replaced by the reason.
     assert not any("Attach to" in b for b in ui.buttons), ui.buttons
     body = " ".join(ui.labels)
-    assert "streams a different set of tables" in body
+    assert body.count("streams a different set of tables") == 1
     assert "not safe to attach" in body
 
     title, icon, opened = _deploy_expansion(ui)
@@ -16807,7 +16803,7 @@ def test_cdc_step_keeps_deploy_de_emphasised_when_attach_is_valid() -> None:
         streamed=["ecommerce.orders", "ecommerce.users"], selected=["ecommerce.orders"]
     )
 
-    assert "Attach to mysql-dsql-cdc-stack-0729-new" in ui.buttons
+    assert ui.buttons.count("Attach to mysql-dsql-cdc-stack-0729-new") == 1
     title, icon, opened = _deploy_expansion(ui)
     assert title == "Deploy a separate CDC pipeline instead"
     assert icon == "warning"
@@ -16821,7 +16817,7 @@ def test_cdc_step_mismatch_notice_points_at_the_deploy_and_the_cost() -> None:
 
     body = " ".join(ui.labels)
     # Says what to do...
-    assert "Deploy a pipeline for this table set below" in body
+    assert "deploy CDC for this table set" in body
     # ...and that the useless stack is still costing money.
     assert "keeps billing" in body
 
@@ -18120,7 +18116,7 @@ def test_redeploy_prompt_leads_with_the_deletion_outcome() -> None:
     # How long the rebuild takes, and that it costs money.
     assert "2–5 minutes" in joined and "billable" in joined
     # And it must NOT dump the BYO-VPC form here.
-    assert "Provide your VPC" not in joined
+    assert "Enter your VPC ID" not in joined
 
 
 def _render_start_action_after_delete(*, confirmed: bool):
@@ -18157,7 +18153,7 @@ def test_lifecycle_card_asks_before_reoffering_the_deploy_form_after_a_delete() 
     assert "CDC infrastructure deleted" in joined, (
         "the card must confirm the teardown instead of jumping to a deploy form"
     )
-    assert "Provide your VPC" not in joined, (
+    assert "Enter your VPC ID" not in joined, (
         "the BYO-VPC deploy form must wait behind the explicit redeploy prompt"
     )
 
@@ -18167,9 +18163,25 @@ def test_lifecycle_card_shows_the_deploy_form_once_redeploy_is_confirmed() -> No
     # would be a dead end.
     joined = " ".join(_render_start_action_after_delete(confirmed=True).texts)
 
-    assert "Provide your VPC" in joined, (
+    assert "Enter your VPC ID" in joined, (
         "confirming redeploy must reveal the infrastructure form"
     )
+
+
+@pytest.mark.parametrize("place", ["prerequisites", "CDC step"])
+def test_what_a_cdc_deploy_takes_and_costs_is_said_once(place) -> None:
+    from dsql_migrator.ui.data_migration import _cdc_ui
+
+    ui, state = _RecordingUi(), DataMigrationState()
+    state.set_cdc_stack_phase(None)  # the probe found no stack
+    render = (
+        _cdc_ui._render_cdc_infra_prep_section if place == "prerequisites"
+        else _cdc_ui._render_cdc_start_action
+    )
+    render(ui, state, _StubJobManager({}), lambda: None, inventory=None, session=None)
+    texts = [t for t in ui.texts if _cdc_ui.CDC_DEPLOY_TIME in t]
+    assert len(texts) == 1 and "bill" in texts[0]
+    assert sum("Enter your VPC ID. Subnets" in t for t in ui.texts) == 1
 
 
 class _WorkflowSess:
@@ -18943,6 +18955,22 @@ def test_migration_type_selector_renders_the_scroll_anchor() -> None:
     assert any(MIGRATION_TYPE_ANCHOR in c for c in classes_seen), (
         f"the selector must carry the {MIGRATION_TYPE_ANCHOR} scroll anchor"
     )
+
+
+def test_the_migration_type_selector_says_once_why_it_is_locked() -> None:
+    from dsql_migrator.ui.data_migration import (
+        _render_migration_type_selector,
+        migration_type_lock_reason,
+    )
+
+    state = DataMigrationState()
+    reason = migration_type_lock_reason(state, status=StepStatus.IN_PROGRESS)
+    ui = _RecordingUi()
+    _render_migration_type_selector(
+        ui, state, status=StepStatus.IN_PROGRESS, refresh=lambda: None,
+        locked=True, lock_reason=reason,
+    )
+    assert [t for t in ui.texts if "locked" in t.lower()] == [reason]
 
 
 def test_full_load_only_cdc_notice_offers_the_jump_link() -> None:
@@ -22711,9 +22739,9 @@ def test_a_running_fk_apply_shows_progress_and_a_way_to_stop() -> None:
     assert not [b for b in ui.buttons if b[0] == "Apply foreign keys"], ui.buttons
 
 
-def test_the_schema_conversion_notices_name_the_explicit_action() -> None:
-    # Both notices said foreign keys are "(re)created at the end of Full Load", which reads
-    # as automatic. They are not: the operator clicks a button.
+def test_the_schema_conversion_notice_names_the_explicit_action() -> None:
+    # It said foreign keys are "(re)created at the end of Full Load", which reads as
+    # automatic. They are not: the operator clicks a button.
     import inspect
 
     from dsql_migrator.ui import schema_conversion as sc
@@ -22721,14 +22749,13 @@ def test_the_schema_conversion_notices_name_the_explicit_action() -> None:
     src = inspect.getsource(sc)
     assert "(re)created at the end of Full Load" not in src
     assert "as a post-load ALTER TABLE … ADD CONSTRAINT pass after Full Load" not in src
-    # Both surviving notices must name the button.
-    fk_notices = [
-        chunk for chunk in src.split("render_notice(")
-        if "Foreign keys" in chunk[:400] and "not" in chunk[:400]
+    # The one notice about it must name the button, and where it is.
+    (notice,) = [
+        chunk[:1400] for chunk in src.split("render_notice(") if "Foreign keys" in chunk[:400]
     ]
-    assert len(fk_notices) >= 2, len(fk_notices)
-    for chunk in fk_notices:
-        assert "Apply foreign keys" in chunk[:1400], chunk[:200]
+    assert "you click \\\"Apply foreign keys\\\" on Data Migration" in notice, notice
+    assert "NOT automatically at the end of" in notice, notice
+    assert "at cut over for a CDC migration" in notice, notice
 
 
 # --------------------------------------------------------------------------- #
@@ -30158,15 +30185,14 @@ def _screen_builder_source():
 
 
 def test_full_load_surfaces_read_the_full_load_phase_not_the_shared_step() -> None:
-    """The status box, the sub-step resolver and check, the 'Full Load complete' hint and the
+    """The sub-step resolver and check, the 'Full Load complete' hint and the
     Full-load-only 'CDC next?' notice read the Full Load PHASE; the step itself (the
-    Validation gate, the write-backs) keeps reading ``status``."""
+    Validation gate, the write-backs) keeps reading ``status``. (The step's header:
+    test_cdc_shown_state.test_the_header_of_a_load_that_never_ran_is_not_success.)"""
     import ast
 
     tree = _screen_builder_source()
     calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call)]
-    shown = [c for c in calls if getattr(c.func, "id", None) == "status_view"]
-    assert [ast.unparse(c) for c in shown] == ["status_view(full_load_phase)"]
     resolver = [c for c in calls if getattr(c.func, "id", None) == "resolve_active_substep_for_type"]
     assert resolver and all(
         "full_load_phase" in ast.unparse(k.value) for c in resolver for k in c.keywords if k.arg == "full_load_done"

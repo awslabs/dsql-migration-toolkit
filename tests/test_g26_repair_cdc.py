@@ -316,8 +316,8 @@ def test_the_unknown_offer_notice_asserts_no_cause_on_any_surface(monkeypatch) -
     assert cfn.event_calls == [None] and state.cdc_offered_seed is None
     start = " ".join(_start_card(state, _W1).texts)
     card = " ".join(_point_card(state, _W1).texts)
-    for blob in (start, card):
-        assert OFFER_UNKNOWN_HEADER in blob and _LEAD in blob and _OLD_CAUSE not in blob
+    assert OFFER_UNKNOWN_HEADER in start and _LEAD in start and _OLD_CAUSE not in start + card
+    assert "Start CDC refuses this start point; the CDC pipeline card below says why." in card
     _ui, bodies = _dialog(monkeypatch, state, _W1)
     assert bodies[OFFER_UNKNOWN_HEADER].startswith(_LEAD)
     run = _capture(monkeypatch, state, _W1)

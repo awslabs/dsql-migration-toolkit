@@ -1783,7 +1783,6 @@ def test_the_data_migration_screen_shows_that_slot(monkeypatch) -> None:
 def test_the_advice_for_another_sessions_stack_names_only_controls_that_exist(rig) -> None:
     """No Delete button on these screens targets a stack this session did not deploy."""
     import dsql_migrator.ui.data_migration as dm
-    import dsql_migrator.ui.data_migration._cdc_ui as cdc_ui
 
     rig.state.set_cdc_stack_phase("absent", status=None)
     rig.state.set_cdc_other_stacks(
@@ -1791,15 +1790,11 @@ def test_the_advice_for_another_sessions_stack_names_only_controls_that_exist(ri
     )
     rig.state.cdc_other_stack_tables = {OTHER: ("public.other",)}
     rig.state.set_selection(TableSelection(selected_tables=["public.orders"]))
-    plan, step = _Labels(), _Labels()
-    dm._render_cdc_existing_infra_banner(plan, rig.state, lambda: None, job_manager=rig.jm)
-    cdc_ui._render_cdc_adopt_or_deploy_choice(
-        step, rig.state, rig.jm, lambda: None, rig.state.cdc_other_stacks
-    )
-    for ui in (plan, step):
-        text = " ".join(ui.texts)
-        assert "CloudFormation console" in text and "Retain resources" in text
-        assert "different set of tables" in text and "Start over" in text
-        assert "resets this session" in text and "replication slot" in text
-        for gone in ("below, or delete", "delete it below", "from the CDC step"):
-            assert gone not in text
+    ui = _Labels()
+    dm._render_cdc_existing_infra_banner(ui, rig.state, lambda: None, job_manager=rig.jm)
+    text = " ".join(ui.texts)
+    assert "CloudFormation console" in text and "Retain resources" in text
+    assert "different set of tables" in text and "Start over" in text
+    assert "resets this session" in text and "replication slot" in text
+    for gone in ("below, or delete", "delete it below", "from the CDC step"):
+        assert gone not in text

@@ -485,10 +485,13 @@ def test_every_stack_that_can_be_writing_is_offered_for_attach(monkeypatch, stat
     s.content(lambda: None)
     text = _text(s.ui)
     assert "Leftover CDC infrastructure" not in text and "partly deleted" not in text
-    attach = [b for b in s.ui.buttons if b.text == f"Attach to {OTHER}"]
-    assert len(attach) >= 2  # by the migration type, and where the infrastructure is deployed
+    # Once, by the migration type. Where the infrastructure is deployed, one line points to it.
+    (attach,) = [b for b in s.ui.buttons if b.text == f"Attach to {OTHER}"]
+    assert s.ui.texts.count("Existing CDC infrastructure found") == 1
+    assert "see the notices under Migration type above" in text
+    assert "Deploy a separate CDC pipeline instead" in text
     # The attach leads to what the route says next.
-    attach[0].on_click()
+    attach.on_click()
     _probe_cdc_stack_phase(s.state, s.session)
     s.ui.buttons.clear()
     s.content(lambda: None)

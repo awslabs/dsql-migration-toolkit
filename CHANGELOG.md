@@ -5,6 +5,30 @@ _Language: **English** | [한국어](CHANGELOG.ko.md) | [日本語](CHANGELOG.ja
 All notable changes to this project are recorded here. This project follows
 [semantic versioning](https://semver.org/) (patch releases for bug fixes).
 
+## v0.1.624
+
+From this release (2027-01-02) on, `deploy` and `destroy` look for a running Full Load before they end it, and `--tag` tags the app and its CDC infrastructure.
+
+### Added
+
+- **`deploy` and `destroy` look for a running Full Load.** On ECS Fargate, they say how many of its tables are done before you confirm. With `--yes`, they stop instead of ending it.
+- **`deploy --tag key=value` tags the stack and its resources.** The CDC infrastructure that the app creates gets the same tags. In a config file, use a `[tags]` table.
+- **`--set FullLoadTableParallelism=<number>` keeps *Tables in parallel* when the app restarts.** A value from **Settings** lasts only until then.
+
+### Changed
+
+- **A new app on ECS Fargate has 1 vCPU and 2 GB of memory.** Before, it had half of that. It costs about $0.05 an hour in us-east-1.
+- **`deploy` says what a large Full Load needs:** a larger task, more tables in parallel, or a way to Aurora DSQL without a NAT gateway. The gateway costs about $45 per TB.
+- **The Stop CDC dialog says what the stopped infrastructure costs an hour.**
+- **The pages say each thing once.** 15 texts that repeated another one on the same page are gone.
+
+### Upgrade notes
+
+- **An existing app keeps its task size.** For a large Full Load, run `deploy --set ContainerCpu=4096 --set ContainerMemory=8192`.
+- **The first update from v0.1.623 or earlier only warns about a running Full Load, also with `--yes`.** Those versions do not say which jobs are their own.
+- **Update the stack with `deploy`, not only its image.** The tags of the CDC infrastructure need the new template.
+- **CDC: the plugins stay at v66.** Running CDC infrastructure goes on as before.
+
 ## v0.1.623
 
 From this release (2027-01-02) on, a new app on ECS Fargate opens through AWS Systems Manager Session Manager. It needs no load balancer, certificate or VPN.

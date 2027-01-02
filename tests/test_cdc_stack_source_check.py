@@ -423,18 +423,12 @@ def test_the_prerequisites_step_does_not_call_another_source_s_stack_ready() -> 
 # --- Attach ---------------------------------------------------------------------------------
 
 
-def _panel(ui, state, refresh, session):
-    _cdc_ui._render_cdc_adopt_or_deploy_choice(
-        ui, state, udm._StubJobManager({}), refresh, state.cdc_other_stacks, session=session)
-
-
 def _banner(ui, state, refresh, session):
     _render_cdc_existing_infra_banner(
         ui, state, refresh, job_manager=udm._StubJobManager({}), session=session)
 
 
-@pytest.mark.parametrize("render", [_panel, _banner])
-def test_attach_is_withheld_for_another_source_and_offered_once_confirmed(render) -> None:
+def test_attach_is_withheld_for_another_source_and_offered_once_confirmed() -> None:
     state, session = DataMigrationState(), _session(_config())
     state.set_cdc_other_stacks([
         ("dsql-cdc-port", "CREATE_COMPLETE"), ("dsql-cdc-host", "CREATE_COMPLETE"),
@@ -448,14 +442,14 @@ def test_attach_is_withheld_for_another_source_and_offered_once_confirmed(render
         return [b.text for b in ui.buttons if b.text.startswith("Attach to ")]
 
     ui, refreshed = _Ui(), []
-    render(ui, state, lambda: refreshed.append(1), session)
+    _banner(ui, state, lambda: refreshed.append(1), session)
     assert _attachable(ui) == ["Attach to dsql-cdc-mine", "Attach to dsql-cdc-unknown"]
     assert "dsql-cdc-port reads a different source database" in ui.texts
     assert "Check which source database dsql-cdc-host reads" in ui.texts
     _button(ui, SAME_SOURCE_LABEL).on_click()  # one button: only the host-name case
     assert refreshed == [1]
     ui = _Ui()
-    render(ui, state, lambda: None, session)
+    _banner(ui, state, lambda: None, session)
     assert "Attach to dsql-cdc-host" in _attachable(ui)
     # The confirmation is the same one Start CDC reads after the attach.
     assert state.adopt_cdc_stack("dsql-cdc-host")
@@ -468,7 +462,7 @@ def test_attach_rechecks_the_source_at_the_click() -> None:
     state.set_cdc_other_stacks([("dsql-cdc-mine", "CREATE_COMPLETE")])
     state.set_cdc_other_stack_sources({"dsql-cdc-mine": cdc_stack_source(_params(PROD))})
     ui, refreshed = _Ui(), []
-    _panel(ui, state, lambda: refreshed.append(1), session)
+    _banner(ui, state, lambda: refreshed.append(1), session)
     session.set_source(_config(STAGING), SecretValue("pw"))
     _button(ui, "Attach to dsql-cdc-mine").on_click()
     assert state.cdc_stack_name != "dsql-cdc-mine" and refreshed == [1]

@@ -142,10 +142,9 @@ def test_a_streamed_stacks_resume_is_never_described_after_a_recreated_slot(monk
 
     _state, start, card, _stop = _pg_resume_surfaces(
         MigrationType.FULL_LOAD_AND_CDC, watermark=_WM_WITH_TABLE)
-    for surface in (start, card):
-        assert "since that load created it" not in surface
-        assert "or from the Full Load's start point if its source connector never streamed." \
-            in surface
+    assert "since that load created it" not in start + card
+    assert "or from the Full Load's start point if its source connector never streamed." in start
+    assert "Continues from this stack's replication slot, so no start point is needed." in card
     state = _fresh(MigrationType.FULL_LOAD_AND_CDC)
     _probe(monkeypatch, state, STOPPED, "UPDATE_COMPLETE")
     run = _start(monkeypatch, state=state, confirmed=MOVED)
@@ -516,15 +515,17 @@ def test_a_stopped_stack_whose_next_start_rolled_back_counts_retention_from_the_
     if not cdc_only:
         state.job_id = "fl-job"
     watermark = None if cdc_only else _watermark()
-    for surface in (_start_card(monkeypatch, state, watermark=watermark),
-                    _start_point_card(monkeypatch, state, watermark=watermark)):
-        assert "CDC had been stopped before that Start" in surface
-        assert (
-            "The changes the sink had not applied when CDC stopped, and any that Start "
-            "streamed, are applied from the CDC topics"
-        ) in surface
-        assert stopped_first in surface and "since that Start, a Start here" not in surface
-        assert f"so instead {_NEW_TOPICS_CDC if cdc_only else _NEW_TOPICS_FL}." in surface
+    card = _start_card(monkeypatch, state, watermark=watermark)
+    assert "CDC had been stopped before that Start" in card
+    assert (
+        "The changes the sink had not applied when CDC stopped, and any that Start "
+        "streamed, are applied from the CDC topics"
+    ) in card
+    assert stopped_first in card and "since that Start, a Start here" not in card
+    assert f"so instead {_NEW_TOPICS_CDC if cdc_only else _NEW_TOPICS_FL}." in card
+    point = _start_point_card(monkeypatch, state, watermark=watermark)
+    assert "Continues after a rolled-back Start, so no start point is needed." in point
+    assert "retention period" not in point  # the card below says it
     # Guard: a FIRST Start rolled back (never stopped) keeps its bound from that Start.
     first = _fresh(_cdc_only() if cdc_only else MigrationType.FULL_LOAD_AND_CDC)
     _probe(monkeypatch, first, NEVER_STARTED, ROLLED_BACK)

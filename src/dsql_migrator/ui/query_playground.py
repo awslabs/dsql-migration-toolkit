@@ -1755,21 +1755,6 @@ def _render_conversion(
         render_tag(ui, kind_label)
         ui.label(kind_help).classes("text-xs text-gray-500")  # type: ignore[attr-defined]
 
-    # For a data-changing statement, reinforce the guarantee as a full notice
-    # (not just the grey kind-help line) so a worried customer sees it clearly.
-    if result.statement_kind is StatementKind.DML:
-        render_notice(
-            ui,
-            tone="success",
-            icon="block",
-            header="This will NOT run on the target",
-            body=(
-                "INSERT / UPDATE / DELETE is converted and analyzed only. The "
-                "playground never executes data-changing statements against the "
-                "target, so your data cannot be modified here."
-            ),
-        )
-
     # Side-by-side original (the source's) vs converted (DSQL).
     with ui.row().classes("w-full gap-3 no-wrap items-stretch"):  # type: ignore[attr-defined]
         _render_sql_card(ui, f"Original ({source_word})", result.original_sql)

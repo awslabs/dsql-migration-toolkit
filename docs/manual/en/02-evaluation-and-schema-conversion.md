@@ -313,7 +313,7 @@ applies them after the data load. During the load, child rows can arrive before 
 and an enforced key would refuse them.
 
 Each table's keys appear in a read-only pane,
-**Foreign keys — applied by a separate action, not at Schema Apply**.
+**Foreign keys (read-only, applied after the load)**.
 
 **When you apply them:**
 

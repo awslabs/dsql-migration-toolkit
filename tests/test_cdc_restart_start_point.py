@@ -4,8 +4,11 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
+import pytest
+
 from dsql_migrator.core.cdc import Watermark
 from dsql_migrator.core.models import MigrationMode, SourceType
+from dsql_migrator.ui.cdc_start_point_gate import NEWER_POINT_HEADER
 from dsql_migrator.ui.data_migration import DataMigrationState, MigrationType, _cdc_ui
 from dsql_migrator.ui.data_migration import _cdc_status as _status
 
@@ -173,7 +176,7 @@ def test_a_manual_point_before_where_the_stack_streamed_is_disclosed_as_not_appl
         state, _cdc_ui._cdc_start_seed(state, _WM, SourceType.MYSQL)[0], SourceType.MYSQL
     ) is True
     blob = " ".join(_card(state).texts)
-    assert "Resuming from the last streamed position" in blob
+    assert "Continues from the last streamed position, so no start point is needed." in blob
     assert (
         "Your manual point mysql-bin-changelog.000005:4 is earlier than where this stack "
         "already streamed and is not applied."
@@ -190,14 +193,17 @@ def test_a_manual_point_on_a_stack_whose_start_is_unknown_is_refused():
     # cannot be shown to be at or before where streaming reached. DELIBERATE G25 UPDATE (A2):
     # it used to be offered ("applied only if it is past"), which moves the stream forward
     # under the sink's unapplied tail; Start CDC now refuses it, naming the route.
-    from dsql_migrator.ui.cdc_start_point_gate import NEWER_POINT_HEADER
-
     state = _manual_state(("mysql-bin-changelog.000009", 4))
     blob = " ".join(_card(state).texts)
-    assert "Resuming from the last streamed position" not in blob
-    assert NEWER_POINT_HEADER in blob and "its last Start offered no start offset" in blob
-    assert "is applied only if it is past" not in blob
+    assert "the last streamed position" not in blob
+    assert _cdc_ui._REFUSED_BELOW in blob and NEWER_POINT_HEADER not in blob
     assert "Start point set" not in blob and "Action needed" in blob
+    ui = _RecordingUi()
+    _cdc_ui._render_cdc_start_button(ui, state, _JM(_job()), lambda: None,
+                                     inventory=None, session=None)
+    start = " ".join(ui.texts)
+    assert NEWER_POINT_HEADER in start and "its last Start offered no start offset" in start
+    assert "is applied only if it is past" not in blob + start
 
 
 def test_a_gtid_only_manual_entry_is_not_a_start_point():
@@ -264,8 +270,6 @@ def test_start_button_after_a_new_full_load_on_a_streamed_stack_is_refused():
     # start, which moves the stream forward under the sink's unapplied tail.
     from tests.test_ui_data_migration import _StartButtonUi
 
-    from dsql_migrator.ui.cdc_start_point_gate import NEWER_POINT_HEADER
-
     ui = _StartButtonUi()
     _cdc_ui._render_cdc_start_button(ui, _state(), _JM(_job()), lambda: None,
                                      inventory=None, session=None)
@@ -277,17 +281,16 @@ def test_start_button_after_a_new_full_load_on_a_streamed_stack_is_refused():
 
 
 def test_start_point_card_after_a_new_full_load_on_a_streamed_stack_refuses_it():
-    from dsql_migrator.ui.cdc_start_point_gate import NEWER_POINT_HEADER
-
     ui = _CardUi()
     _cdc_ui._render_cdc_source_config_card(
         ui, _state(), _JM(_job()), lambda: None, inventory=None,
         migration_type=MigrationType.FULL_LOAD_AND_CDC, session=None,
     )
     blob = " ".join(ui.texts)
-    assert "Resuming from the last streamed position" not in blob
+    assert "the last streamed position" not in blob
     assert "Automatic — gapless from Full Load (recommended)" not in blob
-    assert "Automatic — from the Full Load watermark" in blob and NEWER_POINT_HEADER in blob
+    assert "Automatic — from the Full Load watermark" in blob
+    assert _cdc_ui._REFUSED_BELOW in blob
     # Never started: the gapless Automatic handoff, as before.
     first = _CardUi()
     _cdc_ui._render_cdc_source_config_card(
@@ -308,7 +311,7 @@ def test_plain_restart_from_the_same_watermark_keeps_the_resume_copy():
         card, _state(deployed=deployed), _JM(_job()), lambda: None, inventory=None,
         migration_type=MigrationType.FULL_LOAD_AND_CDC, session=None,
     )
-    assert "Resuming from the last streamed position" in " ".join(card.texts)
+    assert "Continues from the last streamed position, so no start point is needed." in " ".join(card.texts)
 
 
 def test_start_detail_on_a_restart_names_the_committed_position():
@@ -417,12 +420,18 @@ def test_a_manual_point_on_a_streamed_stack_is_refused_with_the_route():
     state = _state(committed=True)  # streamed; its start watermark unknown
     state.set_cdc_start_mode("manual")
     state.set_cdc_start_position(binlog_file="mysql-bin-changelog.000009", binlog_pos=4)
-    blob = _card_text(state, job=SimpleNamespace(watermark=None, status="DONE"))
-    assert "past the position this stack already streamed to" not in blob
+    job = SimpleNamespace(watermark=None, status="DONE")
+    blob = _card_text(state, job=job)
+    assert _cdc_ui._REFUSED_BELOW in blob
+    ui = _RecordingUi()
+    _cdc_ui._render_cdc_start_button(ui, state, _JM(job), lambda: None,
+                                     inventory=None, session=None)
+    start = " ".join(ui.texts)
+    assert "past the position this stack already streamed to" not in blob + start
     assert (
         "To start from a new start point, use Delete CDC infrastructure and deploy it again "
         "(the new stack starts with empty topics), then Re-run Full Load"
-    ) in blob
+    ) in start
 
 
 def test_a_new_full_load_resets_a_stale_manual_start_point():
@@ -1060,6 +1069,15 @@ def _selected(state):
 _MANUAL_DISCLOSURE = "Manual — start from a later binlog position instead"
 
 
+def _start_text(state, job=None):
+    from tests.test_ui_data_migration import _g5_inventory
+
+    ui = _RecordingUi()
+    _cdc_ui._render_cdc_start_button(ui, state, _JM(job or _job()), lambda: None,
+                                     inventory=_g5_inventory(), session=_src_session())
+    return " ".join(ui.texts)
+
+
 def test_a_stopped_cdc_only_stack_names_new_topics_for_a_later_start_point(monkeypatch):
     # CDC only, streamed then stopped (e.g. after a replay crash): a plain Start resumes with
     # schema_only. DELIBERATE G25 UPDATE (A2): a start point past where this stack streamed
@@ -1068,7 +1086,6 @@ def test_a_stopped_cdc_only_stack_names_new_topics_for_a_later_start_point(monke
     # Delete CDC infrastructure first and the Manual alternative on the NEW stack, the resume
     # card offers no Manual control, and a Manual point set anyway is refused with the route.
     from dsql_migrator.core.cdc_deployer import _diagnose_connector_log
-    from dsql_migrator.ui.cdc_start_point_gate import NEWER_POINT_HEADER
 
     d1 = _diagnose_connector_log("src", "internal schema size 4, but UPDATE size 3")
     assert d1.index("Delete CDC infrastructure and deploy it again") < d1.index(
@@ -1079,7 +1096,7 @@ def test_a_stopped_cdc_only_stack_names_new_topics_for_a_later_start_point(monke
     state.migration_type = MigrationType.CDC_ONLY
     ui, by, _calls = _live_card(monkeypatch, state, migration_type=MigrationType.CDC_ONLY)
     blob = " ".join(ui.texts)
-    assert "Resuming from the last streamed position" in blob
+    assert "Continues from the last streamed position, so no start point is needed." in blob
     assert _MANUAL_DISCLOSURE not in blob
     assert "Manual — enter a binlog file:position" not in blob  # no radio on a resume
     assert "Fetch current position" not in by and "Use this start point" not in by
@@ -1091,18 +1108,19 @@ def test_a_stopped_cdc_only_stack_names_new_topics_for_a_later_start_point(monke
     after = " ".join(
         _live_card(monkeypatch, state, migration_type=MigrationType.CDC_ONLY)[0].texts
     )
-    assert "Resuming from the last streamed position" not in after
-    assert NEWER_POINT_HEADER in after and "Start point set" not in after
-    assert "then Start CDC on the new stack" in after
+    assert "the last streamed position" not in after
+    assert _cdc_ui._REFUSED_BELOW in after and "Start point set" not in after
+    start = _start_text(state, _job(None))
+    assert NEWER_POINT_HEADER in start and "then Start CDC on the new stack" in start
     # Automatic (no Full Load watermark here) would continue the stream: said.
-    assert "set the CDC start point back to Automatic" in after
+    assert "set the CDC start point back to Automatic" in start
 
 
 def test_a_history_missing_resume_says_it_rebuilds_and_names_new_topics(monkeypatch):
-    # The flagged next Start runs recovery after the start-point check; the card must not
+    # The flagged next Start runs recovery after the start-point check; the cards must not
     # claim "nothing re-applied, no choice". DELIBERATE G25 UPDATE: if that check names a
-    # changed table, a start point after the change needs new CDC topics (A2), so the card
-    # names that route and the topics' condition, and offers no Manual control.
+    # changed table, a start point after the change needs new CDC topics (A2), so the Start
+    # card names that route and the topics' condition, and no card offers a Manual control.
     from dsql_migrator.core.cdc import mysql_snapshot_mode, start_point_check_due
 
     state = _selected(_state(deployed=("mysql-bin-changelog.000007", "108063011")))
@@ -1113,14 +1131,19 @@ def test_a_history_missing_resume_says_it_rebuilds_and_names_new_topics(monkeypa
     assert start_point_check_due("recovery", facts)
     for mtype in (MigrationType.FULL_LOAD_AND_CDC, MigrationType.CDC_ONLY):
         ui, by, _calls = _live_card(monkeypatch, state, migration_type=mtype, job=_job())
-        blob = " ".join(ui.texts)
-        assert "Resuming from the last streamed position" in blob
-        assert "(snapshot.mode=recovery)" in blob and "nothing re-applied" not in blob
+        card = " ".join(ui.texts)
+        assert "Continues from the last streamed position, so no start point is needed." in card
+        start = _start_text(state)
+        missing = "The last start found Debezium's schema history missing, so this Start rebuilds it"
+        assert missing in start and missing not in card
+        assert "(snapshot.mode=recovery)" in start
         assert (
             "a start point after the change needs new CDC topics: Delete CDC infrastructure "
             "and deploy it again"
-        ) in blob
-        assert "gapless only while the topics still retain them" in blob
+        ) in start
+        assert "gapless only while the topics still retain them" in start
+        blob = card + start
+        assert "nothing re-applied" not in blob
         assert "choose Manual below" not in blob
         assert _MANUAL_DISCLOSURE not in blob and "Fetch current position" not in by
     # A plain resume keeps its copy. (G25 round 6: it states the CDC topics' condition
@@ -1130,8 +1153,10 @@ def test_a_history_missing_resume_says_it_rebuilds_and_names_new_topics(monkeypa
     ui, by, _calls = _live_card(
         monkeypatch, state, migration_type=MigrationType.FULL_LOAD_AND_CDC, job=_job()
     )
-    blob = " ".join(ui.texts)
-    assert "gapless only while the topics still retain them" in blob
+    start = _start_text(state)
+    blob = " ".join(ui.texts) + start
+    assert "gapless only while the topics still retain them" in start
+    assert "schema history missing" not in blob
     assert "nothing re-applied" not in blob and _MANUAL_DISCLOSURE not in blob
 
 
@@ -1435,3 +1460,87 @@ def test_g20_the_phase_probe_caches_the_gtid_mode_record_and_adopt_clears_it():
     gone.set_cdc_deployed_gtid_mode("OFF")
     gone.set_cdc_stack_phase("absent")
     assert gone.cdc_deployed_gtid_mode is None
+
+
+# --- the start-point card and the CDC pipeline card say one thing once --------------------
+
+_NEEDS_NONE = ", so no start point is needed."
+_CASES = {
+    # case: (the full words of the start-point card, its line when the card below says it,
+    #        the words of the CDC pipeline card)
+    "resume": ("Resuming from the last streamed position",
+               "Continues from the last streamed position" + _NEEDS_NONE, "Ready to resume CDC"),
+    "history missing": ("so this Start rebuilds it from the source tables",
+                        "Continues from the last streamed position" + _NEEDS_NONE,
+                        "so this Start rebuilds it from the source tables"),
+    "newer point": (NEWER_POINT_HEADER, _cdc_ui._REFUSED_BELOW, NEWER_POINT_HEADER),
+    "split read": ("split read refused", _cdc_ui._REFUSED_BELOW, "split read refused"),
+    "rolled back": ("Starting again after a rolled-back Start", None,
+                    "Ready to start CDC again"),
+    "pg resume": ("Resuming from this stack's replication slot",
+                  "Continues from this stack's replication slot" + _NEEDS_NONE,
+                  "Ready to resume CDC"),
+    "pg rolled back": ("Starting again after a rolled-back Start",
+                       "Continues after a rolled-back Start" + _NEEDS_NONE,
+                       "Ready to start CDC again"),
+}
+_HOLDS = ["none", "load running", "another source", "tables held", "none selected",
+          "table to load", "older stack", "update running"]
+
+
+@pytest.mark.parametrize("hold", _HOLDS)
+@pytest.mark.parametrize("case", sorted(_CASES))
+def test_how_a_start_continues_is_said_by_one_card(monkeypatch, case, hold) -> None:
+    # Whatever holds Start CDC, its card then says that instead: the start-point card keeps
+    # its own words exactly there.
+    from dsql_migrator.ui.data_migration._cdc_source_check import CdcSourceBlock
+    from dsql_migrator.ui.data_migration._cdc_start_tables import CdcTablesHold
+    from tests.test_ui_data_migration import _g5_inventory
+
+    postgres = case.startswith("pg ")
+    fresh = case in ("split read", "rolled back", "pg rolled back")
+    state = _selected(_state(
+        committed=not fresh,
+        # Without it, the watermark can be past where this stack last started: refused.
+        deployed=None if fresh or case == "newer point" else (
+            "mysql-bin-changelog.000007", "108063011"),
+    ))
+    if case.endswith("rolled back"):
+        state.set_cdc_stack_phase("infra", status="UPDATE_ROLLBACK_COMPLETE")
+        state.note_cdc_offered_seed(_WM)
+    if case == "history missing":
+        state.note_cdc_history_missing(True)
+    if case == "split read":
+        state.set_cdc_start_mode("manual")
+        state.set_cdc_start_position(binlog_file="mysql-bin-changelog.000009", binlog_pos=4)
+        monkeypatch.setattr(
+            _cdc_ui, "split_start_point_refusal", lambda *_a, **_k: "split read refused")
+    for name, when, value in (
+        ("full_load_running", "load running", True),
+        ("own_cdc_source_block", "another source", CdcSourceBlock("Other source", "b", False)),
+        ("_start_tables_hold", "tables held", CdcTablesHold("error", "Held", "b")),
+        ("cdc_capture_names", "none selected", frozenset()),
+        ("cdc_start_uncovered", "table to load", ["app.orders"]),
+        ("_older_stack_refusal", "older stack", "older stack refused"),
+    ):
+        if hold == when:
+            monkeypatch.setattr(_cdc_ui, name, lambda *_a, _value=value, **_k: _value)
+    if hold == "update running":
+        state.set_cdc_stack_phase("unstable", status=(
+            "UPDATE_ROLLBACK_IN_PROGRESS" if case.endswith("rolled back")
+            else "UPDATE_IN_PROGRESS"))
+    session = _src_session()
+    if postgres:
+        session.source_config = session.source_config.model_copy(
+            update={"source_type": SourceType.POSTGRES})
+    above, below = _CardUi(), _CardUi()
+    args = (state, _JM(_job(None if postgres else _WM)), lambda: None)
+    _cdc_ui._render_cdc_source_config_card(
+        above, *args, inventory=_g5_inventory(), session=session)
+    _cdc_ui._render_cdc_start_action(below, *args, inventory=_g5_inventory(), session=session)
+    full, line, start = _CASES[case]
+    above, below = " ".join(above.texts), " ".join(below.texts)
+    assert (full in above) is (start not in below)
+    assert line is None or (line in above) is (start in below)
+    # The refusal of a newer start point is said before that of an older stack.
+    assert (start in below) is (hold == "none" or (case, hold) == ("newer point", "older stack"))

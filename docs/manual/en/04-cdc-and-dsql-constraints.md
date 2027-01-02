@@ -249,7 +249,7 @@ it withholds, use Start over.
 
 #### Other tables the banner can name
 
-The banner also shows a row for the rejections in this table. The notice below it depends
+The banner also shows a row for the rejections in this table. The text below it depends
 on the migration type:
 
 - **Full load + CDC:** *Stop CDC and reload these tables*.

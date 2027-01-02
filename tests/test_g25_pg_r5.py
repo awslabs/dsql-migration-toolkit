@@ -441,7 +441,17 @@ def test_a_rolled_back_stacks_start_point_card_resumes_like_the_start_card(
     if not cdc_only:
         state.job_id = "fl-job"
     state.set_cdc_start_mode("manual" if case == "manual" else "auto")
-    card = _start_point_card(monkeypatch, state, watermark=None if cdc_only else _watermark())
+    watermark = None if cdc_only else _watermark()
+    line = _start_point_card(monkeypatch, state, watermark=watermark)
+    # The Start card below says it, so this card has one line.
+    assert "Continues after a rolled-back Start, so no start point is needed." in line
+    assert "CloudFormation rolled back this stack's last Start" not in line
+    # ...and where the Start card has something else to say, this card says it all.
+    monkeypatch.setattr(
+        "dsql_migrator.ui.data_migration._cdc_ui._start_card_says_start_point",
+        lambda *_a, **_k: False,
+    )
+    card = _start_point_card(monkeypatch, state, watermark=watermark)
     assert "Starting again after a rolled-back Start" in card
     assert "CloudFormation rolled back this stack's last Start" in card
     assert "gapless only while the topics still retain them" in card
@@ -450,7 +460,7 @@ def test_a_rolled_back_stacks_start_point_card_resumes_like_the_start_card(
                    "re-snapshot every table (snapshot.mode=initial)",
                    "Manual takes a fresh copy instead", "Start point set",
                    "Resuming from this stack's replication slot", "No gap either way"):
-        assert absent not in card, absent
+        assert absent not in card and absent not in line, absent
     if case in ("automatic", "stopped-then-rolled-back"):  # Automatic: snapshot.mode=never
         assert "with no snapshot (snapshot.mode=never)" in card and _INCOMPLETE not in card
     else:

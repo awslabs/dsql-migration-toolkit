@@ -43,7 +43,9 @@ from dsql_migrator.core.models import (
     ValidationReport,
     Watermark,
 )
+from dsql_migrator.ui.cdc_now import cdc_state_note
 from dsql_migrator.ui.validation import (
+    StaleTables,
     ValidationInputs,
     ValidationState,
     ValidationStore,
@@ -648,7 +650,6 @@ def test_reconcile_requested_but_no_table_eligible_is_not_a_clean_pass() -> None
     _render_readiness_checks(rc, summary, _drift_na())
     body = rc.body()
     assert "could not run for any table" in body
-    assert "Reconcile inapplicable for all" in body
     assert "turned off" not in body
     assert "Heads-up" in body  # amber warning chip, not a green "Passed"
 
@@ -660,6 +661,32 @@ def test_reconcile_requested_but_no_table_eligible_is_not_a_clean_pass() -> None
     assert "Ready for cut-over" not in vbody
     assert "records are unverified" in vbody
     assert "does NOT prove the record sets match" in vbody
+
+
+def test_the_page_lists_the_tables_it_could_not_reconcile_once() -> None:
+    """The list has no limit: a large schema had every name in the verdict and again in the
+    readiness check. The check has it only where the verdict says something else."""
+    report = _all_inapplicable_report()
+    short = ValidationReport.build(
+        mode=report.mode, reconcile_requested=True,
+        items=[report.items[0].model_copy(update={"row_count_match": False, "matched": False}),
+               report.items[1]],
+    )
+    unverified = "Row counts match, but records are unverified"
+    stale = StaleTables(reloaded=("events",))
+    for page, in_verdict in (
+        (_g1_render(report, None), True),
+        (_g1_render(report, None, stale=stale, scope_missing=("new_table",)), True),
+        (_g1_render(report, None, stale=stale), False),  # the verdict: out of date
+        (_g1_render(short, None), False),  # the verdict: a mismatch
+    ):
+        assert (unverified in page.texts) is in_verdict
+        body = page.body()
+        assert body.count("Reconcile inapplicable for all 2 table(s): events, audit_log.") == 1
+        assert body.count("Re-run in Row count + checksum mode") == 1
+        (check,) = [t for t in page.texts
+                    if t.startswith("Record-level reconciliation could not run for any table")]
+        assert ("events" in check) is not in_verdict
 
 
 def test_reconcile_genuinely_off_still_says_turned_off() -> None:
@@ -3067,7 +3094,9 @@ def test_cutover_section_fk_block_warns_on_orphans() -> None:
         fk_pending_count=3,
     )
     blob = " ".join(ui.texts)
-    assert "Some foreign keys were not applied" in blob
+    assert "Some foreign keys were not applied (1 applied)" in blob
+    assert "2 skipped (" in blob and "and 0 failed" in blob
+    assert blob.count("skipped") == 1  # not a second time beside the button
 
 
 def test_run_cutover_foreign_keys_applies_and_records(monkeypatch) -> None:
@@ -4445,9 +4474,12 @@ def test_drift_with_cdc_is_info_not_a_warning() -> None:
     tone, header, body = drift_verdict(_drifted_display(), cdc=CdcShown.STREAMING)
     assert tone == "info"
     assert "expected with CDC" in header
-    # Says why it is fine AND what the pre-cut-over step is.
+    # Says why it is fine. What to do before the final check is in the note at the top of
+    # the page, once.
     assert "replicating" in body
-    assert "freeze source writes and let CDC drain, then re-validate" in body
+    assert "CDC drain" not in body
+    _tone, _header, note = cdc_state_note(None, CdcShown.STREAMING)
+    assert "For a final cut-over check, stop source writes (let CDC drain)" in note
 
 
 def test_drift_without_cdc_warns_that_those_rows_are_not_on_the_target() -> None:
@@ -5622,8 +5654,10 @@ class _ScreenUi:
         return "\n".join(self.texts)
 
 
-def _render_cutover_screen(*, summary_kind, accepted=False):
+def _render_cutover_screen(*, summary_kind, accepted=False, real_ui=False):
     """Render the REAL cut-over screen and return (recorder, validation_state).
+
+    ``real_ui``: with NiceGUI's own elements, and return (the texts on the page, state).
 
     ``build_cutover_screen`` does ``from nicegui import ui`` at call time, so injecting a
     double into sys.modules exercises the actual gate branches -- which is what the
@@ -5687,12 +5721,21 @@ def _render_cutover_screen(*, summary_kind, accepted=False):
         state = val_store.get_or_create(sid)
         state.set_result(report)
         state.accept_explained_gap = accepted
-        content(lambda: None)
+        if not real_ui:
+            content(lambda: None)
     finally:
         if saved is None:
             sys.modules.pop("nicegui", None)
         else:
             sys.modules["nicegui"] = saved
+    if real_ui:
+        from nicegui import Client
+        from nicegui.page import page
+
+        content, _runner = build_cutover_screen(store, sid, validation_store=val_store)
+        with Client(page(""), request=None) as client:
+            content(lambda: None)
+        return [e.text for e in client.elements.values() if hasattr(e, "text")], state
     return recorder, state
 
 
@@ -5717,6 +5760,26 @@ def test_cutover_screen_offers_the_sign_off_and_unlocks_only_after_it() -> None:
     assert "Cutting over with an accepted gap" in accepted_body
     assert "will be absent on DSQL after cut-over" in accepted_body
     assert "The missing rows are explained" not in accepted_body
+
+
+@pytest.mark.parametrize("kind, accepted, preview, runbook", [
+    ("explained", True, False, True), ("unexplained", False, True, True),
+    ("explained", False, False, False), ("unexplained", False, False, False),
+])
+def test_cutover_screen_says_what_cut_over_is_once(
+    monkeypatch, kind, accepted, preview, runbook
+) -> None:
+    """The runbook's first notice says it; without a runbook, the card at the top does."""
+    import dsql_migrator.ui.cutover as cutover
+
+    monkeypatch.setattr(cutover, "_dev_unlock_steps", lambda: preview)
+    texts, _state = _render_cutover_screen(
+        summary_kind=kind, accepted=accepted, real_ui=True)
+    (told,) = [t for t in texts if t.startswith("Cut-over is the moment your application")]
+    assert "with a rollback path" in told and "only you can do" in told
+    assert ("How to cut over" in texts) is runbook
+    assert ("The final step is yours to perform" in texts) is not runbook
+    assert ("Cut over to Aurora DSQL" in texts) is not runbook
 
 
 def test_cutover_screen_button_actually_records_the_acceptance() -> None:
@@ -5854,8 +5917,8 @@ def test_recovery_section_carries_no_quiesce_notice_in_any_drift_state() -> None
     """The quiesce-source caveat no longer lives in the recovery card.
 
     Whether the source drifted since the snapshot -- and what to do about it -- is the
-    subject of the dedicated "Source changes since the comparison" section, which already
-    tells the reader to freeze source writes / let CDC drain and re-validate. Carrying a
+    subject of the dedicated "Source changes since the comparison" section and, while CDC
+    streams, of the note at the top of the page. Carrying a
     freeze/re-validate box in this gap-recovery card too was a cross-section duplicate, so
     it was removed: the notice must now be absent whether or not the source has drifted,
     while the core recovery guidance still renders.

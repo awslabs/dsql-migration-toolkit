@@ -211,8 +211,6 @@ from dsql_migrator.core.cdc_stack_deployer import (
 from dsql_migrator.ui.data_migration._cdc_status import (
     _CDC_ACTION_NOUN,
     _CDC_ACTION_TERMINAL,
-    FAILED_STACK_DELETE_ADVICE,
-    OTHER_STACK_DELETE_ADVICE,
     _CDC_ACTION_TITLE,
     CDC_MANY_TOPICS_HINT,
     _CDC_DEPLOY_STAGE_STYLE,
@@ -236,7 +234,6 @@ from dsql_migrator.ui.data_migration._cdc_status import (
     cdc_started_before_load,
     drop_reload_condition_due,
     split_attachable_stacks,
-    split_cleanup_by_progress,
     _migration_status_tables,
     _read_cdc_template_body,
     cdc_dlq_records,
@@ -302,7 +299,6 @@ from dsql_migrator.ui.data_migration._cdc_source_check import (
     render_stack_of_another_cluster,
     same_host,
     session_cdc_source,
-    split_attachable_by_source,
     stack_click_block,
     stack_of_another_cluster,
 )
@@ -872,6 +868,9 @@ def _render_cdc_source_config_card(
     if full_load_running(job) and resnapshot_reason in ("unfinished_load", "no_watermark"):
         waits_for_load = mode != "manual"
         resnapshot_reason = None if waits_for_load else "manual"
+    newer = newer_start_point_refusal(
+        migration_state, seed, source_type, origin=_seed_origin, job_watermark=watermark
+    )
     _render_cdc_start_point_card(
         ui,
         migration_state,
@@ -887,9 +886,7 @@ def _render_cdc_source_config_card(
         resumes_from_offset=resumes_from_offset,
         # G25 (A2): the start point Start CDC would refuse on a stack that has streamed --
         # this one, and the Automatic one (the Full Load watermark).
-        newer=newer_start_point_refusal(
-            migration_state, seed, source_type, origin=_seed_origin, job_watermark=watermark
-        ),
+        newer=newer,
         auto_refused=newer_start_point_refusal(migration_state, watermark, source_type)
         is not None,
         # G147: a binlog position no commit fence made exact (Full load only, or older).
@@ -912,6 +909,10 @@ def _render_cdc_source_config_card(
             resumes=resumes_from_offset, job_manager=job_manager,
         ),
         split_waiting=bool(_captured_split_tables(migration_state, job)),
+        said_below=_start_card_says_start_point(
+            migration_state, job_manager, session=session, inventory=inventory, job=job,
+            watermark=watermark, seed=seed, newer=newer is not None,
+        ),
     )
 
     # On a restart the connector config below is not what decides the start position (the
@@ -1727,6 +1728,27 @@ def _pg_resume_continues(
     )
 
 
+# The start-point card's line while the CDC pipeline card shows the refusal.
+_REFUSED_BELOW = "Start CDC refuses this start point; the CDC pipeline card below says why."
+
+
+def _mysql_history_missing(migration_state) -> str:
+    """The sentences for a MySQL Start that rebuilds the schema history, because the last one
+    found it missing; "" for any other Start."""
+    if not getattr(migration_state, "cdc_history_missing", False):
+        return ""
+    from dsql_migrator.ui.cdc_start_point_gate import new_topics_route
+
+    return (
+        "The last start found Debezium's schema history missing, so this Start rebuilds it from "
+        "the source tables as they are now (snapshot.mode=recovery), after the start-point "
+        "check. If that check names a changed table, a start point after the change needs new "
+        "CDC topics: "
+        + new_topics_route(getattr(migration_state, "migration_type", None))
+        + ". "
+    )
+
+
 def _render_cdc_start_point_card(
     ui,
     migration_state,
@@ -1780,6 +1802,9 @@ def _render_cdc_start_point_card(
     # ...and such a table is captured (:func:`_captured_split_tables`): CDC only's re-run goes
     # through Full load + CDC, since Full load only refuses the switch then.
     split_waiting: bool = False,
+    # The CDC pipeline card below says how this Start continues, or why it is refused
+    # (:func:`_start_card_says_start_point`): one line here then.
+    said_below: bool = False,
 ) -> None:
     """Render the PRIMARY 'CDC start point' card with an Automatic/Manual choice.
 
@@ -1927,10 +1952,20 @@ def _render_cdc_start_point_card(
             # MySQL: the last start found the schema history missing, so this one rebuilds
             # it (recovery) after the start-point check -- "nothing re-applied, no choice"
             # would describe a start that is not the one about to run.
-            history_missing = not is_pg and bool(
-                getattr(migration_state, "cdc_history_missing", False)
-            )
-            if is_pg:
+            history_missing = not is_pg and _mysql_history_missing(migration_state)
+            if said_below:
+                inline_hint(
+                    ui,
+                    (
+                        "Continues after a rolled-back Start"
+                        if pg_rolled_back
+                        else "Continues from this stack's replication slot"
+                        if is_pg
+                        else "Continues from the last streamed position"
+                    )
+                    + ", so no start point is needed.",
+                )
+            elif is_pg:
                 # PostgreSQL: the stack records that its connectors were started, not that
                 # its source connector streamed, so the card states both outcomes as the
                 # start line does (G25). On PostgreSQL an effective resume point exists
@@ -1962,8 +1997,6 @@ def _render_cdc_start_point_card(
                     ),
                 )
             elif history_missing:
-                from dsql_migrator.ui.cdc_start_point_gate import new_topics_route
-
                 render_notice(
                     ui,
                     tone="info",
@@ -1971,13 +2004,8 @@ def _render_cdc_start_point_card(
                     header="Resuming from the last streamed position",
                     body=(
                         "This pipeline has streamed before, so streaming continues from "
-                        "its committed position on MSK. Its last start found Debezium's "
-                        "schema history missing, so this Start rebuilds it from the source "
-                        "tables as they are now (snapshot.mode=recovery), after the "
-                        "start-point check. If that check names a changed table, a start "
-                        "point after the change needs new CDC topics: "
-                        + new_topics_route(getattr(migration_state, "migration_type", None))
-                        + f". {_MYSQL_TOPICS_CONDITION}"
+                        f"its committed position on MSK. {history_missing}"
+                        f"{_MYSQL_TOPICS_CONDITION}"
                     ),
                 )
             else:
@@ -2096,30 +2124,34 @@ def _render_cdc_start_point_card(
             if newer is not None and not locked:
                 # G25 (A2): Start CDC refuses this start point -- the stack has streamed,
                 # and the point is past where it last started.
-                render_notice(
-                    ui, tone=newer[0][0], icon=newer[0][1], header=newer[0][2],
-                    body=newer[0][3],
-                )
+                if said_below:
+                    inline_hint(ui, _REFUSED_BELOW, tone=newer[0][0])
+                else:
+                    render_notice(
+                        ui, tone=newer[0][0], icon=newer[0][1], header=newer[0][2],
+                        body=newer[0][3],
+                    )
             elif mysql_rolled_back and mode == "auto" and wm_usable and not locked:
                 # G25: a retry after a Start CloudFormation rolled back -- gapless only while
                 # the CDC topics retain what that Start streamed.
                 from dsql_migrator.ui.cdc_start_point_gate import new_topics_route
 
-                render_notice(
-                    ui,
-                    tone="info",
-                    icon="restart_alt",
-                    header="Starting again after a rolled-back Start",
-                    body=(
-                        "CloudFormation rolled back this stack's last Start, which removed "
-                        "its connectors. Start CDC creates them again and "
-                        f"{_mysql_rolled_back_continues('the Full Load watermark')} (their "
-                        "retention period on MSK). Past that, a new start point needs new "
-                        "CDC topics: "
-                        + new_topics_route(getattr(migration_state, "migration_type", None))
-                        + "."
-                    ),
-                )
+                if not said_below:
+                    render_notice(
+                        ui,
+                        tone="info",
+                        icon="restart_alt",
+                        header="Starting again after a rolled-back Start",
+                        body=(
+                            "CloudFormation rolled back this stack's last Start, which removed "
+                            "its connectors. Start CDC creates them again and "
+                            f"{_mysql_rolled_back_continues('the Full Load watermark')} (their "
+                            "retention period on MSK). Past that, a new start point needs new "
+                            "CDC topics: "
+                            + new_topics_route(getattr(migration_state, "migration_type", None))
+                            + "."
+                        ),
+                    )
             elif reload_notice is not None and mode == "auto" and not locked:
                 # G27: the watermark's Full Load is not this migration's first copy.
                 render_notice(
@@ -2230,7 +2262,12 @@ def _render_cdc_start_point_card(
             elif split_refusal and not locked and newer is None:
                 # G137: Start CDC refuses this later point while it captures a table the Full
                 # Load read in parts -- an error, not the gap warning below.
-                render_notice(ui, tone="error", header=SPLIT_READ_HEADER, body=split_refusal)
+                if said_below:
+                    inline_hint(ui, _REFUSED_BELOW, tone="error")
+                else:
+                    render_notice(
+                        ui, tone="error", header=SPLIT_READ_HEADER, body=split_refusal
+                    )
             elif (
                 manual_seedable
                 and not locked
@@ -4334,6 +4371,33 @@ def _start_tables_hold(
     )
 
 
+def _start_card_says_start_point(
+    migration_state, job_manager, *, session, inventory, job, watermark, seed, newer: bool
+) -> bool:
+    """Whether the CDC pipeline card says how this Start continues, or why its start point is
+    refused, so that the start-point card above it need not: the card offers Start CDC, and
+    nothing that :func:`_render_cdc_start_button` says instead holds it. Memory only."""
+    deploy_job = _current_job(job_manager, getattr(migration_state, "cdc_deploy_job_id", None))
+    if (
+        cdc_card_state(migration_state).phase != "infra"
+        or stack_of_another_cluster(migration_state, session) is not None
+        or (deploy_job is not None and deploy_job.status in ("PENDING", "RUNNING"))
+        or full_load_running(job)
+        or own_cdc_source_block(migration_state, session) is not None
+        or cdc_capture_names(migration_state, watermark) == frozenset()
+        or cdc_start_uncovered(migration_state, job_manager, job)
+    ):
+        return False
+    hold = _start_tables_hold(
+        migration_state, job_manager, session=session, inventory=inventory, job=job
+    )
+    if hold is not None and hold.blocks:
+        return False
+    return newer or not _older_stack_refusal(
+        migration_state, session, inventory, watermark, seed
+    )
+
+
 def _render_cdc_start_button(
     ui, migration_state, job_manager, refresh, *, inventory=None, session=None
 ) -> None:
@@ -4431,6 +4495,8 @@ def _render_cdc_start_button(
     # the first-start copy. Saying only "begins streaming" left the operator to guess
     # whether stopping had cost them their place (and the answer, "no", is the one thing
     # they need before pressing this).
+    # What comes before the start point here is also in _start_card_says_start_point: the
+    # start-point card above keeps its own words then.
     if _load_running:
         # A normal state, not a failure: Start becomes available when the load ends. The notice
         # of the automatic start, right above, already says that CDC waits for the load.
@@ -4516,6 +4582,7 @@ def _render_cdc_start_button(
                 "on MSK — stopping CDC removed only the connectors, not that position. "
                 "Start CDC re-creates them and continues from exactly where streaming "
                 "stopped, with no re-load and no need to re-enter a start point. "
+                f"{_mysql_history_missing(migration_state)}"
                 f"{_MYSQL_TOPICS_CONDITION} It takes a few minutes; progress appears below."
                 if not _last_causes
                 # A held stop cause qualifies the promise: for the replay causes (an
@@ -4526,7 +4593,7 @@ def _render_cdc_start_button(
                 "CDC removed only the connectors, not that position. The last run stopped "
                 "for the cause above: follow its steps before Start CDC — for some causes "
                 "a Start from the recorded position stops the same way. "
-                f"{_MYSQL_TOPICS_CONDITION}"
+                f"{_mysql_history_missing(migration_state)}{_MYSQL_TOPICS_CONDITION}"
             ),
         )
     elif not is_pg and cdc_start_rolled_back(migration_state) and not _resnapshots:
@@ -5210,7 +5277,7 @@ def _render_cdc_infra_prep_section(
     )
     _render_cdc_infra_deploy_action(
         ui, migration_state, job_manager, refresh,
-        inventory=inventory, session=session,
+        inventory=inventory, session=session, introduced=True,
     )
 
 
@@ -5223,9 +5290,8 @@ def _render_cdc_attach_row(
     *,
     inventory=None,
     session=None,
-    where: str = "in Exclude tables & columns (under the table list)",
 ) -> None:
-    """The "Attach to <stack>" buttons -- ONE implementation for every surface offering them.
+    """The "Attach to <stack>" buttons of the notice under the migration type.
 
     Attaching locks the exclusion card (the stack now holds the capture list), so a saved
     exclusion that no longer applies must be removed FIRST: same gate as Deploy, shown on
@@ -5234,13 +5300,11 @@ def _render_cdc_attach_row(
     data and changes no DDL. What Start then sends is the SESSION's set: a session with
     none takes the stack's excluded columns after the next probe
     (``adopt_deployed_exclusions_if_safe``), and Start refuses a set that differs from a
-    stack that streamed (``capture_exclusion_mismatch``). ``where`` names where the card with the Remove is from THIS
-    surface. The plan-level banner and the CDC step's adopt panel both call this, so they
-    cannot drift apart.
+    stack that streamed (``capture_exclusion_mismatch``).
     """
     _attach_block = _stored_exclusion_deploy_block(
         migration_state, job_manager, inventory, session,
-        include_capture=False, include_missing=False, where=where,
+        include_capture=False, include_missing=False,
     )
     if _attach_block:
         render_notice(
@@ -5254,7 +5318,7 @@ def _render_cdc_attach_row(
             def _adopt(_name=name) -> None:
                 _now = _stored_exclusion_deploy_block(
                     migration_state, job_manager, inventory, session,
-                    include_capture=False, include_missing=False, where=where,
+                    include_capture=False, include_missing=False,
                 )
                 if _now:
                     ui.notify(_now, type="warning", position="top")
@@ -5279,134 +5343,42 @@ def _render_cdc_adopt_or_deploy_choice(
     ui, migration_state, job_manager, refresh, other_stacks, *,
     inventory=None, session=None,
 ) -> None:
-    """CDC infra exists under a name this (reset) session does not target: offer to
-    ADOPT it instead of deploying a duplicate.
+    """CDC infra exists under a name this (reset) session does not target: point to the notices
+    under the migration type, which say what each stack is and offer Attach
+    (:func:`~dsql_migrator.ui.data_migration._render_cdc_existing_infra_banner`, drawn on
+    every page that shows this), and keep the deploy of a second pipeline here.
 
-    Deploying a second cdc-stack means a second, billable Amazon MSK cluster, so the
-    adopt path is primary. Adoption is read/attach-only -- it re-reads the live state
-    from AWS (running / provisioning / infra), so a running pipeline lands straight on
-    its monitoring view; starting fresh remains the explicit Stop/Delete path, never a
-    side effect of adopting. A separate fresh deploy stays reachable but de-emphasized.
+    Deploying a second cdc-stack means a second, billable Amazon MSK cluster, so it is
+    de-emphasized while a stack can be attached.
     """
-    # Failed / rolled-back / deleting stacks are NOT adoptable: their resources are
-    # partly gone, so attaching yields a dead session -- and the urgent fact ("a
-    # teardown did not finish, MSK/NAT may still be billing") was hidden behind an
-    # inviting "Attach to <stack> (DELETE_FAILED)" button.
-    attachable, needs_cleanup = split_attachable_stacks(other_stacks)
-
-    if needs_cleanup:
-        # A delete that is simply STILL RUNNING is not a failed one. Both are equally
-        # un-attachable, so they share the bucket -- but the failure copy told the
-        # operator "a previous teardown did not finish" about a teardown progressing
-        # normally, and recommended 'Retain resources', which would abandon the very MSK /
-        # NAT resources the delete is about to remove (the opposite of stopping the cost).
-        _in_flight, _terminal = split_cleanup_by_progress(
-            render_stacks_to_undo(ui, needs_cleanup, session)
-        )
-        if _in_flight:
-            _busy = ", ".join(f"{name} ({status})" for name, status in _in_flight)
-            _has_lambda = any(
-                cdc_stack_has_lambda(migration_state, name) for name, _status in _in_flight
-            )
-            render_notice(
-                ui,
-                tone="warning",
-                header="CDC infrastructure is still being removed",
-                body=(
-                    f"{_busy}. This is in progress, not stuck: a cdc-stack delete takes "
-                    f"{cdc_teardown_estimate(has_seeder_lambda=_has_lambda)} because "
-                    f"{cdc_teardown_reason(has_seeder_lambda=_has_lambda)}. It cannot be "
-                    "attached to while it runs, and MSK / NAT billing stops when it "
-                    "completes. No action is needed — you can keep working on the earlier "
-                    "steps meanwhile."
-                ),
-            )
-        if _terminal:
-            stuck = ", ".join(f"{name} ({status})" for name, status in _terminal)
-            render_notice(
-                ui,
-                tone="error",
-                header=(
-                    "Leftover CDC infrastructure needs cleanup — it may still be billing"
-                ),
-                body=(
-                    f"{stuck}. A previous teardown did not finish, so this stack cannot "
-                    "be used or attached to (it is partly deleted) — but its Amazon MSK / "
-                    "NAT resources may still be incurring cost. "
-                    f"{FAILED_STACK_DELETE_ADVICE}"
-                ),
-            )
-
-    # A pipeline that reads another source is not offered: Attach would take its changes for
-    # this migration's.
-    attachable, other_source = split_attachable_by_source(
-        ui, migration_state, session, attachable, refresh
+    inline_hint(
+        ui,
+        "This account already has CDC infrastructure: see the notices under Migration type above.",
     )
-
-    # Split the candidates by whether they actually cover THIS session's tables. Attaching
-    # promotes Data Migration to DONE and unlocks Validation, so a pipeline streaming a
-    # different table set would report the migration complete while every loaded table
-    # received no ongoing changes at all. (The same guard as the plan-level banner; this
-    # panel is a separate render path and had none.)
+    attachable, _needs_cleanup = split_attachable_stacks(other_stacks)
+    # As the notices judge them: a pipeline that reads another source, or streams a different
+    # set of tables, is not offered for Attach.
     loaded_tables = cdc_attach_scope_tables(migration_state)
     tables_by_stack = getattr(migration_state, "cdc_other_stack_tables", None) or {}
-    in_scope: "list[tuple[str, str]]" = []
-    out_of_scope: "list[tuple[str, str, list[str]]]" = []
-    for name, status in attachable:
-        missing = cdc_attach_scope_mismatch(
-            tables_by_stack.get(name, ()), loaded_tables
-        )
-        (out_of_scope.append((name, status, missing)) if missing
-         else in_scope.append((name, status)))
-
-    for name, _status, missing in out_of_scope:
-        listed = ", ".join(missing[:6]) + (
-            f" +{len(missing) - 6} more" if len(missing) > 6 else ""
-        )
-        noun = "table" if len(missing) == 1 else "tables"
-        render_notice(
-            ui,
-            tone="warning",
-            header=f"{name} streams a different set of tables — not safe to attach",
-            body=(
-                f"It does not replicate {len(missing)} {noun} this session loaded "
-                f"({listed}), so attaching would mark the migration complete while those "
-                "tables received no ongoing changes. Deploy a pipeline for this table set "
-                f"below. {OTHER_STACK_DELETE_ADVICE}"
-            ),
-        )
-
-    if in_scope:
-        listed = ", ".join(f"{name} ({status})" for name, status in in_scope)
-        render_notice(
-            ui,
-            tone="warning",
-            header="Existing CDC infrastructure found",
-            body=(
-                f"This account already has CDC infrastructure: {listed}. Deploying a "
-                "new one would create a SEPARATE Amazon MSK cluster (ongoing cost). "
-                "Attach to the existing pipeline instead — the tool re-reads its live "
-                "state from AWS (if its connectors are already running, you go "
-                "straight to monitoring)."
-            ),
-        )
-        _render_cdc_attach_row(
-            ui, migration_state, job_manager, refresh, in_scope,
-            inventory=inventory, session=session,
-        )
+    same_source = [
+        name for name, _status in attachable
+        if attach_cdc_source_block(migration_state, session, name) is None
+    ]
+    out_of_scope = [
+        name for name in same_source
+        if cdc_attach_scope_mismatch(tables_by_stack.get(name, ()), loaded_tables)
+    ]
 
     # Present the deploy path according to whether attaching is actually an option.
     #
     # When every candidate is out of scope, deploying is not the "risky alternative" -- it
     # is the ONLY correct way forward. Keeping it collapsed behind a warning-triangle
     # expansion labelled "instead" made the right action look like the dangerous one, and
-    # hid it: the operator saw a prominent blue Attach button they must not press and a
-    # folded warning they should. So it renders EXPANDED, titled as the way forward, with
-    # no warning glyph.
+    # hid it. So it renders EXPANDED, titled as the way forward, with no warning glyph.
     #
     # When a candidate IS attachable, a second MSK cluster is expensive and rarely
     # intended, so the deploy stays collapsed and de-emphasised as before.
-    deploy_is_the_way = bool(out_of_scope or other_source) and not in_scope
+    deploy_is_the_way = bool(attachable) and len(out_of_scope) == len(same_source)
     with ui.expansion(  # type: ignore[attr-defined]
         (
             "Deploy a CDC pipeline for this table set"
@@ -5454,16 +5426,16 @@ def cdc_infra_can_deploy_now(migration_state, job_manager) -> bool:
 
 
 def _render_cdc_infra_deploy_action(
-    ui, migration_state, job_manager, refresh, *, inventory=None, session=None
+    ui, migration_state, job_manager, refresh, *, inventory=None, session=None,
+    introduced: bool = False,
 ) -> None:
-    """The BYO-VPC infrastructure form + 'Deploy CDC infrastructure' button."""
-    ui.label(  # type: ignore[attr-defined]
-        "No cdc-stack is deployed yet. Provide your VPC and the plugin/source "
-        "details below, then deploy the infrastructure (MSK Serverless, the "
-        f"connector networking, plugins and IAM role). This takes {CDC_DEPLOY_TIME} "
-        "and creates billable AWS resources; connectors are created later by "
-        "Start CDC."
-    ).classes("text-xs text-gray-600")
+    """The BYO-VPC infrastructure form + 'Deploy CDC infrastructure' button. ``introduced``:
+    a notice right above it says what the deploy takes and costs."""
+    if not introduced:
+        ui.label(  # type: ignore[attr-defined]
+            f"The deploy takes {CDC_DEPLOY_TIME} and creates billable AWS resources; "
+            "connectors are created later by Start CDC."
+        ).classes("text-xs text-gray-600")
 
     _render_cdc_least_privilege_note(ui, session=session)
     # The form renders BEFORE the button but drives its enabled state, so it flips the
@@ -5612,7 +5584,6 @@ def _deploy_block_notice(
     *,
     include_capture: bool = True,
     include_missing: bool = True,
-    where: str = "in Exclude tables & columns (under the table list)",
     capture=None,
 ):
     """``(header, body)`` of what holds Deploy CDC infrastructure (or Attach), or ``None``.
@@ -5621,8 +5592,7 @@ def _deploy_block_notice(
 
     * a saved exclusion that no longer applies -- judged with the LOB card's own lock
       (``exclusion_card_locked``) over the resolved tables, so an ERROR here always has an
-      unlocked card offering its Remove (``where`` says where that card is from the button:
-      above it on the CDC step, below the plan-level banner, on the CDC step for CDC only);
+      unlocked card offering its Remove;
     * unless ``include_missing`` is False, a source column the target certainly lacks
       (42703) -- not tied to the lock, its remedy is Schema Conversion;
     * unless ``include_capture`` is False, capture exclusions over CloudFormation's
@@ -5651,7 +5621,7 @@ def _deploy_block_notice(
 
     locked = exclusion_card_locked(migration_state, job_manager, session)
     stored = stored_exclusion_block_reason(
-        stored_exclusion_issues(migration_state, inventory, committed=locked), where=where
+        stored_exclusion_issues(migration_state, inventory, committed=locked)
     )
     if stored:
         return "Remove the saved column exclusions that no longer apply", stored

@@ -1223,6 +1223,7 @@ def test_the_progress_section_shows_the_notice_once_the_run_ended(monkeypatch) -
     assert notice["body"].endswith(
         "Tables: app.t00, app.t01, app.t02, app.t03, app.t04, app.t05, app.t06, app.t07 and "
         "2 more.")
+    assert "loaded every source row" not in notice["body"]  # the counts do not match here
     # While the run runs, the flags are the pass's to clear: no notice.
     notices.clear()
     job.status = "RUNNING"
@@ -1375,18 +1376,52 @@ def test_the_completeness_verdict_does_not_call_the_load_complete_while_indexes_
     )
 
     notices: list = []
-    monkeypatch.setattr(fl, "_render_notice", lambda ui, **kw: notices.append(kw))
+    for name in ("_render_notice", "render_notice"):
+        monkeypatch.setattr(fl, name, lambda ui, **kw: notices.append(kw))
+
+    class _Ui(g137._RecordingUi):
+        def linear_progress(self, *a, **k):
+            return self._El(self)
+
     job = _ui_job("FAILED", [_chunk(A, rows_loaded=1, indexes_pending=True),
                              _chunk(B, rows_loaded=1)])
-    completeness = full_load_completeness(build_full_load_table_rows(job))
-    fl._render_completeness_banner(object(), completeness, indexes_pending=1)
-    ((notice),) = notices
+    rows = build_full_load_table_rows(job)
+    completeness = full_load_completeness(rows)
+
+    def _shown(running):
+        """What the step draws: its progress section, then the verdict."""
+        notices.clear()
+        job.status = "RUNNING" if running else "FAILED"
+        fl._render_full_load_progress(_Ui(), job, rows)
+        fl._render_completeness_banner(
+            _Ui(), completeness, indexes_pending=1, running=running)
+        return list(notices)
+
+    # The run ended: one notice says both, the rows and the indexes.
+    (notice,) = _shown(running=False)
+    assert notice["tone"] == "warning"
+    assert notice["header"] == "Secondary indexes not created yet (1 table(s))"
+    assert notice["body"].endswith(
+        f" Tables: {A}. All 2 tables loaded every source row (loaded rows match the source "
+        "snapshot count).")
+    # Its index pass still runs: that notice is not drawn yet, so the verdict says it.
+    (notice,) = _shown(running=True)
     assert notice["tone"] == "info"
     assert notice["header"] == "Every row loaded — secondary indexes not created yet"
     assert notice["body"].endswith("the secondary indexes of 1 of them are not created yet.")
     notices.clear()
     fl._render_completeness_banner(object(), completeness)
     assert notices[0]["tone"] == "success" and notices[0]["header"] == "Full Load complete"
+
+
+@pytest.mark.parametrize("status", ["RUNNING", "FAILED"])
+def test_the_step_tells_the_verdict_apart_only_while_its_index_pass_runs(
+        monkeypatch, status) -> None:
+    job = _ui_job(status, [_chunk(A, rows_loaded=1, indexes_pending=True),
+                           _chunk(B, rows_loaded=1)])
+    ui, _tips = _render_recovery(monkeypatch, job, lambda *_a, **_k: None)
+    verdict = "Every row loaded — secondary indexes not created yet"
+    assert ui.texts.count(verdict) == (1 if status == "RUNNING" else 0)
 
 
 def test_a_table_cdc_does_not_capture_yet_is_never_index_only(monkeypatch) -> None:

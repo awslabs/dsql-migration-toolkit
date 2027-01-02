@@ -22,7 +22,8 @@ import pytest
 from dsql_migrator.core.models import CdcDlqLedgerEntry
 from dsql_migrator.ui.data_migration import _cdc_monitoring as cm
 from dsql_migrator.ui.data_migration._models import MigrationType
-from tests.test_cdc_dlq import _render_drift
+from dsql_migrator.ui.design import NOTICE_STYLE
+from tests.test_cdc_dlq import _BannerUi, _render_drift
 from tests.test_g23_unique_conflict import _item, _ledger, _state, _validation
 from tests.test_g25_cdc_ui import (
     _MATCHED,
@@ -143,19 +144,22 @@ def test_the_reload_notice_names_only_the_table_whose_dead_letters_are_not_prove
         items=[_item("app.orders"), _item("app.lines")],
     )
     seen = _notices(monkeypatch)
-    blob, _ = _render_drift(
+    ui = _BannerUi()
+    blob, classes = _render_drift(
         [_ORDERS_23505, {"table": "app.lines", "kind": "unique-conflict", "count": 1}],
-        MigrationType.FULL_LOAD_AND_CDC, migration_state=state,
+        MigrationType.FULL_LOAD_AND_CDC, migration_state=state, ui=ui,
     )
     assert "Rows may be missing from the target" in blob
+    reload = ui.texts[ui.texts.index("Stop CDC and reload these tables") + 1]
+    assert "so app.lines will not catch up on its own" in reload
+    assert "app.orders" not in reload
     stop = {header: body for _tone, header, body in seen}
-    assert "so app.lines will not catch up on its own" in stop["Stop CDC and reload these tables"]
-    assert "app.orders" not in stop["Stop CDC and reload these tables"]
     assert "app.lines: a unique constraint rejected the row" in blob
     assert "app.orders: a unique constraint rejected the row" not in blob
     assert stop["Verified by CHECKSUM"].startswith(_PROVEN_CLAUSE)
     assert stop["Verified by CHECKSUM"].endswith(" " + _STILL_HELD["identity"])
-    assert [tone for tone, _h, _b in seen] == ["error", "success"]
+    assert NOTICE_STYLE["error"][1] in classes[0]  # the banner that holds the reload
+    assert [tone for tone, _h, _b in seen] == ["success"]
 
 
 def test_the_banners_ai_dba_facts_tell_the_same_story() -> None:

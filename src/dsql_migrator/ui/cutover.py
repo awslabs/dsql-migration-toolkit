@@ -2038,7 +2038,10 @@ def build_cutover_screen(
         engine = _source_engine_word(session)
         if migration_state is not None and _cdc_in_use(session):
             render_cdc_now(ui, session, migration_state, job_manager, open_step=open_step)
-        with _section(ui, icon="rocket_launch", title="Cut over to Aurora DSQL"):
+        # Only while the runbook is not shown: it says the same in its own first notice.
+        with ui.column().classes("w-full") as intro, _section(  # type: ignore[attr-defined]
+            ui, icon="rocket_launch", title="Cut over to Aurora DSQL"
+        ):
             render_notice(
                 ui,
                 tone="info",
@@ -2140,6 +2143,7 @@ def build_cutover_screen(
                 ),
             )
             summary = summary or _cutover_summary_for_preview()
+            intro.delete()
             _render_cutover_section(
                 ui, summary, drift,
                 cdc_in_use=_cdc_in_use(session), source_engine=engine,
@@ -2737,6 +2741,7 @@ def build_cutover_screen(
         # includes an explicit "Sync identity sequences" action (an operator step, not a
         # render side-effect): identity keys must be advanced past the current target
         # MAX(pk) BEFORE the app repoints, or its first insert collides (23505).
+        intro.delete()
         _render_cutover_section(
             ui, summary, drift,
             cdc_in_use=_cdc_in_use(session),
@@ -3695,22 +3700,20 @@ def _render_cutover_section(
                         if not _drained["ok"]:
                             _fk_apply_btn.props("disable")
                         _gated.append((_fk_apply_btn, bool(fk_apply_running)))
-                    if fk_apply_result is not None and not fk_apply_running:
-                        _applied, _skipped, _failed = fk_apply_result
-                        if _failed == 0 and _skipped == 0:
-                            inline_hint(
-                                ui,
-                                f"Applied {_applied} foreign key(s): in place, enforcing "
-                                "every new write.",
-                                tone="success",
-                            )
-                        else:
-                            inline_hint(
-                                ui,
-                                f"Applied {_applied}, skipped {_skipped} (orphan rows), "
-                                f"failed {_failed}.",
-                                tone="warning",
-                            )
+                    # Only when no notice below says it: one gives the keys that were not
+                    # applied, the other Aurora DSQL's validation of the keys in place.
+                    if (
+                        fk_apply_result is not None
+                        and not fk_apply_running
+                        and fk_validation is None
+                        and not (fk_apply_result[1] or fk_apply_result[2])
+                    ):
+                        inline_hint(
+                            ui,
+                            f"Applied {fk_apply_result[0]} foreign key(s): in place, "
+                            "enforcing every new write.",
+                            tone="success",
+                        )
                 # Skipped / failed FKs must not read as done: surface a warning so the
                 # operator resolves them before repointing onto a schema whose referential
                 # integrity is not fully enforced. Since G142 a key is skipped only when its
@@ -3723,7 +3726,7 @@ def _render_cutover_section(
                     render_notice(
                         ui,
                         tone="warning",
-                        header="Some foreign keys were not applied",
+                        header=f"Some foreign keys were not applied ({_a} applied)",
                         body=(
                             f"{_s} skipped (child rows reference a parent row that is not "
                             "on Aurora DSQL, and the key's parent table or referenced "

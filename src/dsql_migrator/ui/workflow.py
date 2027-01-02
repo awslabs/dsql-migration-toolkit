@@ -1817,6 +1817,10 @@ def build_workflow_sidebar(
                 # verified once on the Connect screen (gate enforced in
                 # select()); the sticky latch keeps them unlocked thereafter.
                 locked = not state.workflow_unlocked() and not _dev_unlock_steps()
+                if locked:
+                    ui.item_label("Locked until connected").props("caption").classes(
+                        "q-px-sm q-pb-xs"
+                    )
 
                 def _render_step_item(
                     definition: StepDefinition,
@@ -1854,14 +1858,10 @@ def build_workflow_sidebar(
                                     )
                                 )
                             )
-                            caption = (
-                                "Locked until connected"
-                                if locked
-                                else "Skipped"
-                                if skipped
-                                else shown.label
-                            )
-                            ui.item_label(caption).props("caption")
+                            if not locked:
+                                ui.item_label(
+                                    "Skipped" if skipped else shown.label
+                                ).props("caption")
 
                 # Sub-steps with a group (e.g. Full Load / CDC under "Data
                 # Migration") render under that group's subheader, indented;
@@ -1930,11 +1930,8 @@ def build_workflow_sidebar(
                                     )
                             with ui.item_section():
                                 ui.item_label(tool.label)
-                                ui.item_label(
-                                    "Locked until connected"
-                                    if locked
-                                    else tool.caption
-                                ).props("caption")
+                                if not locked:
+                                    ui.item_label(tool.caption).props("caption")
 
         render_nav()
         ui.space()

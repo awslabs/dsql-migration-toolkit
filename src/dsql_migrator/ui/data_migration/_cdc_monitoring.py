@@ -2262,7 +2262,7 @@ def _render_cdc_schema_drift_banner(
     migration_type=None,
     on_applied=None,
     migration_state=None,
-) -> None:
+) -> "frozenset[str]":
     """Flag source DDL the target has not caught up to (from the classified DLQ).
 
     CDC does not propagate DDL: when the source alters a table, the first row under
@@ -2279,10 +2279,13 @@ def _render_cdc_schema_drift_banner(
     the columns it added (the source-schema re-check's baseline records them), and so is
     ``migration_state`` (the dialog's key, exclusion and rename inputs; without it the dialog
     adds and renames nothing).
+
+    Returns the tables that its "Stop CDC and reload / repair these tables" text names: the
+    rest of the card does not repeat that repair for them.
     """
     drift = getattr(status_view, "schema_drift", None) or []
     if not drift:
-        return
+        return frozenset()
     # A table a CHECKSUM match in a comparison started after its last dead letter proves (the
     # cut-over dead-letter check's own rule; a reload or a later full-row change repaired it)
     # has its TARGET-SIDE and TRUNCATE groups shown as verified, not as an open "Stop CDC and
@@ -2307,7 +2310,7 @@ def _render_cdc_schema_drift_banner(
         drift = [g for g in drift if not any(g is r for r in _resolved)]
         if not drift:
             _render_cdc_dlq_resolved(ui, _resolved, _verified, _held)
-            return
+            return frozenset()
     # THREE cases, not two. The old two-way split put every target-side kind under the
     # "Target table missing — rows are being lost" header, which is false for 23505 (there a
     # row only CAN end up missing) and was about to be false for 07006 as well. Mixed drift
@@ -2569,9 +2572,14 @@ def _render_cdc_schema_drift_banner(
                     "value (the 07006 and 23505 cases) is never rewritten. Validation "
                     "(step 4) is what proves the gap is closed; this panel cannot."
                 )
-            render_notice(ui, tone="error", header=_stop_header, body=_stop_body)
+            # Text, not a notice: it is inside this error panel already.
+            ui.label(_stop_header).classes(  # type: ignore[attr-defined]
+                "text-sm font-semibold text-gray-900"
+            )
+            ui.label(_stop_body).classes("text-xs text-gray-700")  # type: ignore[attr-defined]
     if _resolved:
         _render_cdc_dlq_resolved(ui, _resolved, _verified, _held)
+    return frozenset(g.table for g in _target_side)
 
 
 def cdc_oversized_quarantine_groups(
@@ -2846,7 +2854,7 @@ def _render_cdc_dlq_panel(
                     "dead-letter count here is not evidence that nothing was lost."
                 ),
             )
-        _render_cdc_schema_drift_banner(
+        _repair_told = _render_cdc_schema_drift_banner(
             ui, status_view, session=session, on_refresh=on_refresh,
             cdc_ai_opener=cdc_ai_opener,
             saved_exclusions=migration_state.lob_exclusions(),
@@ -2855,7 +2863,8 @@ def _render_cdc_dlq_panel(
             migration_state=migration_state,
         )
         _render_cdc_dlq_breakdown(
-            ui, status_view, migration_type=getattr(migration_state, "migration_type", None)
+            ui, status_view, migration_type=getattr(migration_state, "migration_type", None),
+            repair_told=_repair_told,
         )
         # CDC commonly has no Full Load job_id this session, so key the record list /
         # download off the same stable CDC key the fold used (cdc_error_log_key) --
@@ -2926,7 +2935,8 @@ def _render_full_load_quarantine_pointer(
 
 
 def _render_cdc_dlq_breakdown(
-    ui, status_view: LoadStatusView, *, migration_type=None
+    ui, status_view: LoadStatusView, *, migration_type=None,
+    repair_told: "frozenset[str]" = frozenset(),
 ) -> None:
     """Show which tables produced DLQ/error records, so a poison source is found.
 
@@ -2937,7 +2947,9 @@ def _render_cdc_dlq_breakdown(
     coming from" answer visible without a click and survive the ~5s re-render
     without snapping shut. Nothing shown when there are no per-table counts (a
     clean stream or errors not yet attributed to a table). ``migration_type`` picks
-    the repair: CDC only has no Full Load step to reload from.
+    the repair: CDC only has no Full Load step to reload from. ``repair_told``: the tables
+    whose repair the banner above gives; when it names every table here, the notice says
+    only what the banner does not.
     """
     summary = status_view.error_summary
     by_table = summary.errors_by_table if summary is not None else {}
@@ -2975,7 +2987,17 @@ def _render_cdc_dlq_breakdown(
     #
     # CDC only has no Full Load step at all (G25), so there the repair is the drift banner's
     # own: by hand on Aurora DSQL with CDC stopped, or Start over -- never a reload.
-    if _fix_is_cdc_only(migration_type):
+    lead = (
+        "A dead-lettered record is a row the stream did NOT apply, and it is never "
+        "retried; Validation is what shows the consequence on the target. "
+    )
+    if repair_told.issuperset(by_table):
+        lead = ""
+        repair = (
+            "Rows MISSING on the target are a dropped insert; rows EXTRA on the target are a "
+            "dropped delete."
+        )
+    elif _fix_is_cdc_only(migration_type):
         repair = (
             "Rows MISSING on the target, or holding a stale value, are a dropped insert or "
             "update: with CDC stopped, correct them on Aurora DSQL by hand (at most 3,000 rows "
@@ -2999,8 +3021,7 @@ def _render_cdc_dlq_breakdown(
         icon="fact_check",
         header="Confirm the effect of these drops in Validation",
         body=(
-            "A dead-lettered record is a row the stream did NOT apply, and it is never "
-            "retried; Validation is what shows the consequence on the target. "
+            lead
             + repair
             + " A dropped UPDATE changes no row "
             "count, so the default row-count mode cannot see it: Validation therefore also "

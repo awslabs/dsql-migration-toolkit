@@ -715,29 +715,55 @@ def test_a_read_the_session_refused_is_never_judged() -> None:
     assert state.fk_validation_view().state_of(KEY_ORDERS) == fkv.FK_VALIDATED
 
 
-def test_the_full_load_card_takes_its_tone_from_aurora_dsqls_verdict() -> None:
+def test_the_full_load_step_reports_the_applied_keys_in_one_box(monkeypatch) -> None:
     import dsql_migrator.ui.data_migration._full_load_ui as flu
+    import dsql_migrator.ui.design as design
 
-    def _card(view):
-        captured: list = []
-        real = flu.render_notice
-        flu.render_notice = lambda ui, *, tone="info", header="", body="", **k: captured.append(
-            (tone, header, body))
-        try:
-            flu._render_foreign_key_action(
-                _RenderUi(), terminal=True, pending=2, applied=(2, 0, 0),
-                apply_foreign_keys=lambda: None, connections_ready=True, validation=view)
-        finally:
-            flu.render_notice = real
-        return captured[0]
+    boxes: list = []
+    draw = design.notice_container
 
-    tone, _header, body = _card(_view({KEY_ORDERS: "failed", KEY_LINES: "validated"}))
-    assert tone == "warning" and "Referential integrity is in place" not in body
-    assert "has not validated the rows already loaded for 1 of them" in body
-    tone, _header, body = _card(_view({KEY_ORDERS: "validating", KEY_LINES: "validated"}))
-    assert tone == "success" and "validates the rows already loaded in the background" in body
-    tone, _header, body = _card(_view({KEY_ORDERS: "validated", KEY_LINES: "validated"}))
-    assert tone == "success" and "Referential integrity is in place on the target" in body
+    def _box(ui, *, tone="info", header="", body="", **kw):
+        boxes.append((tone, header, body))
+        return draw(ui, tone=tone, header=header, body=body, **kw)
+
+    def _notice(_ui, *, tone="info", header="", body="", **_k):
+        boxes.append((tone, header, body))
+
+    monkeypatch.setattr(design, "notice_container", _box)
+    for module in (design, flu):
+        monkeypatch.setattr(module, "render_notice", _notice)
+
+    def _shown(view, applied=(2, 0, 0)):
+        """What the step draws after a pass, as _live_detail calls it."""
+        boxes.clear()
+        flu._render_foreign_key_action(
+            _RenderUi(), terminal=True, pending=sum(applied), applied=applied,
+            apply_foreign_keys=lambda: None, connections_ready=True, validation=view)
+        fkv.render_fk_validation(_RenderUi(), view)
+        return list(boxes)
+
+    validated = {KEY_ORDERS: "validated", KEY_LINES: "validated"}
+    ((tone, header, body),) = _shown(_view(validated))
+    assert tone == "success" and header == "All 2 foreign keys validated by Aurora DSQL"
+    assert "satisfy every key, and each one enforces every new write" in body
+    ((tone, header, body),) = _shown(_view({**validated, KEY_ORDERS: "validating"}))
+    assert tone == "info" and "1 of 2 foreign keys validated" in header
+    assert "Every key already refuses a new write that would break it" in body
+    ((tone, header, body),) = _shown(_view({**validated, KEY_ORDERS: "failed"}))
+    assert tone == "warning" and header == "1 of 2 foreign keys failed Aurora DSQL's validation"
+    assert "it refuses every new write that would add such a row" in body
+    no_job = ForeignKeyValidationJob(table=ORDERS, constraint="fk_orders_customer")
+    view = fkv.fk_validation_view({KEY_ORDERS: no_job}, {KEY_ORDERS: _read()},
+                                  datetime.now(timezone.utc))
+    ((tone, header, body),) = _shown(view, applied=(1, 0, 0))
+    assert tone == "warning" and header == "1 of 1 foreign key is not validated"
+    assert "Each key in place refuses every new write that would break it" in body
+    # A key was skipped, or no validation is recorded: the pass's own box stays.
+    ((tone, header, _body), _validation) = _shown(_view(validated), applied=(2, 1, 0))
+    assert tone == "warning" and header == "Foreign keys: 2 applied"
+    ((tone, header, body),) = _shown(None)
+    assert tone == "success" and header == "Foreign keys: 2 applied"
+    assert "Every key is in place and enforces each new write" in body
 
 
 def test_a_waiver_of_keys_not_applied_does_not_cover_their_failed_validation(monkeypatch) -> None:

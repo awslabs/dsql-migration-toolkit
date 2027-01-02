@@ -954,7 +954,8 @@ def render_fk_validation(
             if failed
             else f"No validation job runs for {'it' if len(problems) == 1 else 'them'}: it "
             "could not be submitted, or Aurora DSQL no longer reports it (it keeps a "
-            "finished job about 30 minutes)."
+            "finished job about 30 minutes). Each key in place refuses every new write that "
+            "would break it."
         ),
     ):
         _border = NOTICE_STYLE["warning"][1]

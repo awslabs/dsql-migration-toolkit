@@ -4802,6 +4802,7 @@ def build_validation_screen(
             conn_notices = _connection_prerequisite_notices(
                 session, inventory_ready=inventory is not None
             )
+            cdc_shown = cdc_shown_state(migration_state, job_manager)
             for tone, header, body in conn_notices:
                 render_notice(ui, tone=tone, header=header, body=body)
             if not conn_notices and _migration_watermark() is None:
@@ -4821,8 +4822,13 @@ def build_validation_screen(
                     ),
                     body=(
                         "CDC only has no Full Load start point, so Validation compares "
-                        "with the live source. For the final check, stop source writes "
-                        "and let CDC drain."
+                        "with the live source."
+                        + (
+                            ""  # the note about CDC right below says it
+                            if cdc_shown is CdcShown.STREAMING
+                            else " For the final check, stop source writes and let CDC "
+                            "drain."
+                        )
                         if _cdc_only
                         else "Run Step 3 (Data Migration) first to validate as-of the "
                         "exact consistency point instead."
@@ -4837,7 +4843,6 @@ def build_validation_screen(
             # zero loss. Info, not warning — running mid-CDC is expected and fine. A CDC that
             # does not run is the opposite case: the difference is real and grows.
             active = cdc_active_connector_names(migration_state)
-            cdc_shown = cdc_shown_state(migration_state, job_manager)
             note = cdc_state_note(
                 getattr(session, "migration_type", None), cdc_shown,
                 ran_before=cdc_ran_before(migration_state),
@@ -6353,6 +6358,7 @@ def _render_result(
             cdc_stack_streamed=cdc_stack_streamed,
             cdc_state_unread=cdc_state_unread,
             cdc_running=cdc_running,
+            cdc=cdc,
             migration_type=migration_type,
             full_load_record=full_load_record,
             reload_offer=reload_offer,
@@ -6386,6 +6392,7 @@ def _render_result(
             excluded_values_remedy=excluded_values_remedy,
             legacy_context=legacy_context,
             identity_open=identity_open,
+            stale=bool(stale) and not scope_missing,
         )
     with _section(ui, icon="download", title="Export report"):
         _render_downloads(ui, report)
@@ -7149,6 +7156,7 @@ def _render_recovery_section(
     cdc_stack_streamed: bool = False,
     cdc_state_unread: bool = False,
     cdc_running: bool = False,
+    cdc: Optional[CdcShown] = None,
     migration_type: "Optional[object]" = None,
     full_load_record: bool = True,
     reload_offer: "Optional[ReloadTables]" = None,
@@ -7184,7 +7192,8 @@ def _render_recovery_section(
     so its extra-row remedy is a new Full Load start point, behind new CDC topics.
     ``cdc_running``: connectors stream now, so on a CDC type a difference can be changes CDC
     has not applied yet: letting it catch up comes first, and the rest of the card is for a
-    difference that stays.
+    difference that stays. ``cdc``: its state as the note at the top of the page reads it;
+    while that note says "still streaming", it also says how to do the final check.
 
     Two findings get their own notice and no reload steps, since a reload fixes neither: a
     table whose comparison failed (nothing was found to differ) and orphan rows. The steps
@@ -7272,8 +7281,13 @@ def _render_recovery_section(
                     "and an extra row a DELETE that it has not applied yet. "
                     + (
                         "Wait until the CDC monitor (Data Migration step) shows no table "
-                        "behind, then choose Re-check on the tables below. For the final "
-                        "check, stop source writes first and let CDC drain. "
+                        "behind, then choose Re-check on the tables below. "
+                        + (
+                            ""
+                            if cdc is CdcShown.STREAMING
+                            else "For the final check, stop source writes first and let CDC "
+                            "drain. "
+                        )
                         if cdc_running
                         else "If the source changed while CDC was not running, Start CDC, let "
                         "it catch up and choose Re-check on the tables below. "
@@ -7558,10 +7572,8 @@ def _render_recovery_section(
 
         # No quiesce/freeze caveat here: whether the source has drifted since the
         # snapshot -- and what to do about it -- is the whole subject of the dedicated
-        # "Source changes since the comparison" section below, which already tells the
-        # reader to freeze source writes / let CDC drain and re-validate before cut-over.
-        # Repeating it in this gap-recovery card was a cross-section duplicate; the drift
-        # section is where that guidance belongs.
+        # "Source changes since the comparison" section below; while CDC streams, the note
+        # at the top of the page tells the reader to stop source writes and let CDC drain.
         if diagnose_provider is not None:
             with ui.row().classes("w-full mt-1"):  # type: ignore[attr-defined]
                 ui.button(  # type: ignore[attr-defined]
@@ -7797,6 +7809,7 @@ def _render_readiness_checks(
     excluded_values_remedy: str = "",
     legacy_context: "tuple[str, frozenset]" = ("", frozenset()),
     identity_open: str = "",
+    stale: bool = False,
 ) -> None:
     """Render the pre-cut-over checks as a compact, uniform pass/fail panel.
 
@@ -7811,6 +7824,10 @@ def _render_readiness_checks(
     ``diagnose_provider`` (AI Assist on) gives every check that is NOT green an
     "Explain with AI" action, grounded on that check's own label, status and the exact
     detail line shown, plus the run's roll-up facts (see :func:`_readiness_explainer`).
+
+    ``stale``: the verdict of a matching report is that it is out of date
+    (:func:`report_verdict`), so the verdict does not name the tables whose records it could
+    not compare, and the check here does.
     """
 
     def _check(**kwargs) -> None:
@@ -7979,10 +7996,15 @@ def _render_readiness_checks(
             detail=(
                 "Record-level reconciliation could not run for any table: none has a "
                 "single-column integer primary key, so a row-count match does NOT prove "
-                "the record sets match. Re-run in Row count + checksum mode (it value-compares "
-                "every row) or verify these tables' records another way before cut-over. "
-                f"Reconcile inapplicable for all {len(summary.reconcile_inapplicable_tables)} "
-                f"table(s): {', '.join(summary.reconcile_inapplicable_tables)}."
+                "the record sets match."
+                + (
+                    ""  # the verdict at the top says what to do and names the tables
+                    if summary.ready_for_cutover and not stale
+                    else " Re-run in Row count + checksum mode (it value-compares every row) "
+                    "or verify these tables' records another way before cut-over. Reconcile "
+                    f"inapplicable for all {len(summary.reconcile_inapplicable_tables)} "
+                    f"table(s): {', '.join(summary.reconcile_inapplicable_tables)}."
+                )
             ),
             warn_on_fail=True,
         )
@@ -9043,8 +9065,7 @@ def drift_verdict(
             "Source has advanced since the snapshot — expected with CDC",
             "New writes have landed on the source since the consistency point. CDC "
             "is replicating them to the target, so this is the normal steady state, "
-            "not a gap. Before the final cut-over check, freeze source writes and let CDC "
-            "drain, then re-validate.",
+            "not a gap.",
         )
     if cdc is CdcShown.UNREAD:
         return (

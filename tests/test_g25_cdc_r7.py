@@ -229,8 +229,8 @@ def test_a_newer_watermark_after_a_detour_is_refused_on_the_cards(detour) -> Non
         "its last Start offered, and the Full Load watermark (binlog mysql-bin.000100:4"
     ) in blob
     card = " ".join(_point_card(state, _W2).texts)
-    assert NEWER_POINT_HEADER in card and "Action needed" in card
-    assert "gapless" not in card.split(NEWER_POINT_HEADER)[0]
+    assert _cdc_ui._REFUSED_BELOW in card and "Action needed" in card
+    assert NEWER_POINT_HEADER not in card and "gapless" not in card
     assert "Automatic — from the Full Load watermark" in card
     assert "Start point set" not in card
 
@@ -313,15 +313,17 @@ def test_a_newer_manual_point_is_refused_and_automatic_named_as_the_way_to_conti
     state.set_cdc_start_mode("manual")
     state.set_cdc_start_position(binlog_file="mysql-bin.000200", binlog_pos=4)
     card = " ".join(_point_card(state, _W1).texts)
-    assert NEWER_POINT_HEADER in card
-    assert "your Manual start point (binlog mysql-bin.000200:4)" in card
+    assert _cdc_ui._REFUSED_BELOW in card
+    start = " ".join(_start_card(state, _W1).texts)
+    assert NEWER_POINT_HEADER in start
+    assert "your Manual start point (binlog mysql-bin.000200:4)" in start
     # Automatic seeds W1 -- at the stack's start offset, a resume -- so it is the way on.
-    assert "To continue this stream instead, set the CDC start point back to Automatic." in card
+    assert "To continue this stream instead, set the CDC start point back to Automatic." in start
     # FAILS WITHOUT THE FIX: the card said the point "is applied only if it is past".
-    assert "is applied only if it is past" not in card
+    assert "is applied only if it is past" not in card + start
     # With the detour's W2 as Automatic's seed, Automatic would be refused too: not offered.
-    card2 = " ".join(_point_card(state, _W2).texts)
-    assert "set the CDC start point back to Automatic" not in card2
+    for shown in (_point_card(state, _W2), _start_card(state, _W2)):
+        assert "set the CDC start point back to Automatic" not in " ".join(shown.texts)
 
 
 def test_the_dialog_refuses_and_skips_the_start_position_reads(monkeypatch) -> None:
@@ -413,7 +415,8 @@ def test_a_rolled_back_first_start_refuses_a_newer_seed_and_words_its_retry() ->
     card = " ".join(_point_card(_rolled_back(), _W1).texts)
     assert "Automatic — from the Full Load watermark (recommended)" in card
     assert "gapless from Full Load" not in card
-    assert "Starting again after a rolled-back Start" in card
+    assert "Start point set — binlog mysql-bin.000090:4" in card
+    assert "rolled back" not in card  # the Start card says it
     line = _cdc_ui._cdc_start_detail(
         "dsql-cdc-x", _W1, mode="auto", source_type=SourceType.MYSQL, rolled_back=True
     )

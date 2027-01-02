@@ -1072,8 +1072,18 @@ def test_the_cut_over_block_shows_the_pass_running_then_the_validation() -> None
         fk_validation=_view({KEY_ORDERS: "validating", KEY_LINES: "validated"}),
         on_validate_again=lambda keys: None,
     )
-    assert "Applied 2 foreign key(s): in place, enforcing every new write." in ui.body()
     assert "1 of 2 foreign keys validated" in ui.body()
+    assert "Every key already refuses a new write that would break it" in ui.body()
+    assert "Applied 2 foreign key(s)" not in ui.body()  # the validation block says it
+
+    # No validation state to show: the button's own line says it.
+    ui = _RenderUi()
+    _render_cutover_section(
+        ui, _cutover_summary(), _no_drift(), cdc_in_use=True,
+        fk_apply_provider=lambda: None, fk_pending_count=2, fk_apply_result=(2, 0, 0),
+        cdc_drained_confirmed=True,
+    )
+    assert "Applied 2 foreign key(s): in place, enforcing every new write." in ui.body()
 
 
 def test_the_full_load_card_wires_the_same_engine() -> None:

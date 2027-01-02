@@ -141,7 +141,6 @@ from dsql_migrator.ui.design import (
     radio_card,
     radio_group_props,
     render_notice,
-    render_state,
 )
 from dsql_migrator.ui.evaluation import EvaluationStore, target_inventory_is_stale
 from dsql_migrator.ui.prerequisite_probes import build_prerequisite_checker
@@ -154,7 +153,6 @@ from dsql_migrator.ui.session import SessionStore
 from dsql_migrator.ui.workflow import (
     WorkflowStep,
     get_status,
-    status_view,
     with_status,
 )
 
@@ -1716,17 +1714,6 @@ def build_data_migration_screen(
                             "cut-over comparison. See Evaluation for the full list."
                         ),
                     )
-
-            with ui.row().classes("items-center gap-2"):
-                ui.label("Data Migration status:").classes(
-                    "text-sm text-gray-500"
-                )
-                # The words of the step's header. Without a view of its own the step shows
-                # the Full Load PHASE: the step's status is also DONE when only CDC ran.
-                _shown = data_migration_step_view(
-                    session, migration_state, job_manager
-                ) or status_view(full_load_phase)
-                render_state(ui, _shown.label, tone=_shown.tone)
 
             if inventory is None:
                 render_notice(
@@ -5267,9 +5254,8 @@ def _render_cdc_existing_infra_banner(
     attachable, needs_cleanup = split_attachable_stacks(others)
 
     if needs_cleanup:
-        # Same split as the CDC step's adopt panel: an in-flight delete is not a failed
-        # one, and recommending 'Retain resources' for it would abandon the resources it
-        # is about to remove cleanly.
+        # An in-flight delete is not a failed one, and recommending 'Retain resources' for it
+        # would abandon the resources it is about to remove cleanly.
         _in_flight, _terminal = split_cleanup_by_progress(
             render_stacks_to_undo(ui, needs_cleanup, session)
         )
@@ -5391,13 +5377,9 @@ def _render_cdc_existing_infra_banner(
                 "straight to monitoring in the CDC step."
             ),
         )
-        # The SAME attach row as the CDC step (gated on the saved column exclusions). The
-        # exclusion card is BELOW this banner for a type with a Full Load, and inside the
-        # CDC sub-step for CDC only -- say so, not "above".
         _render_cdc_attach_row(
             ui, migration_state, job_manager, refresh, in_scope,
             inventory=inventory, session=session,
-            where="in Exclude tables & columns (under the table list)",
         )
 
 
@@ -5646,10 +5628,6 @@ def _render_migration_type_selector(
                             "CDC (click for the route).",
                             tone="error",
                         ).tooltip(refused)
-    if running:
-        ui.label(  # type: ignore[attr-defined]
-            "Migration type is locked once the migration has started."
-        ).classes("text-xs text-gray-500")
 
 
 def _log_cdc_connector_transitions(migration_state, job_manager) -> None:
@@ -5928,7 +5906,6 @@ from dsql_migrator.ui.data_migration._cdc_state import (  # noqa: E402
 )
 from dsql_migrator.ui.data_migration._cdc_auto_start import follow_job  # noqa: E402
 from dsql_migrator.ui.data_migration._step_view import (  # noqa: E402
-    data_migration_step_view,
     rows_dropped_by_a_complete_load,
 )
 from dsql_migrator.ui.data_migration._cdc_monitoring import _render_cdc_dlq_panel  # noqa: E402

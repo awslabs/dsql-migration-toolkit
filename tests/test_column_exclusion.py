@@ -609,16 +609,15 @@ def test_every_gate_judges_the_tables_the_render_resolved():
 
 
 def test_attach_is_held_like_deploy_and_refuses_at_click_time():
-    from dsql_migrator.ui.data_migration import _cdc_ui
+    from dsql_migrator.ui.data_migration import _render_cdc_existing_infra_banner
 
     from tests.test_ui_data_migration import _RecordingUi, _StubJobManager
 
     state = _state_with([("shop.users", "id")])
     state.set_cdc_other_stacks([("dsql-cdc-old", "CREATE_COMPLETE")])
     ui = _RecordingUi()
-    _cdc_ui._render_cdc_adopt_or_deploy_choice(
-        ui, state, _StubJobManager({}), lambda: None, [("dsql-cdc-old", "CREATE_COMPLETE")],
-        inventory=INV, session=None)
+    _render_cdc_existing_infra_banner(
+        ui, state, lambda: None, job_manager=_StubJobManager({}), inventory=INV)
     (attach,) = [b for b in ui.buttons if b.text == "Attach to dsql-cdc-old"]
     assert "disable" in attach.props_seen
     assert "shop.users.id cannot be excluded" in " ".join(ui.texts)
@@ -626,10 +625,10 @@ def test_attach_is_held_like_deploy_and_refuses_at_click_time():
     assert state.cdc_stack_name != "dsql-cdc-old"
     # Nothing to remove -> Attach offered normally.
     clean = _state_with([])
+    clean.set_cdc_other_stacks([("dsql-cdc-old", "CREATE_COMPLETE")])
     ui2 = _RecordingUi()
-    _cdc_ui._render_cdc_adopt_or_deploy_choice(
-        ui2, clean, _StubJobManager({}), lambda: None, [("dsql-cdc-old", "CREATE_COMPLETE")],
-        inventory=INV, session=None)
+    _render_cdc_existing_infra_banner(
+        ui2, clean, lambda: None, job_manager=_StubJobManager({}), inventory=INV)
     (ok,) = [b for b in ui2.buttons if b.text == "Attach to dsql-cdc-old"]
     assert "disable" not in ok.props_seen
 

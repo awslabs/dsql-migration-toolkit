@@ -2191,6 +2191,7 @@ def _render_full_load_step(
             approximate=approximate,
             quarantine_accepted=_gap_accepted,
             indexes_pending=len(index_pending_tables(current)),
+            running=running,
         )
         if not running:
             _render_identity_sync_failures(ui, current, {row.table for row in rows})
@@ -2213,8 +2214,8 @@ def _render_full_load_step(
         # G142: Aurora DSQL's verdict on the keys this session's pass put in place, read back
         # from the target (the background watch), never from this session's memory alone.
         # Shown under that pass's result only: a reload or a new load voids the result, and
-        # the card then offers Apply again (Cut over shows the verdict after a restart). The
-        # result's own notice takes its tone and wording from it too.
+        # the card then offers Apply again (Cut over shows the verdict after a restart). A
+        # complete pass's own notice is not drawn then: this block says it.
         _fk_view = (
             None
             if fk_running or fk_applied is None
@@ -4049,11 +4050,18 @@ def _render_full_load_progress(
         listed = ", ".join(pending_indexes[:8]) + (
             f" and {len(pending_indexes) - 8} more" if len(pending_indexes) > 8 else ""
         )
+        # The verdict on the rows too: the completeness banner draws nothing beside this.
+        loaded = (
+            f" All {total} tables loaded every source row (loaded rows match the source "
+            "snapshot count)."
+            if full_load_completeness(rows).all_complete
+            else ""
+        )
         render_notice(
             ui,
             tone="warning",
             header=f"Secondary indexes not created yet ({len(pending_indexes)} table(s))",
-            body=f"{INDEX_PENDING_BODY} Tables: {listed}.",
+            body=f"{INDEX_PENDING_BODY} Tables: {listed}.{loaded}",
         )
     if index_only:
         # Data-complete, index-missing. Deliberately its own INFO-toned block, apart
@@ -4300,10 +4308,8 @@ def _render_foreign_key_action(
     for the changed set rather than that the keys were never applied.
 
     ``validation`` (``_fk_validation.FkValidationView``, G142): Aurora DSQL's verdict on
-    the keys the pass put in place. A complete pass says referential integrity is in place
-    only once every key validated; while Aurora DSQL still checks the rows already loaded
-    it says the keys are in place and being validated, and when a key failed, has no job or
-    is gone it is a warning pointing at the block below.
+    the keys the pass put in place. With one, a complete pass draws nothing here: the block
+    under this card (``_fk_validation.render_fk_validation``) gives the keys and their state.
 
     Foreign keys used to be applied as the last act of the load, when every key's orphan
     count ran before its ADD and held the load's completion for minutes (measured: 28.0 min
@@ -4396,9 +4402,12 @@ def _render_foreign_key_action(
                 "verified."
             )
         if not detail:
-            detail.append(_foreign_keys_in_place_copy(validation))
-            if _validation_problems(validation):
-                tone = "warning"
+            if validation is not None:
+                return
+            detail.append(
+                "Every key is in place and enforces each new write; Aurora DSQL validates "
+                "the rows already loaded in the background."
+            )
         render_notice(
             ui, tone=tone,
             header=(
@@ -4459,40 +4468,6 @@ def _render_foreign_key_action(
             )
 
 
-def _validation_problems(validation: object) -> int:
-    """How many keys of an ``FkValidationView`` failed, have no job or are gone (0: none,
-    or no view)."""
-    if validation is None or getattr(validation, "checking", True):
-        return 0
-    problems = validation.to_revalidate()  # type: ignore[attr-defined]
-    return len(problems) + int(getattr(validation, "absent", 0) or 0)
-
-
-def _foreign_keys_in_place_copy(validation: object) -> str:
-    """A complete pass's sentence, from Aurora DSQL's verdict on its keys (G142)."""
-    problems = _validation_problems(validation)
-    if problems:
-        return (
-            "Every key was put in place and refuses each new write that would break it, but "
-            f"Aurora DSQL has not validated the rows already loaded for {problems} of them "
-            "(see below): referential integrity is not proven there yet."
-        )
-    if (
-        validation is not None
-        and not getattr(validation, "checking", True)
-        and getattr(validation, "items", ())
-        and validation.validated == validation.in_place  # type: ignore[attr-defined]
-    ):
-        return (
-            "Referential integrity is in place on the target: every key enforces each new "
-            "write, and Aurora DSQL validated the rows already loaded."
-        )
-    return (
-        "Every key is in place and enforces each new write; Aurora DSQL validates the rows "
-        "already loaded in the background" + (" (below)." if validation is not None else ".")
-    )
-
-
 def _render_accept_quarantine_action(
     ui,
     *,
@@ -4543,6 +4518,7 @@ def _render_completeness_banner(
     approximate: bool = False,
     quarantine_accepted: bool = False,
     indexes_pending: int = 0,
+    running: bool = False,
 ) -> None:
     """Render the source-vs-loaded completeness verdict once the load settles.
 
@@ -4556,12 +4532,15 @@ def _render_completeness_banner(
     always surfaced as a warning regardless of the baseline's precision.
 
     ``indexes_pending`` (P4a): loaded tables whose secondary indexes are not submitted yet.
-    Every row loaded then, but the load is not complete: the verdict says so instead of a
-    green "Full Load complete" beside a Failed step.
+    Every row loaded then, but the load is not complete: the verdict says so while the run
+    is still ``running``, instead of a green "Full Load complete". Once the run ended, the
+    progress section's "Secondary indexes not created yet" notice says both.
     """
     if completeness.total == 0 or completeness.settled != completeness.total:
         return  # still running -- the verdict is only meaningful when settled
     if completeness.all_complete and indexes_pending:
+        if not running:
+            return
         _render_notice(
             ui,
             tone="info",

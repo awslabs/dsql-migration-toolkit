@@ -4797,6 +4797,49 @@ def test_the_foreign_key_pane_offers_expand_since_it_is_now_clipped() -> None:
     assert "_render_expand_ddl_button" in src, src
 
 
+def test_who_applies_the_foreign_keys_is_told_once(monkeypatch) -> None:
+    """The notice under "Preserve foreign keys" says it; each open table has a caption only,
+    and the apply results do not repeat it."""
+    from dsql_migrator.core.models import (
+        ColumnDef,
+        ForeignKeyDef,
+        SourceInventory,
+        TableDef,
+    )
+    from dsql_migrator.ui.schema_conversion_apply import ObjectApplyResult, ObjectApplyStatus
+
+    from tests.test_schema_conversion_large_list import _Screen
+
+    def _child(name):
+        return TableDef(
+            name=name,
+            columns=[ColumnDef(name=c, mysql_type="int", nullable=False) for c in ("id", "p")],
+            primary_key=["id"],
+            foreign_keys=[ForeignKeyDef(name="fk_p", columns=["p"], referenced_table="app.a",
+                                        referenced_columns=["id"])],
+        )
+
+    parent = TableDef(name="app.a", primary_key=["id"],
+                      columns=[ColumnDef(name="id", mysql_type="int", nullable=False)])
+    screen = _Screen(monkeypatch, inventory=SourceInventory(
+        tables=[parent, _child("app.b"), _child("app.c")]))
+    screen.state.expanded_objects = {"app.a", "app.b", "app.c"}
+    screen.state.set_apply_results([ObjectApplyResult("app.b", ObjectApplyStatus.CREATED)])
+    screen.render()
+    texts = screen.texts
+    header = 'Foreign keys need a separate "Apply foreign keys" step after the load'
+    assert [t for t in texts if "Apply foreign keys" in t and t != header] == [
+        t for t in texts if t.startswith("They are NOT created at Schema Apply")]
+    assert texts.count(header) == 1
+    (body,) = [t for t in texts if "with no foreign keys immediately after Schema Apply" in t]
+    assert body.startswith("They are NOT created at Schema Apply")
+    assert texts.count("Foreign keys (read-only, applied after the load)") == 2  # app.b, app.c
+    # Not preserved: nothing is applied later, so none of it is shown.
+    screen.state.preserve_foreign_keys = False
+    screen.render()
+    assert not [t for t in screen.texts if "pply foreign keys" in t or "after the load)" in t]
+
+
 # ---------------------------------------------------------------------------
 # CDC evidence that has not been checked THIS session (restart false-negative)
 # ---------------------------------------------------------------------------

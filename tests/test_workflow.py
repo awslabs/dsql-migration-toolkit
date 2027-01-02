@@ -2020,3 +2020,39 @@ def test_a_step_view_never_opens_or_closes_a_later_step() -> None:
 
     for gate in (workflow.is_prerequisite_met, workflow.gating_message):
         assert "view" not in inspect.getsource(gate).lower()
+
+
+@pytest.mark.parametrize("connected", [False, True])
+def test_the_sidebar_says_once_that_the_steps_are_locked(monkeypatch, connected) -> None:
+    """Each step and the optional tool said it, beside its own lock icon."""
+    import sys
+    import types
+
+    from dsql_migrator.ui import workflow as wf
+    from dsql_migrator.ui.session import SessionStore
+    from tests.test_ui_connect_ai_status import _Ui
+
+    ui = _Ui()
+    fake = types.ModuleType("nicegui")
+    fake.ui = ui  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "nicegui", fake)
+    monkeypatch.delenv("DSQL_MIGRATOR_DEV_UNLOCK_STEPS", raising=False)
+    store = SessionStore()
+    state = store.get_or_create("s1")
+    state.set_source_verified(connected)
+    state.set_target_verified(connected)
+    wf.build_workflow_sidebar(
+        store, "s1", app_title="App", version="1", connect_builder=lambda *_a: None,
+        optional_tools={"query": wf.OptionalTool(
+            view_key="query", label="Query Converter", icon="code", caption="Convert queries",
+            content=lambda _refresh: None,
+        )},
+    )
+    labels = [el.text for el in ui.els if el.kind == "item_label"]
+    locks = [el for el in ui.els if el.kind == "icon" and el.text == "lock"]
+    assert labels.count("Locked until connected") == (0 if connected else 1)
+    assert len(locks) == (0 if connected else 6)
+    assert ("Convert queries" in labels) is connected
+    if not connected:
+        heading = labels.index("Migration workflow")
+        assert labels[heading + 1] == "Locked until connected"

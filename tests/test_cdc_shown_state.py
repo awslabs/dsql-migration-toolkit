@@ -1,7 +1,7 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""What the screens say about CDC: in the step's header, its status box and the sidebar."""
+"""What the screens say about CDC: in the step's header and the sidebar."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from dsql_migrator.ui.data_migration import DataMigrationState, MigrationType
 from dsql_migrator.ui.data_migration import _cdc_monitoring, _cdc_status, _cdc_ui
 from dsql_migrator.ui.data_migration._cdc_auto_start import _NOT_READY_HEADER
 from dsql_migrator.ui.data_migration._cdc_state import CdcShown, cdc_shown_state
-from dsql_migrator.ui.data_migration._step_view import cdc_step_view
+from dsql_migrator.ui.data_migration._step_view import cdc_step_view, data_migration_step_view
 from dsql_migrator.ui.design import STATE_TONES
 from dsql_migrator.ui.validation import cdc_active_connector_names
 from dsql_migrator.ui.workflow import WorkflowState, WorkflowStep, with_status
@@ -305,12 +305,15 @@ def test_full_load_only_never_speaks_of_cdc() -> None:
 # ---------------------------------------------------------------------------
 
 
-def _page_state(ui) -> str:
-    """The state after "Data Migration status:"."""
-    return ui.texts[ui.texts.index("Data Migration status:") + 1]
+def _page_state(screen) -> str:
+    """The state next to the step's title. The page below it does not say it again."""
+    assert "Data Migration status:" not in screen.ui.texts
+    view = data_migration_step_view(screen.session, screen.state, screen.jobs)
+    assert view.label not in screen.ui.texts
+    return view.label
 
 
-def test_the_status_box_says_what_the_header_says(monkeypatch) -> None:
+def test_the_page_leaves_the_state_to_the_header(monkeypatch) -> None:
     from tests.test_g12_table_set_after_load import _loaded
     from tests.test_g25_wire_r6b import _screen
 
@@ -318,7 +321,7 @@ def test_the_status_box_says_what_the_header_says(monkeypatch) -> None:
         monkeypatch, SourceType.MYSQL, job=_loaded(), status=StepStatus.DONE, stack="absent"
     )
     screen.content(lambda: None)
-    assert _page_state(screen.ui) == "Full Load done - CDC not started"
+    assert _page_state(screen) == "Full Load done - CDC not started"
 
 
 @pytest.mark.parametrize("shown, mark", [
@@ -352,13 +355,17 @@ def test_the_cdc_section_has_a_check_mark_only_while_cdc_streams(
     assert drawn == mark
 
 
-def test_the_status_box_of_a_load_that_never_ran_is_not_success(monkeypatch) -> None:
+@pytest.mark.parametrize("mtype", [BOTH_PHASES, LOAD_ONLY])
+def test_the_header_of_a_load_that_never_ran_is_not_success(monkeypatch, mtype) -> None:
     from tests.test_g25_wire_r6b import _screen
 
     # The step is DONE because CDC ran on its own before the type was changed.
     screen = _screen(monkeypatch, SourceType.MYSQL, status=StepStatus.DONE, stack="absent")
+    screen.state.migration_type = mtype
     screen.content(lambda: None)
-    assert _page_state(screen.ui) == "Not started"
+    assert "Data Migration status:" not in screen.ui.texts
+    view = data_migration_step_view(screen.session, screen.state, screen.jobs)
+    assert (view.label, view.tone) == ("Not started", "neutral")
 
 
 def test_the_type_card_does_not_promise_that_cdc_opens() -> None:
@@ -525,7 +532,7 @@ def test_a_start_that_was_refused_at_once_is_said_without_a_click(monkeypatch) -
         timers.clear()
         screen.ui.texts.clear()
         screen.content(draw)
-        drawn.append(_page_state(screen.ui))
+        drawn.append(_page_state(screen))
 
     draw()
     assert drawn == ["CDC state not read yet"]

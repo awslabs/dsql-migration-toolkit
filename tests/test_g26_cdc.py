@@ -152,8 +152,8 @@ def test_the_cards_and_the_tooltip_name_the_drop_and_reload_condition(monkeypatc
     assert start.start_tooltip == line
     assert len(_PREFIX + start.start_tooltip) <= 300
     card = " ".join(_point_card(state, _W2).texts)
-    assert header in card and _RELOAD_FIRST in card
-    assert "Action needed" in card
+    assert _cdc_ui._REFUSED_BELOW in card and "Action needed" in card
+    assert header not in card and _RELOAD_FIRST not in card
 
 
 def test_the_unknown_offer_refusal_names_it_for_the_rolled_back_starts_own_watermark(
@@ -750,7 +750,8 @@ def test_after_a_restart_the_retry_from_its_start_point_is_taken_everywhere(monk
     assert NEWER_POINT_HEADER not in blob and OFFER_UNKNOWN_HEADER not in blob
     assert start.start_disabled is False
     card = " ".join(_point_card(state, _W1).texts)
-    assert "Starting again after a rolled-back Start" in card
+    assert "Start point set — binlog mysql-bin.000090:4" in card
+    assert _cdc_ui._REFUSED_BELOW not in card
     assert NEWER_POINT_HEADER not in card and OFFER_UNKNOWN_HEADER not in card
     # The dialog.
     ui, _bodies = _dialog(monkeypatch, state, _W1)
@@ -779,7 +780,7 @@ def test_after_a_restart_a_later_or_earlier_start_point_is_refused(monkeypatch) 
     assert _UNKNOWN_LEAD not in blob and OFFER_UNKNOWN_HEADER not in blob
     assert start.start_disabled is True and start.start_tooltip == newer_point_line(CDC_ONLY)
     card = " ".join(_point_card(state, _W2).texts)
-    assert NEWER_POINT_HEADER in card and _ROLLED_BACK_LEAD in card
+    assert _cdc_ui._REFUSED_BELOW in card and _ROLLED_BACK_LEAD not in card
     run = _capture(monkeypatch, state, _W2)
     assert not run["submitted"] and run["kwargs"] == {}
     assert [n["header"] for n in run["notices"]] == [NEWER_POINT_HEADER]

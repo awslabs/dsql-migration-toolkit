@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from dsql_migrator.core.cdc import CdcConnectorError, cdc_expected_connector_names
-from dsql_migrator.core.models import StepStatus
+from dsql_migrator.core.models import StepStatus, TableValidationResult
 from dsql_migrator.core.msk_connect_controller import (
     DlqReadState,
     LagPoint,
@@ -91,10 +91,13 @@ def test_cdc_that_ran_before_has_copied_the_changes_until_it_stopped(
     assert LOAD_CHANGES not in body
 
 
-def _validation_page(monkeypatch, prepare, *, cdc=True) -> str:
+def _validation_page(monkeypatch, prepare, *, cdc=True, mtype=None, orders=None) -> str:
     ui = _Tree()
-    s = _g1_screen(monkeypatch, _Fixed(_report(_table("orders"), _table("customers"))),
+    s = _g1_screen(monkeypatch,
+                   _Fixed(_report(orders or _table("orders"), _table("customers"))),
                    ledger_tables=(), ui=ui, cdc=cdc)
+    if mtype is not None:
+        s.session.set_migration_type(mtype)
     prepare(s.mstate)
     s.run()
     s.session.set_workflow(
@@ -170,6 +173,34 @@ def test_new_source_writes_are_expected_only_while_cdc_copies_them(
     # Without CDC in the migration nothing else will copy them.
     body = _validation_page(monkeypatch, lambda _state: None, cdc=False)
     assert "this migration has no CDC stream" in body
+
+
+@pytest.mark.parametrize("mtype", [BOTH_PHASES, CDC_ONLY])
+def test_while_cdc_streams_the_page_says_how_to_do_the_final_check_once(
+    monkeypatch, mtype
+) -> None:
+    """The note, the recovery card and the section on the source's changes each said it, and
+    on CDC only the notice about the live source too."""
+    from dsql_migrator.ui import validation
+    from tests.test_ui_validation import _drifted_display
+
+    monkeypatch.setattr(validation, "format_drift", lambda *_a, **_k: _drifted_display())
+    differs = TableValidationResult(table="orders", source_row_count=3, target_row_count=2,
+                                    row_count_match=False, matched=False)
+    body = _validation_page(monkeypatch, _runs, mtype=mtype, orders=differs)
+    for header in ("CDC is still streaming — let it catch up, then Re-check",
+                   "Source has advanced since the snapshot — expected with CDC"):
+        assert header in body
+    assert ("Comparing against the live source" in body) is (mtype is CDC_ONLY)
+    assert body.count("CDC drain") == 1 and body.count("source writes") == 1
+    assert "For a final cut-over check, stop source writes (let CDC drain)" in body
+
+
+def test_cdc_only_says_how_to_do_the_final_check_while_cdc_does_not_stream(
+    monkeypatch,
+) -> None:
+    body = _validation_page(monkeypatch, _stopped, mtype=CDC_ONLY)
+    assert "For the final check, stop source writes and let CDC drain." in body
 
 
 # ---------------------------------------------------------------------------
