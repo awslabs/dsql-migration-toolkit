@@ -4092,6 +4092,8 @@ def cdc_discovery_fingerprint(migration_state) -> tuple:
         # A rolled-back Start's offer, read from the stack's events (G26): once known, a
         # retry from it is no longer refused, so the cards must re-render.
         getattr(migration_state, "cdc_offered_seed", None),
+        # ...or that no Start came as far as an offer, which lifts the refusal too.
+        bool(getattr(migration_state, "cdc_rolled_back_before_connectors", False)),
         # The source each stack reads: a stack redeployed for another source must show or lift
         # the Start CDC / Attach hold.
         getattr(migration_state, "cdc_deployed_source", None),

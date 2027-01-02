@@ -252,7 +252,9 @@ def rolled_back_start_offer_from_events(
             elif status == "CREATE_IN_PROGRESS":
                 return NOTHING_OFFERED if rolled_back and not connectors else None
             continue
-        if event.get("ResourceType") == _CONNECTOR_RESOURCE_TYPE or logical == SEEDER_RESOURCE_ID:
+        if event.get("ResourceType") == _CONNECTOR_RESOURCE_TYPE or logical in (
+            MYSQL_SOURCE_RESOURCE_ID, SEEDER_RESOURCE_ID,
+        ):
             connectors = True
         if forward and offer is None:
             offer = _offer_from_properties(logical, event.get("ResourceProperties"))

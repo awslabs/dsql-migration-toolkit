@@ -6511,6 +6511,8 @@ def test_discovery_fingerprint_tracks_every_field_discovery_writes() -> None:
         ("cdc_stack_phase", "running"),
         ("cdc_other_stacks", [("other-stack", "CREATE_COMPLETE")]),
         ("cdc_stack_phase_checked", True),
+        ("cdc_offered_seed", ("bin.000001", 4)),
+        ("cdc_rolled_back_before_connectors", True),
     ):
         fresh = _S()
         setattr(fresh, attr, value)
